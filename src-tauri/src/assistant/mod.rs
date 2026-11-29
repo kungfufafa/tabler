@@ -488,7 +488,10 @@ pub async fn chat_http(
         }
         let mut results = Vec::with_capacity(turn.tool_calls.len());
         for call in &turn.tool_calls {
-            let out = runner.call(&call.id, &call.name, &call.input).await;
+            // Unique in the chat: providers without ids get `call_0`, `call_1`… in every round.
+            let out = runner
+                .call(&format!("r{round}-{}", call.id), &call.name, &call.input)
+                .await;
             results.push(request::ToolResultMessage {
                 id: call.id.clone(),
                 name: call.name.clone(),

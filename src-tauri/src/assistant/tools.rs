@@ -42,7 +42,7 @@ pub const MAX_CALLS: u32 = 25;
 /// How long a call waits for the renderer's answer.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 /// Statement time limit of a tool's query.
-const QUERY_TIMEOUT_SECS: u32 = 120;
+pub const QUERY_TIMEOUT_SECS: u32 = 120;
 /// History rows of the assistant's queries carry this source.
 pub const HISTORY_SOURCE: &str = "assistant";
 const HISTORY_SQL_MAX_CHARS: usize = 20_000;
@@ -172,6 +172,13 @@ impl<'a> ToolRunner<'a> {
             tool,
             sql: sql.clone(),
         });
+        // A call dropped before it ends (the agent disconnected, the reply was stopped) still
+        // ends in the chat.
+        let mut pending = Unfinished {
+            emit: self.emit,
+            call_id,
+            armed: true,
+        };
         let out = if self.calls.fetch_add(1, Ordering::SeqCst) >= MAX_CALLS {
             ToolOutput::failed(format!(
                 "Too many tool calls in one reply (at most {MAX_CALLS}). Answer with what you have."
@@ -184,6 +191,7 @@ impl<'a> ToolRunner<'a> {
                 }
             }
         };
+        pending.armed = false;
         (self.emit)(AssistantEvent::ToolResult {
             call_id: call_id.to_string(),
             summary: summary(&out),
@@ -364,6 +372,25 @@ impl<'a> ToolRunner<'a> {
         ToolOutput {
             text: out.to_string(),
             is_error: failed,
+        }
+    }
+}
+
+/// Ends a tool call in the chat when it is dropped unfinished.
+struct Unfinished<'a> {
+    emit: &'a (dyn Fn(AssistantEvent) + Send + Sync),
+    call_id: &'a str,
+    armed: bool,
+}
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            (self.emit)(AssistantEvent::ToolResult {
+                call_id: self.call_id.to_string(),
+                summary: "Cancelled".into(),
+                is_error: true,
+            });
         }
     }
 }

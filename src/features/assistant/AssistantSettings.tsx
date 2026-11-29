@@ -12,7 +12,8 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { SettingGroup, SettingRow } from "@/features/settings/controls";
-import { ipc, toIpcError, type AssistantTestResult } from "@/lib/ipc";
+import { ipc, toIpcError, type AssistantAgentLogin, type AssistantTestResult } from "@/lib/ipc";
+import { SECRET_STORE } from "@/lib/platform";
 import { setPref, usePrefs, type Prefs } from "@/stores/prefs";
 import { refreshKeyStatus, saveKey, useAssistantKeys } from "./keys";
 import {
@@ -126,7 +127,7 @@ function TextPrefField({
   );
 }
 
-/** The provider's API key: stored in the Keychain, replaced or removed here (never shown). */
+/** The provider's API key: stored in the system's secret store, replaced or removed here (never shown). */
 function ApiKeyRow({ provider }: { provider: "anthropic" | "openai" }) {
   const id = useId();
   const status = useAssistantKeys((s) => s.status);
@@ -138,7 +139,7 @@ function ApiKeyRow({ provider }: { provider: "anthropic" | "openai" }) {
     try {
       await saveKey(provider, key);
       setDraft("");
-      toast.success(key ? "API key saved in the Keychain" : "API key removed");
+      toast.success(key ? `API key saved in the ${SECRET_STORE}` : "API key removed");
     } catch (err) {
       toast.error("Could not save the API key", { description: toIpcError(err).message });
     } finally {
@@ -151,10 +152,10 @@ function ApiKeyRow({ provider }: { provider: "anthropic" | "openai" }) {
       label="API key"
       description={
         stored
-          ? "Stored in the macOS Keychain. Type a new key to replace it."
+          ? `Stored in the ${SECRET_STORE}. Type a new key to replace it.`
           : providerNeedsKey(provider)
-            ? "Required. Kept in the macOS Keychain, never in preferences."
-            : "Optional (local servers such as LM Studio need none). Kept in the macOS Keychain."
+            ? `Required. Kept in the ${SECRET_STORE}, never in preferences.`
+            : `Optional (local servers such as LM Studio need none). Kept in the ${SECRET_STORE}.`
       }
     >
       <form
@@ -273,12 +274,14 @@ function AgentRows({
   const status = entry?.kind === "ready" ? entry.status : null;
   const models: readonly string[] = codex ? CODEX_MODELS : CLAUDE_CODE_MODELS;
   const model = codex ? settings.assistantCodexModel : settings.assistantClaudeCodeModel;
+  const [login, setLogin] = useState<AssistantAgentLogin | null>(null);
   const signIn = async () => {
     setBusy(true);
     try {
-      await ipc.assistant.agentLogin(provider, path);
+      const started = await ipc.assistant.agentLogin(provider, path);
+      setLogin(started);
       toast.success(`${PROVIDER_LABELS[provider]} sign-in started`, {
-        description: "Finish it in the browser, then press Refresh.",
+        description: started.message,
       });
     } catch (err) {
       toast.error("Could not start the sign-in", { description: toIpcError(err).message });
@@ -382,8 +385,33 @@ function AgentRows({
           </Button>
         </div>
       </SettingRow>
+      {login?.url && (
+        <SettingRow
+          label="Sign-in page"
+          description={
+            <span className="selectable font-mono break-all" title={login.url}>
+              {login.url}
+            </span>
+          }
+        >
+          <Button size="sm" variant="outline" onClick={() => void openSignInPage(login.url!)}>
+            Open
+          </Button>
+        </SettingRow>
+      )}
     </>
   );
+}
+
+/** Opens the agent's sign-in page in the default browser (only https pages). */
+async function openSignInPage(url: string): Promise<void> {
+  if (!url.startsWith("https://")) return;
+  try {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url);
+  } catch (err) {
+    toast.error("Could not open the sign-in page", { description: toIpcError(err).message });
+  }
 }
 
 /**

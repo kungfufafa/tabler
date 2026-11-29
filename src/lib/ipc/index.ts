@@ -122,6 +122,7 @@ import type { AssistantKeyStatus } from "./bindings/AssistantKeyStatus";
 import type { AssistantProvider } from "./bindings/AssistantProvider";
 import type { AssistantProviderConfig } from "./bindings/AssistantProviderConfig";
 import type { AssistantTestResult } from "./bindings/AssistantTestResult";
+import type { AssistantAgentLogin } from "./bindings/AssistantAgentLogin";
 import type { AssistantAgentStatus } from "./bindings/AssistantAgentStatus";
 import type { AssistantTool } from "./bindings/AssistantTool";
 import type { AssistantToolDecision } from "./bindings/AssistantToolDecision";
@@ -1723,7 +1724,7 @@ export const ipc = {
       invoke<AssistantAgentStatus>("assistant_agent_status", { provider, cliPath }),
     /** Claude Code / Codex: starts the CLI's own sign-in. */
     agentLogin: (provider: AssistantProvider, cliPath: string | null) =>
-      invoke<void>("assistant_agent_login", { provider, cliPath }),
+      invoke<AssistantAgentLogin>("assistant_agent_login", { provider, cliPath }),
   },
 };
 
@@ -1749,6 +1750,7 @@ export type {
   AssistantProvider,
   AssistantProviderConfig,
   AssistantTestResult,
+  AssistantAgentLogin,
   AssistantAgentStatus,
   AssistantTool,
   AssistantToolDecision,

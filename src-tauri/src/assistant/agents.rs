@@ -22,8 +22,8 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::types::assistant::{
-    AssistantAgentStatus, AssistantChatResult, AssistantContextPreview, AssistantEvent,
-    AssistantFailure, AssistantFailureKind, AssistantMessage, AssistantProvider,
+    AssistantAgentLogin, AssistantAgentStatus, AssistantChatResult, AssistantContextPreview,
+    AssistantEvent, AssistantFailure, AssistantFailureKind, AssistantMessage, AssistantProvider,
     AssistantProviderConfig, AssistantRole,
 };
 
@@ -43,6 +43,9 @@ pub const CODEX_MODELS: &[&str] = &[
 pub const CODEX_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 /// The environment variable Codex reads the MCP bearer token from.
 const CODEX_TOKEN_ENV: &str = "TABLER_MCP_TOKEN";
+/// Codex's time limit for one MCP tool call: the user's approval plus the query, with room.
+const CODEX_TOOL_TIMEOUT_SECS: u64 =
+    super::tools::APPROVAL_TIMEOUT.as_secs() + super::tools::QUERY_TIMEOUT_SECS as u64 + 60;
 /// Lines of an agent's stdout read at most (a runaway agent cannot fill memory).
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -61,14 +64,63 @@ pub fn label(provider: AssistantProvider) -> &'static str {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|h| !h.is_empty())
+    // Windows sets USERPROFILE; a HOME there (Git Bash, MSYS) may point elsewhere.
+    let vars: [&str; 2] = if cfg!(windows) {
+        ["USERPROFILE", "HOME"]
+    } else {
+        ["HOME", "USERPROFILE"]
+    };
+    vars.iter()
+        .filter_map(std::env::var_os)
+        .find(|h| !h.is_empty())
         .map(PathBuf::from)
 }
 
-/// Where the CLI is looked for besides PATH: a Finder-launched app has no shell PATH, and npm,
-/// Homebrew and the native installers put it in these folders.
+/// `v22.11.0` → (22, 11, 0), for ordering nvm's folders newest first.
+fn node_version(name: &str) -> (u64, u64, u64) {
+    let mut parts = name
+        .trim_start_matches('v')
+        .split('.')
+        .map(|p| p.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// The global `bin` folders of node version managers (nvm newest first, fnm, asdf, mise),
+/// where `npm i -g` puts the CLIs next to the `node` they need.
+fn version_manager_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let nvm = std::env::var_os("NVM_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".nvm"));
+    if let Ok(entries) = std::fs::read_dir(nvm.join("versions").join("node")) {
+        let mut versions: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        versions.sort_by_key(|(name, _)| std::cmp::Reverse(node_version(name)));
+        dirs.extend(versions.into_iter().map(|(_, p)| p.join("bin")));
+    }
+    let mut fnm_roots: Vec<PathBuf> = std::env::var_os("FNM_DIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    fnm_roots.push(home.join(".local").join("share").join("fnm"));
+    fnm_roots.push(home.join("Library").join("Application Support").join("fnm"));
+    fnm_roots.push(home.join(".fnm"));
+    for root in fnm_roots {
+        dirs.push(root.join("aliases").join("default").join("bin"));
+    }
+    dirs.push(home.join(".asdf").join("shims"));
+    dirs.push(home.join(".local").join("share").join("mise").join("shims"));
+    dirs
+}
+
+/// Where the CLI is looked for besides PATH: a Finder- or menu-launched app has no shell PATH,
+/// and npm, Homebrew, the version managers and the native installers put it in these folders.
 fn extra_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(h) = home() {
@@ -77,6 +129,9 @@ fn extra_dirs() -> Vec<PathBuf> {
         dirs.push(h.join(".npm-global").join("bin"));
         dirs.push(h.join(".volta").join("bin"));
         dirs.push(h.join(".bun").join("bin"));
+        if !cfg!(windows) {
+            dirs.extend(version_manager_dirs(&h));
+        }
     }
     if cfg!(windows) {
         if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -84,13 +139,140 @@ fn extra_dirs() -> Vec<PathBuf> {
         }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             dirs.push(PathBuf::from(&local).join("Programs").join("claude"));
+            dirs.push(PathBuf::from(&local).join("Volta").join("bin"));
             dirs.push(PathBuf::from(&local).join("Microsoft").join("WindowsApps"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(pf).join("nodejs"));
         }
     } else {
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/snap/bin"));
     }
+    dirs
+}
+
+/// Markers around the PATH the login shell prints (rc files may print other things).
+const PATH_START: &str = "__TABLER_PATH_START__";
+const PATH_END: &str = "__TABLER_PATH_END__";
+
+/// The PATH between the markers of a login shell's output.
+pub fn parse_shell_path(output: &str) -> Option<String> {
+    let start = output.rfind(PATH_START)? + PATH_START.len();
+    let end = start + output[start..].find(PATH_END)?;
+    let path = output[start..end].trim();
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// The PATH a terminal would have (the user's login shell), read with a time limit: a Finder- or
+/// menu-launched app inherits launchd's / the session's minimal PATH instead. A PATH read is kept
+/// for the app's lifetime; a failure is retried after a few minutes.
+#[cfg(unix)]
+async fn login_shell_path() -> Option<std::ffi::OsString> {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static CACHE: Mutex<Option<(Instant, Option<std::ffi::OsString>)>> = Mutex::new(None);
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    const RETRY_AFTER: Duration = Duration::from_secs(300);
+    let cached = || {
+        CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .filter(|(at, path)| path.is_some() || at.elapsed() < RETRY_AFTER)
+            .map(|(_, path)| path.clone())
+    };
+    if let Some(path) = cached() {
+        return path;
+    }
+    // One probe at a time; a caller that waited takes its result.
+    let _running = RUNNING.lock().await;
+    if let Some(path) = cached() {
+        return path;
+    }
+    let path = probe_login_shell().await;
+    *CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), path.clone()));
+    path
+}
+
+#[cfg(unix)]
+async fn probe_login_shell() -> Option<std::ffi::OsString> {
+    let shell = std::env::var_os("SHELL")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/bin/zsh".into()
+            } else {
+                "/bin/sh".into()
+            }
+        });
+    let script = format!("printf '%s%s%s' '{PATH_START}' \"$PATH\" '{PATH_END}'");
+    let mut cmd = Command::new(&shell);
+    cmd.args(["-l", "-i", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    // A session of its own: no controlling terminal, so an interactive shell neither stops on
+    // SIGTTIN / SIGTTOU nor takes the terminal of an app started from one (it still leads a
+    // process group, which `kill_tree` signals).
+    // SAFETY: `setsid` is async-signal-safe and touches nothing of the parent.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut out = Vec::new();
+    // Stop at the end marker: a process the rc files start may keep stdout open after the shell.
+    let read = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdout.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&out).contains(PATH_END) {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    let path = parse_shell_path(&String::from_utf8_lossy(&out));
+    if read.is_err() && path.is_none() {
+        log::warn!("assistant: the login shell did not print its PATH in time");
+    }
+    kill_tree(&mut child).await;
+    path.map(Into::into)
+}
+
+#[cfg(not(unix))]
+async fn login_shell_path() -> Option<std::ffi::OsString> {
+    None
+}
+
+/// Folders searched for the CLI and put on its PATH, in order, without duplicates: the login
+/// shell's PATH (what the user's terminal runs), the app's PATH, then the usual install folders.
+pub async fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |d: PathBuf| {
+        if !d.as_os_str().is_empty() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+    if let Some(p) = login_shell_path().await {
+        std::env::split_paths(&p).for_each(&mut push);
+    }
+    if let Some(p) = std::env::var_os("PATH") {
+        std::env::split_paths(&p).for_each(&mut push);
+    }
+    extra_dirs().into_iter().for_each(&mut push);
     dirs
 }
 
@@ -105,22 +287,48 @@ fn candidates(name: &str) -> Vec<String> {
     }
 }
 
-/// The executable that runs: the path chosen in Settings, else the first match on PATH and in
-/// the usual install folders.
-pub fn find_executable(provider: AssistantProvider, chosen: Option<&str>) -> Option<PathBuf> {
+/// The executable among `dirs`: the path chosen in Settings, else the first match.
+pub fn find_in(
+    provider: AssistantProvider,
+    chosen: Option<&str>,
+    dirs: &[PathBuf],
+) -> Option<PathBuf> {
     if let Some(path) = chosen.map(str::trim).filter(|p| !p.is_empty()) {
         let p = PathBuf::from(path);
         return p.is_file().then_some(p);
     }
-    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
     let names = candidates(program(provider));
-    path_dirs
-        .into_iter()
-        .chain(extra_dirs())
+    dirs.iter()
         .flat_map(|d| names.iter().map(move |n| d.join(n)))
         .find(|p| p.is_file())
+}
+
+/// The executable that runs: the path chosen in Settings, else the first match on PATH, the
+/// login shell's PATH and the usual install folders.
+pub async fn find_executable(provider: AssistantProvider, chosen: Option<&str>) -> Option<PathBuf> {
+    find_in(provider, chosen, &search_dirs().await)
+}
+
+/// The child's PATH: the executable's folder (and, for a symlink, its target's), where npm and
+/// the version managers keep the `node` that `#!/usr/bin/env node` scripts need, then `dirs`.
+pub fn child_path(exe: &Path, dirs: &[PathBuf]) -> Option<std::ffi::OsString> {
+    let mut all: Vec<PathBuf> = Vec::new();
+    let mut push = |d: PathBuf| {
+        if !d.as_os_str().is_empty() && !all.contains(&d) {
+            all.push(d);
+        }
+    };
+    if let Some(parent) = exe.parent() {
+        push(parent.to_path_buf());
+    }
+    if let Some(parent) = std::fs::canonicalize(exe)
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        push(parent);
+    }
+    dirs.iter().cloned().for_each(&mut push);
+    std::env::join_paths(all).ok()
 }
 
 fn is_script(path: &Path) -> bool {
@@ -134,9 +342,13 @@ fn cmd_quote(arg: &str) -> String {
     format!("\"{}\"", arg.replace('"', "\"\""))
 }
 
-/// A command for `exe args…`, with no console window on Windows; `.cmd` / `.bat` shims run
-/// through `cmd.exe`.
-pub fn command(exe: &Path, args: &[String]) -> Command {
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A command for `exe args…` with `dirs` on its PATH and no console window on Windows;
+/// `.cmd` / `.bat` shims run through `cmd.exe` with the UTF-8 code page (their messages would
+/// otherwise come in the OEM code page).
+pub fn command(exe: &Path, args: &[String], dirs: &[PathBuf]) -> Command {
     let mut cmd = if cfg!(windows) && is_script(exe) {
         let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
         let mut line = cmd_quote(&exe.to_string_lossy());
@@ -146,7 +358,7 @@ pub fn command(exe: &Path, args: &[String]) -> Command {
         }
         let mut c = Command::new(comspec);
         #[cfg(windows)]
-        c.raw_arg(format!("/d /s /c \"{line}\""));
+        c.raw_arg(format!("/d /s /c \"chcp 65001>nul & {line}\""));
         #[cfg(not(windows))]
         c.arg(line);
         c
@@ -155,11 +367,11 @@ pub fn command(exe: &Path, args: &[String]) -> Command {
         c.args(args);
         c
     };
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    if let Some(path) = child_path(exe, dirs) {
+        cmd.env("PATH", path);
     }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.kill_on_drop(true);
@@ -173,36 +385,53 @@ pub async fn kill_tree(child: &mut Child) {
         {
             let mut kill = Command::new("taskkill");
             kill.args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            kill.creation_flags(CREATE_NO_WINDOW);
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
             let _ = kill.status().await;
         }
         #[cfg(unix)]
-        // SAFETY: signalling the process group the agent leads (`process_group(0)`).
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
+        if let Ok(pid) = libc::pid_t::try_from(pid) {
+            // SAFETY: signals the process group the agent leads (`process_group(0)`).
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
         }
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
 }
 
-/// Runs `exe args` to completion (status checks); stdout + stderr, and whether it succeeded.
-async fn run_short(exe: &Path, args: &[&str]) -> Option<(bool, String)> {
+/// Runs `exe args` to completion (status checks): whether it succeeded, and stdout + stderr.
+/// A run past the time limit is killed with everything it started.
+async fn run_short(exe: &Path, args: &[&str], dirs: &[PathBuf]) -> Option<(bool, String)> {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let mut cmd = command(exe, &args);
+    let mut cmd = command(exe, &args, dirs);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    Some((out.status.success(), text.trim().to_string()))
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    let read = async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let _ = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+        let status = child.wait().await;
+        (status, out, err)
+    };
+    let done = tokio::time::timeout(Duration::from_secs(15), read).await;
+    let (status, out, err) = match done {
+        Ok(r) => r,
+        Err(_) => {
+            kill_tree(&mut child).await;
+            return None;
+        }
+    };
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    text.push_str(&String::from_utf8_lossy(&err));
+    Some((status.ok()?.success(), text.trim().to_string()))
 }
 
 /// Interprets the output of `claude auth status --text` / `codex login status`.
@@ -230,7 +459,8 @@ pub async fn status(provider: AssistantProvider, chosen: Option<&str>) -> Assist
         AssistantProvider::Codex => CODEX_MODELS.iter().map(|s| s.to_string()).collect(),
         _ => CLAUDE_CODE_MODELS.iter().map(|s| s.to_string()).collect(),
     };
-    let Some(exe) = find_executable(provider, chosen) else {
+    let dirs = search_dirs().await;
+    let Some(exe) = find_in(provider, chosen, &dirs) else {
         let message = if chosen.is_some_and(|c| !c.trim().is_empty()) {
             format!("{} was not found at the chosen path", label(provider))
         } else {
@@ -252,7 +482,7 @@ pub async fn status(provider: AssistantProvider, chosen: Option<&str>) -> Assist
             models,
         };
     };
-    let version = run_short(&exe, &["--version"])
+    let version = run_short(&exe, &["--version"], &dirs)
         .await
         .filter(|(ok, _)| *ok)
         .and_then(|(_, out)| out.lines().next().map(|l| l.trim().to_string()));
@@ -271,7 +501,7 @@ pub async fn status(provider: AssistantProvider, chosen: Option<&str>) -> Assist
         AssistantProvider::Codex => &["login", "status"],
         _ => &["auth", "status", "--text"],
     };
-    let (logged_in, message) = match run_short(&exe, check).await {
+    let (logged_in, message) = match run_short(&exe, check, &dirs).await {
         Some((ok, out)) => login_state(ok, &out),
         None => (None, "Installed".into()),
     };
@@ -286,31 +516,171 @@ pub async fn status(provider: AssistantProvider, chosen: Option<&str>) -> Assist
     }
 }
 
-/// Starts the CLI's sign-in (it opens the browser); on Windows in its own console window.
-pub async fn login(provider: AssistantProvider, chosen: Option<&str>) -> Result<(), String> {
-    let exe = find_executable(provider, chosen)
+/// The first `https://` URL in the CLI's output (the sign-in page it asks to open).
+pub fn find_url(text: &str) -> Option<String> {
+    let start = text.find("https://")?;
+    let url: String = text[start..]
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+        .collect();
+    let url = url.trim_end_matches(['.', ',', ';']).to_string();
+    (url.len() > "https://".len()).then_some(url)
+}
+
+/// Starts the CLI's own sign-in. On Windows it gets a console window of its own (`start`), where
+/// it asks and shows what it needs. Elsewhere it runs without a terminal: its output is read
+/// for the sign-in URL (it usually opens the browser itself), which comes back to show in
+/// Settings in case no browser opened.
+pub async fn login(
+    provider: AssistantProvider,
+    chosen: Option<&str>,
+) -> Result<AssistantAgentLogin, String> {
+    let dirs = search_dirs().await;
+    let exe = find_in(provider, chosen, &dirs)
         .ok_or_else(|| format!("{} was not found", label(provider)))?;
     let args: Vec<String> = match provider {
         AssistantProvider::Codex => vec!["login".into()],
         _ => vec!["auth".into(), "login".into()],
     };
-    let mut cmd = command(&exe, &args);
     #[cfg(windows)]
     {
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        cmd.creation_flags(CREATE_NEW_CONSOLE);
+        // `start` opens a console with its own input and output; in it `cmd /k call` runs the
+        // CLI (an .exe or an npm .cmd shim alike) and keeps the window open to read the outcome.
+        // The arguments are fixed words ("auth", "login"), passed unquoted so that no cmd.exe
+        // quote stripping applies to them.
+        debug_assert!(
+            args.iter()
+                .all(|a| a.chars().all(|c| c.is_ascii_alphanumeric()))
+        );
+        let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+        let mut line = format!(
+            "start \"{} sign-in\" {} /d /k call {}",
+            label(provider),
+            cmd_quote(&comspec),
+            cmd_quote(&exe.to_string_lossy())
+        );
+        for a in &args {
+            line.push(' ');
+            line.push_str(a);
+        }
+        let mut cmd = Command::new(comspec);
+        cmd.raw_arg(format!("/d /s /c \"{line}\""))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Some(path) = child_path(&exe, &dirs) {
+            cmd.env("PATH", path);
+        }
+        let status = cmd
+            .status()
+            .await
+            .map_err(|e| format!("Could not start {}: {e}", label(provider)))?;
+        if !status.success() {
+            return Err(format!("Could not start {}", label(provider)));
+        }
+        Ok(AssistantAgentLogin {
+            url: None,
+            message: "Finish signing in in the window that opened, close it, then press Refresh."
+                .into(),
+        })
     }
-    cmd.kill_on_drop(false)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not start {}: {e}", label(provider)))?;
-    tokio::spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(600), child.wait()).await;
-    });
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let mut cmd = command(&exe, &args, &dirs);
+        cmd.kill_on_drop(false)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not start {}: {e}", label(provider)))?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        for pipe in [
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(pipe).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        // Wait a little for the URL, or for a quick failure.
+        let mut seen = String::new();
+        let mut url = None;
+        let deadline = tokio::time::sleep(Duration::from_secs(20));
+        tokio::pin!(deadline);
+        let mut exited = None;
+        loop {
+            tokio::select! {
+                line = rx.recv() => match line {
+                    Some(line) => {
+                        seen.push_str(&line);
+                        seen.push('\n');
+                        if let Some(u) = find_url(&line) {
+                            url = Some(u);
+                            break;
+                        }
+                    }
+                    None => {
+                        exited = child.wait().await.ok();
+                        break;
+                    }
+                },
+                _ = &mut deadline => break,
+            }
+        }
+        match exited {
+            Some(status) if !status.success() => {
+                let tail: Vec<&str> = seen.lines().filter(|l| !l.trim().is_empty()).collect();
+                Err(format!(
+                    "{} sign-in failed: {}",
+                    label(provider),
+                    tail[tail.len().saturating_sub(3)..].join(" ")
+                ))
+            }
+            Some(_) => Ok(AssistantAgentLogin {
+                url: None,
+                message: "Signed in. Press Refresh.".into(),
+            }),
+            None => {
+                // Still waiting for the browser: let it finish (10 minutes at most).
+                tokio::spawn(async move {
+                    let finished = tokio::time::timeout(Duration::from_secs(600), async {
+                        while rx.recv().await.is_some() {}
+                        child.wait().await
+                    })
+                    .await;
+                    if finished.is_err() {
+                        kill_tree(&mut child).await;
+                    }
+                });
+                Ok(AssistantAgentLogin {
+                    message: if url.is_some() {
+                        "Finish signing in in the browser, then press Refresh.".into()
+                    } else {
+                        "Sign-in started: finish it in the browser, then press Refresh.".into()
+                    },
+                    url,
+                })
+            }
+        }
+    }
 }
 
 /// The prompt an agent CLI gets: its rules, the connection, the database context, then the
@@ -382,31 +752,35 @@ pub async fn run(
     emit: &(dyn Fn(AssistantEvent) + Send + Sync),
     cancel: &CancellationToken,
 ) -> AssistantChatResult {
-    let Some(exe) = find_executable(config.provider, config.cli_path.as_deref()) else {
+    let dirs = search_dirs().await;
+    let Some(exe) = find_in(config.provider, config.cli_path.as_deref(), &dirs) else {
         return not_found(config.provider);
     };
+    // A private, empty folder to run in (and for the MCP config): nothing of the user's around
+    // the agent, and nothing another local user could plant in a shared temp folder.
+    let workdir = match PrivateDir::new(program(config.provider)) {
+        Ok(d) => d,
+        Err(e) => {
+            return failure(
+                AssistantFailureKind::Other,
+                format!("Could not create a working folder: {e}"),
+            );
+        }
+    };
     match config.provider {
-        AssistantProvider::Codex => run_codex(&exe, config, prompt, mcp, emit, cancel).await,
-        _ => run_claude(&exe, config, prompt, mcp, emit, cancel).await,
+        AssistantProvider::Codex => {
+            run_codex(&exe, &dirs, &workdir, config, prompt, mcp, emit, cancel).await
+        }
+        _ => run_claude(&exe, &dirs, &workdir, config, prompt, mcp, emit, cancel).await,
     }
 }
 
 // ----- Claude Code ------------------------------------------------------------------------------
 
-/// The MCP config file handed to Claude Code; removed when dropped.
-struct TempFile(PathBuf);
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn write_mcp_config(mcp: &McpHttp) -> std::io::Result<TempFile> {
-    let path = std::env::temp_dir().join(format!(
-        "tabler-claude-{}.json",
-        uuid::Uuid::new_v4().simple()
-    ));
+/// The MCP config handed to Claude Code (it holds the bearer token): a new file only its
+/// owner can read, in the request's private folder.
+fn write_mcp_config(mcp: &McpHttp, dir: &PrivateDir) -> std::io::Result<PathBuf> {
+    let path = dir.0.join("mcp.json");
     let config = json!({
         "mcpServers": {
             SERVER_NAME: {
@@ -416,8 +790,8 @@ fn write_mcp_config(mcp: &McpHttp) -> std::io::Result<TempFile> {
             }
         }
     });
-    std::fs::write(&path, config.to_string())?;
-    Ok(TempFile(path))
+    write_private(&path, config.to_string().as_bytes())?;
+    Ok(path)
 }
 
 /// Claude Code's command line.
@@ -574,15 +948,18 @@ async fn read_lines<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_claude(
     exe: &Path,
+    dirs: &[PathBuf],
+    workdir: &PrivateDir,
     config: &AssistantProviderConfig,
     prompt: &str,
     mcp: Option<&McpHttp>,
     emit: &(dyn Fn(AssistantEvent) + Send + Sync),
     cancel: &CancellationToken,
 ) -> AssistantChatResult {
-    let mcp_file = match mcp.map(write_mcp_config).transpose() {
+    let mcp_file = match mcp.map(|m| write_mcp_config(m, workdir)).transpose() {
         Ok(f) => f,
         Err(e) => {
             return failure(
@@ -591,9 +968,9 @@ async fn run_claude(
             );
         }
     };
-    let args = claude_args(&config.model, mcp_file.as_ref().map(|f| f.0.as_path()));
-    let mut cmd = command(exe, &args);
-    cmd.current_dir(std::env::temp_dir())
+    let args = claude_args(&config.model, mcp_file.as_deref());
+    let mut cmd = command(exe, &args, dirs);
+    cmd.current_dir(&workdir.0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -747,6 +1124,10 @@ pub fn codex_args(mcp: Option<&McpHttp>) -> Vec<String> {
         args.push(format!(
             "mcp_servers.{SERVER_NAME}.bearer_token_env_var=\"{CODEX_TOKEN_ENV}\""
         ));
+        args.push("-c".into());
+        args.push(format!(
+            "mcp_servers.{SERVER_NAME}.tool_timeout_sec={CODEX_TOOL_TIMEOUT_SECS}"
+        ));
     }
     args
 }
@@ -772,25 +1153,24 @@ pub fn codex_thread_params(
         params["config"] = json!({
             format!("mcp_servers.{SERVER_NAME}.url"): mcp.url,
             format!("mcp_servers.{SERVER_NAME}.bearer_token_env_var"): CODEX_TOKEN_ENV,
+            format!("mcp_servers.{SERVER_NAME}.tool_timeout_sec"): CODEX_TOOL_TIMEOUT_SECS,
         });
     }
     params
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_codex(
     exe: &Path,
+    dirs: &[PathBuf],
+    workdir: &PrivateDir,
     config: &AssistantProviderConfig,
     prompt: &str,
     mcp: Option<&McpHttp>,
     emit: &(dyn Fn(AssistantEvent) + Send + Sync),
     cancel: &CancellationToken,
 ) -> AssistantChatResult {
-    // An empty folder to run in: the read-only sandbox has nothing of the user's around it.
-    let workdir = match tempfile_dir() {
-        Ok(d) => d,
-        Err(e) => return failure(AssistantFailureKind::Other, e.to_string()),
-    };
-    let mut cmd = command(exe, &codex_args(mcp));
+    let mut cmd = command(exe, &codex_args(mcp), dirs);
     if let Some(mcp) = mcp {
         cmd.env(CODEX_TOKEN_ENV, &mcp.token);
     }
@@ -1035,19 +1415,37 @@ async fn run_codex(
     })
 }
 
-/// A new empty temporary folder, removed when dropped.
-struct TempDir(PathBuf);
+/// A new folder only its owner can enter (0700 on unix), removed when dropped.
+pub struct PrivateDir(pub PathBuf);
 
-impl Drop for TempDir {
+impl PrivateDir {
+    pub fn new(prefix: &str) -> std::io::Result<PrivateDir> {
+        let dir =
+            std::env::temp_dir().join(format!("tabler-{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        // Not `recursive`: the folder must be new, not one someone made first.
+        builder.create(&dir)?;
+        Ok(PrivateDir(dir))
+    }
+}
+
+impl Drop for PrivateDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn tempfile_dir() -> std::io::Result<TempDir> {
-    let dir = std::env::temp_dir().join(format!("tabler-codex-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&dir)?;
-    Ok(TempDir(dir))
+/// Writes a new file only its owner can read (0600 on unix).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -1184,9 +1582,81 @@ mod tests {
     #[test]
     fn a_chosen_path_that_does_not_exist_is_not_found() {
         assert_eq!(
-            find_executable(AssistantProvider::ClaudeCode, Some("/no/such/claude")),
+            find_in(AssistantProvider::ClaudeCode, Some("/no/such/claude"), &[]),
             None
         );
         assert_eq!(cmd_quote(r#"C:\a b\c"d"#), r#""C:\a b\c""d""#);
+    }
+
+    #[test]
+    fn finds_the_cli_in_the_search_folders_and_puts_its_folder_first_on_path() {
+        let dir = PrivateDir::new("test-find").unwrap();
+        let bin = dir.0.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let name = if cfg!(windows) {
+            "claude.cmd"
+        } else {
+            "claude"
+        };
+        let exe = bin.join(name);
+        std::fs::write(&exe, "").unwrap();
+        let other = dir.0.join("other");
+        let dirs = vec![other.clone(), bin.clone()];
+        assert_eq!(
+            find_in(AssistantProvider::ClaudeCode, None, &dirs),
+            Some(exe.clone())
+        );
+        assert_eq!(find_in(AssistantProvider::Codex, None, &dirs), None);
+        let path = child_path(&exe, &dirs).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(parts[0], bin);
+        assert!(parts.contains(&other));
+        assert_eq!(
+            parts.iter().filter(|p| **p == bin).count(),
+            1,
+            "no duplicates"
+        );
+    }
+
+    #[test]
+    fn login_shell_output_and_sign_in_urls_are_read() {
+        assert_eq!(
+            parse_shell_path(
+                "Last login: today\n__TABLER_PATH_START__/opt/homebrew/bin:/usr/bin__TABLER_PATH_END__"
+            ),
+            Some("/opt/homebrew/bin:/usr/bin".into())
+        );
+        assert_eq!(parse_shell_path("no markers"), None);
+        assert_eq!(
+            find_url("Open this URL: https://claude.ai/oauth/authorize?code=1&x=y.\n"),
+            Some("https://claude.ai/oauth/authorize?code=1&x=y".into())
+        );
+        assert_eq!(
+            find_url("(https://auth.openai.com/x)"),
+            Some("https://auth.openai.com/x".into())
+        );
+        assert_eq!(find_url("nothing here"), None);
+        let mut v = vec!["v9.11.2", "v22.1.0", "v22.10.0"];
+        v.sort_by_key(|n| std::cmp::Reverse(node_version(n)));
+        assert_eq!(v, ["v22.10.0", "v22.1.0", "v9.11.2"]);
+    }
+
+    #[test]
+    fn private_folder_and_file_are_the_owners_only() {
+        let dir = PrivateDir::new("test-private").unwrap();
+        let path = dir.0.join("mcp.json");
+        write_private(&path, b"{}").unwrap();
+        // A second write must not reuse a file someone else could have made.
+        assert!(write_private(&path, b"{}").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir.0), 0o700);
+            assert_eq!(mode(&path), 0o600);
+        }
+        let kept = dir.0.clone();
+        drop(dir);
+        assert!(!kept.exists());
     }
 }

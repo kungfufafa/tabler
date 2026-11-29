@@ -239,6 +239,18 @@ pub struct AssistantToolDecision {
     pub reason: Option<String>,
 }
 
+/// What starting an agent CLI's sign-in gave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AssistantAgentLogin {
+    /// The sign-in page the CLI printed, to open or show when no browser opened.
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    /// What to do next ("Finish signing in in the browser, then press Refresh.").
+    pub message: String,
+}
+
 /// Settings ▸ AI Assistant and the composer: whether an agent CLI is usable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

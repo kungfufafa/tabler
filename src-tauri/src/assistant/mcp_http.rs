@@ -83,7 +83,12 @@ impl McpHttp {
 
     async fn connection(&self, mut sock: TcpStream, runner: &ToolRunner<'_>) {
         let (status, body) = match read_request(&mut sock).await {
-            Ok(req) => self.respond(req, runner).await,
+            // A client that hangs up (its own tool timeout) drops the call: an approval it waits
+            // for is refused and nothing is run for it.
+            Ok(req) => tokio::select! {
+                r = self.respond(req, runner) => r,
+                () = closed(&mut sock) => return,
+            },
             Err(status) => (status, None),
         };
         let reason = match status {
@@ -215,6 +220,17 @@ fn response(id: &Json, result: Json) -> Json {
 
 fn error(id: &Json, code: i64, message: impl Into<String>) -> Json {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
+}
+
+/// Resolves when the client closed the connection (bytes it sends meanwhile are ignored).
+async fn closed(sock: &mut TcpStream) {
+    let mut buf = [0u8; 512];
+    loop {
+        match sock.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
 }
 
 fn constant_eq(a: &str, b: &str) -> bool {

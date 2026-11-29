@@ -11,10 +11,10 @@ use crate::assistant::{self, agents, keys::KeyStore};
 use crate::error::AppError;
 use crate::state::AppState;
 use crate::types::assistant::{
-    AssistantAgentStatus, AssistantChatRequest, AssistantChatResult, AssistantContextPreview,
-    AssistantContextRequest, AssistantEvent, AssistantFailure, AssistantFailureKind,
-    AssistantKeyStatus, AssistantProvider, AssistantProviderConfig, AssistantTestResult,
-    AssistantToolDecision,
+    AssistantAgentLogin, AssistantAgentStatus, AssistantChatRequest, AssistantChatResult,
+    AssistantContextPreview, AssistantContextRequest, AssistantEvent, AssistantFailure,
+    AssistantFailureKind, AssistantKeyStatus, AssistantProvider, AssistantProviderConfig,
+    AssistantTestResult, AssistantToolDecision,
 };
 use crate::types::caps::Feature;
 
@@ -274,7 +274,7 @@ pub async fn assistant_agent_status(
 pub async fn assistant_agent_login(
     provider: AssistantProvider,
     cli_path: Option<String>,
-) -> Result<(), AppError> {
+) -> Result<AssistantAgentLogin, AppError> {
     require_cli(provider)?;
     agents::login(provider, cli_path.as_deref())
         .await

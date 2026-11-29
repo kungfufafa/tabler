@@ -5,6 +5,7 @@ import type { AssistantContextRequest } from "../bindings/AssistantContextReques
 import type { AssistantEvent } from "../bindings/AssistantEvent";
 import type { AssistantProvider } from "../bindings/AssistantProvider";
 import type { AssistantProviderConfig } from "../bindings/AssistantProviderConfig";
+import type { AssistantAgentLogin } from "../bindings/AssistantAgentLogin";
 import type { AssistantAgentStatus } from "../bindings/AssistantAgentStatus";
 import type { AssistantTestResult } from "../bindings/AssistantTestResult";
 import type { AssistantTool } from "../bindings/AssistantTool";
@@ -348,10 +349,13 @@ registerMock("assistant_agent_status", ({ provider }): AssistantAgentStatus => {
   return mockError("INVALID_INPUT", "Not an agent CLI provider");
 });
 
-registerMock("assistant_agent_login", ({ provider }) => {
+registerMock("assistant_agent_login", ({ provider }): AssistantAgentLogin => {
   if (provider !== "claudeCode" && provider !== "codex")
     mockError("INVALID_INPUT", "Not an agent CLI provider");
-  return null;
+  return {
+    url: "https://claude.ai/oauth/authorize?mock=1",
+    message: "Finish signing in in the browser, then press Refresh.",
+  };
 });
 
 registerMock("assistant_context", ({ context }) => contextFor(context as AssistantContextRequest));
