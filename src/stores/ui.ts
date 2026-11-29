@@ -66,7 +66,8 @@ export const useUiStore = create<UiState>()(
     (set) => ({
       themePref: "system",
       sidebarOpen: true,
-      inspectorOpen: false,
+      // TablePlus opens the right sidebar (Details | Assistant) with the workspace.
+      inspectorOpen: true,
       consoleOpen: false,
       view: "launcher",
       railOrder: [],
@@ -87,7 +88,7 @@ export const useUiStore = create<UiState>()(
     }),
     {
       name: "tabler.ui",
-      version: 2,
+      version: 3,
       // v1 showed the database and connection names under the rail icons by default; v2 hides
       // them (TablePlus), and a v1 store takes the new default rather than keep the old one.
       migrate: (persisted, version) => {
@@ -96,6 +97,9 @@ export const useUiStore = create<UiState>()(
           delete stored.railShowDatabase;
           delete stored.railShowConnection;
         }
+        // v2 closed the right sidebar by default; v3 opens it (TablePlus), and an older store
+        // takes the new default once. A later toggle is kept as usual.
+        if (version < 3) delete stored.inspectorOpen;
         // `merge` below fills whatever a partial store lacks from the defaults.
         return stored as UiState;
       },

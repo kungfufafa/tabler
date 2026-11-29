@@ -77,7 +77,7 @@ describe("Backup window", () => {
     const conns = within(dialog).getByRole("listbox", { name: "Connections" });
     expect(await within(conns).findByText("Local Postgres")).toBeInTheDocument();
     expect(within(conns).getByText("Shop MySQL")).toBeInTheDocument();
-    expect(within(conns).queryByText("sample.sqlite")).toBeNull();
+    expect(within(conns).queryByText("Tabler Sample")).toBeNull();
 
     // Column 2: the databases (the profile's default one selected), with search.
     const dbs = within(dialog).getByRole("listbox", { name: "Databases" });

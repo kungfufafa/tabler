@@ -68,7 +68,7 @@ function BarButton({
       aria-label={label}
       disabled={disabled}
       onClick={onClick}
-      className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset disabled:pointer-events-none disabled:opacity-50"
+      className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded-full transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset disabled:pointer-events-none disabled:opacity-50"
     >
       {children}
     </button>
@@ -249,7 +249,7 @@ export function TabStrip({ group = 0, shared = false }: { group?: TabGroup; shar
     <div
       data-slot="tab-bar"
       data-tab-group={split ? group : undefined}
-      className="border-border bg-surface-2 flex h-8 shrink-0 items-stretch border-b"
+      className="border-pane-divider bg-tabbar flex h-[30px] shrink-0 items-stretch border-b"
     >
       {group === 0 && (
         // Windows (TablePlus) draws no dividers in the tab bar.

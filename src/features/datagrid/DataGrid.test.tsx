@@ -1482,7 +1482,9 @@ describe("DataGrid look (TablePlus)", () => {
     expect(band).not.toHaveClass("ring-1");
     expect(band.style.top).toBe(`${HEADER_H + ROW_H}px`);
     const ring = document.querySelector<HTMLElement>("[data-focus-ring]")!;
-    expect(ring).toHaveClass("group-focus-within/grid:ring-brand", "ring-1");
+    expect(ring).toHaveClass("group-focus-within/grid:ring-grid-cursor", "ring-1");
+    // Two corner dots, top-left and bottom-right, as in TablePlus.
+    expect(ring.querySelectorAll("span.rounded-full")).toHaveLength(2);
     expect(ring.style.top).toBe(`${HEADER_H + ROW_H}px`);
 
     // A row number selects its row too; ⌘A selects every row.

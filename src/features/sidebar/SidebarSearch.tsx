@@ -1,4 +1,4 @@
-import { ChevronDown, Search, X } from "lucide-react";
+import { Search, X } from "lucide-react";
 import type { Ref } from "react";
 import { Kbd } from "@/components/Kbd";
 import { Input } from "@/components/ui/input";
@@ -28,7 +28,7 @@ export function SidebarSearch({
   onChange,
   onArrowDown,
   onEnter,
-  placeholder = ITEMS_LABEL,
+  placeholder = `${ITEMS_LABEL}...`,
   label = ITEMS_LABEL,
   hint = label === ITEMS_LABEL ? ITEMS_SEARCH_HINT : undefined,
   kbdHint = true,
@@ -62,10 +62,9 @@ export function SidebarSearch({
           <DropdownMenuTrigger
             aria-label="Search options"
             title="Search options"
-            className="text-muted-foreground hover:bg-accent hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground focus-visible:ring-sidebar-ring absolute top-1/2 left-1 z-10 flex h-6 w-8 -translate-y-1/2 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset"
+            className="text-foreground hover:bg-accent data-[state=open]:bg-accent focus-visible:ring-sidebar-ring absolute top-1/2 left-[5px] z-10 flex size-5 -translate-y-1/2 items-center justify-center rounded-full transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset"
           >
-            <Search aria-hidden className="size-3.5" />
-            <ChevronDown aria-hidden className="size-3" />
+            <Search aria-hidden className="size-3" />
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-56">
             <SearchMenuEntries build={menu} />
@@ -74,7 +73,7 @@ export function SidebarSearch({
       ) : (
         <Search
           aria-hidden
-          className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2"
+          className="text-foreground pointer-events-none absolute top-1/2 left-[9px] size-3 -translate-y-1/2"
         />
       )}
       <Input
@@ -100,9 +99,8 @@ export function SidebarSearch({
         title={hint}
         className={cn(
           // Room on the right for the clear button, or for the badge once it shows.
-          "bg-surface h-8 pr-8 text-xs md:text-xs",
+          "bg-field dark:bg-field placeholder:text-muted-foreground focus-visible:ring-ring h-[25px] rounded-full border-0 pr-8 pl-[30px] text-xs shadow-none focus-visible:ring-1 md:text-xs",
           kbdHint && !value && "@min-[15rem]/search:pr-24",
-          menu ? "pl-10" : "pl-7",
         )}
         data-scope="sidebar"
       />
@@ -110,7 +108,7 @@ export function SidebarSearch({
         {value ? (
           <button
             type="button"
-            className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-sidebar-ring pointer-events-auto flex size-6 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset"
+            className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-sidebar-ring pointer-events-auto flex size-5 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset"
             onClick={() => onChange("")}
             aria-label="Clear search"
           >

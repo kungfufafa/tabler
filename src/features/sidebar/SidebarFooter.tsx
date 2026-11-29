@@ -1,10 +1,9 @@
-import { ChevronsUpDown, Plus, Settings2 } from "lucide-react";
+import { ChevronDown, ChevronsUpDown, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
-  DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
@@ -98,8 +97,9 @@ export function SchemaPicker({ connection }: { connection: OpenConnection }) {
 }
 
 /**
- * The sidebar's bottom bar (32px, like the main area's): view options (⚙), "+" (New Table… …
- * New Schema…, New Query, Settings ▸) and the schema picker.
+ * The sidebar's bottom bar (TablePlus for Windows: a dim "+ ⌄" at the bottom left, no rule above
+ * it): "+" (New Table… … New Schema…, New Query, Settings ▸) and the schema picker. The view
+ * options moved to the sliders button beside the item search.
  */
 export function SidebarFooter({ connection }: { connection: OpenConnection }) {
   // Read at render: the user can remap it (Settings ▸ Shortcuts).
@@ -138,19 +138,15 @@ export function SidebarFooter({ connection }: { connection: OpenConnection }) {
     dialect,
   );
   return (
-    <div className="border-sidebar-border bg-sidebar flex h-8 shrink-0 items-center gap-1 border-t px-2">
+    <div className="flex h-9 shrink-0 items-center gap-1 px-2">
       <DropdownMenu>
-        <DropdownMenuTrigger className={cn(iconButton, "w-6")} aria-label="Sidebar options">
-          <Settings2 aria-hidden className="size-3.5" />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent side="top" align="start" className="w-52">
-          <DropdownMenuLabel>Sidebar</DropdownMenuLabel>
-          <DropdownMenuEntries entries={settingItems} />
-        </DropdownMenuContent>
-      </DropdownMenu>
-      <DropdownMenu>
-        <DropdownMenuTrigger className={cn(iconButton, "w-6")} aria-label="New item">
+        <DropdownMenuTrigger
+          className={cn(iconButton, "text-muted-foreground/75 gap-[11px]")}
+          aria-label="New item"
+          title="New item"
+        >
           <Plus aria-hidden className="size-3.5" />
+          <ChevronDown aria-hidden className="size-3.5" />
         </DropdownMenuTrigger>
         <DropdownMenuContent side="top" align="start" className="w-56">
           <DropdownMenuEntries entries={plus} />

@@ -36,7 +36,11 @@ export interface SidebarOptions {
   showSystemSchemas: boolean;
   /** The history pane lists every connection's statements, not just the active one's. */
   historyAllConnections: boolean;
-  /** Table / view rows expand to list their columns (TablePlus b670, off by default). */
+  /**
+   * Table / view rows expand to list their columns from the ▸ in front of each row (TablePlus
+   * b670). On by default: TablePlus for Windows shows every table expandable to its columns out
+   * of the box (the disclosure triangles in docs/research/tableplus-windows-2026-11-03).
+   */
   showColumns: boolean;
   /**
    * Tables, views and materialized views under a header each. Off (TablePlus): one list of all
@@ -53,7 +57,8 @@ export const DEFAULT_SIDEBAR_OPTIONS: SidebarOptions = {
   showSequences: false,
   showSystemSchemas: false,
   historyAllConnections: false,
-  showColumns: false,
+  // On: TablePlus for Windows draws the ▸ in front of every table by default (expandable columns).
+  showColumns: true,
   groupByKind: false,
 };
 

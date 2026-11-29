@@ -185,3 +185,14 @@ export function useActiveSplit(): boolean {
   const connectionId = useConnectionsStore((s) => s.activeId);
   return useTabsStore((s) => (connectionId === null ? false : !!s.splits[connectionId]));
 }
+
+/**
+ * Whether the workspace on screen has a tab open. TablePlus shows no tab bar until one opens, so the
+ * unsplit bar hides while this is false.
+ */
+export function useWorkspaceHasTabs(): boolean {
+  const connectionId = useConnectionsStore((s) => s.activeId);
+  return useTabsStore((s) =>
+    connectionId === null ? false : s.tabs.some((t) => t.connectionId === connectionId),
+  );
+}

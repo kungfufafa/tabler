@@ -7,10 +7,14 @@
 /* ------------------------------------------------------------------ */
 /* Tailwind theme: map CSS variables to utilities (bg-surface, text-null, …) */
 @theme inline {
+  /* "Segoe UI" / Consolas are what TablePlus uses on Windows (12px); naming Segoe UI keeps
+     WebView2 off "Segoe UI Variable" via system-ui. macOS resolves the first entries as before. */
   --font-sans:
-    -apple-system, BlinkMacSystemFont, system-ui, "SF Pro Text", "Helvetica Neue", sans-serif;
+    -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, "SF Pro Text", "Helvetica Neue",
+    sans-serif;
   --font-heading: var(--font-sans);
-  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Monaco, monospace;
+  --font-mono:
+    "SF Mono", ui-monospace, Consolas, "Cascadia Mono", "JetBrains Mono", Menlo, Monaco, monospace;
 
   /* Compact, TablePlus-like type scale (root stays 16px so rem math is sane). */
   --text-xs: 0.6875rem;
@@ -65,6 +69,21 @@
   --color-chart-3: var(--chart-3);
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
+  /* Workspace chrome (TablePlus look): see the token definitions in :root / .dark. */
+  --color-toolbar: var(--toolbar);
+  --color-pane-divider: var(--pane-divider);
+  --color-capsule-border: var(--capsule-border);
+  --color-pill: var(--pill);
+  --color-field: var(--field);
+  --color-tabbar: var(--tabbar);
+  --color-tab-active: var(--tab-active);
+  --color-status-pill-local: var(--status-pill-local);
+  --color-status-pill-fg: var(--status-pill-fg);
+  --color-grid-cursor: var(--grid-cursor);
+  --color-obj-table: var(--obj-table);
+  --color-obj-table-head: var(--obj-table-head);
+  --color-obj-view: var(--obj-view);
+  --color-obj-view-glyph: var(--obj-view-glyph);
 
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
@@ -151,21 +170,49 @@
   --sidebar-accent-foreground: var(--foreground);
   --sidebar-border: var(--border);
   --sidebar-ring: var(--brand);
+
+  /* Workspace chrome (not theme tokens; derived so Solarized and custom themes follow). */
+  --toolbar: var(--surface-2);
+  /* 1px rule between the sidebar / centre / right panel and under the toolbar. */
+  --pane-divider: var(--border-strong);
+  /* Faint outline of the toolbar's rounded button groups. */
+  --capsule-border: color-mix(in srgb, var(--foreground) 10%, transparent);
+  /* Active segmented tab (Items / Queries / History, Details / Assistant). --accent sits within a
+     hair of --sidebar in light themes, so the pill is mixed from the text colour to stay visible. */
+  --pill: color-mix(in srgb, var(--foreground) 10%, var(--sidebar));
+  /* Borderless fill of the rounded search fields. */
+  --field: color-mix(in srgb, var(--foreground) 7%, var(--sidebar));
+  /* Open-tab strip and its active tab. */
+  --tabbar: var(--surface-2);
+  --tab-active: var(--surface);
+  /* Status pill: solid connection colour; "local" / no colour falls back to TablePlus green. */
+  --status-pill-local: #00803c;
+  --status-pill-fg: #ffffff;
+  /* Data grid: the focused cell's thin frame and its two corner dots (TablePlus red, both themes). */
+  --grid-cursor: #e8131c;
+  /* Sidebar object icons (table: blue grid, view: purple). */
+  --obj-table: #3b78a8;
+  --obj-table-head: #5d88ab;
+  --obj-view: #7f5ab8;
+  --obj-view-glyph: #f3e8ff;
 }
 
-/* Dark theme */
+/* Dark theme: neutral greys sampled from TablePlus for Windows (chrome #252525, centre #1e1e1e,
+   near-black 1px pane rules, #3b3b3b active pill, #333333 filled search fields). The near-black
+   rules are --pane-divider (workspace chrome only); --border stays a visible mid grey for dialogs,
+   Settings, structure tables, cards and inputs. */
 .dark {
-  --background: oklch(0.215 0.004 260);
-  --foreground: oklch(0.92 0.005 90);
-  --surface: oklch(0.245 0.004 260);
-  --surface-2: oklch(0.265 0.004 260);
-  --sidebar: oklch(0.225 0.004 260);
-  --border: oklch(0.32 0.004 260);
-  --border-strong: oklch(0.4 0.004 260);
-  --gridline: oklch(0.285 0.004 260);
-  --muted-foreground: oklch(0.66 0.008 90);
-  --null: oklch(0.55 0.01 260);
-  --row-hover: oklch(0.275 0.004 260);
+  --background: #1e1e1e;
+  --foreground: #f2f2f2;
+  --surface: #1e1e1e;
+  --surface-2: #252525;
+  --sidebar: #252525;
+  --border: #333333;
+  --border-strong: #3a3a3a;
+  --gridline: #333333;
+  --muted-foreground: #b8b8b8;
+  --null: #8a8a8a;
+  --row-hover: #2e2e2e;
 
   --brand: oklch(0.63 0.17 255);
   --brand-soft: color-mix(in oklab, var(--brand) 18%, transparent);
@@ -183,15 +230,31 @@
   --syn-string-backtick: oklch(0.75 0.13 150);
   --syn-string-bracket: oklch(0.75 0.13 150);
   --syn-number: oklch(0.78 0.14 60);
-  --syn-comment: oklch(0.66 0.008 90);
-  --syn-other: oklch(0.92 0.005 90);
-  --syn-invisible: oklch(0.66 0.008 90);
+  --syn-comment: #b8b8b8;
+  --syn-other: #f2f2f2;
+  --syn-invisible: #b8b8b8;
   --syn-error: oklch(0.7 0.18 27);
-  --grid-date: oklch(0.92 0.005 90);
+  --grid-date: #f2f2f2;
 
   --primary-foreground: oklch(0.99 0 0);
-  --accent: oklch(0.3 0.004 260);
+  --accent: #3b3b3b;
+  /* Fields are filled, not outlined, as in TablePlus. */
+  --input: var(--field);
   --sidebar-primary-foreground: oklch(0.99 0 0);
+  /* Selected sidebar row: TablePlus's flat dark blue. */
+  --sidebar-accent: #00385c;
+  --sidebar-accent-foreground: #ffffff;
+
+  /* #0f0f0f on the #1e1e1e centre: TablePlus's near-black 1px pane rules. */
+  --pane-divider: color-mix(in srgb, var(--background) 50%, #000000);
+  --pill: #3b3b3b;
+  --capsule-border: color-mix(in srgb, var(--foreground) 7%, transparent);
+  --tabbar: color-mix(in srgb, var(--foreground) 10%, var(--background));
+  --tab-active: color-mix(in srgb, var(--foreground) 32%, var(--background));
+  --obj-table: #4a80a2;
+  --obj-table-head: #5b7b95;
+  --obj-view: #8469a6;
+  --obj-view-glyph: #dcc0f2;
 }
 
 /* ------------------------------------------------------------------ */
@@ -270,6 +333,14 @@
   --syn-other: #b2bebe;
   --syn-invisible: #9aaeb1;
   --grid-date: #b2bebe;
+  --sidebar-accent: var(--brand-soft);
+  --sidebar-accent-foreground: var(--foreground);
+}
+/* Dark Solarized and dark custom themes: the active pill follows the theme's own accent. */
+:root.dark[data-theme-name] {
+  --pill: var(--accent);
+  --sidebar-accent: var(--brand-soft);
+  --sidebar-accent-foreground: var(--foreground);
 }
 /* The connection's own colour (data-accent) wins over a theme's accent. */
 :root[data-theme-name="solarized-dark"]:not([data-accent]) {
@@ -312,7 +383,8 @@
     "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Monaco, "Courier New", monospace;
   --editor-line-height: 1.6;
   --grid-font-family:
-    -apple-system, BlinkMacSystemFont, system-ui, "SF Pro Text", "Helvetica Neue", sans-serif;
+    -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, "SF Pro Text", "Helvetica Neue",
+    sans-serif;
   --grid-font-size: 12px;
   --grid-line-height: 16px;
 }
@@ -340,6 +412,10 @@
 [data-scope="sidebar"] {
   font-family: var(--sidebar-font-family, inherit);
 }
+/* Object names in the sidebar list use the monospace UI font, as in TablePlus (Consolas 12px). */
+[data-scope="sidebar"] [data-object-name] {
+  font-family: var(--sidebar-font-family, var(--font-mono));
+}
 
 /* Left sidebar font size (set as data-sidebar-font + --sidebar-font-size when not the default). */
 :root[data-sidebar-font] [data-scope="sidebar"] :is(.text-xs, [class~="text-[11px]"]) {
@@ -350,6 +426,9 @@
 }
 :root[data-sidebar-font] [data-scope="sidebar"] [class~="text-[9px]"] {
   font-size: calc(var(--sidebar-font-size) - 2px);
+}
+:root[data-sidebar-font] [data-scope="sidebar"] [class~="text-[12px]"] {
+  font-size: calc(var(--sidebar-font-size) + 1px);
 }
 
 /* ------------------------------------------------------------------ */

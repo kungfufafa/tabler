@@ -11,6 +11,7 @@ import { kindOf } from "@/features/drivers/catalog";
 import { useKindUi } from "@/features/drivers/registry";
 import { relativeTime } from "@/lib/format/time";
 import type { ConnectionProfile } from "@/lib/ipc";
+import { windowsChrome } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { DriverBadge, GroupBreadcrumb, TagPill } from "./badges";
 import { connectionRowId } from "./list";
@@ -82,7 +83,8 @@ export function ConnectionRow({
           }
           style={indent > 0 ? { marginLeft: indent * INDENT_PX } : undefined}
           className={cn(
-            "group/row relative flex h-12 items-center gap-2 rounded-md px-2",
+            "group/row relative flex items-center gap-2 rounded-md px-2",
+            windowsChrome ? "h-10" : "h-12",
             selected
               ? [
                   "bg-accent group-focus-within/pane:bg-brand-soft group-focus-within/pane:before:bg-brand",

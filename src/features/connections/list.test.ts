@@ -47,7 +47,7 @@ const outline = (nodes: readonly GroupNode[]) =>
 describe("groupProfiles", () => {
   it("puts the ungrouped connections first, then the groups alphabetically, keeping the order inside", () => {
     expect(names(groupProfiles(SEED_PROFILES, ""))).toEqual([
-      ["", ["sample.sqlite"]],
+      ["", ["Tabler Sample"]],
       ["Local", ["Local Postgres", "Shop MySQL"]],
       ["Production", ["Production (read-only)"]],
       ["Staging", ["Staging via SSH", "Rotated host"]],
@@ -61,7 +61,7 @@ describe("groupProfiles", () => {
     ]);
     expect(names(groupProfiles(SEED_PROFILES, "development"))).toEqual([["Local", ["Shop MySQL"]]]);
     expect(names(groupProfiles(SEED_PROFILES, "fixtures/sample"))).toEqual([
-      ["", ["sample.sqlite"]],
+      ["", ["Tabler Sample"]],
     ]);
     expect(groupProfiles(SEED_PROFILES, "nothing like this")).toEqual([]);
   });
@@ -206,13 +206,13 @@ describe("sorting and empty groups", () => {
       "Local Postgres",
       "Production (read-only)",
       "Rotated host",
-      "sample.sqlite",
       "Shop MySQL",
       "Staging via SSH",
+      "Tabler Sample",
     ]);
     expect(order("tag")).toEqual([
       "Local Postgres",
-      "sample.sqlite",
+      "Tabler Sample",
       "Shop MySQL",
       "Staging via SSH",
       "Production (read-only)",
@@ -224,7 +224,7 @@ describe("sorting and empty groups", () => {
       "Local Postgres",
       "Production (read-only)",
       "Staging via SSH",
-      "sample.sqlite",
+      "Tabler Sample",
     ]);
   });
 
@@ -232,7 +232,7 @@ describe("sorting and empty groups", () => {
     expect(
       names(groupProfiles(SEED_PROFILES, "", { groups: ["Archive", "Local"], sort: "name" })),
     ).toEqual([
-      ["", ["sample.sqlite"]],
+      ["", ["Tabler Sample"]],
       ["Archive", []],
       ["Local", ["Local Postgres", "Shop MySQL"]],
       ["Production", ["Production (read-only)"]],

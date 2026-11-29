@@ -35,8 +35,8 @@ export type AppearancePrefs = Pick<
   | "gridNoElastic"
 >;
 
-const MONO_FALLBACK = "ui-monospace, Menlo, Monaco, monospace";
-const SANS_FALLBACK = "-apple-system, BlinkMacSystemFont, system-ui, sans-serif";
+const MONO_FALLBACK = "ui-monospace, Consolas, Menlo, Monaco, monospace";
+const SANS_FALLBACK = '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif';
 
 /**
  * The custom properties and attributes for the preferences and the theme in effect (`themeKey`,

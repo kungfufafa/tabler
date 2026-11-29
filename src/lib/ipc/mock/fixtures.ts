@@ -68,7 +68,7 @@ export const SEED_PROFILES: ConnectionProfile[] = [
   profile(
     {
       id: "p-sample-sqlite",
-      name: "sample.sqlite",
+      name: "Tabler Sample",
       driver: "sqlite",
       color: "green",
       group: null,

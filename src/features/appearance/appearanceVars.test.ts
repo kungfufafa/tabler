@@ -35,7 +35,7 @@ describe("computeAppearanceStyle", () => {
       "light",
     );
     expect(vars["--editor-font-family"]).toBe(
-      '"JetBrains Mono", "Menlo", ui-monospace, Menlo, Monaco, monospace',
+      '"JetBrains Mono", "Menlo", ui-monospace, Consolas, Menlo, Monaco, monospace',
     );
     expect(vars["--editor-line-height"]).toBe("1.9");
   });
@@ -46,7 +46,7 @@ describe("computeAppearanceStyle", () => {
       "dark",
     );
     expect(s.vars["--grid-font-family"]).toBe(
-      '"Menlo", -apple-system, BlinkMacSystemFont, system-ui, sans-serif',
+      '"Menlo", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
     );
     expect(s.vars["--grid-font-size"]).toBe("14px");
     expect(s.vars["--grid-line-height"]).toBe("21px");
@@ -71,7 +71,7 @@ describe("computeAppearanceStyle", () => {
     expect(computeAppearanceStyle(prefs({ sidebarFontFamily: "" }), "light").vars).toEqual({});
     const s = computeAppearanceStyle(prefs({ sidebarFontFamily: "Menlo" }), "light");
     expect(s.vars["--sidebar-font-family"]).toBe(
-      '"Menlo", -apple-system, BlinkMacSystemFont, system-ui, sans-serif',
+      '"Menlo", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
     );
     // The size attribute belongs to the size alone.
     expect(s.attrs).toEqual({});

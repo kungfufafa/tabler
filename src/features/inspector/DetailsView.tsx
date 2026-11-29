@@ -1,7 +1,8 @@
-import { Search } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { Value } from "@/lib/ipc";
-import type { InspectedCell, InspectedRow } from "@/stores/inspector";
+import { windowsChrome } from "@/lib/platform";
+import type { InspectedCell, InspectedRow, InspectorMode } from "@/stores/inspector";
+import { DetailsSearchBar } from "./DetailsSearchBar";
 import { FieldBlock } from "./FieldBlock";
 import { matchesField } from "./fields";
 
@@ -17,17 +18,24 @@ const NULL: Value = { t: "null" };
 export function DetailsView({
   cell,
   onViewCell,
+  query,
+  onQuery,
+  onMode,
 }: {
   cell: InspectedCell;
   /** Shows source column `col` of the row in the Cell view. */
   onViewCell: (col: number) => void;
+  /** The field filter, kept by the panel so it survives an empty selection. */
+  query: string;
+  onQuery: (query: string) => void;
+  /** Switches the sidebar to Details / Cell View (the search row's options menu). */
+  onMode: (mode: InspectorMode) => void;
 }) {
   const row: InspectedRow = cell.row ?? {
     columns: [cell.column],
     cells: [cell.value],
     focused: 0,
   };
-  const [query, setQuery] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const hidden = useMemo(() => new Set(row.hidden ?? []), [row.hidden]);
   const bulk = row.bulk;
@@ -59,35 +67,12 @@ export function DetailsView({
           )}
         </div>
       )}
-      <div className="shrink-0 p-2">
-        <div className="relative">
-          <Search
-            aria-hidden
-            className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2"
-          />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape" && query !== "") {
-                e.preventDefault();
-                setQuery("");
-              }
-            }}
-            placeholder="Search fields"
-            aria-label="Search for field"
-            spellCheck={false}
-            autoComplete="off"
-            className="border-border bg-surface placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 h-7 w-full min-w-0 rounded-md border pr-2 pl-7 text-xs transition-colors outline-none focus-visible:ring-2 [&::-webkit-search-cancel-button]:hidden"
-          />
-        </div>
-      </div>
+      <DetailsSearchBar query={query} onQuery={onQuery} mode="row" onMode={onMode} />
       <div
         ref={listRef}
         role="list"
         aria-label="Row fields"
-        className="min-h-0 flex-1 overflow-y-auto px-2 pb-2"
+        className={`min-h-0 flex-1 overflow-y-auto pt-2 pb-2 ${windowsChrome ? "px-1" : "px-2"}`}
       >
         {fields.length === 0 && (
           <div className="text-muted-foreground px-3 py-2 text-xs">No matches</div>

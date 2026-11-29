@@ -1,4 +1,5 @@
-import type { ConnectionTag } from "@/lib/ipc";
+import { DESCRIPTORS } from "@/features/drivers/catalog";
+import type { ConnectionTag, Driver } from "@/lib/ipc";
 import type { OpenConnection } from "@/stores/connections";
 import { isTableTab, type Tab } from "@/stores/tabs";
 import { databaseLabel, serverLabel, TAG_STYLE } from "./connectionLabels";
@@ -35,6 +36,14 @@ export function transportLabel(ssh: boolean, tls: boolean): string | null {
 }
 
 /**
+ * SQLite-family files have one schema, `main`: TablePlus names neither it nor the `main.` prefix
+ * of a table (`LOCAL | SQLite 3.51.1 : TABLER SAMPLE : SAMPLE.SQLITE : users`).
+ */
+function implicitSchema(driver: Driver, schema: string | null | undefined): boolean {
+  return schema === "main" && DESCRIPTORS[driver].dialect === "sqlite";
+}
+
+/**
  * `TAG │ PostgreSQL 17.6 : SSH/TLS : <name> : <database> : <schema>.<table>` (or `SQL Query` for
  * a query tab; a tool tab such as the Metrics Board names no object), the toolbar's description of
  * where the visible tab points. `tls`: the session is encrypted (`ipc.security.sessionDetails`).
@@ -67,14 +76,21 @@ export function pillModel(
   if (database) segments.push({ role: "database", text: database });
   const own = tab?.connectionId === info.connectionId ? tab : null;
   if (isTableTab(own)) {
-    const name = own.table.schema ? `${own.table.schema}.${own.table.name}` : own.table.name;
+    const name =
+      own.table.schema && !implicitSchema(info.driver, own.table.schema)
+        ? `${own.table.schema}.${own.table.name}`
+        : own.table.name;
     segments.push({
       role: "object",
       text: own.kind === "structure" ? `${name} (Structure)` : name,
     });
   } else {
     // MySQL's "schema" is the database itself: show it once.
-    if (conn.currentSchema && conn.currentSchema !== database)
+    if (
+      conn.currentSchema &&
+      conn.currentSchema !== database &&
+      !implicitSchema(info.driver, conn.currentSchema)
+    )
       segments.push({ role: "schema", text: conn.currentSchema });
     // Only a query tab is "SQL Query": a feature's tool tab (Metrics Board, Item Overview, SQL
     // Viewer) is not.

@@ -10,6 +10,7 @@ import { useConnectionDialog } from "@/features/connections/store";
 import { SafetyHost } from "@/features/safety/SafetyHost";
 import { emptyStaging, insertRow } from "@/features/staging/model";
 import { useStructureStore } from "@/features/structure/store";
+import { resetUpdaterStore, useUpdaterStore } from "@/features/updater/store";
 import { ipc, type ConnectionInfo, type ConnectionProfile } from "@/lib/ipc";
 import { getPrefs, resetPrefsForTests, setPref } from "@/stores/prefs";
 import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
@@ -281,7 +282,12 @@ describe("Toolbar", () => {
     // Without the sidebar toggle in front, the menu leads.
     act(() => setPref("toolbarItems", ["refresh", "sidebar"]));
     const reordered = screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"));
-    expect(reordered.slice(0, 3)).toEqual(["Menu", "Refresh", "Toggle sidebar"]);
+    expect(reordered.slice(0, 4)).toEqual([
+      "Menu",
+      "Switch connection",
+      "Refresh",
+      "Toggle sidebar",
+    ]);
   });
 
   it("on Windows: the app menu opens from the keyboard and the window buttons have tooltips", async () => {
@@ -295,13 +301,14 @@ describe("Toolbar", () => {
       await actions.run("ui.app-menu");
     });
     expect(popup).toHaveBeenCalledTimes(1);
-    // The menu sits with the sidebar toggle in one capsule, as in TablePlus for Windows.
+    // The menu and the connection switcher sit with the sidebar toggle in one capsule, as in
+    // TablePlus for Windows.
     const menu = screen.getByRole("button", { name: "Menu" });
     expect(
       within(menu.closest("[data-slot=toolbar-group]") as HTMLElement)
         .getAllByRole("button")
         .map((b) => b.getAttribute("aria-label")),
-    ).toEqual(["Toggle sidebar", "Menu"]);
+    ).toEqual(["Toggle sidebar", "Menu", "Switch connection"]);
     fireEvent.focus(screen.getByRole("button", { name: "Minimize" }));
     expect(await screen.findByRole("tooltip")).toHaveTextContent("Minimize");
   });
@@ -349,7 +356,9 @@ describe("Toolbar", () => {
         name: "Left sidebar",
       }),
     ).toBeNull();
-    expect(screen.getByRole("button", { name: "Toggle sidebar" })).toBeInTheDocument();
+    // Pressed while the sidebar shows, with a soft highlight (TablePlus for Windows).
+    const toggle = screen.getByRole("button", { name: "Toggle sidebar" });
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
     // …and have it once that item is gone.
     act(() => setPref("toolbarItems", ["status", "panels"]));
     const panels = screen.getByRole("group", { name: "Panels" });
@@ -648,14 +657,79 @@ describe("Toolbar", () => {
     expect(screen.getByRole("button", { name: /No connection/ })).toBeInTheDocument();
   });
 
-  it("tints the connected pill with the connection colour", () => {
+  it("fills the connected pill with the connection colour", () => {
     useConnectionsStore.getState().add(info("a", { color: "red" }));
     wrap(<Toolbar launcher={false} />);
     const pill = document.querySelector("[data-slot=status-pill]") as HTMLElement;
     expect(pill).toHaveAttribute("data-state", "connected");
     expect(pill.style.getPropertyValue("--pill-accent")).not.toBe("");
-    expect(pill.className).toContain("var(--pill-accent)_22%");
+    expect(pill.className).toContain("var(--pill-accent)_85%");
+    expect(pill.style.getPropertyValue("--pill-fg")).not.toBe("");
     expect(pill).not.toHaveClass("bg-surface");
+  });
+
+  it("writes the pill as TablePlus does: colon separators, the name and database in capitals", () => {
+    useConnectionsStore.getState().add(
+      info("a", {
+        name: "Tabler Sample",
+        driver: "sqlite",
+        serverVersion: "3.51.1",
+        currentDatabase: "/data/sample.sqlite",
+      }),
+    );
+    wrap(<Toolbar launcher={false} />);
+    const pill = document.querySelector("[data-slot=status-pill]") as HTMLElement;
+    expect(pill).toHaveTextContent("SQLite 3.51.1 : Tabler Sample : sample.sqlite", {
+      normalizeWhitespace: false,
+    });
+    const role = (r: string) => pill.querySelector(`[data-role=${r}] > :last-child`);
+    expect(role("name")).toHaveClass("uppercase");
+    expect(role("database")).toHaveClass("uppercase");
+    expect(role("server")).not.toHaveClass("uppercase");
+    // The info button belongs to the app's own title bar (Windows / Linux), not macOS's.
+    expect(screen.queryByRole("button", { name: "Check for updates" })).toBeNull();
+  });
+
+  it("fills a connection without a colour of its own with TablePlus's green", () => {
+    useConnectionsStore.getState().add(info("a", { color: null }));
+    wrap(<Toolbar launcher={false} />);
+    const pill = document.querySelector("[data-slot=status-pill]") as HTMLElement;
+    expect(pill).toHaveAttribute("data-color", "default");
+    expect(pill).toHaveClass("bg-status-pill-local");
+    expect(pill.style.getPropertyValue("--pill-accent")).toBe("");
+    expect(pill.style.getPropertyValue("--pill-fg")).not.toBe("");
+  });
+
+  it("on Windows: the info button checks for updates, amber only when one is available", () => {
+    titleBar.overlay = false;
+    titleBar.own = true;
+    const check = spyAction("app.check-updates");
+    useConnectionsStore.getState().add(info("a"));
+    wrap(<Toolbar launcher={false} />);
+    const button = screen.getByRole("button", { name: "Check for updates" });
+    expect(button).toHaveClass("text-muted-foreground");
+    expect(button).not.toHaveClass("text-warning");
+    // It gives way in a narrow window.
+    expect(button.closest("[data-slot=toolbar-info]")).toHaveClass("@max-3xl/toolbar:hidden");
+    fireEvent.click(button);
+    expect(check).toHaveBeenCalledTimes(1);
+    act(() =>
+      useUpdaterStore.setState({
+        phase: {
+          kind: "available",
+          update: {
+            state: "available",
+            version: "9.9.9",
+            currentVersion: "0.1.0",
+            notes: null,
+            date: null,
+            downloaded: false,
+          },
+        },
+      }),
+    );
+    expect(screen.getByRole("button", { name: "Update available" })).toHaveClass("text-warning");
+    act(() => resetUpdaterStore());
   });
 
   it("explains a greyed-out button in its tooltip", async () => {
@@ -746,6 +820,15 @@ describe("customisable toolbar", () => {
     expect(document.querySelector("[data-slot=status-pill]")).toBeNull();
     expect(document.querySelector("[data-slot=toolbar-flexible-space]")).not.toBeNull();
     expect(document.querySelector("[data-slot=toolbar-space]")).not.toBeNull();
+    // A side holding a Flexible Space grows beside the pill; the others keep their width.
+    act(() => setPref("toolbarItems", ["refresh", "flexibleSpace", "status", "openAnything"]));
+    const sides = Array.from(document.querySelectorAll("[data-slot=toolbar-side]"));
+    expect(sides).toHaveLength(2);
+    expect(document.querySelector("[data-slot=toolbar-flexible-space]")?.parentElement).toBe(
+      sides[0],
+    );
+    for (const side of sides)
+      expect(side).toHaveClass("flex-none", "has-[[data-slot=toolbar-flexible-space]]:flex-1");
     act(() => setPref("toolbarItems", ["openAnything", "status", "refresh"]));
     expect(order()[0]).toBe("Open anything");
     expect(order().at(-1)).toBe("Refresh");

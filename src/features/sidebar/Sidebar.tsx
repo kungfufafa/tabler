@@ -1,9 +1,21 @@
-import { Plug } from "lucide-react";
+import { Plug, SlidersHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { EmptyState } from "@/components/EmptyState";
 import { Kbd } from "@/components/Kbd";
 import { Button } from "@/components/ui/button";
-import { searchMenu, searchSettingsEntries } from "@/features/objects/menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  searchMenu,
+  searchSettingsEntries,
+  settingsEntries,
+  type MenuEntry,
+} from "@/features/objects/menu";
+import { DropdownMenuEntries } from "@/features/objects/MenuEntries";
 import { searchHint } from "@/features/objects/search";
 import { useAction } from "@/features/palette/actions";
 import { usePaletteStore } from "@/features/palette/store";
@@ -38,14 +50,13 @@ const PANES: Array<{ id: SidebarPaneId; label: string }> = [
   { id: "history", label: "History" },
 ];
 
-/** TablePlus's "Items | Queries | History" switch at the top of the sidebar. */
+/**
+ * TablePlus's "Items | Queries | History" tabs at the top of the sidebar: plain labels, the
+ * active one on a small filled pill.
+ */
 function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
   return (
-    <div
-      role="radiogroup"
-      aria-label="Sidebar pane"
-      className="border-sidebar-border bg-surface-2 flex h-8 w-full items-center gap-0.5 rounded-lg border p-0.5"
-    >
+    <div role="radiogroup" aria-label="Sidebar pane" className="grid w-full grid-cols-3">
       {PANES.map((p) => {
         const checked = p.id === pane;
         return (
@@ -56,9 +67,9 @@ function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
             aria-checked={checked}
             onClick={() => showSidebarPane(p.id)}
             className={cn(
-              "focus-visible:ring-sidebar-ring h-full min-w-0 flex-1 truncate rounded-md border border-transparent px-1 text-xs leading-4 transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset",
+              "focus-visible:ring-sidebar-ring mx-1 h-[19px] min-w-0 truncate rounded-[4px] border-0 px-1 text-xs leading-[19px] font-normal transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset",
               checked
-                ? "border-sidebar-border bg-surface text-foreground font-medium forced-colors:border-[Highlight]"
+                ? "bg-pill text-foreground forced-colors:outline forced-colors:outline-1 forced-colors:outline-[Highlight]"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -68,6 +79,35 @@ function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
       })}
     </div>
   );
+}
+
+/**
+ * The sliders button right of the item search (TablePlus): the sidebar's view options (Show
+ * Recent, Show Columns, row counts, Lazy Load…). While the lone "Tables" header is hidden, its
+ * menu (Item Overview, Generate Diagram…, New ▸) leads here too, so it never depends on finding
+ * empty list space to right-click.
+ */
+function SidebarOptionsMenu({ entries }: { entries: () => MenuEntry[] }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        aria-label="Sidebar options"
+        title="Sidebar options"
+        className="text-foreground/90 hover:bg-accent hover:text-foreground data-[state=open]:bg-accent focus-visible:ring-sidebar-ring flex size-6 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset"
+      >
+        <SlidersHorizontal aria-hidden className="size-4" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-52">
+        <DropdownMenuLabel>Sidebar</DropdownMenuLabel>
+        <OptionEntries build={entries} />
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/** Builds the menu only while it is open (the content mounts on open). */
+function OptionEntries({ build }: { build: () => MenuEntry[] }) {
+  return <DropdownMenuEntries entries={build()} />;
 }
 
 /**
@@ -150,6 +190,13 @@ function DatabaseItemsPane({
       { searchInDatabase, setStrategy: setMatchStrategy },
     );
 
+  /** The options button's menu: the hidden "Tables" header's entries, then the view options. */
+  const optionEntries = (): MenuEntry[] => {
+    const header = treeRef.current?.hiddenHeaderMenu() ?? null;
+    const options = settingsEntries(connection.info.driver, settings, set);
+    return header ? [...header, { kind: "separator", id: "options" }, ...options] : options;
+  };
+
   // Only a bump after mounting focuses: a remount (another connection) must not take focus.
   const focusedFor = useRef(focusSearch);
   useEffect(() => {
@@ -161,7 +208,7 @@ function DatabaseItemsPane({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" hidden={hidden}>
-      <div className="flex shrink-0 px-2 pb-2">
+      <div className="flex shrink-0 items-center gap-2 pr-2 pb-[3px] pl-[9px]">
         <SidebarSearch
           ref={searchRef}
           value={search}
@@ -171,6 +218,7 @@ function DatabaseItemsPane({
           hint={searchHint(strategy)}
           menu={menu}
         />
+        <SidebarOptionsMenu entries={optionEntries} />
       </div>
       <SchemaTree
         ref={treeRef}
@@ -187,6 +235,7 @@ function DatabaseItemsPane({
         lazyKey={lazy ? lazyKey(connectionId, connection.info.currentDatabase) : null}
         onRetry={retry}
         onSearchDatabase={searchInDatabase}
+        hideLoneTablesHeader
       />
     </div>
   );
@@ -235,7 +284,7 @@ export function Sidebar() {
     >
       {active ? (
         <>
-          <div className="flex shrink-0 items-center p-2">
+          <div className="flex h-[34px] shrink-0 items-start pt-[7px]">
             <PaneSwitch pane={pane} />
           </div>
           <ItemsPane

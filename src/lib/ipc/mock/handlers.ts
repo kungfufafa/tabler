@@ -492,10 +492,9 @@ registerMock("list_schemas", ({ connectionId }) => {
     ]);
   if (c.driver === "mysql")
     return c.currentDatabase ? [{ name: c.currentDatabase, isDefault: true }] : [];
-  return [
-    { name: "main", isDefault: true },
-    { name: "temp", isDefault: false },
-  ];
+  // SQLite with nothing attached lists only "main", so the footer's attached-database picker stays
+  // hidden as in TablePlus.
+  return [{ name: "main", isDefault: true }];
 });
 registerMock("list_tables", ({ connectionId, schema }) => {
   const c = conn(connectionId as string);

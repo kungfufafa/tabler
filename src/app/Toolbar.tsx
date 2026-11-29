@@ -1,14 +1,16 @@
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  ChartNoAxesColumnIncreasing,
+  Command,
   Database,
-  Gauge,
+  Info,
   LayoutGrid,
   Lock,
   LockKeyhole,
   LockOpen,
   PanelLeft,
-  RefreshCw,
-  Search,
+  Plug,
+  RotateCw,
   UserCog,
   type LucideIcon,
 } from "lucide-react";
@@ -46,18 +48,21 @@ import {
   safeModeText,
 } from "@/features/safety/levels";
 import { changeSafeModeLevel } from "@/features/safety/setLevel";
+import { useUpdaterStore } from "@/features/updater/store";
 import { useWindowFullscreen } from "@/hooks/useWindowFullscreen";
 import { toIpcError, type ConnectionProfile, type Driver, type SafeModeLevel } from "@/lib/ipc";
 import { has } from "@/lib/caps";
 import { cn } from "@/lib/utils";
 import { useActiveConnection } from "@/stores/connections";
 import { setPref, usePrefs } from "@/stores/prefs";
+import { useUiStore } from "@/stores/ui";
 import { ActionControl } from "./ActionControl";
 import { CustomizeToolbarDialog } from "./CustomizeToolbar";
 import { PanelToggles } from "./PanelToggles";
 import { StatusPill } from "./StatusPill";
 import { overlayTitleBar, ownTitleBar } from "./titleBar";
 import { ToolbarButton, ToolbarGroup, ToolbarTip } from "./ToolbarButton";
+import { TOOLBAR_BUTTON, TOOLBAR_ICON } from "./toolbarStyles";
 import { useActionAvailable } from "./useActionAvailable";
 import { AppMenuButton, WindowControls } from "./WindowControls";
 import {
@@ -146,14 +151,17 @@ function SafeModeLock() {
             data-level={level}
             data-read-only={readOnly}
             disabled={!active}
-            className="text-muted-foreground hover:bg-accent hover:text-foreground dark:hover:bg-accent data-[level=alert]:text-foreground data-[level=alertNonSelect]:text-foreground data-[level=safe]:text-brand data-[level=safeNonSelect]:text-brand aria-expanded:bg-accent aria-expanded:text-foreground relative transition-colors"
+            className={cn(
+              TOOLBAR_BUTTON,
+              "data-[level=safe]:text-brand data-[level=safeNonSelect]:text-brand relative",
+            )}
           >
-            <Icon className="size-3.5" />
+            <Icon {...TOOLBAR_ICON} />
             {readOnly && (
               <span
                 aria-hidden
                 data-slot="read-only-dot"
-                className="bg-brand ring-surface-2 absolute right-1 bottom-1 size-1.5 rounded-full ring-1"
+                className="bg-brand ring-toolbar absolute right-1.5 bottom-1.5 size-1.5 rounded-full ring-1"
               />
             )}
           </Button>
@@ -222,11 +230,18 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
   const caption = text ? TOOLBAR_ITEM_SHORT[id] : undefined;
   // The panel switches leave the left sidebar to the Toggle Sidebar item when the toolbar has it.
   const sidebarItem = usePrefs((p) => p.toolbarItems.includes("sidebar"));
+  const sidebarOpen = useUiStore((s) => s.sidebarOpen);
   switch (id) {
     case "sidebar":
+      // Pressed while the sidebar shows: TablePlus for Windows rings it with a soft highlight.
       return (
-        <ToolbarButton label="Toggle sidebar" action="ui.toggle-sidebar" text={caption}>
-          <PanelLeft className="size-3.5" />
+        <ToolbarButton
+          label="Toggle sidebar"
+          action="ui.toggle-sidebar"
+          text={caption}
+          pressed={sidebarOpen}
+        >
+          <PanelLeft {...TOOLBAR_ICON} />
         </ToolbarButton>
       );
     case "actions":
@@ -236,9 +251,9 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
     case "databases":
       return (
         // Always in a capsule (`GROUPED`): spaced like its other buttons.
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-0">
           <ToolbarButton label="Open database" action="palette.databases" text={caption}>
-            <Database className="size-3.5" />
+            <Database {...TOOLBAR_ICON} />
           </ToolbarButton>
           <ToolbarTip
             label="New query"
@@ -252,7 +267,7 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
               aria-label="New query"
               disabled={!hasConnection}
               onClick={() => void actions.run("tab.new-query")}
-              className="text-muted-foreground hover:bg-accent hover:text-foreground dark:hover:bg-accent px-2 text-xs transition-colors"
+              className={cn(TOOLBAR_BUTTON, "w-8 px-0 text-[11px] font-semibold tracking-tight")}
             >
               SQL
             </Button>
@@ -264,7 +279,7 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
     case "refresh":
       return (
         <ToolbarButton label="Refresh" action="view.refresh" text={caption}>
-          <RefreshCw className="size-3.5" />
+          <RotateCw {...TOOLBAR_ICON} />
         </ToolbarButton>
       );
     case "openAnything":
@@ -272,14 +287,14 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
       return (
         <span data-slot="toolbar-open-anything" className="flex @max-3xl/toolbar:hidden">
           <ToolbarButton label="Open anything" action="palette.open" text={caption}>
-            <Search className="size-3.5" />
+            <Command {...TOOLBAR_ICON} />
           </ToolbarButton>
         </span>
       );
     case "workspaces":
       return (
         <ToolbarButton label="Show workspaces" action="workspace.show" text={caption}>
-          <LayoutGrid className="size-3.5" />
+          <LayoutGrid {...TOOLBAR_ICON} />
         </ToolbarButton>
       );
     case "users":
@@ -291,7 +306,7 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
           disabled={!active || active.info.driver === "sqlite" || !has(active.info, "users")}
           disabledReason={active ? unsupportedReason(active.info.driver) : NO_CONNECTION}
         >
-          <UserCog className="size-3.5" />
+          <UserCog {...TOOLBAR_ICON} />
         </ToolbarButton>
       );
     case "metrics":
@@ -305,7 +320,7 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
             disabled={!hasConnection || (!!active && !has(active.info, "metrics"))}
             disabledReason={active ? unsupportedReason(active.info.driver) : NO_CONNECTION}
           >
-            <Gauge className="size-3.5" />
+            <ChartNoAxesColumnIncreasing {...TOOLBAR_ICON} />
           </ToolbarButton>
         </span>
       );
@@ -324,17 +339,21 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
   }
 }
 
-/** What a toolbar side shows: its items, and on Windows the ⋮ app menu among them. */
-type Entry = ToolbarItemId | "appMenu";
+/**
+ * What a toolbar side shows: its items, and on Windows the ⋮ app menu and the connection switcher
+ * (TablePlus for Windows's plug button) among them.
+ */
+type Entry = ToolbarItemId | "appMenu" | "connection";
 
 /**
  * The entries that share a capsule with their neighbours, as TablePlus draws each cluster
- * ([sidebar ⋮], [lock Databases SQL], [Metrics Refresh Open Anything]). The action control and
+ * ([sidebar ⋮ plug], [lock Databases SQL], [Metrics Refresh Open Anything]). The action control and
  * the panel switches are capsules of their own; the pill and the spaces sit outside any.
  */
 const GROUPED: ReadonlySet<Entry> = new Set<Entry>([
   "sidebar",
   "appMenu",
+  "connection",
   "safeMode",
   "databases",
   "refresh",
@@ -343,6 +362,9 @@ const GROUPED: ReadonlySet<Entry> = new Set<Entry>([
   "users",
   "metrics",
 ]);
+
+/** A toolbar side keeps its width, unless it holds a Flexible Space: then it grows with the pill. */
+const SIDE_FLEX = "has-[[data-slot=toolbar-flexible-space]]:flex-1";
 
 /** The items that give way in a narrow window (`@max-3xl/toolbar:hidden` on their own). */
 const NARROW_HIDDEN: ReadonlySet<Entry> = new Set<Entry>(["metrics", "openAnything"]);
@@ -358,7 +380,44 @@ function itemKeys(items: readonly Entry[]): string[] {
 }
 
 function EntryItem({ id, text }: { id: Entry; text: boolean }) {
-  return id === "appMenu" ? <AppMenuButton /> : <ToolbarItem id={id} text={text} />;
+  if (id === "appMenu") return <AppMenuButton />;
+  if (id === "connection")
+    return (
+      <ToolbarButton label="Switch connection" action="palette.connections">
+        <Plug {...TOOLBAR_ICON} />
+      </ToolbarButton>
+    );
+  return <ToolbarItem id={id} text={text} />;
+}
+
+/** The updater store holds a newer build (offered, downloading, downloaded, or failed on one). */
+function useUpdateAvailable(): boolean {
+  return useUpdaterStore((s) => "update" in s.phase && s.phase.update !== null);
+}
+
+/**
+ * The ⓘ beside the pill in TablePlus for Windows's own title bar. Tabler has no licence notice, so
+ * it opens the nearest thing: Check for Updates. Amber only while the updater knows of a newer
+ * build; gives way in a narrow window (the app menu has the same item).
+ */
+function InfoButton() {
+  const available = useUpdateAvailable();
+  return (
+    <span data-slot="toolbar-info" className="flex shrink-0 @max-3xl/toolbar:hidden">
+      <ToolbarButton
+        label={available ? "Update available" : "Check for updates"}
+        action="app.check-updates"
+        className={cn(
+          "size-8 shrink-0",
+          available
+            ? "text-warning hover:text-warning"
+            : "text-muted-foreground hover:text-foreground",
+        )}
+      >
+        <Info className="size-5" strokeWidth={1.5} />
+      </ToolbarButton>
+    </span>
+  );
 }
 
 /** The entries in order, each run of adjacent groupable ones in one capsule. */
@@ -391,13 +450,16 @@ function Items({ items, text }: { items: readonly Entry[]; text: boolean }): Rea
 }
 
 /**
- * The left items with the ⋮ app menu when the toolbar is the title bar (Windows): after the
- * sidebar toggle when that comes first, as in TablePlus for Windows, else at the very start.
+ * The left items with the ⋮ app menu and the connection switcher when the toolbar is the title bar
+ * (Windows): after the sidebar toggle when that comes first, as in TablePlus for Windows, else at
+ * the very start.
  */
 function LeftItems({ items, text }: { items: readonly ToolbarItemId[]; text: boolean }) {
   if (!ownTitleBar) return <Items items={items} text={text} />;
   const entries: Entry[] =
-    items[0] === "sidebar" ? ["sidebar", "appMenu", ...items.slice(1)] : ["appMenu", ...items];
+    items[0] === "sidebar"
+      ? ["sidebar", "appMenu", "connection", ...items.slice(1)]
+      : ["appMenu", "connection", ...items];
   return <Items items={entries} text={text} />;
 }
 
@@ -405,8 +467,8 @@ function LeftItems({ items, text }: { items: readonly ToolbarItemId[]; text: boo
  * TablePlus's single toolbar row in the macOS title bar, customisable like Safari's (right-click
  * ▸ Customize Toolbar…, Icon Only / Icon and Text; the `toolbarItems` preference). The default
  * set: sidebar toggle, the staged-changes action control, the safe-mode lock, Databases / SQL,
- * the centred status pill, then Refresh, Open Anything, Show Workspaces, User Management, Metrics
- * Board (once something handles it) and the panel toggles. The empty space drags the window. The
+ * the status pill filling the middle, then Refresh, Open Anything, Show Workspaces, User
+ * Management, Metrics Board (once something handles it) and the panel toggles. The empty space drags the window. The
  * traffic lights sit in the left inset (gone in fullscreen). The launcher shows only the title.
  * On Windows the toolbar is the title bar without an inset: the ⋮ app menu on the left, the window
  * buttons on the right, and the launcher shows just those two. Linux looks like Windows.
@@ -416,6 +478,7 @@ export function Toolbar({ launcher }: { launcher: boolean }) {
   const items = usePrefs((p) => p.toolbarItems);
   const display = usePrefs((p) => p.toolbarDisplay);
   const metrics = useActionAvailable("metrics.open");
+  const connected = useActiveConnection() !== null;
   const [customizing, setCustomizing] = useState(false);
   const inset = overlayTitleBar && !fullscreen ? 80 : 8;
 
@@ -425,7 +488,7 @@ export function Toolbar({ launcher }: { launcher: boolean }) {
         <header
           data-tauri-drag-region
           data-slot="toolbar"
-          className="bg-surface-2 dark:bg-background flex h-10 shrink-0 items-center pl-2"
+          className="bg-toolbar flex h-10 shrink-0 items-center pl-2"
         >
           <AppMenuButton />
           <div data-tauri-drag-region className="h-full flex-1" />
@@ -462,7 +525,7 @@ export function Toolbar({ launcher }: { launcher: boolean }) {
             data-slot="toolbar"
             data-display={display}
             className={cn(
-              "border-border bg-surface-2 @container/toolbar flex h-10 shrink-0 items-center overflow-hidden border-b",
+              "border-pane-divider bg-toolbar @container/toolbar flex h-[54px] shrink-0 items-center overflow-hidden border-b",
               !ownTitleBar && "pr-2",
             )}
             style={{ paddingLeft: inset }}
@@ -472,35 +535,42 @@ export function Toolbar({ launcher }: { launcher: boolean }) {
             <div
               data-tauri-drag-region
               data-slot="toolbar-items"
-              className="flex h-full min-w-0 flex-1 items-center gap-2 overflow-hidden"
+              className="flex h-full min-w-0 flex-1 items-center gap-2.5 overflow-hidden"
             >
               {rows.status ? (
                 <>
-                  {/* Equal-growth sides keep the pill centred while there is room. */}
+                  {/* The pill fills the space between the clusters (TablePlus); a side holding a
+                      Flexible Space shares that space with it. */}
                   <div
                     data-tauri-drag-region
-                    className="flex h-full min-w-fit flex-1 basis-0 items-center gap-1"
+                    data-slot="toolbar-side"
+                    className={cn("flex h-full flex-none items-center gap-2.5", SIDE_FLEX)}
                   >
                     <LeftItems items={rows.left} text={text} />
                   </div>
                   <StatusPill />
                   <div
                     data-tauri-drag-region
-                    className="flex h-full min-w-fit flex-1 basis-0 items-center justify-end gap-1"
+                    data-slot="toolbar-side"
+                    className={cn(
+                      "flex h-full flex-none items-center justify-end gap-2.5",
+                      SIDE_FLEX,
+                    )}
                   >
+                    {connected && ownTitleBar && <InfoButton />}
                     <Items items={rows.right} text={text} />
                   </div>
                 </>
               ) : (
                 <div
                   data-tauri-drag-region
-                  className="flex h-full min-w-0 flex-1 items-center gap-1"
+                  className="flex h-full min-w-0 flex-1 items-center gap-2.5"
                 >
                   <LeftItems items={rows.left} text={text} />
                 </div>
               )}
             </div>
-            {ownTitleBar && <WindowControls className="ml-3" />}
+            {ownTitleBar && <WindowControls className="ml-1.5" />}
           </header>
         </ContextMenuTrigger>
         <ContextMenuContent className="min-w-44">
