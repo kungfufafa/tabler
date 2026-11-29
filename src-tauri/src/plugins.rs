@@ -548,6 +548,7 @@ pub fn read_script(dir: &Path, identifier: &str, script: &str) -> Result<String,
 /// The Plugins menu between Connection and Navigate: Manage Plugins… (⌘L), the enabled plugins'
 /// commands (sent by the renderer, `set_entries`), Open Plugins Folder.
 pub mod menu {
+    #[cfg(desktop)]
     use tauri::menu::{
         IsMenuItem, MenuItem, MenuItemBuilder, MenuItemKind, PredefinedMenuItem, Submenu,
         SubmenuBuilder,
@@ -566,11 +567,14 @@ pub mod menu {
     pub const EVENT_RUN: &str = "plugins:run";
     /// Items before the commands (Manage Plugins…, a separator) and after them (a separator, Open
     /// Plugins Folder).
+    #[cfg(desktop)]
     const LEADING: usize = 2;
+    #[cfg(desktop)]
     const TRAILING: usize = 2;
     const MAX_ENTRIES: usize = 500;
 
     /// The menu as built at startup: no commands yet (the renderer sends them once it loaded).
+    #[cfg(desktop)]
     pub fn build<R: Runtime>(
         app: &AppHandle<R>,
         manage: &MenuItem<R>,
@@ -638,6 +642,7 @@ pub mod menu {
         Ok(())
     }
 
+    #[cfg(desktop)]
     fn command_item<R: Runtime>(
         app: &AppHandle<R>,
         run: &str,
@@ -651,6 +656,7 @@ pub mod menu {
         builder.build(app)
     }
 
+    #[cfg(desktop)]
     fn make<R: Runtime>(
         app: &AppHandle<R>,
         entry: &PluginMenuEntry,
@@ -679,6 +685,7 @@ pub mod menu {
         })
     }
 
+    #[cfg(desktop)]
     fn find_submenu<R: Runtime>(app: &AppHandle<R>) -> Option<Submenu<R>> {
         app.menu()?
             .items()
@@ -690,7 +697,19 @@ pub mod menu {
             })
     }
 
+    /// Android and iOS have no menu bar: the entries are checked like everywhere and then
+    /// refused, so the renderer hears that nothing shows them.
+    #[cfg(mobile)]
+    pub fn set_entries<R: Runtime>(
+        _app: &AppHandle<R>,
+        entries: &[PluginMenuEntry],
+    ) -> Result<(), AppError> {
+        validate(entries, false)?;
+        Err(crate::shell::no_native_menu())
+    }
+
     /// Replaces the commands between Manage Plugins… and Open Plugins Folder.
+    #[cfg(desktop)]
     pub fn set_entries<R: Runtime>(
         app: &AppHandle<R>,
         entries: &[PluginMenuEntry],
@@ -738,6 +757,7 @@ pub mod menu {
     }
 
     /// Handles the Plugins menu's own items; false for every other id.
+    #[cfg(desktop)]
     pub fn on_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) -> bool {
         if id == REVEAL_ID {
             if let Err(e) = reveal_folder(app) {

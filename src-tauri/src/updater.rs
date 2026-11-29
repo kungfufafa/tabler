@@ -29,6 +29,8 @@ const NO_ADDRESS: &str = "This build was made without an update address: it does
 const NO_KEY: &str = "This build has no release key to verify updates with: it does not update \
      itself. Download the newest installer from the releases page instead.";
 
+const MOBILE_BUILD: &str = "On this device Tabler is updated by the store it was installed from.";
+
 /// The short hash of the commit this build was made from (build.rs): CI builds and release builds
 /// made in a git checkout have one, a debug build has none.
 pub fn build_commit() -> Option<&'static str> {
@@ -95,6 +97,13 @@ pub fn unsupported_reason(
     } else {
         None
     }
+}
+
+/// Why a build for this kind of device never updates itself, if it does not: on Android and iOS
+/// the store does. The updater plugin is not registered there (`run`), so [`check`] must answer
+/// this before it asks the plugin for anything: that would panic.
+pub fn platform_reason(mobile: bool) -> Option<&'static str> {
+    mobile.then_some(MOBILE_BUILD)
 }
 
 /// Whether `plugins.updater.pubkey` of the configuration holds a key. Without one no download
@@ -244,6 +253,12 @@ pub async fn check(
 ) -> Result<UpdateCheck, AppError> {
     if launch && !state.begin_launch_check() {
         return Ok(UpdateCheck::Skipped);
+    }
+    if let Some(reason) = platform_reason(cfg!(mobile)) {
+        log::info!("update check: {reason}");
+        return Ok(UpdateCheck::Unsupported {
+            reason: reason.to_string(),
+        });
     }
     // Windows: the installer ends the process without the exit events, so what
     // `RunEvent::Exit` owes the user's work runs here first.
@@ -474,6 +489,12 @@ mod tests {
         assert_eq!(unsupported_reason(false, false, true), Some(NO_ADDRESS));
         assert_eq!(unsupported_reason(false, true, false), Some(NO_KEY));
         assert_eq!(unsupported_reason(false, true, true), None);
+    }
+
+    #[test]
+    fn a_mobile_build_leaves_updates_to_its_store() {
+        assert_eq!(platform_reason(false), None);
+        assert!(platform_reason(true).is_some_and(|r| r.contains("store")));
     }
 
     #[test]

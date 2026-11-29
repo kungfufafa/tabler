@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(desktop)]
 use tauri::menu::{CheckMenuItemBuilder, MenuItemBuilder, MenuItemKind, Submenu, SubmenuBuilder};
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -103,6 +104,7 @@ pub fn log_file_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
 
 /// Help ▸ Changelog, Enable SSH Debug Log, Show Log File, Report a Bug / Send Feedback…
 /// (macOS adds its search field on top).
+#[cfg(desktop)]
 pub fn help_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Submenu<R>> {
     let debug = CheckMenuItemBuilder::with_id(MENU_SSH_DEBUG, "Enable SSH Debug Log")
         .checked(enabled())
@@ -127,6 +129,7 @@ pub fn help_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Submenu<R>> {
     Ok(help)
 }
 
+#[cfg(desktop)]
 fn find_check<R: Runtime>(
     items: Vec<MenuItemKind<R>>,
     id: &str,
@@ -146,6 +149,8 @@ fn find_check<R: Runtime>(
     None
 }
 
+/// Ticks Help ▸ Enable SSH Debug Log as the switch stands.
+#[cfg(desktop)]
 fn sync_menu<R: Runtime>(app: &AppHandle<R>) {
     let item = app
         .menu()
@@ -155,6 +160,10 @@ fn sync_menu<R: Runtime>(app: &AppHandle<R>) {
         let _ = item.set_checked(enabled());
     }
 }
+
+/// Android and iOS have no menu bar: the switch has no item to tick.
+#[cfg(mobile)]
+fn sync_menu<R: Runtime>(_app: &AppHandle<R>) {}
 
 /// Turns the debug log on or off, saves the choice and ticks the menu item.
 pub fn set_and_save<R: Runtime>(app: &AppHandle<R>, on: bool) {
@@ -188,6 +197,7 @@ pub fn reveal_log_file<R: Runtime>(app: &AppHandle<R>) {
 }
 
 /// Opens a Help link in the default browser.
+#[cfg(desktop)]
 fn open_help_link<R: Runtime>(app: &AppHandle<R>, url: &str) {
     use tauri_plugin_opener::OpenerExt;
     if let Err(e) = app.opener().open_url(url, None::<&str>) {
@@ -196,6 +206,7 @@ fn open_help_link<R: Runtime>(app: &AppHandle<R>, url: &str) {
 }
 
 /// Handles the Help menu's items; false for any other id.
+#[cfg(desktop)]
 pub fn on_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) -> bool {
     if let Some(url) = help_link_url(id) {
         open_help_link(app, url);
