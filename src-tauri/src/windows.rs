@@ -64,6 +64,7 @@ const HIDDEN_REVEAL: std::time::Duration = std::time::Duration::from_millis(2500
 /// (off on Windows and Linux, `own_title_bar`), and a saved "undecorated" would leave a build without its
 /// own window buttons with none at all. Not the visibility: a window built hidden is shown by its
 /// renderer once it has its shape (`applyShape`), so it never shows half laid out.
+#[cfg(desktop)]
 fn window_state_flags() -> tauri_plugin_window_state::StateFlags {
     use tauri_plugin_window_state::StateFlags;
     StateFlags::all() - StateFlags::DECORATIONS - StateFlags::VISIBLE
@@ -71,6 +72,7 @@ fn window_state_flags() -> tauri_plugin_window_state::StateFlags {
 
 /// The window-state plugin. Windows and Linux: the main window's frame is restored by
 /// [`restore_main_frame`] instead, without maximizing it.
+#[cfg(desktop)]
 pub fn window_state_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
     let builder = tauri_plugin_window_state::Builder::new()
         .with_state_flags(window_state_flags())
@@ -86,6 +88,7 @@ pub fn window_state_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
 /// hidden and its renderer decides what it shows: the small Welcome window, or the workspace
 /// window, maximized when it was (`rememberMaximized` in `src/stores/windowShape.ts`). Un-maximizing
 /// a hidden window shows it, so it is never maximized before the renderer asks.
+#[cfg(desktop)]
 pub fn restore_main_frame<R: Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
@@ -676,11 +679,20 @@ fn main_window_config<R: Runtime>(app: &AppHandle<R>) -> tauri::utils::config::W
 
 /// Brings a window to the front.
 fn raise<R: Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
+    // A window on Android or iOS is never minimized.
+    #[cfg(desktop)]
     if window.is_minimized()? {
         window.unminimize()?;
     }
     window.show()?;
     window.set_focus()
+}
+
+/// What the commands that open another window answer on Android and iOS: Tabler is one
+/// full-screen window there, and the renderer keeps Settings and every connection inside it.
+#[cfg(mobile)]
+pub fn one_window() -> crate::error::AppError {
+    crate::error::AppError::Unsupported("Tabler has one window on this device".into())
 }
 
 /// macOS and Windows: shows the Welcome window ([`WELCOME_WINDOW`]), building it when it is not
@@ -707,7 +719,7 @@ fn show_welcome_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Option<S
     // Shown by its renderer once the list is laid out (`applyShape`), so it never shows empty.
     config.visible = false;
     let window = WebviewWindowBuilder::from_config(app, &config).and_then(|b| b.build())?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(desktop, not(target_os = "macos")))]
     if let Err(e) = own_title_bar(&window) {
         log::warn!("could not set up the Welcome window: {e}");
     }
@@ -814,7 +826,7 @@ fn build_settings_window<R: Runtime>(app: &AppHandle<R>, from: Option<&str>) -> 
     // Shown by its renderer once the section is laid out, so it never shows empty.
     config.visible = false;
     let window = WebviewWindowBuilder::from_config(app, &config)?.build()?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(desktop, not(target_os = "macos")))]
     if let Err(e) = own_title_bar(&window).and_then(|()| fit_to_work_area(&window, false)) {
         log::warn!("could not set up the Settings window: {e}");
     }
@@ -884,7 +896,7 @@ pub fn open_window<R: Runtime>(
             return Err(e);
         }
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(desktop, not(target_os = "macos")))]
     if let Err(e) = own_title_bar(&window).and_then(|()| fit_to_work_area(&window, true)) {
         log::warn!("could not set up window {label}: {e}");
     }
@@ -940,7 +952,7 @@ pub fn fit_frame(window: Frame, area: Frame) -> Option<Fit> {
 /// the minimize / maximize / close buttons) and there is no menu bar: the toolbar's ⋮ button pops
 /// the menu up (`popup_app_menu`). The hidden menu keeps its accelerators. Call it before
 /// `fit_to_work_area`, which measures the window's frame.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(desktop, not(target_os = "macos")))]
 pub fn own_title_bar<R: Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
     window.set_decorations(false)?;
     // The drop shadow and the resize border an undecorated window has none of otherwise.
@@ -970,6 +982,7 @@ pub fn own_title_bar<R: Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Res
 /// too big. Call it after the window-state plugin has restored the window (that happens while it
 /// is built); a restored size that fits is left alone. The main window on Windows is not maximized
 /// here: it is hidden until its renderer has given it its shape, and maximizes it then if need be.
+#[cfg(desktop)]
 pub fn fit_to_work_area<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
     maximize: bool,

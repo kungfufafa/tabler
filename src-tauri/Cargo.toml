@@ -12,7 +12,9 @@ edition = "2024"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "tabler_lib"
-crate-type = ["rlib"]
+# `rlib` for the desktop binary and the tests; Android loads the `cdylib` and Xcode links the
+# `staticlib` (`run` in src/lib.rs is the mobile entry point).
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 default = ["release-drivers"]
@@ -70,10 +72,15 @@ tauri-plugin-log = "2"
 tauri-plugin-clipboard-manager = "2"
 # Native notifications when a long export / import / backup finishes in the background.
 tauri-plugin-notification = "2"
+# Used on desktop only (src/windows.rs). It stays a dependency of every target: on Android and
+# iOS the crate is empty, and its build script is what makes `window-state:default` in
+# capabilities/default.json resolve there.
 tauri-plugin-window-state = "2"
-# In-app updates (src/updater.rs). Without the default features: `rustls-tls` builds rustls on ring
-# next to the app's aws-lc-rs, and `zip` only reads Tauri v1 update bundles. HTTPS comes from the
-# app's own reqwest features below (same reqwest, one build), on the provider `run` installs.
+# In-app updates (src/updater.rs). Registered on desktop only: a store updates a mobile build,
+# where the crate compiles and nothing calls it. Without the default features: `rustls-tls`
+# builds rustls on ring next to the app's aws-lc-rs, and `zip` only reads Tauri v1 update
+# bundles. HTTPS comes from the app's own reqwest features below (same reqwest, one build), on
+# the provider `run` installs.
 tauri-plugin-updater = { version = "2", default-features = false, features = ["system-proxy"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process"] }
 tokio-util = "0.7"
@@ -184,6 +191,11 @@ rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"]
 # Keeps the hidden menu bar hidden when a window is shown (`own_title_bar`; already in the lock
 # via tauri / tao).
 gtk = "0.18"
+
+# Android has no system OpenSSL an app may link, so SQLCipher gets the vendored one there too
+# (built by the NDK's compiler; needs Perl and make, which a Linux or macOS build machine has).
+[target.'cfg(target_os = "android")'.dependencies]
+rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 # Touch ID (LocalAuthentication) and the sleep / screen-lock notifications of the app lock
 # (already in the lock via tao / wry).

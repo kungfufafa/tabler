@@ -272,3 +272,51 @@ jobs:
 
       - name: Generated TypeScript bindings are committed
         run: git diff --exit-code -- src/lib/ipc/bindings
+
+  check-android:
+    name: Android · compile (Rust, core drivers)
+    # The mobile build's Rust (docs/mobile.md): clippy for an Android target, so a desktop change
+    # that uses a menu, a window call or a plugin Android does not have fails here and not in a
+    # later mobile build. PostgreSQL, MySQL and SQLite only: the optional drivers are not part
+    # of the mobile build yet. A job of its own: the Linux job above deletes the runner's
+    # Android SDK, whose NDK is the C compiler here.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ANDROID_TARGET: aarch64-linux-android
+      # The lowest Android the app is built for (Tauri's default `minSdk`).
+      ANDROID_API: "24"
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml names the desktop target only: a desktop checkout does not download
+      # the mobile ones.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          # Keep the compiled dependencies even when a later step fails, so the next run starts warm.
+          cache-on-failure: true
+
+      # The C in the build (aws-lc, SQLCipher and the vendored OpenSSL it needs) is compiled by
+      # the NDK's clang. Clippy links nothing, so no linker is set.
+      - name: NDK compiler for the C dependencies
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/${ANDROID_TARGET}${ANDROID_API}-clang" || { echo "::error::no NDK compiler at $bin"; exit 1; }
+          var="${ANDROID_TARGET//-/_}"
+          {
+            echo "CC_$var=$bin/${ANDROID_TARGET}${ANDROID_API}-clang"
+            echo "AR_$var=$bin/llvm-ar"
+            echo "RANLIB_$var=$bin/llvm-ranlib"
+          } >> "$GITHUB_ENV"
+
+      - name: Rust for Android — clippy
+        run: >
+          cargo clippy --manifest-path src-tauri/Cargo.toml --locked
+          --target "$ANDROID_TARGET" --no-default-features --lib -- -D warnings
