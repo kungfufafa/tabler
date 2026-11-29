@@ -55,11 +55,14 @@ pub mod shell {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    #[cfg(desktop)]
+    use tauri::Emitter;
+    #[cfg(desktop)]
     use tauri::menu::{
         AboutMetadata, AboutMetadataBuilder, Menu, MenuBuilder, MenuItem, MenuItemBuilder,
         PredefinedMenuItem, SubmenuBuilder,
     };
-    use tauri::{AppHandle, Emitter, Manager, Runtime};
+    use tauri::{AppHandle, Manager, Runtime};
 
     /// Payload: the action id (`src/features/palette/actions.ts`) of the chosen menu item.
     pub const EVENT_MENU_ACTION: &str = "menu:action";
@@ -247,6 +250,7 @@ pub mod shell {
             })
     }
 
+    #[cfg(desktop)]
     fn action_item<R: Runtime>(app: &AppHandle<R>, id: &str) -> tauri::Result<MenuItem<R>> {
         if let Some((action, label)) = PLAIN_MENU_ACTIONS.iter().find(|(action, _)| *action == id) {
             return MenuItemBuilder::with_id(*action, *label).build(app);
@@ -267,6 +271,7 @@ pub mod shell {
 
     /// What the About dialog says: the name, the version, and the commit the build was made from
     /// in parentheses after it ("Version 0.1.7 (1a2b3c4)").
+    #[cfg(desktop)]
     pub fn about_metadata(
         name: &str,
         version: &str,
@@ -282,6 +287,7 @@ pub mod shell {
     /// App / File / Edit / View / Connection / Navigate / Window, TablePlus's menu bar. Edit keeps
     /// the predefined items: they are what makes ⌘C / ⌘V / ⌘Z work in text fields on macOS.
     /// Elsewhere there is no app menu: Settings and Exit end File, About ends Help.
+    #[cfg(desktop)]
     pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         let name = app.package_info().name.clone();
         // The release this build follows, not the repository's base version (`version.rs`).
@@ -471,7 +477,16 @@ pub mod shell {
             .build()
     }
 
+    /// What a command that only drives the native menu answers on Android and iOS, which have
+    /// none: the command stays registered (one facade, one mock, the same command names) and
+    /// the renderer hears that it did nothing.
+    #[cfg(mobile)]
+    pub fn no_native_menu() -> crate::error::AppError {
+        crate::error::AppError::Unsupported("this device has no menu bar".into())
+    }
+
     /// Forwards a chosen menu item to the renderer.
+    #[cfg(desktop)]
     pub fn on_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         if crate::tunnel::debug_log::on_menu_event(app, id) {
             return;
@@ -1084,6 +1099,7 @@ pub fn exit_cleanup(app: &tauri::AppHandle) {
     commands::sqlite_ssh::shutdown();
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // One process-wide TLS crypto provider for russh, mysql_async and tokio-postgres-rustls.
     // Mixing providers panics at runtime, so install it before any connection is made.
@@ -1106,24 +1122,34 @@ pub fn run() {
         None => builder,
     };
 
-    let app = builder
+    // The menu bar, the remembered window frames and the in-app updater are the desktop's
+    // (`cfg(desktop)`): Android and iOS have no menu and one full-screen window, and a store
+    // updates the app. The calls keep the order they always had on the desktop.
+    let builder = builder
         .manage(shell::QuitState::default())
         .manage(windows::WindowRegistry::default())
         .manage(updater::UpdaterState::default())
-        .on_window_event(windows::on_window_event)
+        .on_window_event(windows::on_window_event);
+    #[cfg(desktop)]
+    let builder = builder
         .menu(shell::build_menu)
-        .on_menu_event(|app, event| shell::on_menu_event(app, event.id().as_ref()))
-        .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(windows::window_state_plugin())
+        .on_menu_event(|app, event| shell::on_menu_event(app, event.id().as_ref()));
+    let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
+    #[cfg(desktop)]
+    let builder = builder.plugin(windows::window_state_plugin());
+    let builder = builder
         .plugin(
             // The SSH client's debug records go to the log while Help ▸ Enable SSH Debug Log is on.
             tunnel::debug_log::configure(tauri_plugin_log::Builder::new().level(log_level)).build(),
         )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
-        // In-app updates; the page reaches it only through `commands::update`.
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init());
+    // In-app updates; the page reaches it only through `commands::update`.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+
+    let app = builder
         .setup(|app| {
             // Which build this is: the first thing a log sent with a bug report has to say.
             log::info!(
@@ -1152,7 +1178,7 @@ pub fn run() {
             // The main window (built from tauri.conf.json and restored by the window-state
             // plugin before `setup`) back inside the screen.
             if let Some(main) = app.get_webview_window(windows::MAIN_WINDOW) {
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(all(desktop, not(target_os = "macos")))]
                 if let Err(e) = windows::restore_main_frame(&main)
                     .and_then(|()| windows::own_title_bar(&main))
                     .and_then(|()| windows::fit_to_work_area(&main, false))

@@ -70,24 +70,38 @@ pub fn set_unsaved(
 /// File ▸ New Window (⌘N), "Open in New Window", Move Tab to New Window: opens a window like the
 /// main one; `handoff` (what it opens with) waits for its renderer. Returns the new window's label.
 /// Async: building a window from a synchronous command can deadlock (WebView2).
+/// Android and iOS: refused, Tabler is one window there (`windows::one_window`).
 #[tauri::command]
 pub async fn window_open(
     app: AppHandle,
     handoff: Option<WindowHandoff>,
     welcome: Option<bool>,
 ) -> Result<String, AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, handoff, welcome);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
     windows::open_window(&app, handoff, welcome.unwrap_or(false))
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 
 /// Settings… (⌘,): opens the Settings window, or brings it to the front, on `section` (none: the
 /// section it shows). Async: building a window from a synchronous command can deadlock (WebView2).
+/// Android and iOS: refused, Tabler is one window there (`windows::one_window`).
 #[tauri::command]
 pub async fn window_open_settings(
     app: AppHandle,
     webview: Webview,
     section: Option<String>,
 ) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, section);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
     windows::open_settings_window(&app, Some(webview.label()), section)
         .map_err(|e| AppError::Internal(e.to_string()))
 }

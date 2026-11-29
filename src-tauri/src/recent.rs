@@ -10,8 +10,11 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+#[cfg(desktop)]
+use tauri::Manager;
+#[cfg(desktop)]
 use tauri::menu::{MenuItemBuilder, MenuItemKind, PredefinedMenuItem, Submenu};
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 use ts_rs::TS;
 use uuid::Uuid;
 
@@ -172,6 +175,7 @@ pub fn update(
 }
 
 /// File ▸ Open Recent, empty (filled by `refresh_menu` once the app database is open).
+#[cfg(desktop)]
 pub fn submenu<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Submenu<R>> {
     let menu = Submenu::with_id(manager, SUBMENU_ID, "Open Recent", true)?;
     fill(manager, &menu, &[], &[])?;
@@ -179,6 +183,7 @@ pub fn submenu<R: Runtime, M: Manager<R>>(manager: &M) -> tauri::Result<Submenu<
 }
 
 /// Replaces the submenu's items: connections, files, then Clear Menu (disabled when empty).
+#[cfg(desktop)]
 fn fill<R: Runtime, M: Manager<R>>(
     manager: &M,
     menu: &Submenu<R>,
@@ -204,6 +209,7 @@ fn fill<R: Runtime, M: Manager<R>>(
 }
 
 /// The submenu with this id among `items`, nested submenus included.
+#[cfg(desktop)]
 fn find_submenu<R: Runtime>(items: Vec<MenuItemKind<R>>, id: &str) -> Option<Submenu<R>> {
     for entry in items {
         if let MenuItemKind::Submenu(sub) = entry {
@@ -220,6 +226,7 @@ fn find_submenu<R: Runtime>(items: Vec<MenuItemKind<R>>, id: &str) -> Option<Sub
 
 /// The submenu's rows from the stored list and the saved connections. A connection this build
 /// cannot read (saved by a newer Tabler) is left out; the others still show.
+#[cfg(desktop)]
 fn stored_rows(db: &AppDb) -> (Vec<MenuRow>, Vec<MenuRow>) {
     let profiles = db.list_profiles().unwrap_or_else(|e| {
         log::warn!("Open Recent without its connections: {e}");
@@ -229,6 +236,7 @@ fn stored_rows(db: &AppDb) -> (Vec<MenuRow>, Vec<MenuRow>) {
 }
 
 /// Rebuilds File ▸ Open Recent from the stored list and the saved connections' current names.
+#[cfg(desktop)]
 pub fn refresh_menu<R: Runtime>(app: &AppHandle<R>) {
     let Some(state) = app.try_state::<crate::state::AppState>() else {
         return;
@@ -245,8 +253,14 @@ pub fn refresh_menu<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// Android and iOS have no menu bar: the list is kept (`update`) and there is no submenu to
+/// rebuild from it.
+#[cfg(mobile)]
+pub fn refresh_menu<R: Runtime>(_app: &AppHandle<R>) {}
+
 /// Handles Open Recent's items; false for any other id. An entry goes to the focused window,
 /// which opens it; Clear Menu empties the list here.
+#[cfg(desktop)]
 pub fn on_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) -> bool {
     if id == CLEAR_ID {
         if let Some(state) = app.try_state::<crate::state::AppState>()

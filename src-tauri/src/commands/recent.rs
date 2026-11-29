@@ -35,8 +35,18 @@ pub fn recent_clear(app: AppHandle, state: State<'_, AppState>) -> Result<(), Ap
     Ok(())
 }
 
-/// Rebuilds the submenu (a saved connection was renamed or deleted).
+/// Rebuilds the submenu (a saved connection was renamed or deleted). Android and iOS have no
+/// menu bar to rebuild it in.
 #[tauri::command]
-pub fn recent_refresh_menu(app: AppHandle) {
-    recent::refresh_menu(&app);
+pub fn recent_refresh_menu(app: AppHandle) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err(crate::shell::no_native_menu())
+    }
+    #[cfg(desktop)]
+    {
+        recent::refresh_menu(&app);
+        Ok(())
+    }
 }

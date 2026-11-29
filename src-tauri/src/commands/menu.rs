@@ -1,8 +1,11 @@
-//! Native menu accelerators the renderer remaps (Settings ▸ Shortcuts).
+//! Native menu accelerators the renderer remaps (Settings ▸ Shortcuts), and the menu as a popup.
+//! Android and iOS have no native menu: both commands stay registered there (one facade, one
+//! mock, the same command names) and answer `AppError::Unsupported`.
 
 use std::collections::HashMap;
 
 use tauri::AppHandle;
+#[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem, MenuItemKind};
 
 use crate::error::AppError;
@@ -34,6 +37,7 @@ pub fn accelerator_ok(accelerator: &str) -> bool {
 
 /// The menu item with this id among `items`, nested submenus included (Edit ▸ Set Value ▸ NULL,
 /// Navigate ▸ Go to Tab ▸ Tab 1).
+#[cfg(desktop)]
 fn find_in(items: Vec<MenuItemKind<tauri::Wry>>, id: &str) -> Option<MenuItem<tauri::Wry>> {
     for entry in items {
         match entry {
@@ -50,6 +54,7 @@ fn find_in(items: Vec<MenuItemKind<tauri::Wry>>, id: &str) -> Option<MenuItem<ta
 }
 
 /// The menu item with this id, in any submenu.
+#[cfg(desktop)]
 fn find_item(menu: &Menu<tauri::Wry>, id: &str) -> Option<MenuItem<tauri::Wry>> {
     find_in(menu.items().ok()?, id)
 }
@@ -70,19 +75,27 @@ pub fn set_menu_accelerators(
             )));
         }
     }
-    let Some(menu) = app.menu() else {
-        return Ok(());
-    };
-    for (id, accelerator) in &accelerators {
-        if crate::shell::menu_action(id).is_none() {
-            continue;
-        }
-        if let Some(item) = find_item(&menu, id) {
-            item.set_accelerator(accelerator.as_deref())
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-        }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err(crate::shell::no_native_menu())
     }
-    Ok(())
+    #[cfg(desktop)]
+    {
+        let Some(menu) = app.menu() else {
+            return Ok(());
+        };
+        for (id, accelerator) in &accelerators {
+            if crate::shell::menu_action(id).is_none() {
+                continue;
+            }
+            if let Some(item) = find_item(&menu, id) {
+                item.set_accelerator(accelerator.as_deref())
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The app menu (File, Edit, View…) as a popup at `x`, `y` (logical pixels in the window): on
@@ -95,12 +108,20 @@ pub fn popup_app_menu(
     x: f64,
     y: f64,
 ) -> Result<(), AppError> {
-    let Some(menu) = app.menu() else {
-        return Ok(());
-    };
-    window
-        .popup_menu_at(&menu, tauri::LogicalPosition::new(x, y))
-        .map_err(|e| AppError::Internal(e.to_string()))
+    #[cfg(mobile)]
+    {
+        let _ = (app, window, x, y);
+        Err(crate::shell::no_native_menu())
+    }
+    #[cfg(desktop)]
+    {
+        let Some(menu) = app.menu() else {
+            return Ok(());
+        };
+        window
+            .popup_menu_at(&menu, tauri::LogicalPosition::new(x, y))
+            .map_err(|e| AppError::Internal(e.to_string()))
+    }
 }
 
 #[cfg(test)]
