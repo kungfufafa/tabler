@@ -122,6 +122,9 @@ import type { AssistantKeyStatus } from "./bindings/AssistantKeyStatus";
 import type { AssistantProvider } from "./bindings/AssistantProvider";
 import type { AssistantProviderConfig } from "./bindings/AssistantProviderConfig";
 import type { AssistantTestResult } from "./bindings/AssistantTestResult";
+import type { AssistantAgentStatus } from "./bindings/AssistantAgentStatus";
+import type { AssistantTool } from "./bindings/AssistantTool";
+import type { AssistantToolDecision } from "./bindings/AssistantToolDecision";
 import type { InstalledPlugin } from "./bindings/InstalledPlugin";
 import type { PluginList } from "./bindings/PluginList";
 import type { PluginMenuEntry } from "./bindings/PluginMenuEntry";
@@ -1690,8 +1693,10 @@ export const ipc = {
     setMenu: (entries: PluginMenuEntry[]) => invoke<void>("plugins_set_menu", { entries }),
   },
 
-  // AI Assistant (right sidebar): chat about the active connection's STRUCTURE (never its rows)
-  // with Claude, an OpenAI-compatible server or a local Ollama. Keys stay in the Keychain.
+  // AI Assistant (right sidebar): chat about the active connection with Claude, an
+  // OpenAI-compatible server, a local Ollama, or an agent CLI (Claude Code, Codex). The model may
+  // call the database tools; every SQL call waits for `toolRespond` (safe mode, approval).
+  // Keys stay in the Keychain.
   assistant: {
     /** Streams the reply on `onEvent`; provider failures come back in `result.error`. */
     chat: async (req: AssistantChatRequest, onEvent: (event: AssistantEvent) => void) =>
@@ -1710,6 +1715,15 @@ export const ipc = {
       invoke<void>("assistant_set_key", { provider, key }),
     test: (config: AssistantProviderConfig) =>
       invoke<AssistantTestResult>("assistant_test", { config }),
+    /** Answers a tool call's `toolApproval` event; false when it no longer waits. */
+    toolRespond: (decision: AssistantToolDecision) =>
+      invoke<boolean>("assistant_tool_respond", { decision }),
+    /** Claude Code / Codex: installed, version, signed in. */
+    agentStatus: (provider: AssistantProvider, cliPath: string | null) =>
+      invoke<AssistantAgentStatus>("assistant_agent_status", { provider, cliPath }),
+    /** Claude Code / Codex: starts the CLI's own sign-in. */
+    agentLogin: (provider: AssistantProvider, cliPath: string | null) =>
+      invoke<void>("assistant_agent_login", { provider, cliPath }),
   },
 };
 
@@ -1735,6 +1749,9 @@ export type {
   AssistantProvider,
   AssistantProviderConfig,
   AssistantTestResult,
+  AssistantAgentStatus,
+  AssistantTool,
+  AssistantToolDecision,
 };
 export type { AssistantFailure } from "./bindings/AssistantFailure";
 export type { AssistantFailureKind } from "./bindings/AssistantFailureKind";

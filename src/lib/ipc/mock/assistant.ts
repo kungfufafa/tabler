@@ -5,7 +5,10 @@ import type { AssistantContextRequest } from "../bindings/AssistantContextReques
 import type { AssistantEvent } from "../bindings/AssistantEvent";
 import type { AssistantProvider } from "../bindings/AssistantProvider";
 import type { AssistantProviderConfig } from "../bindings/AssistantProviderConfig";
+import type { AssistantAgentStatus } from "../bindings/AssistantAgentStatus";
 import type { AssistantTestResult } from "../bindings/AssistantTestResult";
+import type { AssistantTool } from "../bindings/AssistantTool";
+import type { AssistantToolDecision } from "../bindings/AssistantToolDecision";
 import type { CompletionMetadata } from "../bindings/CompletionMetadata";
 import type { ConnectionInfo } from "../bindings/ConnectionInfo";
 import type { TableSummary } from "../bindings/TableSummary";
@@ -34,6 +37,7 @@ export function resetMockAssistant(): void {
   keys.clear();
   keys.set("anthropic", "sk-ant-mock");
   running.clear();
+  pendingTools.clear();
   mockAssistantRequests.length = 0;
   chunkDelay = isTest ? 0 : 18;
 }
@@ -223,7 +227,26 @@ registerMock("assistant_chat", async ({ req, onEvent }): Promise<AssistantChatRe
     }
     emit({ type: "thinking" });
     await sleep(chunkDelay * 15);
-    const reply = cannedReply(request, context);
+    let reply = cannedReply(request, context);
+    // With a connection the mock model uses the database tools, as a real one would.
+    const wantsWrite = /\b(delete|update|insert|drop)\b/.test(question);
+    const wantsRead = /\b(how many|count|run it|look up)\b/.test(question);
+    if (request.context && (wantsRead || wantsWrite)) {
+      const tool: AssistantTool = wantsWrite ? "execute_query" : "read_query";
+      const sql = wantsWrite
+        ? "DELETE FROM users WHERE active = false;"
+        : "SELECT count(*) AS total FROM users;";
+      const lead = wantsWrite ? "I'll delete the inactive users." : "Let me count them.";
+      emit({ type: "delta", text: lead });
+      const outcome = await mockToolCall(request.requestId, state, emit, tool, sql);
+      if (state.cancelled) return { cancelled: true };
+      emit({ type: "delta", text: "\n\n" });
+      reply = outcome.approved
+        ? wantsWrite
+          ? "Done — **3 rows** were deleted."
+          : "There are **42** users."
+        : `I did not run it: ${outcome.reason ?? "the query was rejected"}.`;
+    }
     for (let i = 0; i < reply.length;) {
       if (state.cancelled) return { cancelled: true };
       const n = 3 + ((i * 7) % 6);
@@ -242,7 +265,93 @@ registerMock("assistant_cancel", ({ requestId }) => {
   const state = running.get(requestId as string);
   if (!state) return false;
   state.cancelled = true;
+  for (const [key, resolve] of pendingTools) {
+    if (key.startsWith(`${requestId as string}/`)) {
+      pendingTools.delete(key);
+      resolve({ approved: false, reason: "Stopped by the user." });
+    }
+  }
   return true;
+});
+
+type ToolOutcome = { approved: boolean; reason?: string | null };
+/** Tool calls waiting for `assistant_tool_respond`, by `requestId/callId`. */
+const pendingTools = new Map<string, (o: ToolOutcome) => void>();
+let toolCalls = 0;
+
+/** One tool call as the backend makes it: call, approval (safe mode / user), result. */
+async function mockToolCall(
+  requestId: string,
+  state: { cancelled: boolean },
+  emit: (e: AssistantEvent) => void,
+  tool: AssistantTool,
+  sql: string,
+): Promise<ToolOutcome> {
+  const callId = `mock-call-${++toolCalls}`;
+  emit({ type: "toolCall", callId, tool, sql });
+  const outcome = await new Promise<ToolOutcome>((resolve) => {
+    if (state.cancelled) return resolve({ approved: false, reason: "Stopped by the user." });
+    pendingTools.set(`${requestId}/${callId}`, resolve);
+    emit({
+      type: "toolApproval",
+      callId,
+      tool,
+      sql,
+      write: tool === "execute_query",
+      timeoutSecs: 300,
+    });
+  });
+  const summary = outcome.approved
+    ? tool === "execute_query"
+      ? "3 rows affected"
+      : "1 row"
+    : (outcome.reason ?? "The user rejected the query.");
+  emit({ type: "toolResult", callId, summary, isError: !outcome.approved });
+  return outcome;
+}
+
+registerMock("assistant_tool_respond", ({ decision }) => {
+  const d = decision as AssistantToolDecision;
+  const key = `${d.requestId}/${d.callId}`;
+  const resolve = pendingTools.get(key);
+  if (!resolve) return false;
+  pendingTools.delete(key);
+  resolve({ approved: d.approved, reason: d.reason ?? null });
+  return true;
+});
+
+/** Agent CLIs of the mock: Claude Code installed and signed in, Codex missing. */
+registerMock("assistant_agent_status", ({ provider }): AssistantAgentStatus => {
+  const p = provider as AssistantProvider;
+  if (p === "claudeCode") {
+    return {
+      provider: p,
+      installed: true,
+      path: "/usr/local/bin/claude",
+      version: "2.1.330 (Claude Code)",
+      loggedIn: true,
+      message: "Logged in",
+      models: ["default", "opus", "sonnet", "haiku"],
+    };
+  }
+  if (p === "codex") {
+    return {
+      provider: p,
+      installed: false,
+      path: null,
+      version: null,
+      loggedIn: null,
+      message: "Codex CLI not found. Install it (npm i -g @openai/codex) or choose its path.",
+      models: ["default", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"],
+    };
+  }
+  return mockError("INVALID_INPUT", "Not an agent CLI provider");
+});
+
+registerMock("assistant_agent_login", ({ provider }) => {
+  if (provider !== "claudeCode" && provider !== "codex")
+    mockError("INVALID_INPUT", "Not an agent CLI provider");
+  return null;
 });
 
 registerMock("assistant_context", ({ context }) => contextFor(context as AssistantContextRequest));
@@ -261,7 +370,7 @@ registerMock("assistant_set_key", ({ provider, key }) => {
   return null;
 });
 
-const MOCK_MODELS: Record<"openai" | "ollama", string[]> = {
+const MOCK_MODELS: Record<string, string[]> = {
   openai: ["deepseek-chat", "deepseek-reasoner", "gpt-oss-20b"],
   ollama: ["llama3.2:latest", "qwen2.5-coder:7b", "sqlcoder:15b"],
 };
@@ -272,7 +381,7 @@ registerMock("assistant_test", ({ config }): AssistantTestResult => {
     if (!keys.has("anthropic")) return { ok: false, message: "No API key stored", models: [] };
     return { ok: true, message: `Connected — ${c.model} is available`, models: [] };
   }
-  const models = MOCK_MODELS[c.provider];
+  const models = MOCK_MODELS[c.provider] ?? [];
   const model = c.model.trim();
   return {
     ok: model !== "",

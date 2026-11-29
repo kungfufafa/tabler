@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { resetMockAssistant } from "@/lib/ipc/mock/assistant";
 import { getPrefs, resetPrefsForTests, setPref } from "@/stores/prefs";
+import { resetAgentStatusForTests } from "./agentStatus";
 import { AssistantSettingsGroup } from "./AssistantSettings";
 
 // Radix Select needs pointer / layout APIs jsdom lacks: stand in a native <select>.
@@ -53,9 +54,9 @@ beforeEach(() => {
 });
 
 describe("Settings ▸ AI Assistant", () => {
-  it("toggles the tab and notes that only structure is sent", () => {
+  it("toggles the tab and notes what is sent", () => {
     render(<AssistantSettingsGroup />);
-    expect(screen.getByText(/never row data/)).toBeInTheDocument();
+    expect(screen.getByText(/rows they return are sent/)).toBeInTheDocument();
     const toggle = screen.getByRole("switch", { name: /Enable Assistant tab/ });
     expect(toggle).toBeChecked();
     fireEvent.click(toggle);
@@ -113,5 +114,20 @@ describe("Settings ▸ AI Assistant", () => {
       expect(screen.getByRole("status")).toHaveTextContent("sqlcoder:15b is available"),
     );
     expect(document.querySelectorAll("#assistant-models-ollama option")).toHaveLength(3);
+  });
+
+  it("shows whether the agent CLIs are installed and signed in", async () => {
+    resetAgentStatusForTests();
+    act(() => setPref("assistantProvider", "claudeCode"));
+    render(<AssistantSettingsGroup />);
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent("2.1.330 (Claude Code) — Logged in"),
+    );
+    expect(screen.queryByRole("button", { name: "Test" })).not.toBeInTheDocument();
+    act(() => setPref("assistantProvider", "codex"));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent("Codex CLI not found"),
+    );
+    expect(screen.getByText("Reasoning")).toBeInTheDocument();
   });
 });

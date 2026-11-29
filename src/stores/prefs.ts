@@ -14,10 +14,12 @@ import {
 import {
   ANTHROPIC_MODEL_IDS,
   ASSISTANT_PROVIDERS,
+  CODEX_EFFORTS,
   DEFAULT_ANTHROPIC_MODEL,
   DEFAULT_OLLAMA_BASE_URL,
   DEFAULT_OPENAI_BASE_URL,
   isBaseUrl,
+  isCliPath,
   isModelName,
 } from "@/features/assistant/providers";
 import {
@@ -304,6 +306,13 @@ export interface Prefs {
   assistantOpenaiModel: string;
   assistantOllamaBaseUrl: string;
   assistantOllamaModel: string;
+  /** Agent CLIs: model (their own aliases, `default`) and the executable chosen ("" = PATH). */
+  assistantClaudeCodeModel: string;
+  assistantClaudeCodePath: string;
+  assistantCodexModel: string;
+  assistantCodexPath: string;
+  /** Codex reasoning effort. */
+  assistantCodexEffort: string;
   /**
    * General ▸ Sidebar ▸ "Lazy load schema items": the default for connections whose form leaves it
    * unset; the sidebar then lists the schemas and loads one's items when it is expanded.
@@ -410,6 +419,11 @@ export const DEFAULT_PREFS: Readonly<Prefs> = Object.freeze({
   assistantOpenaiModel: "",
   assistantOllamaBaseUrl: DEFAULT_OLLAMA_BASE_URL,
   assistantOllamaModel: "",
+  assistantClaudeCodeModel: "default",
+  assistantClaudeCodePath: "",
+  assistantCodexModel: "default",
+  assistantCodexPath: "",
+  assistantCodexEffort: "medium",
   sidebarLazyLoad: false,
   pluginStates: EMPTY_PLUGIN_STATES,
   editorFontFamily: "",
@@ -514,6 +528,11 @@ const VALID: { [K in keyof Prefs]: (v: unknown) => boolean } = {
   assistantOpenaiModel: isModelName,
   assistantOllamaBaseUrl: isBaseUrl,
   assistantOllamaModel: isModelName,
+  assistantClaudeCodeModel: isModelName,
+  assistantClaudeCodePath: isCliPath,
+  assistantCodexModel: isModelName,
+  assistantCodexPath: isCliPath,
+  assistantCodexEffort: oneOf(CODEX_EFFORTS),
   sidebarLazyLoad: isBool,
   pluginStates: isPluginStates,
   editorFontFamily: isFontFamily,

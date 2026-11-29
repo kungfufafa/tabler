@@ -1,20 +1,22 @@
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,
+  AtSign,
   Bot,
+  Check,
   ChevronDown,
+  CircleAlert,
   Copy,
-  Eraser,
-  Info,
-  Settings2,
-  ShieldCheck,
+  Database,
+  EllipsisVertical,
+  LoaderCircle,
+  ShieldAlert,
   Square,
   TriangleAlert,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { EmptyState } from "@/components/EmptyState";
 import { FormError } from "@/components/FormError";
-import { KbdHint } from "@/components/KbdHint";
 import { QuietStatus } from "@/components/QuietLoading";
 import { SectionLabel } from "@/components/SectionLabel";
 import { Button } from "@/components/ui/button";
@@ -22,13 +24,19 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { sessionKind } from "@/features/drivers/catalog";
+import { HISTORY_KEY } from "@/features/editor/historyGroups";
+import { invalidateConnectionSchema, reportHeldTables } from "@/features/structure/invalidate";
 import { NotAvailable } from "@/features/drivers/NotAvailable";
 import { connectionDialect, has } from "@/lib/caps";
 import { formatCombo } from "@/lib/keys/combo";
@@ -38,21 +46,38 @@ import {
   type AssistantContextPreview,
   type AssistantContextRequest,
   type AssistantFailure,
+  type AssistantProvider,
+  type AssistantProviderConfig,
   type Dialect,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useActiveConnection, type OpenConnection } from "@/stores/connections";
-import { usePrefs } from "@/stores/prefs";
+import { setPref } from "@/stores/prefs";
 import { isTableTab, useTabsStore } from "@/stores/tabs";
 import { copyText, insertIntoEditor, runInNewTab } from "./actions";
 import { AgentDialog } from "./AgentDialog";
+import { useAgentStatus } from "./agentStatus";
 import { allAgents, loadAgents, selectedAgent, useAgentsStore, type Agent } from "./agents";
 import { STRUCTURE_ONLY_NOTE } from "./AssistantSettings";
 import { hasKey, refreshKeyStatus, useAssistantKeys } from "./keys";
 import { Markdown, type SqlActions } from "./MarkdownView";
-import { modelLabel, PROVIDER_LABELS, providerNeedsKey, resolveProvider } from "./providers";
+import {
+  ANTHROPIC_MODELS,
+  ASSISTANT_PROVIDERS,
+  CLAUDE_CODE_MODELS,
+  CODEX_EFFORT_LABELS,
+  CODEX_EFFORTS,
+  CODEX_MODELS,
+  isCliProvider,
+  modelLabel,
+  PROVIDER_LABELS,
+  PROVIDER_SHORT_LABELS,
+  providerNeedsKey,
+  resolveProvider,
+} from "./providers";
 import { openAssistantSettings } from "./settingsLink";
 import {
+  answerTool,
   clearConversation,
   sendMessage,
   setDraft,
@@ -62,14 +87,18 @@ import {
   useAssistantStore,
   useConversation,
   type ChatMessage,
+  replySegments,
+  type ToolCallView,
 } from "./store";
+import { useAssistantSettings } from "./useAssistantSettings";
 
 const SEND_COMBO = "Mod+Enter";
 
 /**
- * The right sidebar's Assistant tab (TablePlus b624): a chat about the active connection. Only
- * its structure is sent with each message; SQL in replies can be inserted into the editor or run
- * in a new tab.
+ * The right sidebar's Assistant tab (TablePlus's Assistant): a chat about the active
+ * connection. Its structure goes with each message, and the model may use the database tools
+ * (`connection_status`, `read_query`, `execute_query`): reads pass the connection's safe mode,
+ * changes wait for the user's approval here. SQL in replies can be inserted or run in a new tab.
  */
 export function AssistantPanel() {
   const connection = useActiveConnection();
@@ -92,45 +121,14 @@ function useContextRequest(connection: OpenConnection): AssistantContextRequest 
   return useMemo(() => ({ connectionId, schema, table }), [connectionId, schema, table]);
 }
 
-function useProviderSettings(agent: Agent) {
-  const assistantProvider = usePrefs((p) => p.assistantProvider);
-  const assistantAnthropicModel = usePrefs((p) => p.assistantAnthropicModel);
-  const assistantOpenaiBaseUrl = usePrefs((p) => p.assistantOpenaiBaseUrl);
-  const assistantOpenaiModel = usePrefs((p) => p.assistantOpenaiModel);
-  const assistantOllamaBaseUrl = usePrefs((p) => p.assistantOllamaBaseUrl);
-  const assistantOllamaModel = usePrefs((p) => p.assistantOllamaModel);
-  return useMemo(
-    () =>
-      resolveProvider(
-        {
-          assistantProvider,
-          assistantAnthropicModel,
-          assistantOpenaiBaseUrl,
-          assistantOpenaiModel,
-          assistantOllamaBaseUrl,
-          assistantOllamaModel,
-        },
-        agent,
-      ),
-    [
-      agent,
-      assistantProvider,
-      assistantAnthropicModel,
-      assistantOpenaiBaseUrl,
-      assistantOpenaiModel,
-      assistantOllamaBaseUrl,
-      assistantOllamaModel,
-    ],
-  );
-}
-
 function AssistantChat({ connection, dialect }: { connection: OpenConnection; dialect: Dialect }) {
   const connectionId = connection.info.connectionId;
   const conversation = useConversation(connectionId);
   const custom = useAgentsStore((s) => s.custom);
   const selectedId = useAgentsStore((s) => s.selectedId);
   const agent = useMemo(() => selectedAgent({ custom, selectedId }), [custom, selectedId]);
-  const provider = useProviderSettings(agent);
+  const settings = useAssistantSettings();
+  const provider = useMemo(() => resolveProvider(settings, agent), [settings, agent]);
   const keyStatus = useAssistantKeys((s) => s.status);
   const missingKey =
     providerNeedsKey(provider.provider) && hasKey(keyStatus, provider.provider) === false;
@@ -157,17 +155,12 @@ function AssistantChat({ connection, dialect }: { connection: OpenConnection; di
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-scope="sidebar">
-      <ChatHeader
-        agent={agent}
-        model={modelLabel(provider)}
-        providerLabel={PROVIDER_LABELS[provider.provider]}
-        canClear={conversation.messages.length > 0}
-        onClear={() => clearConversation(connectionId)}
-      />
       <MessageList
         messages={conversation.messages}
         dialect={dialect}
         sql={sql}
+        connection={connection}
+        requestId={conversation.requestId}
         empty={
           <EmptyChat
             connection={connection}
@@ -191,10 +184,15 @@ function AssistantChat({ connection, dialect }: { connection: OpenConnection; di
           </span>
         </div>
       )}
+      {isCliProvider(provider.provider) && <AgentNotice config={provider} />}
       <Composer
         draft={conversation.draft}
         streaming={streaming}
         context={context}
+        config={provider}
+        agent={agent}
+        canClear={conversation.messages.length > 0}
+        onClear={() => clearConversation(connectionId)}
         onDraft={(text) => setDraft(connectionId, text)}
         onSend={() => send()}
         onStop={() => void stopReply(connectionId)}
@@ -203,96 +201,27 @@ function AssistantChat({ connection, dialect }: { connection: OpenConnection; di
   );
 }
 
-function ChatHeader({
-  agent,
-  model,
-  providerLabel,
-  canClear,
-  onClear,
-}: {
-  agent: Agent;
-  model: string;
-  providerLabel: string;
-  canClear: boolean;
-  onClear: () => void;
-}) {
-  const custom = useAgentsStore((s) => s.custom);
-  const select = useAgentsStore((s) => s.select);
-  const remove = useAgentsStore((s) => s.remove);
-  const [dialog, setDialog] = useState<{ agent: Agent | null; n: number } | null>(null);
-  const agents = useMemo(() => allAgents(custom), [custom]);
+/** Claude Code / Codex not installed or not signed in: says so above the composer. */
+function AgentNotice({ config }: { config: AssistantProviderConfig }) {
+  const entry = useAgentStatus(config.provider, config.cliPath ?? null);
+  if (entry?.kind !== "ready") return null;
+  const { status } = entry;
+  if (status.installed && status.loggedIn !== false) return null;
   return (
-    <div className="border-border flex h-8 shrink-0 items-center gap-1 border-b px-2 text-xs">
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="ghost"
-            size="xs"
-            className="hover:bg-accent aria-expanded:bg-accent dark:hover:bg-accent max-w-[55%] min-w-0"
-            aria-label="Agent"
-          >
-            <Bot />
-            <span className="truncate">{agent.name}</span>
-            <ChevronDown className="text-muted-foreground" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="min-w-48">
-          <DropdownMenuRadioGroup value={agent.id} onValueChange={select}>
-            {agents.map((a) => (
-              <DropdownMenuRadioItem key={a.id} value={a.id}>
-                {a.name}
-              </DropdownMenuRadioItem>
-            ))}
-          </DropdownMenuRadioGroup>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onSelect={() => setDialog({ agent: null, n: Date.now() })}>
-            New Agent…
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => setDialog({ agent, n: Date.now() })}>
-            {agent.builtIn ? `Duplicate “${agent.name}”…` : `Edit “${agent.name}”…`}
-          </DropdownMenuItem>
-          {!agent.builtIn && (
-            <DropdownMenuItem variant="destructive" onSelect={() => remove(agent.id)}>
-              Delete “{agent.name}”
-            </DropdownMenuItem>
-          )}
-        </DropdownMenuContent>
-      </DropdownMenu>
-      <span
-        className="text-muted-foreground min-w-0 flex-1 truncate"
-        title={`${providerLabel} · ${model}`}
-      >
-        {model}
+    <div className="border-border bg-warning/10 flex min-h-6 items-start gap-1.5 border-t px-2 py-1 text-xs">
+      <TriangleAlert aria-hidden className="text-warning mt-0.5 size-3 shrink-0" />
+      <span className="min-w-0 flex-1">
+        {status.installed
+          ? `${PROVIDER_LABELS[config.provider]} is not signed in.`
+          : status.message}{" "}
+        <button
+          type="button"
+          className="text-brand hover:underline"
+          onClick={openAssistantSettings}
+        >
+          Open Settings
+        </button>
       </span>
-      <Button
-        variant="ghost"
-        size="icon-xs"
-        className="text-muted-foreground hover:bg-accent hover:text-foreground dark:hover:bg-accent"
-        aria-label="Clear conversation"
-        title="Clear conversation"
-        disabled={!canClear}
-        onClick={onClear}
-      >
-        <Eraser />
-      </Button>
-      <Button
-        variant="ghost"
-        size="icon-xs"
-        className="text-muted-foreground hover:bg-accent hover:text-foreground dark:hover:bg-accent"
-        aria-label="AI Assistant settings"
-        title="AI Assistant settings"
-        onClick={openAssistantSettings}
-      >
-        <Settings2 />
-      </Button>
-      {dialog && (
-        <AgentDialog
-          key={dialog.n}
-          agent={dialog.agent}
-          open
-          onOpenChange={(open) => !open && setDialog(null)}
-        />
-      )}
     </div>
   );
 }
@@ -308,7 +237,7 @@ function EmptyChat({
 }) {
   const ideas = table
     ? [
-        `Explain the structure of ${table}`,
+        `How many rows does ${table} have?`,
         `Write a query that joins ${table} with the tables it references`,
         `Suggest indexes for ${table}`,
       ]
@@ -346,11 +275,15 @@ function MessageList({
   messages,
   dialect,
   sql,
+  connection,
+  requestId,
   empty,
 }: {
   messages: ChatMessage[];
   dialect: Dialect;
   sql: SqlActions;
+  connection: OpenConnection;
+  requestId: string | null;
   empty: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -359,7 +292,7 @@ function MessageList({
   useLayoutEffect(() => {
     const el = ref.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [messages.length, last?.content, last?.status, last?.thinking]);
+  }, [messages.length, last?.content, last?.status, last?.thinking, last?.tools]);
   return (
     <div
       ref={ref}
@@ -374,14 +307,23 @@ function MessageList({
     >
       {messages.length === 0
         ? empty
-        : messages.map((m) => <MessageView key={m.id} message={m} dialect={dialect} sql={sql} />)}
+        : messages.map((m) => (
+            <MessageView
+              key={m.id}
+              message={m}
+              dialect={dialect}
+              sql={sql}
+              connection={connection}
+              requestId={m.status === "streaming" ? requestId : null}
+            />
+          ))}
     </div>
   );
 }
 
 const FAILURE_TITLES: Record<AssistantFailure["kind"], string> = {
   missingKey: "API key needed",
-  auth: "API key rejected",
+  auth: "Not signed in or key rejected",
   rateLimit: "Rate limited",
   network: "Network error",
   server: "Provider error",
@@ -427,10 +369,14 @@ function MessageView({
   message: m,
   dialect,
   sql,
+  connection,
+  requestId,
 }: {
   message: ChatMessage;
   dialect: Dialect;
   sql: SqlActions;
+  connection: OpenConnection;
+  requestId: string | null;
 }) {
   if (m.role === "user") {
     return (
@@ -441,6 +387,8 @@ function MessageView({
   }
   const streaming = m.status === "streaming";
   const note = stopNote(m.stopReason);
+  const segments = replySegments(m.content, m.tools);
+  const lastText = segments.reduce((last, s, i) => (s.kind === "text" ? i : last), -1);
   return (
     <div className="group/msg flex min-w-0 flex-col gap-1.5">
       <div className="text-muted-foreground flex h-6 items-center gap-1 text-xs">
@@ -465,8 +413,26 @@ function MessageView({
           </Button>
         )}
       </div>
-      {m.content && <Markdown text={m.content} dialect={dialect} streaming={streaming} sql={sql} />}
-      {streaming && (m.thinking || !m.content) && (
+      {segments.map((s, i) =>
+        s.kind === "text" ? (
+          <Markdown
+            key={`t${i}`}
+            text={s.text}
+            dialect={dialect}
+            streaming={streaming && i === lastText}
+            sql={sql}
+          />
+        ) : (
+          <ToolCard
+            key={s.tool.callId}
+            tool={s.tool}
+            connection={connection}
+            messageId={m.id}
+            requestId={requestId}
+          />
+        ),
+      )}
+      {streaming && (m.thinking || !m.content) && !m.tools?.some((t) => t.state !== "done") && (
         <QuietStatus>{m.thinking ? "Thinking" : "Waiting for the reply"}</QuietStatus>
       )}
       {m.notices?.map((n, i) => (
@@ -487,8 +453,106 @@ function MessageView({
   );
 }
 
-/** "What is sent": the exact structure context of the next message. */
-function ContextButton({ context }: { context: AssistantContextRequest }) {
+const TOOL_LABELS: Record<ToolCallView["tool"], string> = {
+  connection_status: "connection_status",
+  read_query: "read_query",
+  execute_query: "execute_query",
+};
+
+/** One database tool call of a reply: what it runs, its state, and the approval it waits for. */
+function ToolCard({
+  tool,
+  connection,
+  messageId,
+  requestId,
+}: {
+  tool: ToolCallView;
+  connection: OpenConnection;
+  messageId: string;
+  requestId: string | null;
+}) {
+  const connectionId = connection.info.connectionId;
+  const waiting = tool.state === "approval";
+  const qc = useQueryClient();
+  // A query the assistant ran shows in History; a change may have changed the structure.
+  const seen = useRef(tool.state);
+  useEffect(() => {
+    const before = seen.current;
+    seen.current = tool.state;
+    if (before === tool.state || tool.tool === "connection_status") return;
+    if (tool.state !== "done" && tool.state !== "error") return;
+    void qc.invalidateQueries({ queryKey: HISTORY_KEY });
+    if (tool.tool === "execute_query" && tool.state === "done")
+      reportHeldTables(invalidateConnectionSchema(qc, connectionId));
+  }, [tool.state, tool.tool, qc, connectionId]);
+  const answer = (approve: boolean) => {
+    if (!requestId || !tool.sql) return;
+    void answerTool(connectionId, messageId, requestId, tool.callId, approve, tool.sql);
+  };
+  const icon =
+    tool.state === "running" ? (
+      <LoaderCircle aria-hidden className="size-3 shrink-0 animate-spin" />
+    ) : tool.state === "approval" ? (
+      <ShieldAlert aria-hidden className="text-warning size-3 shrink-0" />
+    ) : tool.state === "error" ? (
+      <CircleAlert aria-hidden className="text-error size-3 shrink-0" />
+    ) : (
+      <Check aria-hidden className="text-success size-3 shrink-0" />
+    );
+  return (
+    <div
+      role="group"
+      aria-label={`Tool call ${TOOL_LABELS[tool.tool]}`}
+      className={cn(
+        "border-border bg-surface-2/60 flex min-w-0 flex-col gap-1 rounded-md border px-2 py-1.5 text-xs",
+        waiting && "border-warning/50 bg-warning/5",
+      )}
+    >
+      <div className="flex min-w-0 items-center gap-1.5">
+        {icon}
+        <span className="font-mono">{TOOL_LABELS[tool.tool]}</span>
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate",
+            tool.state === "error" ? "text-error" : "text-muted-foreground",
+          )}
+          title={tool.summary}
+        >
+          {tool.state === "running"
+            ? tool.answering
+              ? "Checking safe mode…"
+              : "Running…"
+            : waiting
+              ? "Approval required to execute query"
+              : tool.summary}
+        </span>
+      </div>
+      {tool.sql && (
+        <pre className="bg-background border-border selectable max-h-40 overflow-auto rounded-sm border px-1.5 py-1 font-mono text-[11.5px] leading-4 whitespace-pre-wrap">
+          {tool.sql}
+        </pre>
+      )}
+      {waiting && (
+        <div className="flex items-center gap-1.5">
+          <Database aria-hidden className="text-muted-foreground size-3 shrink-0" />
+          <span className="text-muted-foreground min-w-0 flex-1 truncate">
+            {connection.info.name}
+            {connection.info.currentDatabase ? ` · ${connection.info.currentDatabase}` : ""}
+          </span>
+          <Button size="xs" variant="outline" disabled={!requestId} onClick={() => answer(false)}>
+            Reject
+          </Button>
+          <Button size="xs" disabled={!requestId} onClick={() => answer(true)}>
+            Approve
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** "@ Auto": what goes with the next message (the structure; the tools read the rest). */
+function ContextChip({ context }: { context: AssistantContextRequest }) {
   const [state, setState] = useState<
     | { kind: "loading" }
     | { kind: "ready"; preview: AssistantContextPreview }
@@ -514,12 +578,12 @@ function ContextButton({ context }: { context: AssistantContextRequest }) {
       <PopoverTrigger asChild>
         <button
           type="button"
-          className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/50 flex min-w-0 items-center gap-1 rounded-sm text-xs transition-colors outline-none focus-visible:ring-2"
-          title="What is sent with your message"
+          className="border-border text-muted-foreground hover:text-foreground hover:bg-accent focus-visible:ring-ring/50 flex h-5 items-center gap-0.5 self-start rounded-sm border px-1.5 text-xs transition-colors outline-none focus-visible:ring-2"
+          title={`Context: the structure of ${label}`}
+          aria-label="Context: Auto"
         >
-          <ShieldCheck aria-hidden className="size-3 shrink-0" />
-          <span className="truncate">Structure of {label}</span>
-          <Info aria-hidden className="size-3 shrink-0" />
+          <AtSign aria-hidden className="size-3 shrink-0" />
+          Auto
         </button>
       </PopoverTrigger>
       <PopoverContent
@@ -527,7 +591,7 @@ function ContextButton({ context }: { context: AssistantContextRequest }) {
         align="start"
         className="flex w-96 max-w-[90vw] flex-col gap-2 p-3 text-xs"
       >
-        <SectionLabel>Sent with each message</SectionLabel>
+        <SectionLabel>Sent with each message — structure of {label}</SectionLabel>
         <p className="text-muted-foreground leading-4">{STRUCTURE_ONLY_NOTE}</p>
         {state?.kind === "loading" && <QuietStatus>Reading the structure</QuietStatus>}
         {state?.kind === "error" && <FormError>{state.message}</FormError>}
@@ -548,10 +612,214 @@ function ContextButton({ context }: { context: AssistantContextRequest }) {
   );
 }
 
+const PICKER =
+  "border-border hover:bg-accent aria-expanded:bg-accent dark:hover:bg-accent h-6 min-w-0 gap-1 rounded-md border px-1.5 text-xs font-normal";
+
+/** The provider's model as the composer offers it. */
+function modelChoices(provider: AssistantProvider): readonly { id: string; label: string }[] {
+  switch (provider) {
+    case "anthropic":
+      return ANTHROPIC_MODELS;
+    case "claudeCode":
+      return CLAUDE_CODE_MODELS.map((m) => ({ id: m, label: m === "default" ? "Default" : m }));
+    case "codex":
+      return CODEX_MODELS.map((m) => ({ id: m, label: m === "default" ? "Default" : m }));
+    default:
+      return [];
+  }
+}
+
+const MODEL_PREF = {
+  anthropic: "assistantAnthropicModel",
+  openai: "assistantOpenaiModel",
+  ollama: "assistantOllamaModel",
+  claudeCode: "assistantClaudeCodeModel",
+  codex: "assistantCodexModel",
+} as const satisfies Record<AssistantProvider, string>;
+
+function shortModel(config: AssistantProviderConfig): string {
+  if (config.provider === "anthropic")
+    return (
+      ANTHROPIC_MODELS.find((m) => m.id === config.model)?.label.replace(/^Claude /, "") ??
+      config.model
+    );
+  if (!config.model || config.model === "default") return "Default";
+  return config.model;
+}
+
+/** Provider, model and (Codex) reasoning pickers; an agent's own provider locks them. */
+function ModelPickers({ config, agent }: { config: AssistantProviderConfig; agent: Agent }) {
+  const locked = Boolean(agent.provider || agent.model);
+  const choices = modelChoices(config.provider);
+  return (
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            size="xs"
+            className={PICKER}
+            aria-label="Provider"
+            disabled={locked}
+            title={locked ? `Set by the agent ${agent.name}` : PROVIDER_LABELS[config.provider]}
+          >
+            <span className="truncate">{PROVIDER_SHORT_LABELS[config.provider]}</span>
+            <ChevronDown className="text-muted-foreground" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" side="top" className="min-w-44">
+          <DropdownMenuRadioGroup
+            value={config.provider}
+            onValueChange={(v) => setPref("assistantProvider", v as AssistantProvider)}
+          >
+            {ASSISTANT_PROVIDERS.map((p) => (
+              <DropdownMenuRadioItem key={p} value={p}>
+                {PROVIDER_LABELS[p]}
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            size="xs"
+            className={cn(PICKER, "border-transparent")}
+            aria-label="Model"
+            disabled={locked}
+            title={modelLabel(config)}
+          >
+            <span className="truncate">{shortModel(config)}</span>
+            <ChevronDown className="text-muted-foreground" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" side="top" className="min-w-44">
+          {choices.length > 0 ? (
+            <DropdownMenuRadioGroup
+              value={config.model}
+              onValueChange={(v) => setPref(MODEL_PREF[config.provider], v)}
+            >
+              {choices.map((m) => (
+                <DropdownMenuRadioItem key={m.id} value={m.id}>
+                  {m.label}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuRadioGroup>
+          ) : (
+            <DropdownMenuLabel className="text-muted-foreground text-xs font-normal">
+              {config.model || "No model chosen"}
+            </DropdownMenuLabel>
+          )}
+          {config.provider === "codex" && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel className="text-muted-foreground text-xs font-normal">
+                Reasoning
+              </DropdownMenuLabel>
+              <DropdownMenuRadioGroup
+                value={config.reasoning ?? "medium"}
+                onValueChange={(v) => setPref("assistantCodexEffort", v)}
+              >
+                {CODEX_EFFORTS.map((e) => (
+                  <DropdownMenuRadioItem key={e} value={e}>
+                    {CODEX_EFFORT_LABELS[e]}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </>
+          )}
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={openAssistantSettings}>Model Settings…</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </>
+  );
+}
+
+/** ⋮: New Chat, the agent (instructions preset), Settings. */
+function MoreMenu({
+  agent,
+  canClear,
+  onClear,
+}: {
+  agent: Agent;
+  canClear: boolean;
+  onClear: () => void;
+}) {
+  const custom = useAgentsStore((s) => s.custom);
+  const select = useAgentsStore((s) => s.select);
+  const remove = useAgentsStore((s) => s.remove);
+  const [dialog, setDialog] = useState<{ agent: Agent | null; n: number } | null>(null);
+  const agents = useMemo(() => allAgents(custom), [custom]);
+  return (
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            className="text-muted-foreground hover:bg-accent hover:text-foreground aria-expanded:bg-accent dark:hover:bg-accent"
+            aria-label="Assistant menu"
+            title="More"
+          >
+            <EllipsisVertical />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" side="top" className="min-w-48">
+          <DropdownMenuItem disabled={!canClear} onSelect={onClear}>
+            New Chat
+          </DropdownMenuItem>
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger>
+              Agent: <span className="text-muted-foreground truncate">{agent.name}</span>
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="min-w-48">
+              <DropdownMenuRadioGroup value={agent.id} onValueChange={select}>
+                {agents.map((a) => (
+                  <DropdownMenuRadioItem key={a.id} value={a.id}>
+                    {a.name}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => setDialog({ agent: null, n: Date.now() })}>
+                New Agent…
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setDialog({ agent, n: Date.now() })}>
+                {agent.builtIn ? `Duplicate “${agent.name}”…` : `Edit “${agent.name}”…`}
+              </DropdownMenuItem>
+              {!agent.builtIn && (
+                <DropdownMenuItem variant="destructive" onSelect={() => remove(agent.id)}>
+                  Delete “{agent.name}”
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={openAssistantSettings}>Settings…</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {dialog && (
+        <AgentDialog
+          key={dialog.n}
+          agent={dialog.agent}
+          open
+          onOpenChange={(open) => !open && setDialog(null)}
+        />
+      )}
+    </>
+  );
+}
+
 function Composer({
   draft,
   streaming,
   context,
+  config,
+  agent,
+  canClear,
+  onClear,
   onDraft,
   onSend,
   onStop,
@@ -559,6 +827,10 @@ function Composer({
   draft: string;
   streaming: boolean;
   context: AssistantContextRequest;
+  config: AssistantProviderConfig;
+  agent: Agent;
+  canClear: boolean;
+  onClear: () => void;
   onDraft: (text: string) => void;
   onSend: () => void;
   onStop: () => void;
@@ -571,52 +843,55 @@ function Composer({
     if (takeFocusRequest()) inputRef.current?.focus();
   }, [focusRequest]);
   return (
-    <div className="border-border flex shrink-0 flex-col gap-1.5 border-t p-2">
-      <textarea
-        ref={inputRef}
-        aria-label="Message the assistant"
-        value={draft}
-        rows={3}
-        placeholder="Ask about this database"
-        onChange={(e) => onDraft(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
-            e.preventDefault();
-            onSend();
-          }
-        }}
+    <div className="shrink-0 p-2">
+      <div
         className={cn(
-          "border-input bg-background dark:bg-input/30 placeholder:text-muted-foreground [field-sizing:content] max-h-48 min-h-14 w-full resize-none rounded-md border px-2 py-1.5 text-sm transition-colors outline-none",
-          "focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-2",
+          "border-border bg-background dark:bg-input/30 flex flex-col gap-1 rounded-lg border p-1.5 transition-colors",
+          "focus-within:border-ring focus-within:ring-ring/50 focus-within:ring-2",
         )}
-      />
-      <div className="flex items-center gap-1">
-        <ContextButton context={context} />
-        <span className="flex-1" />
-        {streaming ? (
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={onStop}
-            aria-label="Stop"
-            title="Stop the reply"
-          >
-            <Square className="fill-current" />
-            Stop
-          </Button>
-        ) : (
-          <Button
-            size="xs"
-            disabled={!draft.trim()}
-            onClick={onSend}
-            aria-label="Send"
-            title={`Send (${sendKeys})`}
-          >
-            <ArrowUp />
-            Send
-            <KbdHint combo={SEND_COMBO} />
-          </Button>
-        )}
+      >
+        <ContextChip context={context} />
+        <textarea
+          ref={inputRef}
+          aria-label="Message the assistant"
+          value={draft}
+          rows={2}
+          placeholder="Ask anything…"
+          onChange={(e) => onDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              onSend();
+            }
+          }}
+          className="placeholder:text-muted-foreground [field-sizing:content] max-h-48 min-h-10 w-full resize-none bg-transparent px-0.5 py-0.5 text-sm outline-none"
+        />
+        <div className="flex min-w-0 items-center gap-1">
+          <ModelPickers config={config} agent={agent} />
+          <span className="flex-1" />
+          <MoreMenu agent={agent} canClear={canClear} onClear={onClear} />
+          {streaming ? (
+            <Button
+              size="icon-xs"
+              variant="outline"
+              onClick={onStop}
+              aria-label="Stop"
+              title="Stop the reply"
+            >
+              <Square className="fill-current" />
+            </Button>
+          ) : (
+            <Button
+              size="icon-xs"
+              disabled={!draft.trim()}
+              onClick={onSend}
+              aria-label="Send"
+              title={`Send (${sendKeys})`}
+            >
+              <ArrowUp />
+            </Button>
+          )}
+        </div>
       </div>
     </div>
   );

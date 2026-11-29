@@ -8,7 +8,9 @@ import {
   type AssistantFailure,
   type AssistantMessage,
   type AssistantProviderConfig,
+  type AssistantTool,
 } from "@/lib/ipc";
+import { guardExecution } from "@/features/safety/guard";
 import { allowFeature } from "@/lib/caps";
 import { useConnectionsStore } from "@/stores/connections";
 import { useInspectorStore } from "@/stores/inspector";
@@ -37,6 +39,22 @@ export interface ChatMessage {
   /** Assistant replies: who answered ("SQL helper · Claude Opus 5.5"). */
   agent?: string;
   stopReason?: string | null;
+  /** Database tool calls of the reply, in order; each sits at `offset` in `content`. */
+  tools?: ToolCallView[];
+}
+
+/** A database tool call shown in a reply. */
+export interface ToolCallView {
+  callId: string;
+  tool: AssistantTool;
+  sql: string | null;
+  /** Where in the reply's text the call happened. */
+  offset: number;
+  /** running: under way; approval: waits for the user (execute_query); done / error: ended. */
+  state: "running" | "approval" | "done" | "error";
+  summary?: string;
+  /** The renderer is answering (safe-mode check or the user's click). */
+  answering?: boolean;
 }
 
 export interface Conversation {
@@ -241,6 +259,39 @@ export async function sendMessage(
       case "context":
         updateMessage(connectionId, reply.id, (m) => ({ ...m, context: event.context }));
         break;
+      case "toolCall":
+        flush();
+        updateMessage(connectionId, reply.id, (m) => ({
+          ...m,
+          thinking: false,
+          tools: [
+            ...(m.tools ?? []),
+            {
+              callId: event.callId,
+              tool: event.tool,
+              sql: event.sql ?? null,
+              offset: m.content.length,
+              state: "running",
+            },
+          ],
+        }));
+        break;
+      case "toolApproval":
+        flush();
+        if (event.write) {
+          updateTool(connectionId, reply.id, event.callId, { state: "approval", sql: event.sql });
+        } else {
+          // Reads go ahead when the connection's safe mode lets them.
+          void answerTool(connectionId, reply.id, requestId, event.callId, true, event.sql);
+        }
+        break;
+      case "toolResult":
+        updateTool(connectionId, reply.id, event.callId, {
+          state: event.isError ? "error" : "done",
+          summary: event.summary,
+          answering: false,
+        });
+        break;
       case "notice":
         flush();
         updateMessage(connectionId, reply.id, (m) => ({
@@ -262,6 +313,52 @@ export async function sendMessage(
     else finish({ status: "done", stopReason: result.stopReason ?? null });
   } catch (err) {
     finish({ status: "error", error: { kind: "other", message: toIpcError(err).message } });
+  }
+}
+
+function updateTool(
+  connectionId: string,
+  messageId: string,
+  callId: string,
+  patch: Partial<ToolCallView>,
+): void {
+  updateMessage(connectionId, messageId, (m) => ({
+    ...m,
+    tools: (m.tools ?? []).map((t) => (t.callId === callId ? { ...t, ...patch } : t)),
+  }));
+}
+
+export const REJECTED_REASON = "The user rejected the query; nothing was sent.";
+export const SAFE_MODE_REASON = "The connection's safe mode declined the query; nothing was sent.";
+
+/**
+ * Answers a tool call that waits: `approve` runs the connection's safe-mode check
+ * (`guardExecution`) first, so nothing reaches the server unless it passes.
+ */
+export async function answerTool(
+  connectionId: string,
+  messageId: string,
+  requestId: string,
+  callId: string,
+  approve: boolean,
+  sql: string,
+): Promise<void> {
+  updateTool(connectionId, messageId, callId, { answering: true, state: "running" });
+  let approved = false;
+  let reason: string | null = REJECTED_REASON;
+  if (approve) {
+    try {
+      approved = await guardExecution(connectionId, { kind: "query", statements: [sql] });
+    } catch (err) {
+      console.warn("[assistant] safe-mode check failed", err);
+      approved = false;
+    }
+    reason = approved ? null : SAFE_MODE_REASON;
+  }
+  try {
+    await ipc.assistant.toolRespond({ requestId, callId, approved, reason });
+  } catch (err) {
+    console.warn("[assistant] tool answer failed", err);
   }
 }
 
@@ -296,4 +393,20 @@ export function stopNote(reason: string | null | undefined): string | null {
 /** Test-only. */
 export function resetAssistantForTests(): void {
   useAssistantStore.setState({ byConnection: {}, active: false });
+}
+/** The reply's text cut at its tool calls: text, call, text… */
+export function replySegments(
+  content: string,
+  tools: readonly ToolCallView[] | undefined,
+): ({ kind: "text"; text: string } | { kind: "tool"; tool: ToolCallView })[] {
+  const out: ({ kind: "text"; text: string } | { kind: "tool"; tool: ToolCallView })[] = [];
+  let at = 0;
+  for (const tool of tools ?? []) {
+    const cut = Math.min(Math.max(tool.offset, at), content.length);
+    if (cut > at) out.push({ kind: "text", text: content.slice(at, cut) });
+    out.push({ kind: "tool", tool });
+    at = cut;
+  }
+  if (at < content.length) out.push({ kind: "text", text: content.slice(at) });
+  return out;
 }

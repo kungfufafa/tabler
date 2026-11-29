@@ -7,6 +7,8 @@ import {
   DEFAULT_ANTHROPIC_MODEL,
   isModelName,
   modelLabel,
+  isCliPath,
+  isCliProvider,
   providerNeedsKey,
   providerUsesKey,
   resolveProvider,
@@ -20,6 +22,11 @@ const SETTINGS: AssistantSettings = {
   assistantOpenaiModel: "deepseek-chat",
   assistantOllamaBaseUrl: "http://localhost:11434",
   assistantOllamaModel: "",
+  assistantClaudeCodeModel: "default",
+  assistantClaudeCodePath: "",
+  assistantCodexModel: "gpt-5.5",
+  assistantCodexPath: "",
+  assistantCodexEffort: "high",
 };
 
 describe("assistant settings validation", () => {
@@ -102,5 +109,29 @@ describe("resolveProvider", () => {
     expect(providerNeedsKey("openai")).toBe(false);
     expect(providerUsesKey("openai")).toBe(true);
     expect(providerUsesKey("ollama")).toBe(false);
+  });
+
+  it("resolves the agent CLIs with their path, model and effort", () => {
+    expect(
+      resolveProvider({
+        ...SETTINGS,
+        assistantProvider: "codex",
+        assistantCodexPath: " C:/x/codex.exe ",
+      }),
+    ).toEqual({
+      provider: "codex",
+      model: "gpt-5.5",
+      baseUrl: null,
+      cliPath: "C:/x/codex.exe",
+      reasoning: "high",
+    });
+    const claude = resolveProvider({ ...SETTINGS, assistantProvider: "claudeCode" });
+    expect(claude).toMatchObject({ provider: "claudeCode", model: "default", cliPath: null });
+    expect(configError(claude)).toBeNull();
+    expect(modelLabel(claude)).toBe("Claude Code · default model");
+    expect(providerUsesKey("claudeCode")).toBe(false);
+    expect(isCliProvider("codex")).toBe(true);
+    expect(isCliPath("C:\\Program Files\\codex.exe")).toBe(true);
+    expect(isCliPath("a\nb")).toBe(false);
   });
 });

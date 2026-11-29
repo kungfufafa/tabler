@@ -3,11 +3,18 @@
 //! its STRUCTURE only (`context`): the request builders (`request`) take the agent's
 //! instructions, the typed conversation and that rendered context — never rows or cell values.
 
+pub mod agents;
+pub mod approval;
 pub mod context;
 pub mod context_cache;
 pub mod keys;
+pub mod mcp_http;
 pub mod request;
 pub mod stream;
+pub mod tools;
+
+#[cfg(test)]
+mod tool_tests;
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -25,8 +32,9 @@ use crate::types::assistant::{
     AssistantProviderConfig, AssistantRole, AssistantTestResult,
 };
 use keys::KeyStore;
-use request::HttpRequest;
-use stream::{Decoder, StreamItem};
+use request::{HttpRequest, ToolTurn};
+use stream::{DecodedTurn, Decoder, StreamItem};
+use tools::ToolRunner;
 
 /// Requests in flight, by renderer request id.
 static RUNNING: LazyLock<Mutex<HashMap<String, CancellationToken>>> =
@@ -272,6 +280,28 @@ pub async fn stream_reply(
     emit: &(dyn Fn(AssistantEvent) + Send + Sync),
     cancel: &CancellationToken,
 ) -> AssistantChatResult {
+    stream_turn(provider, req, emit, cancel).await.0
+}
+
+/// [`stream_reply`], with the reply's tool calls and content blocks (see `DecodedTurn`).
+pub async fn stream_turn(
+    provider: AssistantProvider,
+    req: HttpRequest,
+    emit: &(dyn Fn(AssistantEvent) + Send + Sync),
+    cancel: &CancellationToken,
+) -> (AssistantChatResult, DecodedTurn) {
+    let mut decoder = Decoder::new(provider);
+    let result = stream_into(&mut decoder, req, provider, emit, cancel).await;
+    (result, decoder.take_turn())
+}
+
+async fn stream_into(
+    decoder: &mut Decoder,
+    req: HttpRequest,
+    provider: AssistantProvider,
+    emit: &(dyn Fn(AssistantEvent) + Send + Sync),
+    cancel: &CancellationToken,
+) -> AssistantChatResult {
     let mut result = AssistantChatResult {
         stop_reason: None,
         cancelled: false,
@@ -316,7 +346,6 @@ pub async fn stream_reply(
         ));
         return result;
     }
-    let mut decoder = Decoder::new(provider);
     let mut body = resp.bytes_stream();
     loop {
         let items = tokio::select! {
@@ -365,9 +394,22 @@ pub async fn prepare(
             "Nothing to send",
         ));
     }
-    let provider = req.provider.provider;
+    let key = api_key(keys, req.provider.provider).await?;
+    let system = request::system_text(&req.system_prompt, context.map(|c| c.text.as_str()));
+    request::build(&req.provider, key.as_deref(), &system, &req.messages)
+        .map_err(|m| AssistantFailure::new(AssistantFailureKind::Config, m))
+}
+
+/// The provider's stored API key (None for Ollama and the agent CLIs); a missing Anthropic key
+/// is a failure.
+async fn api_key(
+    keys: &KeyStore,
+    provider: AssistantProvider,
+) -> Result<Option<String>, AssistantFailure> {
     let key = match provider {
-        AssistantProvider::Ollama => None,
+        AssistantProvider::Ollama | AssistantProvider::ClaudeCode | AssistantProvider::Codex => {
+            None
+        }
         _ => keys
             .get(provider)
             .await
@@ -379,9 +421,101 @@ pub async fn prepare(
             "Add your Anthropic API key in Settings ▸ AI Assistant",
         ));
     }
-    let system = request::system_text(&req.system_prompt, context.map(|c| c.text.as_str()));
-    request::build(&req.provider, key.as_deref(), &system, &req.messages)
-        .map_err(|m| AssistantFailure::new(AssistantFailureKind::Config, m))
+    Ok(key)
+}
+
+/// Rounds of tool calls one HTTP request may go through.
+const MAX_TOOL_ROUNDS: usize = 12;
+
+/// A chat over HTTP with the database tools offered when `tools` is given: each reply that ends
+/// in tool calls has them run (through `tools`, i.e. the renderer's approval) and is continued
+/// with their results, until a reply has no calls.
+pub async fn chat_http(
+    keys: &KeyStore,
+    req: &AssistantChatRequest,
+    context: Option<&AssistantContextPreview>,
+    tools: Option<&ToolRunner<'_>>,
+    emit: &(dyn Fn(AssistantEvent) + Send + Sync),
+    cancel: &CancellationToken,
+) -> AssistantChatResult {
+    let failed = |error: AssistantFailure| AssistantChatResult {
+        stop_reason: None,
+        cancelled: false,
+        error: Some(error),
+    };
+    if let Err(f) = prepare(keys, req, context).await {
+        return failed(f);
+    }
+    let key = match api_key(keys, req.provider.provider).await {
+        Ok(k) => k,
+        Err(f) => return failed(f),
+    };
+    let specs = if tools.is_some() {
+        tools::specs()
+    } else {
+        Vec::new()
+    };
+    let system = request::system_text_with(
+        &req.system_prompt,
+        context.map(|c| c.text.as_str()),
+        tools.is_some(),
+    );
+    let mut turns: Vec<ToolTurn> = Vec::new();
+    for round in 0.. {
+        let http = match request::build_with_tools(
+            &req.provider,
+            key.as_deref(),
+            &system,
+            &req.messages,
+            &specs,
+            &turns,
+        ) {
+            Ok(r) => r,
+            Err(m) => return failed(AssistantFailure::new(AssistantFailureKind::Config, m)),
+        };
+        let (result, turn) = stream_turn(req.provider.provider, http, emit, cancel).await;
+        let Some(runner) = tools else {
+            return result;
+        };
+        if result.error.is_some() || result.cancelled || turn.tool_calls.is_empty() {
+            return result;
+        }
+        if round >= MAX_TOOL_ROUNDS {
+            emit(AssistantEvent::Notice {
+                message: "Stopped after too many rounds of tool calls.".into(),
+            });
+            return result;
+        }
+        let mut results = Vec::with_capacity(turn.tool_calls.len());
+        for call in &turn.tool_calls {
+            let out = runner.call(&call.id, &call.name, &call.input).await;
+            results.push(request::ToolResultMessage {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                text: out.text,
+                is_error: out.is_error,
+            });
+        }
+        if cancel.is_cancelled() {
+            return AssistantChatResult {
+                stop_reason: None,
+                cancelled: true,
+                error: None,
+            };
+        }
+        if !turn.text.is_empty() && !turn.text.ends_with('\n') {
+            emit(AssistantEvent::Delta {
+                text: "\n\n".into(),
+            });
+        }
+        turns.push(ToolTurn::Assistant {
+            text: turn.text,
+            calls: turn.tool_calls,
+            anthropic_content: turn.anthropic_content,
+        });
+        turns.push(ToolTurn::Results(results));
+    }
+    unreachable!("the loop returns")
 }
 
 /// Settings ▸ AI Assistant ▸ Test: checks the key / server and the model, without a chat.
@@ -394,6 +528,9 @@ pub async fn test_provider(
         message,
         models: Vec::new(),
     };
+    if config.provider.is_cli() {
+        return fail("Agent CLIs are checked with their status, not a test request".into());
+    }
     let key = match config.provider {
         AssistantProvider::Ollama => None,
         p => match keys.get(p).await {
@@ -594,6 +731,8 @@ mod tests {
                 provider,
                 model: model.into(),
                 base_url: None,
+                cli_path: None,
+                reasoning: None,
             };
             let system = request::system_text("SQL helper", Some(&preview.text));
             let req = request::build(&config, Some("test-key"), &system, &messages).unwrap();
@@ -619,6 +758,8 @@ mod tests {
                 provider: AssistantProvider::Anthropic,
                 model: "claude-opus-5-5".into(),
                 base_url: None,
+                cli_path: None,
+                reasoning: None,
             },
             system_prompt: String::new(),
             messages: vec![AssistantMessage {
@@ -642,6 +783,8 @@ mod tests {
             provider: AssistantProvider::Ollama,
             model: "llama3.2".into(),
             base_url: Some("http://127.0.0.1:11434".into()),
+            cli_path: None,
+            reasoning: None,
         };
         assert!(prepare(&keys, &local, None).await.is_ok());
         local.messages.clear();
@@ -731,6 +874,8 @@ mod tests {
             provider: AssistantProvider::Openai,
             model: "local".into(),
             base_url: Some(format!("http://{addr}/v1")),
+            cli_path: None,
+            reasoning: None,
         };
         let messages = vec![AssistantMessage {
             role: AssistantRole::User,
@@ -787,6 +932,8 @@ mod tests {
             provider: AssistantProvider::Ollama,
             model: "m".into(),
             base_url: Some(format!("http://127.0.0.1:{port}")),
+            cli_path: None,
+            reasoning: None,
         };
         let messages = vec![AssistantMessage {
             role: AssistantRole::User,
