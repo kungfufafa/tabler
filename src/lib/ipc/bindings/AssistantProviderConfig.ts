@@ -9,4 +9,12 @@ export type AssistantProviderConfig = { provider: AssistantProvider, model: stri
  * OpenAI-compatible: the API root (`https://api.openai.com/v1`); Ollama: the server
  * (`http://localhost:11434`). Ignored for Anthropic.
  */
-baseUrl?: string | null, };
+baseUrl?: string | null, 
+/**
+ * Claude Code / Codex: the executable chosen in Settings (None: found on PATH).
+ */
+cliPath?: string | null, 
+/**
+ * Codex: reasoning effort (`low` / `medium` / `high` / `xhigh`; None: Codex's default).
+ */
+reasoning?: string | null, };

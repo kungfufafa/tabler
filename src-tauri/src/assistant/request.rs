@@ -1,13 +1,16 @@
 //! HTTP requests of each provider, as plain data (URL, headers, JSON body) so they can be tested
 //! without a network. A request is built from the agent's instructions, the conversation (plain
-//! text the user typed and the replies) and the rendered STRUCTURE context — there is no input
-//! here that could carry a row or a cell value.
+//! text the user typed and the replies), the rendered STRUCTURE context and — only when the
+//! database tools are offered — the tool loop of this request (`ToolTurn`), whose results may
+//! hold rows the model asked for with `read_query` / `execute_query`.
 
 use serde_json::{Value as Json, json};
 
 use crate::types::assistant::{
     AssistantMessage, AssistantProvider, AssistantProviderConfig, AssistantRole,
 };
+
+use super::tools::ToolSpec;
 
 pub const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 pub const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models";
@@ -99,6 +102,12 @@ impl HttpRequest {
 
 /// The system prompt: the agent's instructions, the house rules, then the database context.
 pub fn system_text(agent_prompt: &str, context: Option<&str>) -> String {
+    system_text_with(agent_prompt, context, false)
+}
+
+/// [`system_text`]; `tools`: the database tools are offered (their rules replace "structure
+/// only").
+pub fn system_text_with(agent_prompt: &str, context: Option<&str>, tools: bool) -> String {
     let mut out = String::new();
     let agent = agent_prompt.trim();
     if !agent.is_empty() {
@@ -108,9 +117,14 @@ pub fn system_text(agent_prompt: &str, context: Option<&str>) -> String {
     out.push_str(
         "You are the assistant inside Tabler, a desktop database client. Answer about the \
          database described below. Write SQL for its dialect inside ```sql fenced code blocks, one \
-         statement per block unless the user asks for a script. You only see the structure \
-         (tables, columns, DDL), never the data.",
+         statement per block unless the user asks for a script.",
     );
+    out.push(' ');
+    if tools {
+        out.push_str(super::tools::TOOL_RULES);
+    } else {
+        out.push_str("You only see the structure (tables, columns, DDL), never the data.");
+    }
     if let Some(ctx) = context.filter(|c| !c.trim().is_empty()) {
         out.push_str("\n\n");
         out.push_str(ctx);
@@ -261,11 +275,151 @@ pub fn build(
     system: &str,
     messages: &[AssistantMessage],
 ) -> Result<HttpRequest, String> {
-    match config.provider {
-        AssistantProvider::Anthropic => anthropic(config, api_key.unwrap_or(""), system, messages),
-        AssistantProvider::Openai => openai(config, api_key, system, messages),
-        AssistantProvider::Ollama => ollama(config, system, messages),
+    build_with_tools(config, api_key, system, messages, &[], &[])
+}
+
+/// A tool call the model made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallRequest {
+    pub id: String,
+    pub name: String,
+    pub input: Json,
+}
+
+/// What a tool call returned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolResultMessage {
+    pub id: String,
+    pub name: String,
+    pub text: String,
+    pub is_error: bool,
+}
+
+/// Turns of the tool loop of one request, after the conversation's last user message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolTurn {
+    /// The model's turn that ended in tool calls. `anthropic_content`: its content blocks as
+    /// they arrived (thinking blocks with their signatures must go back unchanged).
+    Assistant {
+        text: String,
+        calls: Vec<ToolCallRequest>,
+        anthropic_content: Vec<Json>,
+    },
+    /// The results of all calls of the previous turn, in one message.
+    Results(Vec<ToolResultMessage>),
+}
+
+/// The chat request of `config.provider` with `tools` offered and the tool loop so far.
+pub fn build_with_tools(
+    config: &AssistantProviderConfig,
+    api_key: Option<&str>,
+    system: &str,
+    messages: &[AssistantMessage],
+    tools: &[ToolSpec],
+    tool_turns: &[ToolTurn],
+) -> Result<HttpRequest, String> {
+    let mut req = match config.provider {
+        AssistantProvider::Anthropic => anthropic(config, api_key.unwrap_or(""), system, messages)?,
+        AssistantProvider::Openai => openai(config, api_key, system, messages)?,
+        AssistantProvider::Ollama => ollama(config, system, messages)?,
+        AssistantProvider::ClaudeCode | AssistantProvider::Codex => {
+            return Err("This provider runs as a command-line agent, not over HTTP".into());
+        }
+    };
+    if tools.is_empty() && tool_turns.is_empty() {
+        return Ok(req);
     }
+    let anthropic_api = config.provider == AssistantProvider::Anthropic;
+    if !tools.is_empty() {
+        req.body["tools"] = Json::Array(
+            tools
+                .iter()
+                .map(|t| {
+                    if anthropic_api {
+                        json!({
+                            "name": t.tool.name(),
+                            "description": t.description,
+                            "input_schema": t.schema,
+                        })
+                    } else {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": t.tool.name(),
+                                "description": t.description,
+                                "parameters": t.schema,
+                            }
+                        })
+                    }
+                })
+                .collect(),
+        );
+    }
+    let list = req
+        .body
+        .get_mut("messages")
+        .and_then(Json::as_array_mut)
+        .ok_or("the request has no messages")?;
+    for turn in tool_turns {
+        match (config.provider, turn) {
+            (
+                AssistantProvider::Anthropic,
+                ToolTurn::Assistant {
+                    anthropic_content, ..
+                },
+            ) => list.push(json!({ "role": "assistant", "content": anthropic_content })),
+            (AssistantProvider::Anthropic, ToolTurn::Results(results)) => {
+                let blocks: Vec<Json> = results
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "type": "tool_result",
+                            "tool_use_id": r.id,
+                            "content": r.text,
+                            "is_error": r.is_error,
+                        })
+                    })
+                    .collect();
+                list.push(json!({ "role": "user", "content": blocks }));
+            }
+            (AssistantProvider::Ollama, ToolTurn::Assistant { text, calls, .. }) => {
+                let calls: Vec<Json> = calls
+                    .iter()
+                    .map(|c| json!({ "function": { "name": c.name, "arguments": c.input } }))
+                    .collect();
+                list.push(json!({ "role": "assistant", "content": text, "tool_calls": calls }));
+            }
+            (AssistantProvider::Ollama, ToolTurn::Results(results)) => {
+                for r in results {
+                    list.push(json!({ "role": "tool", "content": r.text, "tool_name": r.name }));
+                }
+            }
+            (_, ToolTurn::Assistant { text, calls, .. }) => {
+                let calls: Vec<Json> = calls
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "id": c.id,
+                            "type": "function",
+                            "function": { "name": c.name, "arguments": c.input.to_string() },
+                        })
+                    })
+                    .collect();
+                let content = if text.is_empty() {
+                    Json::Null
+                } else {
+                    json!(text)
+                };
+                list.push(json!({ "role": "assistant", "content": content, "tool_calls": calls }));
+            }
+            (_, ToolTurn::Results(results)) => {
+                for r in results {
+                    list.push(json!({ "role": "tool", "tool_call_id": r.id, "content": r.text }));
+                }
+            }
+        }
+    }
+    Ok(req)
 }
 
 /// The GET that checks a provider's settings (Settings ▸ AI Assistant ▸ Test): the model's
@@ -309,6 +463,9 @@ pub fn test_request(
                 body: Json::Null,
             })
         }
+        AssistantProvider::ClaudeCode | AssistantProvider::Codex => {
+            Err("This provider runs as a command-line agent, not over HTTP".into())
+        }
     }
 }
 
@@ -346,6 +503,8 @@ mod tests {
             provider,
             model: model.into(),
             base_url: base.map(str::to_string),
+            cli_path: None,
+            reasoning: None,
         }
     }
 

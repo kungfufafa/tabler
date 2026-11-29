@@ -9,13 +9,61 @@ export const ASSISTANT_PROVIDERS = [
   "anthropic",
   "openai",
   "ollama",
+  "claudeCode",
+  "codex",
 ] as const satisfies readonly AssistantProvider[];
 
 export const PROVIDER_LABELS: Record<AssistantProvider, string> = {
   anthropic: "Anthropic",
   openai: "OpenAI-compatible",
   ollama: "Ollama (local)",
+  claudeCode: "Claude Code",
+  codex: "Codex",
 };
+
+/** Short labels of the composer's provider picker. */
+export const PROVIDER_SHORT_LABELS: Record<AssistantProvider, string> = {
+  anthropic: "Anthropic",
+  openai: "OpenAI",
+  ollama: "Ollama",
+  claudeCode: "Claude Code",
+  codex: "Codex",
+};
+
+/** Agent CLIs: they run on this machine and sign in by themselves (no API key here). */
+export function isCliProvider(provider: AssistantProvider): provider is "claudeCode" | "codex" {
+  return provider === "claudeCode" || provider === "codex";
+}
+
+/** Claude Code's model aliases (mirrors `CLAUDE_CODE_MODELS` in src-tauri/src/assistant/agents.rs). */
+export const CLAUDE_CODE_MODELS = ["default", "opus", "sonnet", "haiku"] as const;
+/** Codex models (mirrors `CODEX_MODELS`). */
+export const CODEX_MODELS = [
+  "default",
+  "gpt-5.5",
+  "gpt-5.4",
+  "gpt-5.4-mini",
+  "gpt-5.3-codex-spark",
+] as const;
+export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+export const CODEX_EFFORT_LABELS: Record<string, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+};
+
+export const MAX_CLI_PATH_LENGTH = 1024;
+
+/** An executable path the settings accept ("" = found on PATH). */
+export function isCliPath(v: unknown): boolean {
+  return (
+    typeof v === "string" &&
+    v.length <= MAX_CLI_PATH_LENGTH &&
+    // eslint-disable-next-line no-control-regex
+    !/[\u0000-\u001f\u007f]/.test(v)
+  );
+}
 
 /** Claude models offered in Settings (mirrors `CLAUDE_MODELS` in src-tauri/src/assistant/request.rs). */
 export const ANTHROPIC_MODELS = [
@@ -45,7 +93,7 @@ export const OPENAI_BASE_URL_PRESETS = [
 
 /** Providers whose API key lives in the Keychain (Ollama runs locally without one). */
 export function providerUsesKey(provider: AssistantProvider): boolean {
-  return provider !== "ollama";
+  return provider === "anthropic" || provider === "openai";
 }
 
 /** A key is required (Anthropic) rather than optional (OpenAI-compatible local servers). */
@@ -101,6 +149,11 @@ export interface AssistantSettings {
   assistantOpenaiModel: string;
   assistantOllamaBaseUrl: string;
   assistantOllamaModel: string;
+  assistantClaudeCodeModel: string;
+  assistantClaudeCodePath: string;
+  assistantCodexModel: string;
+  assistantCodexPath: string;
+  assistantCodexEffort: string;
 }
 
 /** An agent's optional override of the provider and model. */
@@ -135,6 +188,21 @@ export function resolveProvider(
         model: overrideModel ?? settings.assistantOllamaModel,
         baseUrl: settings.assistantOllamaBaseUrl,
       };
+    case "claudeCode":
+      return {
+        provider,
+        model: overrideModel ?? settings.assistantClaudeCodeModel,
+        baseUrl: null,
+        cliPath: settings.assistantClaudeCodePath.trim() || null,
+      };
+    case "codex":
+      return {
+        provider,
+        model: overrideModel ?? settings.assistantCodexModel,
+        baseUrl: null,
+        cliPath: settings.assistantCodexPath.trim() || null,
+        reasoning: settings.assistantCodexEffort,
+      };
   }
 }
 
@@ -142,12 +210,17 @@ export function resolveProvider(
 export function configError(config: AssistantProviderConfig): string | null {
   const model = modelError(config.model);
   if (model) return model;
-  if (config.provider !== "anthropic") return baseUrlError(config.baseUrl ?? "");
+  if (config.provider === "openai" || config.provider === "ollama")
+    return baseUrlError(config.baseUrl ?? "");
   return null;
 }
 
 /** Short label of a model for the chat header. */
 export function modelLabel(config: AssistantProviderConfig): string {
+  if (isCliProvider(config.provider)) {
+    const model = config.model && config.model !== "default" ? config.model : "default model";
+    return `${PROVIDER_LABELS[config.provider]} · ${model}`;
+  }
   if (config.provider === "anthropic") {
     return ANTHROPIC_MODELS.find((m) => m.id === config.model)?.label ?? config.model;
   }

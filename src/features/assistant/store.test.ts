@@ -12,6 +12,7 @@ import {
   clearConversation,
   conversationOf,
   historyForRequest,
+  replySegments,
   resetAssistantForTests,
   sendMessage,
   showAssistant,
@@ -153,5 +154,27 @@ describe("assistant conversations", () => {
     toggleRowDetail();
     expect(useUiStore.getState().inspectorOpen).toBe(true);
     expect(useAssistantStore.getState().active).toBe(false);
+  });
+});
+
+describe("replySegments", () => {
+  it("cuts the reply's text at its tool calls", () => {
+    const tool = (callId: string, offset: number) => ({
+      callId,
+      tool: "read_query" as const,
+      sql: "SELECT 1",
+      offset,
+      state: "done" as const,
+    });
+    expect(replySegments("Let me check.\n\nThere are 3.", [tool("a", 13)])).toEqual([
+      { kind: "text", text: "Let me check." },
+      { kind: "tool", tool: tool("a", 13) },
+      { kind: "text", text: "\n\nThere are 3." },
+    ]);
+    expect(replySegments("", [tool("a", 0), tool("b", 0)]).map((s) => s.kind)).toEqual([
+      "tool",
+      "tool",
+    ]);
+    expect(replySegments("Hi", undefined)).toEqual([{ kind: "text", text: "Hi" }]);
   });
 });

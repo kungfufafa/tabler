@@ -3,9 +3,13 @@
 //! a thinking marker, notices, the stop reason or a failure. Pure: fed with byte chunks as they
 //! arrive (a chunk may end anywhere, even inside a UTF-8 sequence).
 
+use std::collections::BTreeMap;
+
 use serde_json::Value as Json;
 
 use crate::types::assistant::{AssistantFailure, AssistantFailureKind, AssistantProvider};
+
+use super::request::ToolCallRequest;
 
 /// One SSE event (`event:` name and the joined `data:` lines).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +144,15 @@ fn str_at<'a>(v: &'a Json, path: &[&str]) -> Option<&'a str> {
     cur.as_str()
 }
 
+/// What a finished reply holds besides its streamed text: the tool calls the model made and,
+/// for the Claude API, its content blocks as they must be sent back in the next request.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecodedTurn {
+    pub text: String,
+    pub tool_calls: Vec<ToolCallRequest>,
+    pub anthropic_content: Vec<Json>,
+}
+
 /// Decodes one provider's reply stream.
 #[derive(Debug)]
 pub struct Decoder {
@@ -149,6 +162,14 @@ pub struct Decoder {
     stop_reason: Option<String>,
     thinking: bool,
     done: bool,
+    text: String,
+    /// Claude API: content blocks by index, and the partial JSON input of tool_use blocks.
+    blocks: BTreeMap<u64, Json>,
+    tool_input: BTreeMap<u64, String>,
+    /// OpenAI-compatible: tool calls by index (id, name, arguments so far).
+    openai_calls: BTreeMap<u64, (String, String, String)>,
+    /// Ollama: complete tool calls.
+    calls: Vec<ToolCallRequest>,
 }
 
 impl Decoder {
@@ -160,7 +181,58 @@ impl Decoder {
             stop_reason: None,
             thinking: false,
             done: false,
+            text: String::new(),
+            blocks: BTreeMap::new(),
+            tool_input: BTreeMap::new(),
+            openai_calls: BTreeMap::new(),
+            calls: Vec::new(),
         }
+    }
+
+    /// The reply's text, tool calls and (Claude API) content blocks; call after the stream ended.
+    pub fn take_turn(&mut self) -> DecodedTurn {
+        let mut turn = DecodedTurn {
+            text: std::mem::take(&mut self.text),
+            ..DecodedTurn::default()
+        };
+        match self.provider {
+            AssistantProvider::Anthropic => {
+                for (index, mut block) in std::mem::take(&mut self.blocks) {
+                    if block["type"] == "tool_use" {
+                        let raw = self.tool_input.remove(&index).unwrap_or_default();
+                        let input = if raw.trim().is_empty() {
+                            Json::Object(Default::default())
+                        } else {
+                            serde_json::from_str(&raw).unwrap_or(Json::Null)
+                        };
+                        block["input"] = input.clone();
+                        turn.tool_calls.push(ToolCallRequest {
+                            id: str_at(&block, &["id"]).unwrap_or("").to_string(),
+                            name: str_at(&block, &["name"]).unwrap_or("").to_string(),
+                            input,
+                        });
+                    }
+                    turn.anthropic_content.push(block);
+                }
+            }
+            AssistantProvider::Openai => {
+                for (index, (id, name, args)) in std::mem::take(&mut self.openai_calls) {
+                    let input = if args.trim().is_empty() {
+                        Json::Object(Default::default())
+                    } else {
+                        serde_json::from_str(&args).unwrap_or(Json::Null)
+                    };
+                    let id = if id.is_empty() {
+                        format!("call_{index}")
+                    } else {
+                        id
+                    };
+                    turn.tool_calls.push(ToolCallRequest { id, name, input });
+                }
+            }
+            _ => turn.tool_calls = std::mem::take(&mut self.calls),
+        }
+        turn
     }
 
     /// True once the reply ended (stop or failure).
@@ -227,7 +299,10 @@ impl Decoder {
                 self.thinking = true;
             }
             StreamItem::Text(t) if t.is_empty() => return,
-            StreamItem::Text(_) => self.thinking = false,
+            StreamItem::Text(t) => {
+                self.thinking = false;
+                self.text.push_str(t);
+            }
             StreamItem::Stop(_) | StreamItem::Failed(_) => self.done = true,
             StreamItem::Notice(_) => {}
         }
@@ -254,6 +329,9 @@ impl Decoder {
         match str_at(json, &["type"]).unwrap_or("") {
             "content_block_start" => {
                 let block = &json["content_block"];
+                if let Some(index) = json.get("index").and_then(Json::as_u64) {
+                    self.blocks.insert(index, block.clone());
+                }
                 match str_at(block, &["type"]).unwrap_or("") {
                     "thinking" | "redacted_thinking" => self.push(StreamItem::Thinking, out),
                     "text" => {
@@ -273,12 +351,40 @@ impl Decoder {
             }
             "content_block_delta" => {
                 let delta = &json["delta"];
+                let index = json.get("index").and_then(Json::as_u64);
+                let block = index.and_then(|i| self.blocks.get_mut(&i));
                 match str_at(delta, &["type"]).unwrap_or("") {
                     "text_delta" => {
                         let text = str_at(delta, &["text"]).unwrap_or("").to_string();
+                        if let Some(b) = block {
+                            let joined = format!("{}{text}", str_at(b, &["text"]).unwrap_or(""));
+                            b["text"] = Json::String(joined);
+                        }
                         self.push(StreamItem::Text(text), out);
                     }
-                    "thinking_delta" => self.push(StreamItem::Thinking, out),
+                    "thinking_delta" => {
+                        if let Some(b) = block {
+                            let more = str_at(delta, &["thinking"]).unwrap_or("");
+                            let joined =
+                                format!("{}{more}", str_at(b, &["thinking"]).unwrap_or(""));
+                            b["thinking"] = Json::String(joined);
+                        }
+                        self.push(StreamItem::Thinking, out);
+                    }
+                    "signature_delta" => {
+                        if let Some(b) = block {
+                            let more = str_at(delta, &["signature"]).unwrap_or("");
+                            let joined =
+                                format!("{}{more}", str_at(b, &["signature"]).unwrap_or(""));
+                            b["signature"] = Json::String(joined);
+                        }
+                    }
+                    "input_json_delta" => {
+                        if let Some(i) = index {
+                            let part = str_at(delta, &["partial_json"]).unwrap_or("");
+                            self.tool_input.entry(i).or_default().push_str(part);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -337,6 +443,24 @@ impl Decoder {
         if let Some(text) = str_at(delta, &["content"]) {
             self.push(StreamItem::Text(text.to_string()), out);
         }
+        if let Some(calls) = delta.get("tool_calls").and_then(Json::as_array) {
+            for (pos, call) in calls.iter().enumerate() {
+                let index = call
+                    .get("index")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(pos as u64);
+                let entry = self.openai_calls.entry(index).or_default();
+                if let Some(id) = str_at(call, &["id"]).filter(|s| !s.is_empty()) {
+                    entry.0 = id.to_string();
+                }
+                if let Some(name) = str_at(call, &["function", "name"]) {
+                    entry.1.push_str(name);
+                }
+                if let Some(args) = str_at(call, &["function", "arguments"]) {
+                    entry.2.push_str(args);
+                }
+            }
+        }
         if let Some(reason) = str_at(choice, &["finish_reason"]) {
             if reason == "content_filter" {
                 self.push(
@@ -368,6 +492,23 @@ impl Decoder {
         }
         if let Some(text) = str_at(&json, &["message", "content"]) {
             self.push(StreamItem::Text(text.to_string()), out);
+        }
+        if let Some(calls) = json["message"].get("tool_calls").and_then(Json::as_array) {
+            for call in calls {
+                let n = self.calls.len();
+                self.calls.push(ToolCallRequest {
+                    id: str_at(call, &["id"])
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("call_{n}")),
+                    name: str_at(call, &["function", "name"])
+                        .unwrap_or("")
+                        .to_string(),
+                    input: call["function"]
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or(Json::Object(Default::default())),
+                });
+            }
         }
         if json.get("done").and_then(Json::as_bool) == Some(true) {
             let reason = str_at(&json, &["done_reason"]).map(str::to_string);
@@ -559,5 +700,55 @@ data: [DONE]\n\n";
                 }
             ]
         );
+    }
+
+    /// A Claude reply that thinks, writes and calls a tool: the content blocks come back whole
+    /// (thinking with its signature, the tool input parsed) for the next request.
+    #[test]
+    fn anthropic_tool_use_blocks_are_kept_for_the_next_request() {
+        let fixture = "\
+data: {\"type\":\"message_start\",\"message\":{}}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG\"}}\n\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me look.\"}}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_query\",\"input\":{}}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"sql\\\": \\\"SELECT 1\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"}\"}}\n\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n\
+data: {\"type\":\"message_stop\"}\n\n";
+        for size in [1, 7, 4096] {
+            let mut d = Decoder::new(AssistantProvider::Anthropic);
+            let mut items = Vec::new();
+            for chunk in fixture.as_bytes().chunks(size) {
+                items.extend(d.feed(chunk));
+            }
+            items.extend(d.finish());
+            assert!(items.contains(&StreamItem::Stop(Some("tool_use".into()))));
+            let turn = d.take_turn();
+            assert_eq!(turn.text, "Let me look.");
+            assert_eq!(turn.tool_calls.len(), 1);
+            assert_eq!(turn.tool_calls[0].id, "toolu_1");
+            assert_eq!(turn.tool_calls[0].input["sql"], "SELECT 1");
+            assert_eq!(turn.anthropic_content.len(), 3);
+            assert_eq!(turn.anthropic_content[0]["signature"], "SIG");
+            assert_eq!(turn.anthropic_content[1]["text"], "Let me look.");
+            assert_eq!(turn.anthropic_content[2]["input"]["sql"], "SELECT 1");
+        }
+    }
+
+    #[test]
+    fn ollama_tool_calls() {
+        let mut d = Decoder::new(AssistantProvider::Ollama);
+        let mut items = d.feed(
+            b"{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"read_query\",\"arguments\":{\"sql\":\"SELECT 1\"}}}]},\"done\":false}\n\
+{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+        );
+        items.extend(d.finish());
+        let turn = d.take_turn();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "read_query");
+        assert_eq!(turn.tool_calls[0].input["sql"], "SELECT 1");
     }
 }

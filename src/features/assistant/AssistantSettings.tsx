@@ -12,13 +12,20 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { SettingGroup, SettingRow } from "@/features/settings/controls";
-import { ipc, toIpcError, type AssistantProvider, type AssistantTestResult } from "@/lib/ipc";
+import { ipc, toIpcError, type AssistantAgentLogin, type AssistantTestResult } from "@/lib/ipc";
+import { SECRET_STORE } from "@/lib/platform";
 import { setPref, usePrefs, type Prefs } from "@/stores/prefs";
 import { refreshKeyStatus, saveKey, useAssistantKeys } from "./keys";
 import {
   ANTHROPIC_MODELS,
   ASSISTANT_PROVIDERS,
   baseUrlError,
+  CLAUDE_CODE_MODELS,
+  CODEX_EFFORT_LABELS,
+  CODEX_EFFORTS,
+  CODEX_MODELS,
+  isCliPath,
+  isCliProvider,
   isModelName,
   OPENAI_BASE_URL_PRESETS,
   PROVIDER_LABELS,
@@ -28,11 +35,16 @@ import {
   type AssistantSettings as Settings,
 } from "./providers";
 import { ASSISTANT_SETTINGS_ID } from "./settingsLink";
+import { refreshAgentStatus, useAgentStatus } from "./agentStatus";
+import { useAssistantSettings } from "./useAssistantSettings";
 
 export const STRUCTURE_ONLY_NOTE =
-  "Only the structure of the current connection (table and column names, types, DDL) is sent to the provider — never row data or cell values.";
+  "The structure of the current connection (table and column names, types, DDL) is sent with each message. The assistant can also run queries through its tools: reads follow the connection’s safe mode, changes need your approval, and the rows they return are sent to the provider.";
 
 type TextKey =
+  | "assistantClaudeCodePath"
+  | "assistantCodexPath"
+  | "assistantOpenaiBaseUrl"
   | "assistantOpenaiBaseUrl"
   | "assistantOpenaiModel"
   | "assistantOllamaBaseUrl"
@@ -115,8 +127,8 @@ function TextPrefField({
   );
 }
 
-/** The provider's API key: stored in the Keychain, replaced or removed here (never shown). */
-function ApiKeyRow({ provider }: { provider: Exclude<AssistantProvider, "ollama"> }) {
+/** The provider's API key: stored in the system's secret store, replaced or removed here (never shown). */
+function ApiKeyRow({ provider }: { provider: "anthropic" | "openai" }) {
   const id = useId();
   const status = useAssistantKeys((s) => s.status);
   const stored = status ? status[provider] : null;
@@ -127,7 +139,7 @@ function ApiKeyRow({ provider }: { provider: Exclude<AssistantProvider, "ollama"
     try {
       await saveKey(provider, key);
       setDraft("");
-      toast.success(key ? "API key saved in the Keychain" : "API key removed");
+      toast.success(key ? `API key saved in the ${SECRET_STORE}` : "API key removed");
     } catch (err) {
       toast.error("Could not save the API key", { description: toIpcError(err).message });
     } finally {
@@ -140,10 +152,10 @@ function ApiKeyRow({ provider }: { provider: Exclude<AssistantProvider, "ollama"
       label="API key"
       description={
         stored
-          ? "Stored in the macOS Keychain. Type a new key to replace it."
+          ? `Stored in the ${SECRET_STORE}. Type a new key to replace it.`
           : providerNeedsKey(provider)
-            ? "Required. Kept in the macOS Keychain, never in preferences."
-            : "Optional (local servers such as LM Studio need none). Kept in the macOS Keychain."
+            ? `Required. Kept in the ${SECRET_STORE}, never in preferences.`
+            : `Optional (local servers such as LM Studio need none). Kept in the ${SECRET_STORE}.`
       }
     >
       <form
@@ -245,26 +257,173 @@ function TestRow({ settings }: { settings: Settings }) {
   );
 }
 
+const pathError = (v: string) => (isCliPath(v) ? null : "Not a valid path");
+
+/** Claude Code / Codex: model, the executable, whether it is installed and signed in. */
+function AgentRows({
+  provider,
+  settings,
+}: {
+  provider: "claudeCode" | "codex";
+  settings: Settings;
+}) {
+  const codex = provider === "codex";
+  const path = (codex ? settings.assistantCodexPath : settings.assistantClaudeCodePath) || null;
+  const entry = useAgentStatus(provider, path);
+  const [busy, setBusy] = useState(false);
+  const status = entry?.kind === "ready" ? entry.status : null;
+  const models: readonly string[] = codex ? CODEX_MODELS : CLAUDE_CODE_MODELS;
+  const model = codex ? settings.assistantCodexModel : settings.assistantClaudeCodeModel;
+  const [login, setLogin] = useState<AssistantAgentLogin | null>(null);
+  const signIn = async () => {
+    setBusy(true);
+    try {
+      const started = await ipc.assistant.agentLogin(provider, path);
+      setLogin(started);
+      toast.success(`${PROVIDER_LABELS[provider]} sign-in started`, {
+        description: started.message,
+      });
+    } catch (err) {
+      toast.error("Could not start the sign-in", { description: toIpcError(err).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <SettingRow id={`pref-assistant-${provider}-model`} label="Model">
+        <Select
+          value={models.includes(model) ? model : "default"}
+          onValueChange={(v) =>
+            setPref(codex ? "assistantCodexModel" : "assistantClaudeCodeModel", v)
+          }
+        >
+          <SelectTrigger id={`pref-assistant-${provider}-model`} size="sm" className="w-44 text-xs">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent data-scope="dialog">
+            {models.map((m) => (
+              <SelectItem key={m} value={m} className="text-xs">
+                {m === "default" ? "Default" : m}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingRow>
+      {codex && (
+        <SettingRow id="pref-assistant-codex-effort" label="Reasoning">
+          <Select
+            value={settings.assistantCodexEffort}
+            onValueChange={(v) => setPref("assistantCodexEffort", v)}
+          >
+            <SelectTrigger id="pref-assistant-codex-effort" size="sm" className="w-44 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent data-scope="dialog">
+              {CODEX_EFFORTS.map((e) => (
+                <SelectItem key={e} value={e} className="text-xs">
+                  {CODEX_EFFORT_LABELS[e]}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </SettingRow>
+      )}
+      <SettingRow
+        id={`pref-assistant-${provider}-path`}
+        label="Executable"
+        description={`Empty: ${codex ? "codex" : "claude"} found on PATH or in the usual install folders.`}
+      >
+        <TextPrefField
+          id={`pref-assistant-${provider}-path`}
+          prefKey={codex ? "assistantCodexPath" : "assistantClaudeCodePath"}
+          validate={pathError}
+          placeholder={codex ? "codex" : "claude"}
+        />
+      </SettingRow>
+      <SettingRow
+        label="Status"
+        description={
+          entry === null || entry.kind === "loading" ? (
+            "Checking…"
+          ) : entry.kind === "error" ? (
+            <span className="text-error">{entry.message}</span>
+          ) : (
+            <span
+              role="status"
+              className={
+                status?.installed && status.loggedIn !== false
+                  ? "text-foreground flex gap-1"
+                  : "text-error flex gap-1"
+              }
+            >
+              {status?.installed && status.loggedIn !== false ? (
+                <CheckCircle2 aria-hidden className="text-success mt-px size-3 shrink-0" />
+              ) : (
+                <XCircle aria-hidden className="mt-px size-3 shrink-0" />
+              )}
+              {status?.installed
+                ? `${status.version ?? "Installed"} — ${status.message}`
+                : status?.message}
+            </span>
+          )
+        }
+      >
+        <div className="flex items-center gap-1.5">
+          {status?.installed && status.loggedIn === false && (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void signIn()}>
+              Sign In…
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={entry?.kind === "loading"}
+            onClick={() => void refreshAgentStatus(provider, path)}
+          >
+            Refresh
+          </Button>
+        </div>
+      </SettingRow>
+      {login?.url && (
+        <SettingRow
+          label="Sign-in page"
+          description={
+            <span className="selectable font-mono break-all" title={login.url}>
+              {login.url}
+            </span>
+          }
+        >
+          <Button size="sm" variant="outline" onClick={() => void openSignInPage(login.url!)}>
+            Open
+          </Button>
+        </SettingRow>
+      )}
+    </>
+  );
+}
+
+/** Opens the agent's sign-in page in the default browser (only https pages). */
+async function openSignInPage(url: string): Promise<void> {
+  if (!url.startsWith("https://")) return;
+  try {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(url);
+  } catch (err) {
+    toast.error("Could not open the sign-in page", { description: toIpcError(err).message });
+  }
+}
+
 /**
  * Settings ▸ AI Assistant: the TablePlus toggle "Enable Assistant tab on the right
- * sidebar", then the provider (Anthropic, OpenAI-compatible, Ollama), its model / server and key.
+ * sidebar", then the provider (Anthropic, OpenAI-compatible, Ollama, Claude Code, Codex), its
+ * model / server and key, or the agent CLI's path and sign-in.
  */
 export function AssistantSettingsGroup() {
   const enabled = usePrefs((p) => p.assistantEnabled);
   const provider = usePrefs((p) => p.assistantProvider);
-  const anthropicModel = usePrefs((p) => p.assistantAnthropicModel);
-  const openaiBaseUrl = usePrefs((p) => p.assistantOpenaiBaseUrl);
-  const openaiModel = usePrefs((p) => p.assistantOpenaiModel);
-  const ollamaBaseUrl = usePrefs((p) => p.assistantOllamaBaseUrl);
-  const ollamaModel = usePrefs((p) => p.assistantOllamaModel);
-  const settings: Settings = {
-    assistantProvider: provider,
-    assistantAnthropicModel: anthropicModel,
-    assistantOpenaiBaseUrl: openaiBaseUrl,
-    assistantOpenaiModel: openaiModel,
-    assistantOllamaBaseUrl: ollamaBaseUrl,
-    assistantOllamaModel: ollamaModel,
-  };
+  const settings: Settings = useAssistantSettings();
+  const anthropicModel = settings.assistantAnthropicModel;
   useEffect(() => {
     void refreshKeyStatus();
   }, []);
@@ -401,10 +560,12 @@ export function AssistantSettingsGroup() {
           </>
         )}
 
+        {isCliProvider(provider) && <AgentRows provider={provider} settings={settings} />}
+
         {providerUsesKey(provider) && (
-          <ApiKeyRow key={provider} provider={provider as Exclude<AssistantProvider, "ollama">} />
+          <ApiKeyRow key={provider} provider={provider as "anthropic" | "openai"} />
         )}
-        <TestRow settings={settings} />
+        {!isCliProvider(provider) && <TestRow settings={settings} />}
       </SettingGroup>
     </div>
   );

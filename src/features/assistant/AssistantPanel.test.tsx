@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { actions as actionRegistry } from "@/features/palette/actions";
 import { InspectorPanel } from "@/features/inspector/InspectorPanel";
 import { ipc } from "@/lib/ipc";
-import { resetMockAssistant } from "@/lib/ipc/mock/assistant";
+import { resetMockAssistant, mockAssistantRequests } from "@/lib/ipc/mock/assistant";
 import { resetMockSettings } from "@/lib/ipc/mock/settings";
 import { useConnectionsStore } from "@/stores/connections";
 import { resetPrefsForTests, setPref } from "@/stores/prefs";
@@ -53,7 +53,7 @@ describe("Assistant tab", () => {
       "true",
     );
     expect(screen.getByText(`Ask about ${info.name}`)).toBeInTheDocument();
-    expect(screen.getAllByText(/never row data/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/rows they return are sent/).length).toBeGreaterThan(0);
 
     const box = screen.getByRole("textbox", { name: "Message the assistant" });
     fireEvent.change(box, { target: { value: "Show me recent users" } });
@@ -73,9 +73,73 @@ describe("Assistant tab", () => {
     fireEvent.click(within(code as HTMLElement).getByRole("button", { name: "Copy code" }));
     expect(actions.copyText).toHaveBeenCalledWith(expect.stringMatching(/^SELECT/), "SQL");
 
-    // Clear empties the conversation.
-    fireEvent.click(screen.getByRole("button", { name: "Clear conversation" }));
+    // ⋮ ▸ New Chat empties the conversation.
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Assistant menu" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "New Chat" }));
     expect(screen.getByText(`Ask about ${info.name}`)).toBeInTheDocument();
+  });
+
+  it("runs read_query through the safe-mode check and shows the call", async () => {
+    await setup();
+    fireEvent.click(screen.getByRole("radio", { name: "Assistant" }));
+    const box = screen.getByRole("textbox", { name: "Message the assistant" });
+    fireEvent.change(box, { target: { value: "How many users are there?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const log = screen.getByRole("log", { name: "Assistant conversation" });
+    const card = await within(log).findByRole("group", { name: "Tool call read_query" });
+    expect(card).toHaveTextContent("SELECT count(*)");
+    await waitFor(() => expect(card).toHaveTextContent("1 row"));
+    await waitFor(() => expect(log).toHaveTextContent("There are 42 users."));
+  });
+
+  it("asks before execute_query and tells the model when it is rejected", async () => {
+    await setup();
+    fireEvent.click(screen.getByRole("radio", { name: "Assistant" }));
+    const box = screen.getByRole("textbox", { name: "Message the assistant" });
+    fireEvent.change(box, { target: { value: "Delete the inactive users" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const log = screen.getByRole("log", { name: "Assistant conversation" });
+    const card = await within(log).findByRole("group", { name: "Tool call execute_query" });
+    await waitFor(() => expect(card).toHaveTextContent("Approval required to execute query"));
+    expect(card).toHaveTextContent("DELETE FROM users");
+    fireEvent.click(within(card).getByRole("button", { name: "Reject" }));
+    await waitFor(() => expect(log).toHaveTextContent("I did not run it"));
+    expect(card).toHaveTextContent("nothing was sent");
+
+    fireEvent.change(box, { target: { value: "Delete the inactive users" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(within(log).getAllByRole("group", { name: "Tool call execute_query" })).toHaveLength(
+        2,
+      ),
+    );
+    const second = within(log).getAllByRole("group", { name: "Tool call execute_query" })[1]!;
+    await waitFor(() =>
+      expect(within(second).getByRole("button", { name: "Approve" })).toBeEnabled(),
+    );
+    fireEvent.click(within(second).getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(second).toHaveTextContent("3 rows affected"));
+    await waitFor(() => expect(log).toHaveTextContent("3 rows were deleted"));
+  });
+
+  it("switches to an agent CLI from the composer", async () => {
+    await setup();
+    fireEvent.click(screen.getByRole("radio", { name: "Assistant" }));
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Provider" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Claude Code" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Provider" })).toHaveTextContent("Claude Code"),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Message the assistant" }), {
+      target: { value: "hi" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(mockAssistantRequests.length).toBe(1));
+    expect(mockAssistantRequests[0]!.provider).toMatchObject({
+      provider: "claudeCode",
+      model: "default",
+      cliPath: null,
+    });
   });
 
   it("links a missing key to Settings", async () => {

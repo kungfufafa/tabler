@@ -1,6 +1,7 @@
 //! The AI Assistant tab of the right sidebar: provider settings, chat requests, the stream of
-//! events a reply arrives in, and how a request failed. Only the STRUCTURE of the active
-//! connection (names, types, DDL) is ever sent to a provider — never rows or cell values.
+//! events a reply arrives in (text, tool calls and their approvals), and how a request failed. The
+//! STRUCTURE of the active connection goes with each request; rows reach the provider only as
+//! results of the tool calls the user's safe mode and approval let through.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -20,6 +21,12 @@ pub enum AssistantProvider {
     Openai,
     /// A local Ollama server's native `/api/chat` (no API key).
     Ollama,
+    /// The Claude Code CLI (`claude -p --output-format stream-json`), signed in on its own; the
+    /// database tools reach it through a local MCP server (`assistant::mcp_http`).
+    #[serde(rename = "claudeCode")]
+    ClaudeCode,
+    /// The Codex CLI (`codex app-server`, JSON-RPC over stdio), signed in on its own.
+    Codex,
 }
 
 impl AssistantProvider {
@@ -29,7 +36,17 @@ impl AssistantProvider {
             AssistantProvider::Anthropic => "assistant:anthropic",
             AssistantProvider::Openai => "assistant:openai",
             AssistantProvider::Ollama => "assistant:ollama",
+            AssistantProvider::ClaudeCode => "assistant:claude-code",
+            AssistantProvider::Codex => "assistant:codex",
         }
+    }
+
+    /// An agent CLI that runs on the user's machine and signs in by itself (no API key here).
+    pub fn is_cli(self) -> bool {
+        matches!(
+            self,
+            AssistantProvider::ClaudeCode | AssistantProvider::Codex
+        )
     }
 }
 
@@ -44,6 +61,27 @@ pub struct AssistantProviderConfig {
     /// (`http://localhost:11434`). Ignored for Anthropic.
     #[ts(optional = nullable)]
     pub base_url: Option<String>,
+    /// Claude Code / Codex: the executable chosen in Settings (None: found on PATH).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub cli_path: Option<String>,
+    /// Codex: reasoning effort (`low` / `medium` / `high` / `xhigh`; None: Codex's default).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning: Option<String>,
+}
+
+impl AssistantProviderConfig {
+    /// A config with only provider, model and base URL (tests, HTTP providers).
+    pub fn new(provider: AssistantProvider, model: &str, base_url: Option<&str>) -> Self {
+        AssistantProviderConfig {
+            provider,
+            model: model.to_string(),
+            base_url: base_url.map(str::to_string),
+            cli_path: None,
+            reasoning: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -129,6 +167,109 @@ pub enum AssistantEvent {
     Delta { text: String },
     /// A short notice to show with the reply (e.g. another model continued after a decline).
     Notice { message: String },
+    /// The model calls a database tool (`connection_status`, `read_query`, `execute_query`).
+    ToolCall {
+        call_id: String,
+        tool: AssistantTool,
+        #[ts(optional = nullable)]
+        sql: Option<String>,
+    },
+    /// A tool call waits for the renderer: the connection's safe mode (`guardExecution`) and,
+    /// for `execute_query`, the user's approval. Answer with `assistant_tool_respond`; nothing
+    /// is sent to the server before that.
+    ToolApproval {
+        call_id: String,
+        tool: AssistantTool,
+        sql: String,
+        /// The SQL changes data or the server (execute_query): the approval popover shows.
+        write: bool,
+        /// Seconds until the call is refused unanswered.
+        timeout_secs: u32,
+    },
+    /// A tool call ended; `summary` is what the chat shows ("12 rows", "Rejected by you").
+    ToolResult {
+        call_id: String,
+        summary: String,
+        is_error: bool,
+    },
+}
+
+/// The database tools the assistant offers its model (TablePlus's set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AssistantTool {
+    ConnectionStatus,
+    ReadQuery,
+    ExecuteQuery,
+}
+
+impl AssistantTool {
+    pub const ALL: [AssistantTool; 3] = [
+        AssistantTool::ConnectionStatus,
+        AssistantTool::ReadQuery,
+        AssistantTool::ExecuteQuery,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AssistantTool::ConnectionStatus => "connection_status",
+            AssistantTool::ReadQuery => "read_query",
+            AssistantTool::ExecuteQuery => "execute_query",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<AssistantTool> {
+        // Agents prefix MCP tools with their server (`mcp__tabler__read_query`).
+        let bare = name.rsplit("__").next().unwrap_or(name);
+        AssistantTool::ALL.into_iter().find(|t| t.name() == bare)
+    }
+}
+
+/// The renderer's answer to a `ToolApproval`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AssistantToolDecision {
+    pub request_id: String,
+    pub call_id: String,
+    pub approved: bool,
+    /// Why not (told to the model): "Rejected by the user", "Safe mode declined"…
+    #[ts(optional = nullable)]
+    pub reason: Option<String>,
+}
+
+/// What starting an agent CLI's sign-in gave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AssistantAgentLogin {
+    /// The sign-in page the CLI printed, to open or show when no browser opened.
+    #[ts(optional = nullable)]
+    pub url: Option<String>,
+    /// What to do next ("Finish signing in in the browser, then press Refresh.").
+    pub message: String,
+}
+
+/// Settings ▸ AI Assistant and the composer: whether an agent CLI is usable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AssistantAgentStatus {
+    pub provider: AssistantProvider,
+    pub installed: bool,
+    /// The executable that runs.
+    #[ts(optional = nullable)]
+    pub path: Option<String>,
+    #[ts(optional = nullable)]
+    pub version: Option<String>,
+    /// None: unknown (the CLI could not tell).
+    #[ts(optional = nullable)]
+    pub logged_in: Option<bool>,
+    /// "Logged in using ChatGPT (me@example.com)", "Not logged in", "Claude Code not found…".
+    pub message: String,
+    /// Models the composer offers for this agent.
+    pub models: Vec<String>,
 }
 
 /// Why a request failed; shown inline in the chat.
