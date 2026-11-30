@@ -2,13 +2,12 @@ import { useEffect } from "react";
 import { AppearanceHost } from "@/features/appearance";
 import { LockHost } from "@/features/lock/LockHost";
 import { actions } from "@/features/palette/actions";
-import { UI_STORAGE_KEY } from "@/features/settings/crossWindow";
+import { useUiStoreFollowsOtherWindows } from "@/features/settings/crossWindow";
 import { PrefsLoader } from "@/features/settings/SettingsPanel";
 import { SettingsWindow } from "@/features/settings/SettingsWindow";
 import { checkForUpdates } from "@/features/updater/store";
 import { UpdateDialog } from "@/features/updater/UpdateDialog";
 import { useKeymapVersion } from "@/lib/keys/keymap";
-import { useUiStore } from "@/stores/ui";
 
 /**
  * Settings ▸ General ▸ Check Now and the menu's Check for Updates… chosen here: the update dialog
@@ -17,22 +16,6 @@ import { useUiStore } from "@/stores/ui";
 function UpdateCheckHost() {
   useEffect(() => actions.register("app.check-updates", checkForUpdates), []);
   return <UpdateDialog />;
-}
-
-/**
- * Keeps this window's copy of the UI store (`tabler.ui`: the theme, the panels…) current when an
- * app window writes it, so the theme picked here saves the panels as they are now, not as they
- * were when Settings opened. (`installCrossWindowSync` only follows the theme: an app window keeps
- * its own panels.)
- */
-function useUiStoreFollowsOtherWindows(): void {
-  useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === UI_STORAGE_KEY) void useUiStore.persist.rehydrate();
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
 }
 
 /**

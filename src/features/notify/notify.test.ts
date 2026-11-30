@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
-import { appInBackground, notifyInBackground, NOTIFY_ASKED_KEY, type NotifyApi } from "./notify";
+import {
+  appInBackground,
+  exportInBackground,
+  notifyInBackground,
+  NOTIFY_ASKED_KEY,
+  setOwnedWindowFocused,
+  type NotifyApi,
+} from "./notify";
 
 function fakeApi(granted: boolean, answer = "granted") {
   const api = {
@@ -12,6 +19,31 @@ function fakeApi(granted: boolean, answer = "granted") {
 }
 
 const inBackground = () => true;
+
+describe("export completion focus", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("suppresses notifications when native focus returns after the save picker closes", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const nativeFocus = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const background = exportInBackground(nativeFocus);
+    await vi.runAllTimersAsync();
+    await expect(background).resolves.toBe(false);
+    expect(nativeFocus).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows notifications if no Tabler window regains focus", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const background = exportInBackground(async () => false);
+    await vi.runAllTimersAsync();
+    await expect(background).resolves.toBe(true);
+  });
+});
 
 describe("notifyInBackground", () => {
   beforeEach(() => {
@@ -80,5 +112,16 @@ describe("notifyInBackground", () => {
     expect(appInBackground({ hasFocus: () => true, visibilityState: "visible" })).toBe(false);
     expect(appInBackground({ hasFocus: () => false, visibilityState: "visible" })).toBe(true);
     expect(appInBackground({ hasFocus: () => true, visibilityState: "hidden" })).toBe(true);
+  });
+
+  it("is not in the background while a window it owns (Export) has the focus", () => {
+    const blurred = { hasFocus: () => false, visibilityState: "visible" as const };
+    setOwnedWindowFocused(true);
+    try {
+      expect(appInBackground(blurred)).toBe(false);
+    } finally {
+      setOwnedWindowFocused(false);
+    }
+    expect(appInBackground(blurred)).toBe(true);
   });
 });

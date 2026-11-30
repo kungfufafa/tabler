@@ -409,6 +409,34 @@ registerMock("disconnect", ({ connectionId }) => {
 registerMock("list_connections", () =>
   [...connections.values()].map(({ profile: _p, ...info }) => info),
 );
+registerMock("same_connection_source", ({ oldId, newId }) => {
+  const old = conn(oldId as string);
+  const next = conn(newId as string);
+  const { profile: a } = old;
+  const { profile: b } = next;
+  const sourceOptions = (options: ConnectionProfile["options"]) => ({
+    ...options,
+    tag: undefined,
+    safeMode: undefined,
+    defaultRowLimit: undefined,
+    lazyLoad: undefined,
+    connectTimeoutSecs: undefined,
+  });
+  return (
+    a.id === b.id &&
+    a.driver === b.driver &&
+    a.host === b.host &&
+    a.port === b.port &&
+    a.user === b.user &&
+    a.sqlitePath === b.sqlitePath &&
+    JSON.stringify(a.ssh) === JSON.stringify(b.ssh) &&
+    a.ssl === b.ssl &&
+    a.sslCaPath === b.sslCaPath &&
+    JSON.stringify(sourceOptions(a.options)) === JSON.stringify(sourceOptions(b.options)) &&
+    old.currentDatabase === next.currentDatabase &&
+    old.currentUser === next.currentUser
+  );
+});
 registerMock("ping", ({ connectionId }) =>
   connections.has(connectionId as string) ? "connected" : "disconnected",
 );

@@ -5,7 +5,8 @@ const SURFACE_WAIT_MS = 3000;
 const SURFACE_POLL_MS = 40;
 
 function findTabSurface(exclude: Element | null): HTMLElement | null {
-  for (const el of document.querySelectorAll<HTMLElement>(TAB_SURFACE)) {
+  const root = document.querySelector('[data-slot="tab-group"][data-focused="true"]') ?? document;
+  for (const el of root.querySelectorAll<HTMLElement>(TAB_SURFACE)) {
     if (el === exclude) continue;
     if (!el.closest("[role='dialog'], [role='alertdialog'], [data-scope='sidebar']")) return el;
   }

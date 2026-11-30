@@ -1,6 +1,6 @@
 import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 import { ChevronRight, Database, Eye, FileDown, Search, Table2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { FormError } from "@/components/FormError";
 import { KbdHint } from "@/components/KbdHint";
@@ -12,7 +12,13 @@ import { Input } from "@/components/ui/input";
 import { useCurrentSchema, useDatabases } from "@/features/sidebar/useSchemaTree";
 import { Segmented } from "@/features/settings/controls";
 import { connectionCaps, useCaps } from "@/lib/caps";
-import { ipc, toIpcError, type TableRef, type TableSummary } from "@/lib/ipc";
+import {
+  ipc,
+  toIpcError,
+  type ExportTablesRequest,
+  type TableRef,
+  type TableSummary,
+} from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useConnectionsStore } from "@/stores/connections";
 import { Progress } from "./ExportDialog";
@@ -43,11 +49,14 @@ import {
 import {
   cancelExport,
   closeExport,
+  currentExportSelection,
   openExport,
   runExportTables,
+  saveTablesExportDraft,
   useExportStore,
   type ExportSourceSpec,
   type OpenExportArgs,
+  type TablesGroupLabel,
 } from "./store";
 import { useConnectionCharset } from "./useConnectionCharset";
 import {
@@ -56,6 +65,8 @@ import {
   groupChosen,
   hasSeveralSchemas,
   matchTables,
+  tableKey,
+  tableKeyDatabase,
   tableLabel,
   treeTables,
   uniqueDatabaseBases,
@@ -77,6 +88,19 @@ const isView = (t: TableSummary) =>
   t.kind === "view" || t.kind === "materializedView" || t.kind === "systemView";
 
 const NO_TABLES: TreeTable[] = [];
+
+/** Serializable form choices for this export session; never includes a destination picker. */
+export interface TablesExportDraft {
+  options: ExportOptions;
+  rememberedEncoding: ExportOptions["encoding"];
+  encodingTouched: boolean;
+  batchText: string;
+  search: string;
+  expanded: Db[];
+  opened: Db[];
+  checked: string[];
+  pending: [Db, Pending][];
+}
 
 /** The part of each database's query the dialog uses (stable while nothing changes). */
 function combineTables(results: ReadonlyArray<UseQueryResult<TableSummary[]>>) {
@@ -115,11 +139,28 @@ function pendingKeys(pending: Pending, tables: readonly TreeTable[]): string[] {
  * databases go into one folder, a file or folder per database. "Export Single Table…" switches to
  * the single-table export of the one table checked.
  */
-export function TablesExportForm({ target }: { target: OpenExportArgs }) {
+export interface TablesExportActions {
+  run: (connectionId: string, reqs: ExportTablesRequest[], labels: TablesGroupLabel[]) => void;
+  cancel: () => void;
+  close: () => void;
+  single: (connectionId: string, table: TableRef) => void;
+}
+
+export function TablesExportForm({
+  target,
+  actions,
+  onDraftChange = saveTablesExportDraft,
+}: {
+  target: OpenExportArgs;
+  actions?: TablesExportActions;
+  onDraftChange?: (session: number, draft: TablesExportDraft) => void;
+}) {
   const source = target.source as TablesSource;
   const { connectionId } = target;
   const run = useExportStore((s) => s.run);
   const error = useExportStore((s) => s.error);
+  const session = useExportStore((s) => s.session);
+  const [draft] = useState(() => useExportStore.getState().tablesDraft);
   const driver = useConnectionsStore((s) => s.byId[connectionId]?.info.driver ?? null);
   const sessionDb = useConnectionsStore(
     (s) => s.byId[connectionId]?.info.currentDatabase ?? s.byId[connectionId]?.info.name ?? null,
@@ -143,7 +184,10 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
   }, [leveled, dbList.data, currentDb]);
 
   const [options, setOptions] = useState<ExportOptions>(() =>
-    withOfferedFormat(loadExportOptions(), formatsFor(connectionCaps(connectionId))),
+    withOfferedFormat(
+      draft?.options ?? loadExportOptions(),
+      formatsFor(connectionCaps(connectionId)),
+    ),
   );
   // Only the formats the session writes (no SQL script without SQL export).
   const caps = useCaps(connectionId);
@@ -151,33 +195,62 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
   useEffect(() => setOptions((o) => withOfferedFormat(o, formats)), [formats]);
   // Connection ▸ View Using Encoding: the files follow it until the encoding is chosen here (and
   // the remembered choice is not overwritten by it).
-  const rememberedEncoding = useRef(options.encoding);
+  const rememberedEncoding = useRef(draft?.rememberedEncoding ?? options.encoding);
   const charset = useConnectionCharset(connectionId);
   const followed = encodingForCharset(charset);
-  const [encodingTouched, setEncodingTouched] = useState(false);
+  const [encodingTouched, setEncodingTouched] = useState(draft?.encodingTouched ?? false);
   useEffect(() => {
     if (followed && !encodingTouched)
       setOptions((o) => (o.encoding === followed ? o : { ...o, encoding: followed }));
   }, [followed, encodingTouched]);
   const following = followed !== null && !encodingTouched && options.encoding === followed;
-  const [batchText, setBatchText] = useState(() => String(options.sql.batchSize));
-  const [search, setSearch] = useState("");
-  const [expanded, setExpanded] = useState<Set<Db>>(() => new Set([currentDb]));
+  const [batchText, setBatchText] = useState(
+    () => draft?.batchText ?? String(options.sql.batchSize),
+  );
+  const [search, setSearch] = useState(draft?.search ?? "");
+  const [expanded, setExpanded] = useState<Set<Db>>(() => new Set(draft?.expanded ?? [currentDb]));
   // Every database ever opened: their tables stay loaded (and checked) when they are closed.
-  const [opened, setOpened] = useState<Db[]>(() => [currentDb]);
-  const [checked, setChecked] = useState<Set<string>>(() => new Set());
+  const [opened, setOpened] = useState<Db[]>(() => draft?.opened ?? [currentDb]);
+  const [checked, setChecked] = useState<Set<string>>(() => new Set(draft?.checked));
   const [pending, setPending] = useState<Map<Db, Pending>>(
     () =>
-      new Map([
-        [
-          currentDb,
-          source.all
-            ? { kind: "schema", schema: driver === "postgres" ? schema : null }
-            : { kind: "tables", tables: source.tables },
+      new Map(
+        draft?.pending ?? [
+          [
+            currentDb,
+            source.all
+              ? { kind: "schema", schema: driver === "postgres" ? schema : null }
+              : { kind: "tables", tables: source.tables },
+          ],
         ],
-      ]),
+      ),
   );
   const [picking, setPicking] = useState(false);
+
+  useLayoutEffect(() => {
+    onDraftChange(session, {
+      options,
+      rememberedEncoding: rememberedEncoding.current,
+      encodingTouched,
+      batchText,
+      search,
+      expanded: [...expanded],
+      opened,
+      checked: [...checked],
+      pending: [...pending],
+    });
+  }, [
+    onDraftChange,
+    session,
+    options,
+    encodingTouched,
+    batchText,
+    search,
+    expanded,
+    opened,
+    checked,
+    pending,
+  ]);
 
   const queries = useQueries({
     queries: opened.map((db) => ({
@@ -276,6 +349,20 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
 
   const groups = groupChosen(databases, loaded, checked, currentDb);
   const chosen = groups.flatMap((g) => g.tables);
+  const incompleteSelection = pending.size > 0 || chosen.length !== checked.size;
+  const chosenKeys = incompleteSelection
+    ? new Set(groups.flatMap((g) => g.tables.map((t) => tableKey(g.database, t))))
+    : checked;
+  const missingDbs = new Set(
+    [...checked].filter((key) => !chosenKeys.has(key)).map(tableKeyDatabase),
+  );
+  const loadingSelection =
+    (missingDbs.size > 0 && leveled && dbList.isPending) ||
+    opened.some(
+      (db, i) =>
+        (queries[i]?.isPending && (pending.has(db) || missingDbs.has(db))) ||
+        (pending.has(db) && loaded.has(db)),
+    );
   const severalDbs = groups.length > 1;
   const loadedCount = [...loaded.values()].reduce((n, l) => n + l.length, 0);
 
@@ -287,11 +374,18 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
     !options.sql.structure &&
     !options.sql.dropTable;
   const csvIssue = options.format === "csv" ? csvProblem(options.csv) : null;
-  const canSubmit = !running && !picking && chosen.length > 0 && !nothing && csvIssue === null;
+  const canSubmit =
+    !running &&
+    !picking &&
+    !incompleteSelection &&
+    chosen.length > 0 &&
+    !nothing &&
+    csvIssue === null;
   // Another PostgreSQL database than the session's: read through a session of its own.
   const dbParam = (db: Db) => (db === currentDb ? null : db);
   const single = groups.length === 1 && groups[0]!.tables.length === 1 ? groups[0]! : null;
-  const singleTable = single && single.database === currentDb ? single.tables[0]! : null;
+  const singleTable =
+    !incompleteSelection && single && single.database === currentDb ? single.tables[0]! : null;
 
   const fileBase = (db: Db) =>
     db !== null && db !== currentDb
@@ -300,6 +394,8 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
 
   const submit = async () => {
     if (!canSubmit) return;
+    const isCurrent = currentExportSelection();
+    if (!isCurrent()) return;
     const finalOptions: ExportOptions = {
       ...options,
       sql: { ...options.sql, batchSize: clampBatchSize(Number.parseInt(batchText, 10)) },
@@ -318,12 +414,13 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
             )
           : await pickExportFolder(loadLastDir());
     } catch (e) {
-      toast.error("Could not open the dialog", { description: toIpcError(e).message });
+      if (isCurrent())
+        toast.error("Could not open the dialog", { description: toIpcError(e).message });
       return;
     } finally {
       setPicking(false);
     }
-    if (!destination) return;
+    if (!destination || !isCurrent()) return;
     saveExportOptions(
       following ? { ...finalOptions, encoding: rememberedEncoding.current } : finalOptions,
     );
@@ -354,9 +451,9 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
       useExportStore.setState({ error: toIpcError(e).message });
       return;
     }
-    void runExportTables(connectionId, reqs, {
-      labels: groups.map((g) => ({ database: g.database })),
-    });
+    const labels = groups.map((g) => ({ database: g.database }));
+    if (actions) actions.run(connectionId, reqs, labels);
+    else void runExportTables(connectionId, reqs, { labels });
   };
 
   const onSubmit = (e: FormEvent) => {
@@ -481,7 +578,10 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
       }}
       className="flex min-h-0 flex-1 flex-col"
     >
-      <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
+      {/* The dialog's close button sits at the right; the window has its title bar's. */}
+      <DialogHeader
+        className={cn("border-border shrink-0 gap-1 border-b px-4 py-3", !actions && "pr-12")}
+      >
         <DialogTitle className="flex items-center gap-2 text-sm">
           <FileDown aria-hidden className="text-brand size-4 shrink-0" />
           Export
@@ -662,6 +762,26 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
               )}
               <Progress run={run} />
             </div>
+          ) : incompleteSelection ? (
+            loadingSelection ? (
+              <QuietStatus delay={400}>Loading selected tables</QuietStatus>
+            ) : (
+              <div className="flex flex-col items-start gap-0.5">
+                <FormError>Some selected tables are unavailable.</FormError>
+                <Button
+                  type="button"
+                  variant="link"
+                  size="xs"
+                  className="h-auto px-0"
+                  onClick={() => {
+                    setChecked(chosenKeys);
+                    setPending(new Map());
+                  }}
+                >
+                  Clear unavailable selections
+                </Button>
+              </div>
+            )
           ) : error ? (
             <FormError clamp title={error}>
               {error}
@@ -674,7 +794,9 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
               className="h-auto px-0"
               title="Export this table with a filter, a column choice or the current page"
               onClick={() =>
-                openExport({ connectionId, source: { kind: "table", table: singleTable } })
+                actions
+                  ? actions.single(connectionId, singleTable)
+                  : openExport({ connectionId, source: { kind: "table", table: singleTable } })
               }
             >
               Export Single Table…
@@ -696,14 +818,19 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => void cancelExport()}
+            onClick={() => (actions ? actions.cancel() : void cancelExport())}
             disabled={run.cancelling}
           >
             Cancel Export
           </Button>
         ) : (
           <>
-            <Button type="button" variant="outline" size="sm" onClick={closeExport}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={actions?.close ?? closeExport}
+            >
               Cancel
             </Button>
             <Button type="submit" size="sm" disabled={!canSubmit}>

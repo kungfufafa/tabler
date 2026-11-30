@@ -20,8 +20,8 @@ use crate::types::caps::Feature;
 use crate::types::driver::{Location, SshSupport};
 use crate::types::profile::{
     ConnStatus, ConnectionInfo, ConnectionProfile, ConnectionStatusEvent,
-    DEFAULT_CONNECT_TIMEOUT_SECS, Driver, PasswordMode, SshAuth, SshConfig, SshPasswordMode,
-    TunnelInfo,
+    DEFAULT_CONNECT_TIMEOUT_SECS, Driver, PasswordMode, ProfileOptions, SshAuth, SshConfig,
+    SshPasswordMode, TunnelInfo,
 };
 
 pub const EVENT_CONNECTION_STATUS: &str = "connection:status";
@@ -613,6 +613,44 @@ pub async fn list_connections(state: State<'_, AppState>) -> Result<Vec<Connecti
     Ok(out)
 }
 
+fn same_source_settings(a: &ConnectionProfile, b: &ConnectionProfile) -> bool {
+    let source_options = |options: &ProfileOptions| ProfileOptions {
+        tag: None,
+        safe_mode: None,
+        default_row_limit: None,
+        lazy_load: None,
+        connect_timeout_secs: None,
+        ..options.clone()
+    };
+    a.id == b.id
+        && a.driver == b.driver
+        && a.host == b.host
+        && a.port == b.port
+        && a.user == b.user
+        && a.sqlite_path == b.sqlite_path
+        && a.ssh == b.ssh
+        && a.ssl == b.ssl
+        && a.ssl_ca_path == b.ssl_ca_path
+        && source_options(&a.options) == source_options(&b.options)
+}
+
+/// Compare the settings used to open the two sessions, not the mutable saved profile.
+#[tauri::command]
+pub async fn same_connection_source(
+    state: State<'_, AppState>,
+    old_id: Uuid,
+    new_id: Uuid,
+) -> Result<bool, AppError> {
+    let old = state.connection(old_id).await?;
+    let new = state.connection(new_id).await?;
+    if !same_source_settings(&old.profile, &new.profile) {
+        return Ok(false);
+    }
+    let old = old.info().await;
+    let new = new.info().await;
+    Ok(old.current_database == new.current_database && old.current_user == new.current_user)
+}
+
 #[tauri::command]
 pub async fn ping(
     app: AppHandle,
@@ -763,7 +801,7 @@ pub async fn accept_host_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::profile::{ProfileOptions, SslMode};
+    use crate::types::profile::{ConnectionTag, SafeModeLevel, SslMode};
 
     fn mysql_over_ssh() -> ConnectionProfile {
         ConnectionProfile {
@@ -795,6 +833,35 @@ mod tests {
             updated_at: String::new(),
             last_connected_at: None,
         }
+    }
+
+    #[test]
+    fn reconnect_checks_the_session_settings_even_when_the_profile_id_and_database_match() {
+        let original = mysql_over_ssh();
+        let mut restored = original.clone();
+        restored.name = "Renamed".into();
+        restored.options.safe_mode = Some(SafeModeLevel::Alert);
+        restored.options.tag = Some(ConnectionTag::Testing);
+        restored.options.default_row_limit = Some(50);
+        restored.options.lazy_load = Some(true);
+        restored.options.connect_timeout_secs = Some(30);
+        assert!(same_source_settings(&original, &restored));
+
+        let mut different_host = restored.clone();
+        different_host.host = Some("10.0.0.6".into());
+        assert!(!same_source_settings(&original, &different_host));
+
+        let mut different_tunnel = restored.clone();
+        different_tunnel.ssh.as_mut().unwrap().host = "other-bastion".into();
+        assert!(!same_source_settings(&original, &different_tunnel));
+
+        let mut different_startup = restored.clone();
+        different_startup.options.startup_sql = Some("USE another_database".into());
+        assert!(!same_source_settings(&original, &different_startup));
+
+        let mut different_file = restored;
+        different_file.sqlite_path = Some("/other.sqlite".into());
+        assert!(!same_source_settings(&original, &different_file));
     }
 
     #[test]

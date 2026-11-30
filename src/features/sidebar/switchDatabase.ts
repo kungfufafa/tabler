@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { create } from "zustand";
 import { closeConnectionTabs } from "@/features/connections/closeGuard";
 import { openConnectionOf } from "@/features/connections/openProfile";
+import { beginExportDatabaseSwitch, closeExport, useExportStore } from "@/features/export/store";
 import {
   askConnectionPassword,
   isPromptCancelled,
@@ -70,6 +71,7 @@ async function apply(qc: QueryClient, connectionId: string, database: string): P
   if (busy(connectionId)) return false;
   setPending(connectionId, database);
   try {
+    if (useExportStore.getState().target?.connectionId === connectionId) closeExport();
     const before = useConnectionsStore.getState().byId[connectionId];
     const info = await ipc.connections.switchDatabase(connectionId, database);
     const conns = useConnectionsStore.getState();
@@ -106,11 +108,20 @@ export async function switchDatabase(
   if (!connection) return false;
   if (connection.info.currentDatabase === database) return true;
   if (busy(connectionId)) return false;
-  let applied: Promise<boolean> = Promise.resolve(false);
-  const proceeded = await closeConnectionTabs(connectionId, () => {
-    applied = apply(qc, connectionId, database);
-  });
-  return proceeded && (await applied);
+  const endSwitch = beginExportDatabaseSwitch(connectionId);
+  if (!endSwitch) {
+    toast.error("Wait for the export or database switch to finish.");
+    return false;
+  }
+  try {
+    let applied: Promise<boolean> = Promise.resolve(false);
+    const proceeded = await closeConnectionTabs(connectionId, () => {
+      applied = apply(qc, connectionId, database);
+    });
+    return proceeded && (await applied);
+  } finally {
+    endSwitch();
+  }
 }
 
 // --- per-database workspaces ---------------------------------------------------------------

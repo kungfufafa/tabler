@@ -14,6 +14,8 @@ interface ConnectionsState {
   byId: Record<string, OpenConnection>;
   order: string[];
   activeId: string | null;
+  /** Hidden from the workspace, but still claimed by it while an export finishes. */
+  disconnecting: string[];
   add: (info: ConnectionInfo) => void;
   remove: (connectionId: string) => void;
   setActive: (connectionId: string | null) => void;
@@ -26,6 +28,7 @@ export const useConnectionsStore = create<ConnectionsState>()((set) => ({
   byId: {},
   order: [],
   activeId: null,
+  disconnecting: [],
   add: (info) =>
     set((s) => ({
       byId: {

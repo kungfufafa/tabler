@@ -45,6 +45,32 @@ const WELCOME_SIZE: (f64, f64) = (760.0, 480.0);
 /// The Settings window (TablePlus: "The Settings window holds the settings"): one at most, built
 /// on demand at its own size and centred on the window it was opened from.
 pub const SETTINGS_WINDOW: &str = "settings";
+/// Export Tables windows (`export-<id>`, TablePlus's Export window): at most one for each
+/// workspace window, owned by it. The workspace keeps the connection and runs the export; its
+/// renderer and the child's talk through [`send_export_message`].
+pub const EXPORT_WINDOW_PREFIX: &str = "export-";
+/// Its client area in logical pixels (TablePlus's Export window is about this wide).
+#[cfg(desktop)]
+const EXPORT_SIZE: (f64, f64) = (768.0, 544.0);
+
+/// What a native menu item does while an Export window has the focus.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExportMenu {
+    /// Close (⌘W) closes the Export window itself, never a tab of the workspace behind it.
+    Close,
+    /// App-wide items run in the workspace window it belongs to.
+    Workspace,
+    /// A workspace item: nothing, the user is not looking at the workspace.
+    Ignored,
+}
+
+pub fn export_menu(action: &str) -> ExportMenu {
+    match action {
+        "tab.close" => ExportMenu::Close,
+        "settings.open" | "app.lock" | "app.check-updates" => ExportMenu::Workspace,
+        _ => ExportMenu::Ignored,
+    }
+}
 /// Its client area in logical pixels: TablePlus for Windows's Settings window is 888×654.
 const SETTINGS_SIZE: (f64, f64) = (888.0, 654.0);
 /// Its smallest size: the section list and a section's rows still fit side by side.
@@ -78,7 +104,8 @@ pub fn window_state_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .with_state_flags(window_state_flags())
         // The Welcome and Settings windows always open at the same size, centred (Settings on the
         // window it was opened from), like TablePlus's.
-        .with_denylist(&[WELCOME_WINDOW, SETTINGS_WINDOW]);
+        .with_denylist(&[WELCOME_WINDOW, SETTINGS_WINDOW])
+        .with_filter(|label| !label.starts_with(EXPORT_WINDOW_PREFIX));
     #[cfg(not(target_os = "macos"))]
     let builder = builder.skip_initial_state(MAIN_WINDOW);
     builder.build()
@@ -123,7 +150,7 @@ pub const EVENT_OPEN_PROFILE: &str = "window:open-profile";
 /// runs no workspace, so it owns no connection or session, never holds unsaved work, does not keep
 /// the app open and is not waited for by a quit.
 pub fn is_aux_window(label: &str) -> bool {
-    label == SETTINGS_WINDOW
+    label == SETTINGS_WINDOW || label.starts_with(EXPORT_WINDOW_PREFIX)
 }
 
 /// How many of `labels` are app windows (workspace, Welcome): what the last-window rules count.
@@ -145,8 +172,8 @@ pub fn settings_handles(action: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub struct MenuRoute {
     pub label: String,
-    /// It was chosen while the Settings window had the focus: the workspace window that runs it
-    /// comes to the front, so what it opens is not hidden behind Settings.
+    /// It was chosen while an auxiliary window (Settings, an Export window) had the focus: the
+    /// workspace window that runs it comes to the front, so what it opens is not hidden behind.
     pub raise: bool,
 }
 
@@ -158,8 +185,8 @@ pub fn menu_route(
     action: &str,
     workspace: impl FnOnce() -> Option<String>,
 ) -> Option<MenuRoute> {
-    let settings_focused = focused.is_some_and(is_aux_window);
-    if settings_focused && settings_handles(action) {
+    let aux_focused = focused.is_some_and(is_aux_window);
+    if focused == Some(SETTINGS_WINDOW) && settings_handles(action) {
         return Some(MenuRoute {
             label: SETTINGS_WINDOW.to_string(),
             raise: false,
@@ -167,7 +194,7 @@ pub fn menu_route(
     }
     workspace().map(|label| MenuRoute {
         label,
-        raise: settings_focused,
+        raise: aux_focused,
     })
 }
 
@@ -176,6 +203,30 @@ pub fn menu_route(
 pub fn centered_on(on: (f64, f64, f64, f64), size: (f64, f64)) -> (f64, f64) {
     let (x, y, width, height) = on;
     (x + (width - size.0) / 2.0, y + (height - size.1) / 2.0)
+}
+
+/// Centres a logical-size window on a physical parent frame without converting desktop origins
+/// to logical coordinates. On Windows each monitor can use a different scale factor, so a
+/// logical desktop position can otherwise resolve to a different monitor when the window is built.
+#[cfg(any(test, target_os = "windows"))]
+fn centered_physical_on(
+    on: (i32, i32, u32, u32),
+    size: (f64, f64),
+    scale: f64,
+) -> Option<(i32, i32)> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let (x, y) = centered_on(
+        (
+            f64::from(on.0),
+            f64::from(on.1),
+            f64::from(on.2),
+            f64::from(on.3),
+        ),
+        (size.0 * scale, size.1 * scale),
+    );
+    Some((x.round() as i32, y.round() as i32))
 }
 
 /// The lowest free `w-N` label (N ≥ 2: the main window is the first).
@@ -216,6 +267,8 @@ struct Inner {
     /// The Settings window is being built (`open_settings_window`): a second Settings… meanwhile
     /// (⌘, pressed twice or held) only asks it for its section instead of building another.
     settings_building: bool,
+    /// Export child label → owner; kept before building to route the startup handshake.
+    exports: HashMap<String, String>,
 }
 
 impl Inner {
@@ -398,6 +451,55 @@ impl WindowRegistry {
         self.lock().settings_building = false;
     }
 
+    /// A label for the Export window of `owner`, mapped to it from now on. `None` when `owner` is
+    /// not an app window or already has one (open or being built).
+    pub fn reserve_export(&self, owner: &str) -> Option<String> {
+        if is_aux_window(owner) {
+            return None;
+        }
+        let mut inner = self.lock();
+        if inner.exports.values().any(|value| value == owner) {
+            return None;
+        }
+        let label = format!("{EXPORT_WINDOW_PREFIX}{}", Uuid::new_v4().simple());
+        inner.exports.insert(label.clone(), owner.to_string());
+        Some(label)
+    }
+
+    /// The workspace window an Export window belongs to (`None`: `label` is not one).
+    pub fn export_owner(&self, label: &str) -> Option<String> {
+        self.lock().exports.get(label).cloned()
+    }
+
+    /// The other end of the pair (`child`, its owner) as seen from `from`: the owner for the
+    /// child, the child for its owner, `None` for any other window.
+    pub fn export_peer(&self, from: &str, child: &str) -> Option<String> {
+        let inner = self.lock();
+        let owner = inner.exports.get(child)?;
+        if from == child {
+            Some(owner.clone())
+        } else if from == owner {
+            Some(child.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Removes mappings on either endpoint's destruction and returns the children to destroy.
+    pub fn forget_export(&self, label: &str) -> Vec<String> {
+        let mut inner = self.lock();
+        inner.exports.remove(label);
+        let children: Vec<_> = inner
+            .exports
+            .iter()
+            .filter_map(|(child, owner)| (owner == label).then_some(child.clone()))
+            .collect();
+        for child in &children {
+            inner.exports.remove(child);
+        }
+        children
+    }
+
     /// Windows whose label is reserved and that Tauri does not list yet (being built).
     pub fn building(&self) -> usize {
         self.lock().reserved.len()
@@ -418,7 +520,7 @@ impl WindowRegistry {
             .unwrap_or_default();
         connections.sort();
         inner.born.retain(|l| l != label);
-        if is_aux_window(label) {
+        if label == SETTINGS_WINDOW {
             inner.settings_section = None;
         }
         // The app windows left: the Settings window neither keeps the session nor holds a quit up.
@@ -601,7 +703,27 @@ fn focused_label<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
 /// the front when Settings had the focus.
 pub fn emit_menu_action<R: Runtime>(app: &AppHandle<R>, event: &str, action: &str) {
     let focused = focused_label(app);
-    let route = menu_route(focused.as_deref(), action, || target_label(app));
+    // An Export window has the focus (macOS: the menu bar and its shortcuts stay live; Windows and
+    // Linux give that window no menu). Only the app-wide items reach its workspace window.
+    let owner = focused.as_deref().and_then(|label| {
+        app.try_state::<WindowRegistry>()
+            .and_then(|registry| registry.export_owner(label))
+    });
+    if let (Some(export), Some(_)) = (focused.as_deref(), owner.as_ref()) {
+        match export_menu(action) {
+            ExportMenu::Workspace => {}
+            ExportMenu::Close => {
+                if let Err(e) = app.emit_to(EventTarget::webview_window(export), event, action) {
+                    log::warn!("could not emit {event}: {e}");
+                }
+                return;
+            }
+            ExportMenu::Ignored => return,
+        }
+    }
+    let route = menu_route(focused.as_deref(), action, || {
+        owner.or_else(|| target_label(app))
+    });
     let result = match &route {
         Some(route) => app.emit_to(
             EventTarget::webview_window(route.label.as_str()),
@@ -759,6 +881,140 @@ pub fn open_settings_window<R: Runtime>(
     built
 }
 
+/// Build a child without transferring the connection or export job away from its owner.
+#[cfg(desktop)]
+pub fn open_export_window<R: Runtime>(app: &AppHandle<R>, owner: &str) -> tauri::Result<String> {
+    let registry = app.state::<WindowRegistry>();
+    // The owner asks only when it holds none: one still mapped was left by its earlier page (a
+    // reload) or is still closing. Replaced, so this export does not fall back to the dialog.
+    for stale in registry.forget_export(owner) {
+        if let Some(window) = app.get_webview_window(&stale) {
+            let _ = window.destroy();
+        }
+    }
+    let label = registry.reserve_export(owner).ok_or_else(|| {
+        tauri::Error::Io(std::io::Error::other("an export window is already opening"))
+    })?;
+    let result = (|| {
+        let parent = app
+            .get_webview_window(owner)
+            .ok_or_else(|| tauri::Error::Io(std::io::Error::other("export owner has closed")))?;
+        let mut config = main_window_config(app);
+        config.label = label.clone();
+        config.title = "Export".to_string();
+        (config.width, config.height) = EXPORT_SIZE;
+        (config.min_width, config.min_height) = (Some(620.0), Some(430.0));
+        (config.max_width, config.max_height) = (None, None);
+        config.resizable = true;
+        config.maximizable = false;
+        // An owned window has no taskbar button to come back from (Windows), and a child window
+        // does not go to the Dock on its own (macOS): it is minimized with its workspace.
+        config.minimizable = false;
+        config.maximized = false;
+        config.fullscreen = false;
+        config.decorations = true;
+        // A plain title bar titled "Export" to drag it by, not the workspace's overlay one.
+        #[cfg(target_os = "macos")]
+        {
+            config.title_bar_style = tauri::TitleBarStyle::Visible;
+            config.hidden_title = false;
+            config.traffic_light_position = None;
+        }
+        config.visible = false;
+        config.center = true;
+        (config.x, config.y) = (None, None);
+        // Centred on its workspace, like the Settings window: logical coordinates in the
+        // configuration here, physical ones after the build on Windows (mixed-DPI monitors).
+        #[cfg(not(target_os = "windows"))]
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            parent.outer_position(),
+            parent.outer_size(),
+            parent.scale_factor(),
+        ) && scale > 0.0
+        {
+            let (x, y) = centered_on(
+                (
+                    f64::from(pos.x) / scale,
+                    f64::from(pos.y) / scale,
+                    f64::from(size.width) / scale,
+                    f64::from(size.height) / scale,
+                ),
+                EXPORT_SIZE,
+            );
+            config.center = false;
+            (config.x, config.y) = (Some(x), Some(y));
+        }
+        // Owned by its workspace window: above it, minimized and closed with it, and without a
+        // taskbar button of its own.
+        let child = WebviewWindowBuilder::from_config(app, &config)?
+            .parent(&parent)?
+            .build()?;
+        if app.get_webview_window(owner).is_none() {
+            let _ = child.destroy();
+            return Err(tauri::Error::Io(std::io::Error::other(
+                "export owner has closed",
+            )));
+        }
+        // Tauri gives every window the app's menu bar (Windows, Linux). Hidden, like the workspace
+        // windows' own: no bar under its native title bar, and its shortcuts (Ctrl+W, Ctrl+,,
+        // Ctrl+Q) go where `emit_menu_action` sends them, as on macOS.
+        #[cfg(not(target_os = "macos"))]
+        if let Err(e) = hide_menu_bar(&child) {
+            log::warn!("could not hide the Export window's menu bar: {e}");
+        }
+        #[cfg(target_os = "windows")]
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            parent.outer_position(),
+            parent.outer_size(),
+            parent.scale_factor(),
+        ) && let Some((x, y)) =
+            centered_physical_on((pos.x, pos.y, size.width, size.height), EXPORT_SIZE, scale)
+        {
+            // First onto the workspace's monitor, so the window takes that monitor's scale; then
+            // by its real frame (the title bar and borders are not part of the client size).
+            let _ = child.set_position(tauri::PhysicalPosition { x, y });
+            if let Ok(outer) = child.outer_size()
+                && outer.width > 0
+                && outer.height > 0
+            {
+                let centre = |at: i32, of: u32, own: u32| {
+                    let gap = (i64::from(of) - i64::from(own)) / 2;
+                    i32::try_from(i64::from(at) + gap).unwrap_or(at)
+                };
+                let _ = child.set_position(tauri::PhysicalPosition {
+                    x: centre(pos.x, size.width, outer.width),
+                    y: centre(pos.y, size.height, outer.height),
+                });
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = fit_to_work_area(&child, false);
+        Ok(label.clone())
+    })();
+    if result.is_err() {
+        registry.forget_export(&label);
+    }
+    result
+}
+
+/// Send only between a registered owner and its own export child.
+pub fn send_export_message<R: Runtime>(
+    app: &AppHandle<R>,
+    from: &str,
+    child: &str,
+    message: serde_json::Value,
+) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    let peer = registry
+        .export_peer(from, child)
+        .ok_or_else(|| tauri::Error::Io(std::io::Error::other("invalid export window peer")))?;
+    app.emit_to(
+        EventTarget::webview_window(peer),
+        "export:message",
+        serde_json::json!({ "child": child, "message": message }),
+    )
+}
+
 /// Asks the Settings window, open or being built, to show `section` (none: nothing to ask).
 fn ask_settings_section<R: Runtime>(
     app: &AppHandle<R>,
@@ -803,6 +1059,7 @@ fn build_settings_window<R: Runtime>(app: &AppHandle<R>, from: Option<&str>) -> 
         .and_then(|l| app.get_webview_window(&l));
     (config.x, config.y) = (None, None);
     config.center = true;
+    #[cfg(not(target_os = "windows"))]
     if let Some(from) = from
         && let (Ok(pos), Ok(size), Ok(scale)) = (
             from.outer_position(),
@@ -826,6 +1083,22 @@ fn build_settings_window<R: Runtime>(app: &AppHandle<R>, from: Option<&str>) -> 
     // Shown by its renderer once the section is laid out, so it never shows empty.
     config.visible = false;
     let window = WebviewWindowBuilder::from_config(app, &config)?.build()?;
+    #[cfg(target_os = "windows")]
+    if let Some(from) = from
+        && let (Ok(pos), Ok(size), Ok(scale)) = (
+            from.outer_position(),
+            from.outer_size(),
+            from.scale_factor(),
+        )
+        && let Some((x, y)) = centered_physical_on(
+            (pos.x, pos.y, size.width, size.height),
+            SETTINGS_SIZE,
+            scale,
+        )
+        && let Err(e) = window.set_position(tauri::PhysicalPosition { x, y })
+    {
+        log::warn!("could not centre the Settings window on its parent: {e}");
+    }
     #[cfg(all(desktop, not(target_os = "macos")))]
     if let Err(e) = own_title_bar(&window).and_then(|()| fit_to_work_area(&window, false)) {
         log::warn!("could not set up the Settings window: {e}");
@@ -957,6 +1230,13 @@ pub fn own_title_bar<R: Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Res
     window.set_decorations(false)?;
     // The drop shadow and the resize border an undecorated window has none of otherwise.
     window.set_shadow(true)?;
+    hide_menu_bar(window)
+}
+
+/// Windows and Linux: hides the app menu bar Tauri gives every window. The hidden menu keeps its
+/// accelerators.
+#[cfg(all(desktop, not(target_os = "macos")))]
+fn hide_menu_bar<R: Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
     window.hide_menu()?;
     // GTK: showing a window (`show_all`) shows its hidden menu bar again unless it opts out.
     #[cfg(target_os = "linux")]
@@ -1040,8 +1320,36 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     };
     match event {
         WindowEvent::Focused(true) => registry.set_focused(window.label()),
+        // Windows and Linux: the hidden app menu's Window ▸ Minimize (Ctrl+M) minimizes whichever
+        // window has the focus, and an Export window has no taskbar button to come back from. It
+        // stays up unless its workspace was minimized (it goes along with that one).
+        #[cfg(all(desktop, not(target_os = "macos")))]
+        WindowEvent::Resized(_) if window.label().starts_with(EXPORT_WINDOW_PREFIX) => {
+            let owner_minimized = registry
+                .export_owner(window.label())
+                .and_then(|owner| app.get_webview_window(&owner))
+                .is_none_or(|owner| owner.is_minimized().unwrap_or(false));
+            if window.is_minimized().unwrap_or(false)
+                && !owner_minimized
+                && let Err(e) = window.unminimize()
+            {
+                log::warn!("could not restore the Export window: {e}");
+            }
+        }
         WindowEvent::Destroyed => {
             let label = window.label().to_string();
+            if let Some(owner) = registry.export_peer(&label, &label) {
+                let _ = app.emit_to(
+                    EventTarget::webview_window(owner),
+                    "export:message",
+                    serde_json::json!({ "child": label, "message": { "type": "destroyed" } }),
+                );
+            }
+            for child in registry.forget_export(&label) {
+                if let Some(window) = app.get_webview_window(&child) {
+                    let _ = window.destroy();
+                }
+            }
             let remaining: Vec<String> = open_labels(app)
                 .into_iter()
                 .filter(|l| *l != label)
@@ -1599,6 +1907,102 @@ mod tests {
         assert_eq!(
             centered_on((0.0, 0.0, 746.0, 529.0), (888.0, 654.0)),
             (-71.0, -62.5)
+        );
+    }
+
+    #[test]
+    fn pairs_an_export_window_with_the_workspace_that_opened_it() {
+        let registry = WindowRegistry::default();
+        // The Settings window and an Export window open none.
+        assert_eq!(registry.reserve_export(SETTINGS_WINDOW), None);
+        let child = registry.reserve_export("main").expect("a label");
+        assert!(child.starts_with(EXPORT_WINDOW_PREFIX));
+        assert!(is_aux_window(&child));
+        assert_eq!(registry.reserve_export(&child), None);
+        // One for each workspace window, open or being built.
+        assert_eq!(registry.reserve_export("main"), None);
+        let other = registry.reserve_export("w-2").expect("a label");
+        assert_ne!(child, other);
+
+        assert_eq!(registry.export_owner(&child).as_deref(), Some("main"));
+        assert_eq!(registry.export_owner("main"), None);
+        // Only the two ends of a pair reach each other.
+        assert_eq!(
+            registry.export_peer(&child, &child).as_deref(),
+            Some("main")
+        );
+        assert_eq!(registry.export_peer("main", &child), Some(child.clone()));
+        assert_eq!(registry.export_peer("w-2", &child), None);
+        assert_eq!(registry.export_peer(&other, &child), None);
+        assert_eq!(registry.export_peer("main", "export-unknown"), None);
+
+        // The child closed: its workspace may open another.
+        assert!(registry.forget_export(&child).is_empty());
+        assert_eq!(registry.export_peer("main", &child), None);
+        let again = registry.reserve_export("main").expect("a label");
+        // The workspace closed: its Export window goes with it, the other pair stays.
+        // (Also how a workspace that asks again replaces a child its earlier page left.)
+        assert_eq!(registry.forget_export("main"), vec![again.clone()]);
+        assert!(registry.reserve_export("main").is_some());
+        assert_eq!(registry.forget_export("main").len(), 1);
+        assert_eq!(registry.export_owner(&again), None);
+        assert_eq!(registry.export_owner(&other).as_deref(), Some("w-2"));
+    }
+
+    #[test]
+    fn an_export_window_is_not_an_app_window() {
+        let open = labels(&["main", "export-1f", SETTINGS_WINDOW]);
+        assert_eq!(app_window_count(&open), 1);
+        let registry = WindowRegistry::default();
+        registry.set_focused("main");
+        registry.set_focused("export-1f");
+        assert_eq!(registry.last_focused().as_deref(), Some("main"));
+        // A quit does not wait for it.
+        assert!(registry.ready_to_quit("main", &open));
+        // Close is its own; app-wide items go to its workspace; workspace items do nothing.
+        assert_eq!(export_menu("tab.close"), ExportMenu::Close);
+        for action in ["settings.open", "app.lock", "app.check-updates"] {
+            assert_eq!(export_menu(action), ExportMenu::Workspace, "{action}");
+        }
+        for action in [
+            "tab.close-all",
+            "tab.new-query",
+            "export.open",
+            "recent.connection.1",
+        ] {
+            assert_eq!(export_menu(action), ExportMenu::Ignored, "{action}");
+        }
+        // Those go to its workspace, never to the Settings window's own handlers.
+        assert_eq!(
+            menu_route(Some("export-1f"), "settings.open", || Some("main".into())),
+            Some(MenuRoute {
+                label: "main".into(),
+                raise: true
+            })
+        );
+    }
+
+    #[test]
+    fn centres_settings_in_physical_desktop_coordinates_at_mixed_dpi() {
+        // A parent on a 200% monitor right of a 100% primary. Dividing its position by two
+        // would incorrectly place the requested logical x inside the primary monitor.
+        assert_eq!(
+            centered_physical_on((2400, 200, 1600, 1400), SETTINGS_SIZE, 2.0),
+            Some((2312, 246))
+        );
+        // A monitor left of the primary has negative physical coordinates.
+        assert_eq!(
+            centered_physical_on((-1600, 100, 1200, 1000), SETTINGS_SIZE, 1.5),
+            Some((-1666, 110))
+        );
+        assert_eq!(
+            centered_physical_on((100, 50, 1280, 820), SETTINGS_SIZE, 1.0),
+            Some((296, 133))
+        );
+        assert_eq!(centered_physical_on((0, 0, 1, 1), SETTINGS_SIZE, 0.0), None);
+        assert_eq!(
+            centered_physical_on((0, 0, 1, 1), SETTINGS_SIZE, f64::NAN),
+            None
         );
     }
 

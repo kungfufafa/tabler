@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { create } from "zustand";
 import { capsOf } from "@/lib/caps";
 import { hasSingleHost } from "@/features/export/singleHost";
+import { closeExport, useExportStore } from "@/features/export/store";
 import { ipc, toIpcError, type ConnectionProfile, type ProfileInput } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTabsStore } from "@/stores/tabs";
@@ -306,17 +307,48 @@ export function useConnect() {
  * `useGuardedDisconnect` so unsaved work gets the "Discard changes?" prompt first.
  */
 export function useDisconnect() {
-  const remove = useConnectionsStore((s) => s.remove);
-  const closeForConnection = useTabsStore((s) => s.closeForConnection);
-  const setView = useUiStore((s) => s.setView);
   return useMutation({
-    mutationFn: (connectionId: string) => ipc.connections.disconnect(connectionId),
-    onSettled: (_data, _err, connectionId) => {
-      closeForConnection(connectionId);
-      remove(connectionId);
-      if (useConnectionsStore.getState().order.length === 0) setView("launcher");
-    },
+    mutationFn: disconnect,
   });
+}
+
+function removeFromWorkspace(connectionId: string): void {
+  useTabsStore.getState().closeForConnection(connectionId);
+  useConnectionsStore.getState().remove(connectionId);
+  if (useConnectionsStore.getState().order.length === 0) useUiStore.getState().setView("launcher");
+}
+
+async function disconnect(connectionId: string): Promise<void> {
+  const connections = useConnectionsStore.getState();
+  if (connections.disconnecting.includes(connectionId)) return;
+  if (useExportStore.getState().run?.connectionId !== connectionId) {
+    try {
+      await ipc.connections.disconnect(connectionId);
+    } finally {
+      removeFromWorkspace(connectionId);
+    }
+    return;
+  }
+  useConnectionsStore.setState({ disconnecting: [...connections.disconnecting, connectionId] });
+  // A multi-database export can make more IPC calls after the current one completes. Keep the
+  // backend connection (and the workspace's claim for close/quit) until the whole job has ended.
+  const finished = new Promise<void>((resolve) => {
+    const off = useExportStore.subscribe((s) => {
+      if (s.run?.connectionId === connectionId) return;
+      off();
+      resolve();
+    });
+  });
+  closeExport();
+  removeFromWorkspace(connectionId);
+  try {
+    await finished;
+    await ipc.connections.disconnect(connectionId);
+  } finally {
+    useConnectionsStore.setState((s) => ({
+      disconnecting: s.disconnecting.filter((id) => id !== connectionId),
+    }));
+  }
 }
 
 /**

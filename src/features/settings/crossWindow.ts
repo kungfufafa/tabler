@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { listenEvent, RENDERER_ID } from "@/lib/ipc/events";
 import { applyPrefsFromOtherWindow } from "@/stores/prefs";
 import { isThemePref, useUiStore, type ThemePref } from "@/stores/ui";
@@ -42,4 +43,20 @@ export function installCrossWindowSync(): () => void {
     unlisten?.();
     window.removeEventListener("storage", onStorage);
   };
+}
+
+/**
+ * Keeps this window's copy of the UI store (`tabler.ui`: the theme, the panels…) current when an
+ * app window writes it, so a theme change here saves the panels as they are now, not as they were
+ * when this window opened. For the windows that are not app windows (Settings, Export):
+ * `installCrossWindowSync` only follows the theme, and an app window keeps its own panels.
+ */
+export function useUiStoreFollowsOtherWindows(): void {
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === UI_STORAGE_KEY) void useUiStore.persist.rehydrate();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 }

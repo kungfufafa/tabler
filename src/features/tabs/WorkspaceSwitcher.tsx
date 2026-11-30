@@ -5,6 +5,7 @@ import { ColorDot } from "@/components/ColorDot";
 import { Kbd } from "@/components/Kbd";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { actions, useAction } from "@/features/palette/actions";
+import { focusTabSurface } from "@/features/palette/focus";
 import { DRIVER_SHORT } from "@/app/connectionLabels";
 import { comboFromEvent } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
@@ -89,7 +90,7 @@ function Switcher({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="flex min-h-0 flex-col" onKeyDown={onKeyDown}>
-      <div className="border-border flex h-10 items-center gap-2.5 border-b px-3.5">
+      <div className="border-border flex h-10 shrink-0 items-center gap-2.5 border-b px-3.5">
         <Search aria-hidden className="text-muted-foreground size-4 shrink-0" />
         <input
           autoFocus
@@ -112,7 +113,7 @@ function Switcher({ onClose }: { onClose: () => void }) {
         id="workspace-list"
         role="listbox"
         aria-label="Open workspaces"
-        className="max-h-80 overflow-y-auto p-1.5"
+        className="max-h-80 min-h-0 overflow-y-auto p-1.5"
       >
         {entries.length === 0 && (
           <div className="text-muted-foreground px-3 py-2 text-xs">
@@ -183,6 +184,26 @@ function Switcher({ onClose }: { onClose: () => void }) {
  */
 export function WorkspaceSwitcherHost() {
   const open = useWorkspaceSwitcher((s) => s.open);
+  const previousFocus = useRef<{
+    element: HTMLElement | null;
+    connectionId: string | null;
+    view: string;
+  } | null>(null);
+  useEffect(
+    () =>
+      useWorkspaceSwitcher.subscribe((state, previous) => {
+        if (!state.open || previous.open) return;
+        const element = document.activeElement;
+        // A quick reopen during the closing animation must keep the original target.
+        if (element instanceof HTMLElement && element.closest("[data-workspace-switcher]")) return;
+        previousFocus.current = {
+          element: element instanceof HTMLElement && element !== document.body ? element : null,
+          connectionId: useConnectionsStore.getState().activeId,
+          view: useUiStore.getState().view,
+        };
+      }),
+    [],
+  );
   useAction("workspace.show", toggleWorkspaceSwitcher);
   const close = () => useWorkspaceSwitcher.setState({ open: false });
   return (
@@ -190,7 +211,23 @@ export function WorkspaceSwitcherHost() {
       <DialogContent
         showCloseButton={false}
         data-scope="dialog"
-        className="bg-popover ring-foreground/10 top-[14vh] max-w-[calc(100%-2rem)] translate-y-0 gap-0 overflow-hidden rounded-xl p-0 shadow-2xl sm:max-w-[480px]"
+        data-workspace-switcher=""
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (useWorkspaceSwitcher.getState().open) return;
+          const previous = previousFocus.current;
+          previousFocus.current = null;
+          const view = useUiStore.getState().view;
+          const sameWorkspace =
+            previous?.view === view &&
+            previous.connectionId === useConnectionsStore.getState().activeId;
+          if (sameWorkspace && previous.element?.isConnected) {
+            previous.element.focus({ preventScroll: true });
+          } else if (view === "workspace") {
+            focusTabSurface();
+          }
+        }}
+        className="bg-popover ring-foreground/10 top-[14dvh] flex max-h-[calc(86dvh-1rem)] max-w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0 shadow-2xl sm:max-w-[480px]"
       >
         <DialogTitle className="sr-only">Show Workspaces</DialogTitle>
         <DialogDescription className="sr-only">

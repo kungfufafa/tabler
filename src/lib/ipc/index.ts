@@ -800,6 +800,10 @@ export const ipc = {
      */
     openSettings: (section: string | null = null) =>
       invoke<void>("window_open_settings", { section }),
+    openExport: () => invoke<string>("window_open_export"),
+    exportMessage: (child: string, message: unknown) =>
+      invoke<void>("window_export_message", { child, message }),
+    closeExport: (child: string) => invoke<void>("window_close_export", { child }),
     /** The section the Settings window was opened on (once; null in any other window). */
     takeSettingsSection: () => invoke<string | null>("window_take_settings_section"),
   },
@@ -896,6 +900,8 @@ export const ipc = {
       }),
     disconnect: (connectionId: string) => invoke<void>("disconnect", { connectionId }),
     list: () => invoke<ConnectionInfo[]>("list_connections"),
+    sameSource: (oldId: string, newId: string) =>
+      invoke<boolean>("same_connection_source", { oldId, newId }),
     ping: (connectionId: string) => invoke<ConnStatus>("ping", { connectionId }),
     acceptHostKey: (profileId: string, fingerprint: string, persistToKnownHosts = false) =>
       invoke<void>("accept_host_key", { profileId, fingerprint, persistToKnownHosts }),

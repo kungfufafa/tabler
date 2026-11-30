@@ -4,6 +4,7 @@ import { toast } from "sonner";
 export interface JobToastContent {
   title: string;
   description: string;
+  action?: { label: string; onClick: () => void };
 }
 
 /** Progress text changes at most this often (a stream reports many times a second). */
@@ -51,7 +52,7 @@ export function createJobToast({
       id,
       description: content.description,
       duration: Number.POSITIVE_INFINITY,
-      action: { label: "Show", onClick: onShow },
+      action: content.action ?? { label: "Show", onClick: onShow },
       onDismiss: () => {
         if (shown && mine === generation) dismissedByUser = true;
       },
@@ -77,7 +78,12 @@ export function createJobToast({
         return;
       }
       if (dismissedByUser) return;
-      if (shown && shown.title === content.title && shown.description === content.description) {
+      if (
+        shown &&
+        shown.title === content.title &&
+        shown.description === content.description &&
+        shown.action === content.action
+      ) {
         pending = null;
         return;
       }

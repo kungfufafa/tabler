@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window, the windows opened later (w-2, w-3…), the Welcome window and the Settings window",
-  "windows": ["main", "w-*", "welcome", "settings"],
+  "description": "Capability for the main window, the windows opened later (w-2, w-3…), the Welcome window, the Settings window and the Export windows (export-*)",
+  "windows": ["main", "w-*", "welcome", "settings", "export-*"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",

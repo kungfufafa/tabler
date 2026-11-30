@@ -43,8 +43,11 @@ export function revealFile(path: string): void {
  * with the reveal action ("Show in Finder") otherwise. A native notification goes out too while
  * Tabler is in the background ("Show notifications").
  */
-export function announceFileDone(notice: DoneNotice): void {
-  void notifyInBackground({ title: notice.title, body: notice.description });
+export function announceFileDone(notice: DoneNotice, background?: boolean): void {
+  void notifyInBackground(
+    { title: notice.title, body: notice.description },
+    background === undefined ? undefined : { background: () => background },
+  );
   const { path } = notice;
   if (path !== null && getPrefs().exportRevealPopup) {
     useDoneStore.setState({ shown: notice, last: notice });

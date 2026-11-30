@@ -19,7 +19,7 @@ function reasonOf(event: string): LockReason {
  * locks, and on Lock Tabler; while locked only Lock Tabler runs (every other action, shortcut and
  * menu item is refused) and the lock screen covers the window. Mount once.
  */
-export function LockHost() {
+export function LockHost({ manageIdle = true }: { manageIdle?: boolean } = {}) {
   const status = useLockStore((s) => s.status);
   const enabled = useLockStore((s) => s.enabled);
   const minutes = usePrefs((p) => p.autoLockMinutes);
@@ -38,10 +38,10 @@ export function LockHost() {
   }, [status]);
 
   useEffect(() => {
-    if (!enabled || status !== "unlocked" || minutes === 0) return;
+    if (!manageIdle || !enabled || status !== "unlocked" || minutes === 0) return;
     const timer = startIdleTimer({ idleMs: minutes * 60_000, onIdle: () => lockNow("idle") });
     return timer.stop;
-  }, [enabled, status, minutes]);
+  }, [manageIdle, enabled, status, minutes]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;

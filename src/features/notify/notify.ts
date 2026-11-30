@@ -11,10 +11,43 @@ export interface OsNotice {
 
 /** Whether the window is in the background (another app is active, or it is hidden). */
 export function appInBackground(doc: Pick<Document, "hasFocus" | "visibilityState"> = document) {
+  if (ownedWindowFocused) return false;
   try {
     return doc.visibilityState === "hidden" || !doc.hasFocus();
   } catch {
     return false;
+  }
+}
+
+/** A window this one owns (its Export window) has the focus: the user is in Tabler. */
+let ownedWindowFocused = false;
+
+/** Set by the owner of such a window (`features/export/nativeWindow.ts`). */
+export function setOwnedWindowFocused(focused: boolean): void {
+  ownedWindowFocused = focused;
+}
+
+const FOCUS_HANDOFF_MS = 180;
+
+async function anyNativeWindowFocused(): Promise<boolean> {
+  const { getAllWindows } = await import("@tauri-apps/api/window");
+  const windows = await getAllWindows();
+  const states = await Promise.allSettled(windows.map((window) => window.isFocused()));
+  return states.some((state) => state.status === "fulfilled" && state.value);
+}
+
+/** Check native focus before closing Export: WebKit's focus can lag after the save picker. */
+export async function exportInBackground(
+  nativeFocus = isMock ? undefined : anyNativeWindowFocused,
+): Promise<boolean> {
+  if (!appInBackground()) return false;
+  if (!nativeFocus) return true;
+  try {
+    if (await nativeFocus()) return false;
+    await new Promise((resolve) => setTimeout(resolve, FOCUS_HANDOFF_MS));
+    return appInBackground() && !(await nativeFocus());
+  } catch {
+    return appInBackground();
   }
 }
 

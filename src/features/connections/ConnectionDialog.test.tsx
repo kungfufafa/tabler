@@ -7,10 +7,12 @@ import { act } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { usePaletteStore } from "@/features/palette/store";
 import { SafetyHost } from "@/features/safety/SafetyHost";
+import { UnsavedChangesDialog } from "@/features/tabs/UnsavedChangesDialog";
 import { ipc, type ConnectionProfile } from "@/lib/ipc";
 import { SEED_PROFILES } from "@/lib/ipc/mock/fixtures";
 import { useConnectionsStore } from "@/stores/connections";
 import { resetPrefsForTests, setPref } from "@/stores/prefs";
+import { useTabsStore, windowWork } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { PasswordPromptHost } from "./PasswordPrompt";
@@ -218,6 +220,26 @@ describe("ConnectionDialog — new connection", () => {
 });
 
 describe("ConnectionDialog — unsaved changes", () => {
+  it("guards the native window close while connection details are dirty", async () => {
+    const user = userEvent.setup();
+    render(<UnsavedChangesDialog />);
+    renderDialog({ profile: SEED_PROFILES[0]! });
+    const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
+    expect(windowWork().some((work) => work.id === "window:connection-details")).toBe(false);
+
+    await user.type(within(form).getByLabelText("Database"), "x");
+    expect(windowWork()).toContainEqual(
+      expect.objectContaining({ id: "window:connection-details", title: "Edit Local Postgres" }),
+    );
+    act(() => expect(useTabsStore.getState().requestWindowClose()).toBe(false));
+    const ask = await screen.findByRole("alertdialog", { name: "Discard 1 pending change?" });
+    await user.click(within(ask).getByRole("button", { name: "Cancel" }));
+    expect(within(form).getByLabelText("Database")).toHaveValue("tabler_devx");
+
+    cleanup();
+    expect(windowWork().some((work) => work.id === "window:connection-details")).toBe(false);
+  });
+
   it("Escape on a clean form closes at once; with typed input it asks first", async () => {
     const user = userEvent.setup();
     const { onOpenChange } = renderDialog({ profile: SEED_PROFILES[0]! });

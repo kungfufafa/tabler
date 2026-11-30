@@ -4,8 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { actions } from "@/features/palette/actions";
 import type { Value } from "@/lib/ipc";
 import { KeyboardProvider } from "@/lib/keys/useShortcuts";
+import { windowWork } from "@/stores/tabs";
 import type { GridColumn } from "../types";
 import { sortKeysStorageKey } from "./jsonPrefs";
+import { resetQuickLookPanelForTests } from "./floatPanel";
 import { QuickLook, type QuickLookProps } from "./QuickLook";
 
 const col = (
@@ -60,6 +62,7 @@ function typeText(text: string) {
 afterEach(() => {
   vi.restoreAllMocks();
   localStorage.clear();
+  resetQuickLookPanelForTests();
 });
 
 describe("QuickLook", () => {
@@ -313,6 +316,76 @@ describe("QuickLook", () => {
     expect(editor().state.doc.toString()).toBe("SRID=4326;POLYGON((0 0,1 0,0 1,0 0))");
   });
 
+  it("keeps the detached panel visible after resizing and reopening in a smaller window", () => {
+    resetQuickLookPanelForTests();
+    const originalWidth = window.innerWidth;
+    const originalHeight = window.innerHeight;
+    const setViewport = (width: number, height: number) => {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: height });
+    };
+    const panel = () => screen.getByRole("dialog", { name: "Quick Look: bio" });
+    let notifyResize = () => {};
+    class PanelResizeObserver {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        if (target.hasAttribute("data-quick-look")) {
+          notifyResize = () => this.callback([], this as unknown as ResizeObserver);
+        }
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    const measurePanel = (width: number, height: number) => {
+      Object.defineProperty(panel(), "offsetWidth", { configurable: true, value: width });
+      Object.defineProperty(panel(), "offsetHeight", { configurable: true, value: height });
+      act(() => notifyResize());
+    };
+    const content = (
+      <QuickLook
+        column={col("bio", "text")}
+        value={{ t: "text", v: "one" }}
+        onClose={vi.fn()}
+        detached
+      />
+    );
+    try {
+      vi.stubGlobal("ResizeObserver", PanelResizeObserver);
+      setViewport(1280, 900);
+      const view = render(content);
+      expect(panel()).toHaveStyle({ left: "796px", top: "84px" });
+      measurePanel(500, 420);
+      expect(panel()).toHaveStyle({ left: "780px" });
+
+      act(() => {
+        setViewport(620, 300);
+        window.dispatchEvent(new Event("resize"));
+      });
+      measurePanel(500, 300);
+      expect(panel()).toHaveStyle({ left: "120px", top: "0px" });
+      expect(panel().style.maxHeight).toBe("100vh");
+      expect(screen.getByRole("button", { name: "Close Quick Look" })).toBeInTheDocument();
+      view.unmount();
+
+      setViewport(300, 200);
+      const reopened = render(content);
+      expect(panel()).toHaveStyle({ left: "0px", top: "0px" });
+      expect(panel().style.maxWidth).toBe("100vw");
+      expect(panel().style.minWidth).toBe("min(20rem, 100vw)");
+      expect(panel().style.minHeight).toBe("min(14rem, 100vh)");
+      measurePanel(300, 200);
+      act(() => {
+        setViewport(1280, 900);
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(panel()).toHaveStyle({ width: "500px", height: "420px" });
+      reopened.unmount();
+    } finally {
+      setViewport(originalWidth, originalHeight);
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("detaches into a floating panel that follows the value it is given", () => {
     const onDetach = vi.fn();
     const { rerender } = render(
@@ -362,6 +435,31 @@ describe("QuickLook", () => {
     expect(last()).toBe(true);
     view.unmount();
     expect(last()).toBe(false);
+  });
+
+  it("registers an unstaged edit with the window close guard until it is saved or discarded", () => {
+    const view = render(
+      <QuickLook
+        column={col("bio", "text")}
+        value={{ t: "text", v: "one" }}
+        onClose={vi.fn()}
+        onSave={vi.fn()}
+        detached
+      />,
+    );
+    const draft = () => windowWork().find((work) => work.title === "Edit of bio");
+    expect(draft()).toBeUndefined();
+    typeText("two");
+    expect(draft()).toMatchObject({ count: 1 });
+    fireEvent.click(screen.getByRole("button", { name: /Save/ }));
+    expect(draft()).toBeUndefined();
+    typeText("three");
+    expect(draft()).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    expect(draft()).toBeUndefined();
+    typeText("four");
+    view.unmount();
+    expect(draft()).toBeUndefined();
   });
 
   it("a detached panel stops being dirty once its edit is saved, and can discard it", () => {

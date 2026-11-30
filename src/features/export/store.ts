@@ -15,10 +15,12 @@ import {
   type Value,
 } from "@/lib/ipc";
 import { announceFileDone } from "@/features/notify/done";
-import { notifyInBackground } from "@/features/notify/notify";
+import { exportInBackground, notifyInBackground } from "@/features/notify/notify";
+import { useLockStore } from "@/features/lock/store";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore } from "@/stores/tabs";
+import type { TablesExportDraft } from "./TablesExportForm";
 import {
   basename,
   exportsQueries,
@@ -127,6 +129,7 @@ interface ExportState {
   session: number;
   /** The form's state in this session; null until the form first renders. */
   draft: ExportDraft | null;
+  tablesDraft: TablesExportDraft | null;
   run: ExportRun | null;
   /** Failure of the last run, shown inline in the dialog. */
   error: string | null;
@@ -137,9 +140,31 @@ export const useExportStore = create<ExportState>()(() => ({
   target: null,
   session: 0,
   draft: null,
+  tablesDraft: null,
   run: null,
   error: null,
 }));
+
+const switchingDatabase = new Set<string>();
+
+/** An in-place switch replaces the session the export would read from. */
+export function beginExportDatabaseSwitch(connectionId: string): (() => void) | null {
+  if (
+    useExportStore.getState().run?.connectionId === connectionId ||
+    switchingDatabase.has(connectionId)
+  )
+    return null;
+  switchingDatabase.add(connectionId);
+  return () => void switchingDatabase.delete(connectionId);
+}
+
+function canStartExport(connectionId: string): boolean {
+  return !useExportStore.getState().run && canPrepareExport(connectionId);
+}
+
+function canPrepareExport(connectionId: string): boolean {
+  return useLockStore.getState().status !== "locked" && !switchingDatabase.has(connectionId);
+}
 
 /**
  * Opens the export dialog. Public entry point, e.g. for the SQL editor:
@@ -147,22 +172,28 @@ export const useExportStore = create<ExportState>()(() => ({
  * reopens on its progress instead.
  */
 export function openExport(args: OpenExportArgs): void {
-  if (!useExportStore.getState().run) {
-    // Every export reads through the session's export (rows held by a result included).
-    if (!allowFeature(args.connectionId, "exportTables")) return;
-    // A statement exported runs as written: core sessions only (`exportsQueries`).
-    if (args.source.kind === "sql" && !exportsQueries(connectionCaps(args.connectionId))) {
-      toast.error("Exporting a query is not available for this connection", {
-        description: "Run it, then export the result it shows, or export a table.",
-      });
-      return;
-    }
+  if (!canPrepareExport(args.connectionId)) return;
+  if (useExportStore.getState().run) {
+    reopenExport();
+    return;
   }
-  useExportStore.setState((s) =>
-    s.run
-      ? { open: true }
-      : { open: true, target: args, session: s.session + 1, draft: null, error: null },
-  );
+  // Every export reads through the session's export (rows held by a result included).
+  if (!allowFeature(args.connectionId, "exportTables")) return;
+  // A statement exported runs as written: core sessions only (`exportsQueries`).
+  if (args.source.kind === "sql" && !exportsQueries(connectionCaps(args.connectionId))) {
+    toast.error("Exporting a query is not available for this connection", {
+      description: "Run it, then export the result it shows, or export a table.",
+    });
+    return;
+  }
+  useExportStore.setState((s) => ({
+    open: true,
+    target: args,
+    session: s.session + 1,
+    draft: null,
+    tablesDraft: null,
+    error: null,
+  }));
 }
 
 /**
@@ -173,9 +204,48 @@ export function closeExport(): void {
   useExportStore.setState({ open: false });
 }
 
+export function saveTablesExportDraft(session: number, tablesDraft: TablesExportDraft): void {
+  const state = useExportStore.getState();
+  if (state.open && state.session === session && state.target?.source.kind === "tables")
+    useExportStore.setState({ tablesDraft });
+}
+
+export function reconcileTablesExportReconnect(oldId: string, connectionId: string | null): void {
+  useExportStore.setState((s) => {
+    if (!s.open || s.run || s.target?.connectionId !== oldId || s.target.source.kind !== "tables")
+      return s;
+    return connectionId
+      ? { target: { ...s.target, connectionId }, session: s.session + 1 }
+      : { open: false, tablesDraft: null };
+  });
+}
+
+/** A picker result belongs only to the session that opened it, before any intervening lock. */
+export function currentExportSelection(): () => boolean {
+  const session = useExportStore.getState().session;
+  const lockCount = useLockStore.getState().lockCount;
+  return () => {
+    const state = useExportStore.getState();
+    const lock = useLockStore.getState();
+    const connectionId = state.target?.connectionId;
+    return (
+      state.open &&
+      state.session === session &&
+      connectionId !== undefined &&
+      !!useConnectionsStore.getState().byId[connectionId] &&
+      canPrepareExport(connectionId) &&
+      lock.lockCount === lockCount
+    );
+  };
+}
+
 /** "Show" on the progress toast: the dialog again, on the running export's progress. */
 export function reopenExport(): void {
-  useExportStore.setState((s) => (s.run ? { open: true } : s));
+  useExportStore.setState((s) =>
+    s.run && !useConnectionsStore.getState().disconnecting.includes(s.run.connectionId)
+      ? { open: true }
+      : s,
+  );
 }
 
 /** The progress toast while the dialog is closed during an export; null = no toast. */
@@ -205,7 +275,7 @@ export function exportProgressToast(
  */
 export function releaseExportTarget(): void {
   useExportStore.setState((s) =>
-    s.open || s.run || !s.target ? s : { target: null, draft: null },
+    s.open || s.run || !s.target ? s : { target: null, draft: null, tablesDraft: null },
   );
 }
 
@@ -319,7 +389,7 @@ export async function runExport(
     now = Date.now,
   }: { expectedRows?: number | null; now?: () => number } = {},
 ): Promise<ExportResult | null> {
-  if (useExportStore.getState().run) return null;
+  if (!canStartExport(connectionId)) return null;
   useExportStore.setState({
     error: null,
     run: {
@@ -387,7 +457,7 @@ export async function runExportTables(
 ): Promise<ExportTablesResult | null> {
   const list = Array.isArray(reqs) ? reqs : [reqs];
   const first = list[0];
-  if (useExportStore.getState().run || !first) return null;
+  if (!first || !canStartExport(connectionId)) return null;
   const count = list.reduce((n, r) => n + r.tables.length, 0);
   const several = list.length > 1;
   const databaseOf = (i: number) => (several ? (labels[i]?.database ?? undefined) : undefined);
@@ -451,6 +521,7 @@ export async function runExportTables(
       rowsBefore += result.rows;
       bytesBefore += result.bytes;
     }
+    const background = await exportInBackground();
     const wasOpen = useExportStore.getState().open;
     useExportStore.setState({ run: null, open: false });
     if (!wasOpen) releaseExportTarget();
@@ -461,12 +532,15 @@ export async function runExportTables(
     const firstPath = paths[0] ?? first.target;
     const where = paths.length === 1 ? basename(firstPath) : basename(first.target);
     const databases = several ? ` from ${formatCount(list.length)} databases` : "";
-    announceFileDone({
-      title: `Exported ${tablesLabel(tables)}${databases}`,
-      popupTitle: "Export completed",
-      description: `${where} · ${rowsLabel(rowsBefore)} · ${formatBytes(bytesBefore)} · ${formatDuration(duration)}${replacedLabel(replaced)}`,
-      path: firstPath,
-    });
+    announceFileDone(
+      {
+        title: `Exported ${tablesLabel(tables)}${databases}`,
+        popupTitle: "Export completed",
+        description: `${where} · ${rowsLabel(rowsBefore)} · ${formatBytes(bytesBefore)} · ${formatDuration(duration)}${replacedLabel(replaced)}`,
+        path: firstPath,
+      },
+      background,
+    );
     return results.length === 1
       ? results[0]!
       : {
@@ -506,7 +580,7 @@ export async function runExportResults(
   req: ExportResultsRequest,
   { now = Date.now }: { now?: () => number } = {},
 ): Promise<ExportResultsResult | null> {
-  if (useExportStore.getState().run) return null;
+  if (!canStartExport(connectionId)) return null;
   useExportStore.setState({
     error: null,
     run: {
@@ -589,6 +663,7 @@ export function resetExportStore(): void {
     target: null,
     session: 0,
     draft: null,
+    tablesDraft: null,
     run: null,
     error: null,
   });
