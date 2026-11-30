@@ -89,19 +89,19 @@ const tiles = async () =>
 describe("the picker", () => {
   it("shows a lane's tile only when this build has its database", async () => {
     renderDialog();
-    expect(await tiles()).toEqual(["PostgreSQL", "MySQL", "MariaDB", "SQLite"]);
+    expect(await tiles()).toEqual(["MsMySQL", "MaMariaDB", "SlSQLite", "PgPostgreSQL"]);
   });
 
   it("lists every database of a fuller build, in the picker's order", async () => {
     built("mongodb", "cockroachdb");
     renderDialog();
     expect(await tiles()).toEqual([
-      "PostgreSQL",
-      "CockroachDB",
-      "MySQL",
-      "MariaDB",
-      "SQLite",
-      "MongoDB",
+      "MsMySQL",
+      "MaMariaDB",
+      "SlSQLite",
+      "CrCockroach",
+      "PgPostgreSQL",
+      "MgMongoDB",
     ]);
   });
 
@@ -111,7 +111,7 @@ describe("the picker", () => {
     renderDialog();
     const search = await screen.findByRole("textbox", { name: "Search databases" });
     await user.type(search, "mongo");
-    expect(await tiles()).toEqual(["MongoDB"]);
+    expect(await tiles()).toEqual(["MgMongoDB"]);
     // The selection followed the search: the only match is the picked tile, and ↩ opens its form.
     expect(screen.getByRole("radio", { name: "MongoDB" })).toHaveAttribute("aria-checked", "true");
     await user.keyboard("{Enter}");
@@ -253,9 +253,9 @@ describe("a lane's form", () => {
     registerLaneOverride("elasticsearch", {});
     registerLaneOverride("redis", {});
     const user = userEvent.setup();
-    const sslOf = async (label: string) => {
+    const sslOf = async (label: string, tile = label) => {
       renderDialog();
-      await user.dblClick(await screen.findByRole("radio", { name: label }));
+      await user.dblClick(await screen.findByRole("radio", { name: tile }));
       const form = await screen.findByRole("dialog", { name: `New ${label} Connection` });
       const ssl = within(form).getByLabelText("SSL mode").textContent;
       cleanup();
@@ -263,7 +263,7 @@ describe("a lane's form", () => {
     };
     // The new form's "prefer" is on neither menu.
     expect(await sslOf("Elasticsearch")).toBe("HTTPS");
-    expect(await sslOf("Redis")).toBe("Off");
+    expect(await sslOf("Redis", "Redis (Beta)")).toBe("Off");
     registerLaneOverride("elasticsearch", null);
     registerLaneOverride("redis", null);
   });

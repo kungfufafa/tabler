@@ -946,7 +946,7 @@ describe("Launcher", () => {
         // Like New ▸ Connection…, it starts at the driver picker and keeps the group for the form.
         const picker = await screen.findByRole("dialog");
         await user.click(within(picker).getByRole("button", { name: "Create" }));
-        const form = await screen.findByRole("dialog", { name: /New PostgreSQL Connection/ });
+        const form = await screen.findByRole("dialog", { name: /New MySQL Connection/ });
         expect(within(form).getByLabelText("Group")).toHaveValue("Staging");
       });
 

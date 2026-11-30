@@ -99,7 +99,12 @@ describe("ConnectionDialog — new connection", () => {
     renderDialog();
     const picker = await screen.findByRole("dialog", { name: "New Connection" });
     const tiles = within(picker).getAllByRole("radio");
-    expect(tiles.map((t) => t.textContent)).toEqual(["PostgreSQL", "MySQL", "MariaDB", "SQLite"]);
+    expect(tiles.map((t) => t.textContent)).toEqual([
+      "MsMySQL",
+      "MaMariaDB",
+      "SlSQLite",
+      "PgPostgreSQL",
+    ]);
     expect(tiles[0]).toHaveAttribute("aria-checked", "true");
     await user.dblClick(within(picker).getByRole("radio", { name: "MySQL" }));
     const form = await screen.findByRole("dialog", { name: "New MySQL Connection" });
@@ -123,8 +128,8 @@ describe("ConnectionDialog — new connection", () => {
     const user = userEvent.setup();
     renderDialog();
     const picker = await screen.findByRole("dialog", { name: "New Connection" });
-    expect(within(picker).getByRole("radio", { name: /PostgreSQL/ })).toHaveFocus();
-    await user.keyboard("{ArrowRight}{ArrowRight}{ArrowRight}");
+    expect(within(picker).getByRole("radio", { name: /MySQL/ })).toHaveFocus();
+    await user.keyboard("{ArrowRight}{ArrowRight}");
     expect(within(picker).getByRole("radio", { name: /SQLite/ })).toHaveFocus();
     expect(within(picker).getByRole("radio", { name: /SQLite/ })).toHaveAttribute(
       "aria-checked",
@@ -143,8 +148,8 @@ describe("ConnectionDialog — new connection", () => {
     const save = vi.spyOn(ipc.profiles, "save");
     const user = userEvent.setup();
     const { onOpenChange, onSaved } = renderDialog();
-    await user.click(
-      within(await screen.findByRole("dialog")).getByRole("button", { name: "Create" }),
+    await user.dblClick(
+      within(await screen.findByRole("dialog")).getByRole("radio", { name: "PostgreSQL" }),
     );
     const form = await screen.findByRole("dialog", { name: "New PostgreSQL Connection" });
     // The usual user is a real value, not a placeholder that only looks like one.
@@ -181,8 +186,8 @@ describe("ConnectionDialog — new connection", () => {
     const save = vi.spyOn(ipc.profiles, "save");
     const user = userEvent.setup();
     renderDialog();
-    await user.click(
-      within(await screen.findByRole("dialog")).getByRole("button", { name: "Create" }),
+    await user.dblClick(
+      within(await screen.findByRole("dialog")).getByRole("radio", { name: "PostgreSQL" }),
     );
     const form = await screen.findByRole("dialog", { name: "New PostgreSQL Connection" });
     await user.type(within(form).getByLabelText("Database"), "shop");
@@ -196,23 +201,22 @@ describe("ConnectionDialog — new connection", () => {
     const user = userEvent.setup();
     renderDialog();
     let picker = await screen.findByRole("dialog", { name: "New Connection" });
-    await user.dblClick(within(picker).getByRole("radio", { name: "MySQL" }));
-    const form = await screen.findByRole("dialog", { name: "New MySQL Connection" });
-    expect(within(form).getByLabelText("User")).toHaveValue("root");
-    expect(useLauncherPrefs.getState().lastKind).toBe("mysql");
+    await user.dblClick(within(picker).getByRole("radio", { name: "SQLite" }));
+    await screen.findByRole("dialog", { name: "New SQLite Connection" });
+    expect(useLauncherPrefs.getState().lastKind).toBe("sqlite");
     cleanup();
     renderDialog();
     picker = await screen.findByRole("dialog", { name: "New Connection" });
-    expect(within(picker).getByRole("radio", { name: "MySQL" })).toHaveAttribute(
+    expect(within(picker).getByRole("radio", { name: "SQLite" })).toHaveAttribute(
       "aria-checked",
       "true",
     );
-    // A kind this build does not have falls back to PostgreSQL.
+    // A kind this build does not have falls back to the first tile, MySQL (TablePlus's order).
     cleanup();
     useLauncherPrefs.setState({ lastKind: "snowflake" });
     renderDialog();
     picker = await screen.findByRole("dialog", { name: "New Connection" });
-    expect(within(picker).getByRole("radio", { name: "PostgreSQL" })).toHaveAttribute(
+    expect(within(picker).getByRole("radio", { name: "MySQL" })).toHaveAttribute(
       "aria-checked",
       "true",
     );

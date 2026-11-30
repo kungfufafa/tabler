@@ -52,8 +52,7 @@ export function ConnectionFormWindow() {
       })
       .catch((error: unknown) => {
         console.warn("[connection-form] could not read the selected database", error);
-        if (!gone)
-          setLoadError(error instanceof Error ? error.message : String(error));
+        if (!gone) setLoadError(error instanceof Error ? error.message : String(error));
       });
     return () => {
       gone = true;

@@ -2,10 +2,11 @@ import { useEffect, useState } from "react";
 import { Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { visibleKinds } from "@/features/drivers/catalog";
+import { KINDS, visibleKinds } from "@/features/drivers/catalog";
 import { ipc, isMock, type DatabaseKind } from "@/lib/ipc";
 import { useAppInfo } from "@/stores/appInfo";
-import { DriverPicker, matchingKinds } from "./ConnectionDialog";
+import { matchingKinds } from "@/features/drivers/pickerTiles";
+import { DriverPicker } from "./ConnectionDialog";
 import { useLauncherPrefs } from "./store";
 
 /** Native child window shown by the Welcome screen's Add Connection actions. */
@@ -19,7 +20,8 @@ export function ConnectionPickerWindow() {
   const kinds = matchingKinds(built, query);
 
   useEffect(() => {
-    const available = builtKindsKey ? (builtKindsKey.split("|") as DatabaseKind[]) : [];
+    const builtKinds = builtKindsKey.split("|");
+    const available = KINDS.map((k) => k.kind).filter((k) => builtKinds.includes(k));
     setKind(
       lastKind && available.includes(lastKind)
         ? lastKind
