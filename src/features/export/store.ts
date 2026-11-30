@@ -15,7 +15,7 @@ import {
   type Value,
 } from "@/lib/ipc";
 import { announceFileDone } from "@/features/notify/done";
-import { notifyInBackground } from "@/features/notify/notify";
+import { appInBackground, notifyInBackground } from "@/features/notify/notify";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore } from "@/stores/tabs";
@@ -147,22 +147,26 @@ export const useExportStore = create<ExportState>()(() => ({
  * reopens on its progress instead.
  */
 export function openExport(args: OpenExportArgs): void {
-  if (!useExportStore.getState().run) {
-    // Every export reads through the session's export (rows held by a result included).
-    if (!allowFeature(args.connectionId, "exportTables")) return;
-    // A statement exported runs as written: core sessions only (`exportsQueries`).
-    if (args.source.kind === "sql" && !exportsQueries(connectionCaps(args.connectionId))) {
-      toast.error("Exporting a query is not available for this connection", {
-        description: "Run it, then export the result it shows, or export a table.",
-      });
-      return;
-    }
+  if (useExportStore.getState().run) {
+    reopenExport();
+    return;
   }
-  useExportStore.setState((s) =>
-    s.run
-      ? { open: true }
-      : { open: true, target: args, session: s.session + 1, draft: null, error: null },
-  );
+  // Every export reads through the session's export (rows held by a result included).
+  if (!allowFeature(args.connectionId, "exportTables")) return;
+  // A statement exported runs as written: core sessions only (`exportsQueries`).
+  if (args.source.kind === "sql" && !exportsQueries(connectionCaps(args.connectionId))) {
+    toast.error("Exporting a query is not available for this connection", {
+      description: "Run it, then export the result it shows, or export a table.",
+    });
+    return;
+  }
+  useExportStore.setState((s) => ({
+    open: true,
+    target: args,
+    session: s.session + 1,
+    draft: null,
+    error: null,
+  }));
 }
 
 /**
@@ -181,7 +185,11 @@ export function isExportSessionCurrent(session: number): boolean {
 
 /** "Show" on the progress toast: the dialog again, on the running export's progress. */
 export function reopenExport(): void {
-  useExportStore.setState((s) => (s.run ? { open: true } : s));
+  useExportStore.setState((s) =>
+    s.run && !useConnectionsStore.getState().disconnecting.includes(s.run.connectionId)
+      ? { open: true }
+      : s,
+  );
 }
 
 /** The progress toast while the dialog is closed during an export; null = no toast. */
@@ -457,6 +465,7 @@ export async function runExportTables(
       rowsBefore += result.rows;
       bytesBefore += result.bytes;
     }
+    const background = appInBackground();
     const wasOpen = useExportStore.getState().open;
     useExportStore.setState({ run: null, open: false });
     if (!wasOpen) releaseExportTarget();
@@ -467,12 +476,15 @@ export async function runExportTables(
     const firstPath = paths[0] ?? first.target;
     const where = paths.length === 1 ? basename(firstPath) : basename(first.target);
     const databases = several ? ` from ${formatCount(list.length)} databases` : "";
-    announceFileDone({
-      title: `Exported ${tablesLabel(tables)}${databases}`,
-      popupTitle: "Export completed",
-      description: `${where} · ${rowsLabel(rowsBefore)} · ${formatBytes(bytesBefore)} · ${formatDuration(duration)}${replacedLabel(replaced)}`,
-      path: firstPath,
-    });
+    announceFileDone(
+      {
+        title: `Exported ${tablesLabel(tables)}${databases}`,
+        popupTitle: "Export completed",
+        description: `${where} · ${rowsLabel(rowsBefore)} · ${formatBytes(bytesBefore)} · ${formatDuration(duration)}${replacedLabel(replaced)}`,
+        path: firstPath,
+      },
+      background,
+    );
     return results.length === 1
       ? results[0]!
       : {

@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { AppearanceHost } from "@/features/appearance";
 import { LockHost } from "@/features/lock/LockHost";
-import { useLockStore } from "@/features/lock/store";
+import { lockNow, useLockStore } from "@/features/lock/store";
 import { useAction } from "@/features/palette/actions";
 import { useUiStoreFollowsOtherWindows } from "@/features/settings/crossWindow";
 import { PrefsLoader } from "@/features/settings/SettingsPanel";
+import { attachQuitShortcut } from "@/hooks/useUnsavedGuard";
 import { ipc } from "@/lib/ipc";
 import { listenWindowEvent } from "@/lib/ipc/events";
+import { windowsChrome } from "@/lib/platform";
 import { currentWindowLabel } from "@/lib/windowKind";
 import { useConnectionsStore } from "@/stores/connections";
 import { type ChildMessage, type ExportSnapshot } from "./nativeWindow";
@@ -45,6 +47,7 @@ const focusedNow = () => {
 export function ExportWindow() {
   const [ready, setReady] = useState(false);
   const lastSequence = useRef(0);
+  const lastOwnerLock = useRef(0);
   /** The session an export was asked for in, until the owner's snapshot shows it running. */
   const pending = useRef<number | null>(null);
   /** The owner's last error: any other one in this window's store is this window's own. */
@@ -52,6 +55,7 @@ export function ExportWindow() {
   useUiStoreFollowsOtherWindows();
   const target = useExportStore((s) => s.target);
   const session = useExportStore((s) => s.session);
+  const locked = useLockStore((s) => s.status === "locked");
 
   useEffect(() => {
     let gone = false;
@@ -80,6 +84,10 @@ export function ExportWindow() {
         const snapshot = message as ExportSnapshot;
         if (snapshot.sequence <= lastSequence.current) return;
         lastSequence.current = snapshot.sequence;
+        if (snapshot.lock && snapshot.lock.count > lastOwnerLock.current) {
+          lastOwnerLock.current = snapshot.lock.count;
+          lockNow(snapshot.lock.reason, true);
+        }
         useConnectionsStore.setState({
           byId: { [snapshot.target.connectionId]: snapshot.connection },
           order: [snapshot.target.connectionId],
@@ -102,15 +110,20 @@ export function ExportWindow() {
           };
         });
         ownerError.current = snapshot.error;
-        if (timer) clearTimeout(timer);
         // Progress and other updates leave the focus where the user put it.
         if (!gone && shown !== snapshot.session) {
           shown = snapshot.session;
           setReady(true);
-          void win
-            .show()
-            .then(() => win.setFocus())
-            .catch(() => undefined);
+          void win.show().then(
+            () => {
+              if (timer) clearTimeout(timer);
+              if (!gone) {
+                tell({ type: "shown" });
+                void win.setFocus().catch(() => undefined);
+              }
+            },
+            () => win.destroy().catch(() => undefined),
+          );
         }
       });
       offClose = await win.onCloseRequested(async (event) => {
@@ -142,6 +155,15 @@ export function ExportWindow() {
 
   // File ▸ Close (⌘W) with this window focused closes it, not a tab of the workspace behind.
   useAction("tab.close", askToClose);
+  useAction("settings.open", windowsChrome ? askForSettings : null);
+  useEffect(() => {
+    if (!windowsChrome) return;
+    return attachQuitShortcut(window, {
+      ownTitleBar: true,
+      isDirty: () => false,
+      fallback: () => undefined,
+    });
+  }, []);
 
   // Escape closes the form like the dialog it replaces; a running export keeps its progress up
   // (Cancel Export is the way out), and an open menu or popover takes the key first. ⌘/Ctrl+Enter
@@ -196,7 +218,10 @@ export function ExportWindow() {
     },
   };
   return (
-    <div className="bg-background text-foreground flex h-screen w-screen flex-col overflow-hidden">
+    <div
+      className="bg-background text-foreground flex h-screen w-screen flex-col overflow-hidden"
+      style={locked ? { visibility: "hidden" } : undefined}
+    >
       {ready && target?.source.kind === "tables" && (
         <Dialog open modal={false}>
           <TablesExportForm key={session} target={target} actions={actions} />
@@ -208,4 +233,9 @@ export function ExportWindow() {
       <LockHost />
     </div>
   );
+}
+
+function askForSettings(): void {
+  if (useLockStore.getState().status !== "locked")
+    tell({ type: "settings", session: useExportStore.getState().session });
 }

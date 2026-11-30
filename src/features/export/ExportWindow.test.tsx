@@ -12,10 +12,13 @@ import {
 } from "vitest";
 import { resetLockForTests, useLockStore } from "@/features/lock/store";
 import { actions } from "@/features/palette/actions";
+import { handleQuitRequest } from "@/hooks/useUnsavedGuard";
 import { ipc, type ConnectionInfo, type TableSummary } from "@/lib/ipc";
-import { mockEmit } from "@/lib/ipc/mock/transport";
+import { mockEmit, mockListen } from "@/lib/ipc/mock/transport";
+import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
 import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
+import { registerWindowWork, useTabsStore } from "@/stores/tabs";
 import { ExportWindow } from "./ExportWindow";
 import * as destination from "./destination";
 import type { ExportSnapshot } from "./nativeWindow";
@@ -39,6 +42,10 @@ const win = vi.hoisted(() => {
   };
 });
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => win }));
+vi.mock("@/lib/platform", async (original) => ({
+  ...(await original<typeof import("@/lib/platform")>()),
+  windowsChrome: true,
+}));
 
 const table = (name: string): TableSummary => ({
   name,
@@ -62,6 +69,7 @@ const snapshot = (over: Partial<ExportSnapshot> = {}): ExportSnapshot => ({
     source: { kind: "tables", schema: "public", tables: [{ schema: "public", name: "users" }] },
   },
   connection,
+  lock: null,
   run: null,
   error: null,
   ...over,
@@ -74,7 +82,9 @@ async function open() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
-      <ExportWindow />
+      <KeyboardProvider>
+        <ExportWindow />
+      </KeyboardProvider>
     </QueryClientProvider>,
   );
   // It listens first, then says so.
@@ -136,6 +146,31 @@ describe("ExportWindow", () => {
     expect(useExportStore.getState().error).toBe("new");
   });
 
+  it("applies the owner's lock before showing, even if the child missed the lock broadcast", async () => {
+    await open();
+    let statusAtShow: string | undefined;
+    win.show.mockImplementationOnce(async () => {
+      statusAtShow = useLockStore.getState().status;
+    });
+    fromOwner(snapshot({ lock: { count: 1, reason: "system" } }));
+    await waitFor(() => expect(win.show).toHaveBeenCalledOnce());
+    expect(statusAtShow).toBe("locked");
+
+    act(() => useLockStore.setState({ status: "unlocked" }));
+    fromOwner(snapshot({ sequence: 2, lock: { count: 1, reason: "system" } }));
+    expect(useLockStore.getState().status).toBe("unlocked");
+    fromOwner(snapshot({ sequence: 3, lock: { count: 2, reason: "user" } }));
+    expect(useLockStore.getState().status).toBe("locked");
+  });
+
+  it("destroys an Export window that cannot show so the workspace can fall back", async () => {
+    await open();
+    win.show.mockRejectedValueOnce(new Error("cannot show"));
+    fromOwner(snapshot());
+    await waitFor(() => expect(win.destroy).toHaveBeenCalledOnce());
+    expect(win.setFocus).not.toHaveBeenCalled();
+  });
+
   it("Cancel and Escape ask the workspace to close the export", async () => {
     await open();
     fromOwner(snapshot());
@@ -154,6 +189,45 @@ describe("ExportWindow", () => {
     sent.mockClear();
     await act(async () => void actions.run("tab.close"));
     expect(messages()).toEqual([{ type: "close", session: 7 }]);
+  });
+
+  it("Ctrl+, asks the workspace to open Settings from a focused field", async () => {
+    await open();
+    fromOwner(snapshot());
+    const field = await screen.findByPlaceholderText(/Search tables/);
+    fireEvent.keyDown(field, { key: ",", code: "Comma", ctrlKey: true });
+    expect(messages()).toContainEqual({ type: "settings", session: 7 });
+    sent.mockClear();
+    act(() => useLockStore.setState({ status: "locked" }));
+    fireEvent.keyDown(document.body, { key: ",", code: "Comma", ctrlKey: true });
+    expect(messages()).not.toContainEqual({ type: "settings", session: 7 });
+  });
+
+  it("Ctrl+Q sends the guarded quit request to the workspace windows", async () => {
+    await open();
+    fromOwner(snapshot());
+    const discard = registerWindowWork(() => [{ id: "query", title: "Untitled query", count: 1 }]);
+    const quit = vi.fn().mockResolvedValue(undefined);
+    const requested = vi.fn(() =>
+      handleQuitRequest(
+        undefined,
+        quit,
+        async () => undefined,
+        async () => undefined,
+      ),
+    );
+    const off = mockListen("app:quit-requested", requested);
+    try {
+      fireEvent.keyDown(document.body, { key: "q", code: "KeyQ", ctrlKey: true });
+      await waitFor(() => expect(requested).toHaveBeenCalledWith(null));
+      expect(useTabsStore.getState().closeRequest).toMatchObject({ kind: "window" });
+      expect(quit).not.toHaveBeenCalled();
+      expect(win.destroy).not.toHaveBeenCalled();
+    } finally {
+      off();
+      discard();
+      useTabsStore.setState({ closeRequest: null });
+    }
   });
 
   it("Mod+Enter submits the form with the focus outside it", async () => {
@@ -287,7 +361,7 @@ describe("ExportWindow", () => {
     fireEvent.keyDown(document.body, { key: "Escape" });
     expect(sent).not.toHaveBeenCalled();
     fireEvent.click(await screen.findByRole("button", { name: "Cancel Export" }));
-    expect(messages()).toEqual([{ type: "cancel", session: 7 }]);
+    expect(messages()).toContainEqual({ type: "cancel", session: 7 });
   });
 
   it("the title bar's close button closes the export in the workspace, then the window", async () => {

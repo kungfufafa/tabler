@@ -1,5 +1,7 @@
 import { ipc, type ExportTablesRequest, type TableRef } from "@/lib/ipc";
 import { setOwnedWindowFocused } from "@/features/notify/notify";
+import { useLockStore, type LockReason } from "@/features/lock/store";
+import { openSettings } from "@/features/settings/store";
 import { listenWindowEvent } from "@/lib/ipc/events";
 import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
 import { useTabsStore } from "@/stores/tabs";
@@ -21,13 +23,16 @@ export type ExportSnapshot = {
   session: number;
   target: OpenExportArgs;
   connection: OpenConnection;
+  lock: { count: number; reason: LockReason } | null;
   run: ExportRun | null;
   error: string | null;
 };
 /** What the Export window sends its owner: what the user did, and where the focus is. */
 export type ChildMessage =
   | { type: "ready" }
+  | { type: "shown" }
   | { type: "focus"; focused: boolean }
+  | { type: "settings"; session: number }
   | { type: "close"; session: number }
   | { type: "cancel"; session: number }
   | { type: "single"; session: number; connectionId: string; table: TableRef }
@@ -39,7 +44,7 @@ export type ChildMessage =
       labels: TablesGroupLabel[];
     };
 
-/** How long a built child may take to say it is ready before the in-window dialog takes over. */
+/** How long a built child has to show before the in-window dialog takes over. */
 export const EXPORT_WINDOW_READY_MS = 8000;
 
 /**
@@ -57,9 +62,11 @@ export async function startExportWindowHost(
   let child: string | null = null;
   let opening = false;
   let ready = false;
+  let shown = false;
   let stopped = false;
   let sequence = 0;
   let failedSession: number | null = null;
+  let earlyDestroyed: string | null = null;
   let readyTimer: ReturnType<typeof setTimeout> | undefined;
   const stopReadyTimer = () => {
     if (readyTimer) clearTimeout(readyTimer);
@@ -76,12 +83,15 @@ export async function startExportWindowHost(
   const sendSnapshot = () => {
     const state = current();
     if (!state || !child || !ready) return;
+    const lock = useLockStore.getState();
     const snapshot: ExportSnapshot = {
       type: "snapshot",
       sequence: ++sequence,
       session: state.s.session,
       target: state.target,
       connection: state.connection,
+      lock:
+        lock.status === "locked" ? { count: lock.lockCount, reason: lock.reason ?? "user" } : null,
       run: state.s.run,
       error: state.s.error,
     };
@@ -91,6 +101,7 @@ export async function startExportWindowHost(
     const old = child;
     child = null;
     ready = false;
+    shown = false;
     stopReadyTimer();
     setOwnedWindowFocused(false);
     onNative(false);
@@ -133,7 +144,13 @@ export async function startExportWindowHost(
       .openExport()
       .then((label) => {
         opening = false;
-        if (stopped || !current()) {
+        if (earlyDestroyed === label) {
+          earlyDestroyed = null;
+          reconcile();
+          return;
+        }
+        const latest = current();
+        if (stopped || !latest || failedSession === latest.s.session) {
           if (child !== label) void ipc.windows.closeExport(label).catch(() => undefined);
           discardChild();
           return;
@@ -143,17 +160,15 @@ export async function startExportWindowHost(
           return;
         }
         child = label;
-        if (ready) {
-          sendSnapshot();
-          return;
+        if (ready) sendSnapshot();
+        if (!shown) {
+          readyTimer = setTimeout(() => {
+            if (stopped || shown || child !== label) return;
+            failedSession = useExportStore.getState().session;
+            console.warn("[export] native window never became visible");
+            discardChild();
+          }, EXPORT_WINDOW_READY_MS);
         }
-        // A child whose page never loads cannot close itself: fall back to the dialog here.
-        readyTimer = setTimeout(() => {
-          if (stopped || ready || child !== label) return;
-          failedSession = useExportStore.getState().session;
-          console.warn("[export] native window never became ready");
-          discardChild();
-        }, EXPORT_WINDOW_READY_MS);
       })
       .catch((error: unknown) => {
         opening = false;
@@ -169,19 +184,25 @@ export async function startExportWindowHost(
       if (!current() || (child !== from && !(opening && !child))) return;
       child = from;
       ready = true;
-      stopReadyTimer();
       onNative(true);
       sendSnapshot();
       return;
     }
     if (child !== from) return;
+    if (msg.type === "shown") {
+      shown = true;
+      stopReadyTimer();
+      return;
+    }
     if (msg.type === "focus") {
       setOwnedWindowFocused(msg.focused === true);
       return;
     }
     if (msg.type === "destroyed") {
+      if (opening) earlyDestroyed = from;
       child = null;
       ready = false;
+      shown = false;
       stopReadyTimer();
       setOwnedWindowFocused(false);
       onNative(false);
@@ -190,7 +211,15 @@ export async function startExportWindowHost(
     }
     const state = current();
     if (!state || msg.session !== state.s.session) return;
+    if (
+      useLockStore.getState().status === "locked" &&
+      (msg.type === "settings" || (!shown && (msg.type === "run" || msg.type === "single")))
+    )
+      return;
     switch (msg.type) {
+      case "settings":
+        openSettings();
+        break;
       case "close":
         closeExport();
         break;
@@ -212,6 +241,9 @@ export async function startExportWindowHost(
   });
   const offStore = useExportStore.subscribe(reconcile);
   const offConnections = useConnectionsStore.subscribe(reconcile);
+  const offLock = useLockStore.subscribe((state, previous) => {
+    if (state.status !== previous.status || state.lockCount !== previous.lockCount) sendSnapshot();
+  });
   // The workspace asks about unsaved work (closing tabs, the window, quitting): that prompt is in
   // this window, under an Export window that stays on top of it. The form gives way, also while
   // it is being built (a running export goes on, with its progress toast).
@@ -225,6 +257,7 @@ export async function startExportWindowHost(
     offMessage();
     offStore();
     offConnections();
+    offLock();
     offTabs();
     discardChild();
   };

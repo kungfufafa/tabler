@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import { ipc, type ConnectionInfo, type ExportTablesRequest } from "@/lib/ipc";
 import { mockEmit } from "@/lib/ipc/mock/transport";
 import { appInBackground } from "@/features/notify/notify";
+import { resetLockForTests, useLockStore } from "@/features/lock/store";
+import { closeSettings, useSettingsDialog } from "@/features/settings/store";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTabsStore } from "@/stores/tabs";
 import {
@@ -42,6 +44,8 @@ async function start() {
 }
 
 beforeEach(async () => {
+  resetLockForTests();
+  closeSettings();
   resetExportStore();
   useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
   info = await ipc.connections.connect("p-local-pg");
@@ -103,6 +107,29 @@ describe("startExportWindowHost", () => {
     expect(native).toHaveBeenLastCalledWith(true);
   });
 
+  it("sends the workspace's lock if it locked before the child could listen", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    useLockStore.setState({ status: "locked", lockCount: 1, reason: "system" });
+    fromChild({ type: "ready" });
+    expect(snapshots().at(-1)?.message.lock).toEqual({ count: 1, reason: "system" });
+  });
+
+  it("does not adopt a window destroyed before its open command returned", async () => {
+    let answer!: (label: string) => void;
+    open.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    await start();
+    openExportTables(info.connectionId, [users]);
+    fromChild({ type: "ready" });
+    fromChild({ type: "destroyed" });
+    openExportTables(info.connectionId, [users]);
+    answer(CHILD);
+    await flush();
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(native).toHaveBeenLastCalledWith(true);
+  });
+
   it("leaves a single-result export to the in-window dialog", async () => {
     await start();
     openExport({ connectionId: info.connectionId, source: { kind: "table", table: users } });
@@ -128,11 +155,12 @@ describe("startExportWindowHost", () => {
     expect(open).toHaveBeenCalledTimes(2);
   });
 
-  it("falls back when the window never becomes ready", async () => {
+  it.each([false, true])("falls back when the window never shows (ready: %s)", async (ready) => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await start();
     vi.useFakeTimers();
     openExportTables(info.connectionId, [users]);
+    if (ready) fromChild({ type: "ready" });
     await vi.advanceTimersByTimeAsync(EXPORT_WINDOW_READY_MS - 1);
     expect(native).toHaveBeenLastCalledWith(true);
     await vi.advanceTimersByTimeAsync(1);
@@ -140,6 +168,18 @@ describe("startExportWindowHost", () => {
     expect(closed).toHaveBeenCalledWith(CHILD);
     expect(warn).toHaveBeenCalled();
     expect(useExportStore.getState().open).toBe(true);
+  });
+
+  it("stays native after the child confirms it is visible", async () => {
+    await start();
+    vi.useFakeTimers();
+    openExportTables(info.connectionId, [users]);
+    await vi.advanceTimersByTimeAsync(0);
+    fromChild({ type: "ready" });
+    fromChild({ type: "shown" });
+    await vi.advanceTimersByTimeAsync(EXPORT_WINDOW_READY_MS);
+    expect(closed).not.toHaveBeenCalled();
+    expect(native).toHaveBeenLastCalledWith(true);
   });
 
   it("closes the window with the export, and one that was still being built", async () => {
@@ -235,6 +275,44 @@ describe("startExportWindowHost", () => {
     // Gone with the window.
     closeExport();
     expect(appInBackground(blurred)).toBe(true);
+  });
+
+  it("checks foreground focus before a successful export closes its window", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    fromChild({ type: "focus", focused: true });
+    const hasFocus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    vi.spyOn(ipc.exports, "runTables").mockResolvedValue({
+      tables: [],
+      paths: ["/tmp/out.csv"],
+      rows: 0,
+      bytes: 0,
+      durationMs: 0,
+    });
+    await store.runExportTables(info.connectionId, {
+      exportId: "focused",
+      target: "/tmp/out.csv",
+      tables: [users],
+    } as ExportTablesRequest);
+    expect(closed).toHaveBeenCalledWith(CHILD);
+    expect(hasFocus).not.toHaveBeenCalled();
+  });
+
+  it("opens Settings for its child only on the current, unlocked workspace", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    fromChild({ type: "settings", session: session() - 1 });
+    fromChild({ type: "settings", session: session() }, "export-other");
+    useLockStore.setState({ status: "locked", lockCount: 1 });
+    fromChild({ type: "settings", session: session() });
+    expect(useSettingsDialog.getState().open).toBe(false);
+    useLockStore.setState({ status: "unlocked" });
+    fromChild({ type: "settings", session: session() });
+    expect(useSettingsDialog.getState().open).toBe(true);
   });
 
   it("gives way to the workspace's unsaved-changes prompt (close window, quit)", async () => {

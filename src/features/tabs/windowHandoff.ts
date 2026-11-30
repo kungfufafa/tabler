@@ -266,7 +266,8 @@ export function installConnectionClaims(
 ): () => void {
   let sent: string | null = null;
   const sync = () => {
-    const ids = [...useConnectionsStore.getState().order].sort();
+    const { order, disconnecting } = useConnectionsStore.getState();
+    const ids = Array.from(new Set([...order, ...disconnecting])).sort();
     const key = ids.join(",");
     if (key === sent) return;
     sent = key;
