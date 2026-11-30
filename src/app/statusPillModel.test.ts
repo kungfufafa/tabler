@@ -73,6 +73,33 @@ describe("the status pill's last segment", () => {
     );
   });
 
+  it("names neither SQLite's main schema nor its prefix, as TablePlus does", () => {
+    const sqlite: OpenConnection = {
+      info: {
+        ...info,
+        name: "Tabler Sample",
+        driver: "sqlite",
+        serverVersion: "3.51.1",
+        currentDatabase: "/data/sample.sqlite",
+      },
+      status: "connected",
+      currentSchema: "main",
+    } as OpenConnection;
+    expect(pillText(pillModel(sqlite, null, "local", false))).toBe(
+      "LOCAL │ SQLite 3.51.1 : Tabler Sample : sample.sqlite",
+    );
+    const table = { schema: "main", name: "users" };
+    const tab: Tab = { id: "t", kind: "table", connectionId: "a", table, title: "users" };
+    expect(windowTitle(pillModel(sqlite, tab, "local", false))).toBe(
+      "LOCAL | SQLite 3.51.1 : Tabler Sample : sample.sqlite : users",
+    );
+    // An attached database's own schema still shows.
+    const attached: Tab = { ...tab, table: { schema: "aux", name: "users" } };
+    expect(pillText(pillModel(sqlite, attached, null, false))).toBe(
+      "SQLite 3.51.1 : Tabler Sample : sample.sqlite : aux.users",
+    );
+  });
+
   it("leaves another connection's tabs, tool tabs included, out", () => {
     expect(pillText(pillModel(conn, tool("metrics", "b"), null, false))).toBe(BASE);
     expect(pillText(pillModel(conn, null, null, false))).toBe(BASE);

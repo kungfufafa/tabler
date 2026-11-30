@@ -396,7 +396,7 @@ describe("TabStrip", () => {
     expect(close).not.toHaveClass("left-1");
     expect(title.parentElement).toHaveClass("justify-center");
     // The shown tab is an inset filled capsule, with no divider and no underline.
-    expect(tab).toHaveClass("rounded-md", "bg-accent");
+    expect(tab).toHaveClass("rounded-full", "bg-tab-active");
     expect(tab).not.toHaveClass("border-r");
     expect(tab.className).not.toContain("after:bg-");
   });

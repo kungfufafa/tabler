@@ -86,21 +86,44 @@ describe("InspectorPanel", () => {
     expect(screen.getByText("No row selected")).toBeInTheDocument();
   });
 
-  it("opens on Details, switches to Cell and closes", () => {
+  it("shows the field search with no row selected, and keeps its query when a row arrives", () => {
+    render(<InspectorPanel />);
+    const search = screen.getByRole("searchbox", { name: "Search for field" });
+    expect(search).toHaveAttribute("placeholder", "Search for field");
+    fireEvent.change(search, { target: { value: "bi" } });
+    show({ focused: 1 });
+    expect(screen.getByRole("searchbox", { name: "Search for field" })).toHaveValue("bi");
+    const list = screen.getByRole("list", { name: "Row fields" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(1);
+  });
+
+  it("opens on Details, switches to Cell through the options menu and closes", async () => {
     act(() => useUiStore.setState({ inspectorOpen: true }));
     render(<InspectorPanel />);
     show({ focused: 1 });
     const details = screen.getByRole("radio", { name: "Details" });
     expect(details).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("list", { name: "Row fields" })).toBeInTheDocument();
+    // Only Details (and Assistant when enabled) show as pills; Cell is in the options menu.
+    expect(screen.queryByRole("radio", { name: "Cell" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("radio", { name: "Cell" }));
+    const openMenu = async () => {
+      fireEvent.keyDown(screen.getByRole("button", { name: "Details options" }), { key: "Enter" });
+      return screen.findByRole("menu");
+    };
+    let menu = await openMenu();
+    fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Cell View" }));
     expect(useInspectorStore.getState().mode).toBe("cell");
     expect(screen.queryByRole("list", { name: "Row fields" })).not.toBeInTheDocument();
-    fireEvent.keyDown(screen.getByRole("radio", { name: "Cell" }), { key: "ArrowLeft" });
+    const cellPill = screen.getByRole("radio", { name: "Cell" });
+    expect(cellPill).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(cellPill, { key: "ArrowLeft" });
     expect(useInspectorStore.getState().mode).toBe("row");
+    expect(screen.queryByRole("radio", { name: "Cell" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Close row details" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    menu = await openMenu();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /Close Row Details/ }));
     expect(useUiStore.getState().inspectorOpen).toBe(false);
   });
 

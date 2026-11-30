@@ -471,3 +471,20 @@ export function withColumnRows(
   }
   return out;
 }
+
+/**
+ * TablePlus lists a database's items with no section header when "Tables" is the only section
+ * (no Recent, Pinned, groups, Functions or Sequences). A collapsed header stays, or its rows
+ * could not be shown again; any other section brings the header back.
+ */
+export function hideLoneTablesHeader(rows: TreeRow[]): TreeRow[] {
+  let header: Extract<TreeRow, { type: "header" }> | null = null;
+  for (const r of rows) {
+    if (r.type === "groupHeader") return rows;
+    if (r.type !== "header") continue;
+    if (header !== null) return rows;
+    header = r;
+  }
+  if (header === null || header.label !== "Tables" || header.collapsed) return rows;
+  return rows.filter((r) => r !== header);
+}

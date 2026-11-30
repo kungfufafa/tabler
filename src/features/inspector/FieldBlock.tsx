@@ -33,6 +33,7 @@ import { acceptsEmpty, type GridColumn } from "@/features/datagrid/types";
 import { actions } from "@/features/palette/actions";
 import type { Value } from "@/lib/ipc";
 import { comboFromEvent } from "@/lib/keys/combo";
+import { windowsChrome } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { decodeBytesText, editText, formatBytes, hasLineBreak } from "@/lib/values";
 import { copy } from "./copy";
@@ -300,7 +301,12 @@ export function FieldBlock({
   if (isBytes) {
     box = (
       <div
-        className={cn(BOX, "flex h-7 items-center gap-2", changed && "bg-changed")}
+        className={cn(
+          BOX,
+          "flex items-center gap-2",
+          windowsChrome ? "h-6" : "h-7",
+          changed && "bg-changed",
+        )}
         title={truncatedBlob ? "Only a preview is loaded" : undefined}
       >
         <Binary className="text-muted-foreground size-3 shrink-0" />
@@ -334,7 +340,15 @@ export function FieldBlock({
     );
   } else if (mixed && col.kind === "bytes") {
     box = (
-      <div className={cn(BOX, "text-muted-foreground flex h-7 items-center")}>Multiple values</div>
+      <div
+        className={cn(
+          BOX,
+          "text-muted-foreground flex items-center",
+          windowsChrome ? "h-6" : "h-7",
+        )}
+      >
+        Multiple values
+      </div>
     );
   } else if (typeable && isChoiceColumn(col)) {
     box = (
@@ -378,7 +392,8 @@ export function FieldBlock({
             : undefined
         }
         className={cn(
-          "bg-surface focus-within:border-ring focus-within:ring-ring/50 min-h-7 w-full min-w-0 font-mono focus-within:ring-2",
+          "bg-surface focus-within:border-ring focus-within:ring-ring/50 w-full min-w-0 font-mono focus-within:ring-2",
+          windowsChrome ? "min-h-6" : "min-h-7",
           changed && "bg-changed [&_.cm-editor]:bg-transparent",
           error && "border-error focus-within:border-error focus-within:ring-error/30",
         )}
@@ -414,7 +429,7 @@ export function FieldBlock({
               }
             : undefined
         }
-        className={cn(boxClass, "h-7 tabular-nums")}
+        className={cn(boxClass, "tabular-nums", windowsChrome ? "h-6" : "h-7")}
       />
     );
   }
@@ -426,12 +441,18 @@ export function FieldBlock({
       role="listitem"
       data-focused={focused || undefined}
       className={cn(
-        "group/field relative rounded-md px-2 pt-1 pb-2",
+        "group/field relative rounded-md pt-1",
+        windowsChrome ? "px-1 pb-1" : "px-2 pb-2",
         focused &&
           "bg-brand-soft before:bg-brand before:pointer-events-none before:absolute before:inset-y-3 before:left-0 before:w-0.5 before:rounded-full",
       )}
     >
-      <div className="flex h-6 items-center gap-1 text-[12px] leading-4">
+      <div
+        className={cn(
+          "flex items-center gap-1 text-[12px] leading-4",
+          windowsChrome ? "h-5" : "h-6",
+        )}
+      >
         {col.isPk && (
           <KeyRound className="text-warning size-3 shrink-0" aria-label="Primary key" role="img" />
         )}
@@ -590,7 +611,12 @@ function ChoiceBox({
           const result = parseFieldText(col, picked, value, lacksFields);
           onPick(result.ok ? result.value : null);
         }}
-        className={cn(className, "h-7 appearance-none pr-6", isNullish && "text-null italic")}
+        className={cn(
+          className,
+          "appearance-none pr-6",
+          windowsChrome ? "h-6" : "h-7",
+          isNullish && "text-null italic",
+        )}
       >
         {key === null && (
           <option value="" disabled>

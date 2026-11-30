@@ -293,8 +293,8 @@ export function TabItem({
             "group focus-visible:ring-ring relative flex min-w-[110px] flex-[1_1_0] cursor-default items-center text-[12px] leading-4 transition-colors select-none focus-visible:ring-1 focus-visible:ring-inset",
             windowsChrome
               ? // TablePlus for Windows draws plain titles with no dividers, and the shown tab as a
-                // soft filled capsule inset in the bar.
-                "mx-0.5 my-1 rounded-md"
+                // full pill (25px) centred in the 30px bar.
+                "mx-0.5 my-auto h-[25px] rounded-full"
               : "border-border h-full border-r last:border-r-0",
             active
               ? [
@@ -302,8 +302,8 @@ export function TabItem({
                   // Fainter in the group of a split workspace that does not have the focus.
                   windowsChrome
                     ? groupFocused
-                      ? "bg-accent"
-                      : "bg-accent/50"
+                      ? "bg-tab-active"
+                      : "bg-tab-active/50"
                     : [
                         "bg-background after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-0.5",
                         "after:bg-(--tab-accent)",
@@ -319,14 +319,15 @@ export function TabItem({
         >
           {!windowsChrome && closeButton}
           <span className="flex min-w-0 flex-1 items-center justify-center gap-2 px-7">
-            <Icon
-              className={cn(
-                "size-4 shrink-0",
-                // Windows keeps the bar calm: no brand colour on the shown tab's icon.
-                active && groupFocused && !windowsChrome ? "text-brand" : "text-muted-foreground",
-              )}
-              aria-hidden
-            />
+            {!windowsChrome && (
+              <Icon
+                className={cn(
+                  "size-4 shrink-0",
+                  active && groupFocused ? "text-brand" : "text-muted-foreground",
+                )}
+                aria-hidden
+              />
+            )}
             {renaming ? (
               <TitleInput tab={tab} />
             ) : (

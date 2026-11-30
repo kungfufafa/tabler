@@ -5,6 +5,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { actions, type ActionId } from "@/features/palette/actions";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
+import { TOOLBAR_BUTTON } from "./toolbarStyles";
 
 /**
  * Tooltip with the action's label and its primary shortcut, and `disabledReason` under them (why
@@ -73,11 +74,17 @@ export function ToolbarTip({
  * toolbar button fits without knowing it sits in one.
  */
 const GROUP_BUTTONS =
-  "[&_[data-size]]:h-6 [&_[data-size=icon-sm]:not(:has([data-slot=toolbar-text]))]:w-6";
+  "[&_[data-size]]:h-[34px] [&_[data-size]]:rounded-full [&_[data-size=icon-sm]:not(:has([data-slot=toolbar-text]))]:w-8";
+
+/** The short divider between the segments of a capsule (the action control, the panel switches). */
+export function ToolbarSeparator() {
+  return <span aria-hidden className="bg-foreground/[0.09] h-4 w-px shrink-0" />;
+}
 
 /**
- * TablePlus's toolbar capsule: a rounded, bordered run of buttons that belong together (sidebar
- * and menu, lock and Databases / SQL, Metrics / Refresh / Open Anything, the panel switches).
+ * TablePlus's toolbar capsule: a fully rounded run of buttons that belong together (sidebar, menu
+ * and connection, lock and Databases / SQL, Metrics / Refresh / Open Anything, the panel
+ * switches), outlined by a faint border with no fill of its own.
  */
 export function ToolbarGroup({ className, children, ...props }: ComponentProps<"div">) {
   return (
@@ -85,7 +92,7 @@ export function ToolbarGroup({ className, children, ...props }: ComponentProps<"
       data-slot="toolbar-group"
       {...props}
       className={cn(
-        "border-border bg-surface flex h-7 shrink-0 items-center gap-0.5 rounded-md border p-px",
+        "border-capsule-border flex h-9 shrink-0 items-center gap-0 rounded-full border bg-transparent px-px",
         GROUP_BUTTONS,
         className,
       )}
@@ -98,7 +105,7 @@ export function ToolbarGroup({ className, children, ...props }: ComponentProps<"
 /**
  * Small ghost icon button of the toolbar: runs `action` (unless `onClick` is given) and shows its
  * label and shortcut in a tooltip, also while it is disabled (with `disabledReason`, if given).
- * `pressed` marks a toggle (panel buttons) and highlights it. `text`: a caption beside the icon
+ * `pressed` marks a toggle (panel buttons) with `aria-pressed` (no fill: TablePlus shows an open panel by the panel itself). `text`: a caption beside the icon
  * (Customize Toolbar ▸ Icon and Text).
  */
 export function ToolbarButton({
@@ -137,13 +144,7 @@ export function ToolbarButton({
         aria-pressed={pressed}
         disabled={disabled}
         onClick={onClick ?? (() => void actions.run(action))}
-        className={cn(
-          "text-muted-foreground hover:bg-accent hover:text-foreground dark:hover:bg-accent aria-expanded:bg-accent transition-colors",
-          text && "w-auto gap-1 px-2 text-xs font-medium",
-          pressed &&
-            "bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand dark:hover:bg-brand-soft",
-          className,
-        )}
+        className={cn(TOOLBAR_BUTTON, text && "w-auto gap-1 px-2.5 text-xs font-medium", className)}
       >
         {children}
         {text && <span data-slot="toolbar-text">{text}</span>}

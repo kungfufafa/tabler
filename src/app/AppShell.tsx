@@ -37,7 +37,7 @@ import { UnsavedChangesDialog } from "@/features/tabs/UnsavedChangesDialog";
 import { UpdaterHost } from "@/features/updater/UpdaterHost";
 import { WindowHost } from "@/features/tabs/WindowHost";
 import { WorkspaceGroups } from "@/features/tabs/WorkspaceGroups";
-import { useActiveSplit } from "@/features/tabs/workspaces";
+import { useActiveSplit, useWorkspaceHasTabs } from "@/features/tabs/workspaces";
 import { WorkspaceSwitcherHost } from "@/features/tabs/WorkspaceSwitcher";
 import { useUnsavedGuard } from "@/hooks/useUnsavedGuard";
 import { useKeymapVersion } from "@/lib/keys/keymap";
@@ -51,10 +51,55 @@ import { WindowShapeHost } from "./WindowShapeHost";
 import { WindowTitleHost } from "./WindowTitleHost";
 import { WorkspaceRail } from "./WorkspaceRail";
 
+/** Left object browser; sized to keep the table list readable without crowding the grid. */
+function WorkspaceSidebar() {
+  return (
+    <ResizablePanel id="sidebar" defaultSize={200} minSize={180} maxSize={420}>
+      <Sidebar />
+    </ResizablePanel>
+  );
+}
+
+/** Center work surface: connection context, tabs, the active view, and the optional console. */
+function WorkspaceMain({ split, consoleOpen }: { split: boolean; consoleOpen: boolean }) {
+  const hasTabs = useWorkspaceHasTabs();
+  return (
+    <ResizablePanel id="main" minSize={360}>
+      <div className="bg-background flex h-full min-h-0 flex-col">
+        {/* TablePlus shows no tab bar until a tab opens (a split always has tabs in both groups). */}
+        {!split && hasTabs && <TabStrip />}
+        <ConnectionBanner />
+        {/* The console log (⇧⌘C) docks under the tab content. */}
+        <ResizablePanelGroup orientation="vertical" className="min-h-0 flex-1">
+          <ResizablePanel id="content" minSize={120}>
+            <WorkspaceGroups />
+          </ResizablePanel>
+          {consoleOpen && (
+            <>
+              <ResizableHandle className="bg-pane-divider" />
+              <ResizablePanel id="console" defaultSize={200} minSize={80} maxSize="75%">
+                <ConsolePanel />
+              </ResizablePanel>
+            </>
+          )}
+        </ResizablePanelGroup>
+      </div>
+    </ResizablePanel>
+  );
+}
+
+/** Right row inspector, matching the compact Details column in the reference workspace. */
+function WorkspaceInspector() {
+  return (
+    <ResizablePanel id="inspector" defaultSize={200} minSize={180} maxSize={420}>
+      <InspectorPanel />
+    </ResizablePanel>
+  );
+}
+
 /**
- * The connected workspace, TablePlus style: left sidebar | main column (tab bar, banner, the tab's
- * content, the console log under it) | right sidebar (row details). A split workspace (Split
- * Right) shows two tab groups, each with its own tab bar, under the banner.
+ * TablePlus-style workspace frame: object browser | tabbed work surface | row details. A split
+ * workspace (Split Right) shows two tab groups, each with its own tab bar, under the banner.
  */
 function Workspace() {
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
@@ -65,39 +110,15 @@ function Workspace() {
     <ResizablePanelGroup orientation="horizontal" className="min-h-0 min-w-0 flex-1">
       {sidebarOpen && (
         <>
-          {/* TablePlus opens with a ~200px object sidebar and a ~200px Details panel at 1280px. */}
-          <ResizablePanel id="sidebar" defaultSize={224} minSize={180} maxSize={480}>
-            <Sidebar />
-          </ResizablePanel>
-          <ResizableHandle />
+          <WorkspaceSidebar />
+          <ResizableHandle className="bg-pane-divider" />
         </>
       )}
-      <ResizablePanel id="main" minSize={360}>
-        <div className="flex h-full min-h-0 flex-col">
-          {!split && <TabStrip />}
-          <ConnectionBanner />
-          {/* The console log (⇧⌘C) docks under the tab content. */}
-          <ResizablePanelGroup orientation="vertical" className="min-h-0 flex-1">
-            <ResizablePanel id="content" minSize={120}>
-              <WorkspaceGroups />
-            </ResizablePanel>
-            {consoleOpen && (
-              <>
-                <ResizableHandle />
-                <ResizablePanel id="console" defaultSize={200} minSize={80} maxSize="75%">
-                  <ConsolePanel />
-                </ResizablePanel>
-              </>
-            )}
-          </ResizablePanelGroup>
-        </div>
-      </ResizablePanel>
+      <WorkspaceMain split={split} consoleOpen={consoleOpen} />
       {inspectorOpen && (
         <>
-          <ResizableHandle />
-          <ResizablePanel id="inspector" defaultSize={256} minSize={220} maxSize={600}>
-            <InspectorPanel />
-          </ResizablePanel>
+          <ResizableHandle className="bg-pane-divider" />
+          <WorkspaceInspector />
         </>
       )}
     </ResizablePanelGroup>

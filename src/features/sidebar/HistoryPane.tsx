@@ -544,7 +544,7 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
   const filtering = options.matchCase || options.wholeWord || options.regex;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center gap-1 px-2 pb-1.5">
+      <div className="flex shrink-0 items-center gap-2 pr-2 pb-[3px] pl-[9px]">
         <SidebarSearch
           ref={searchRef}
           value={search}

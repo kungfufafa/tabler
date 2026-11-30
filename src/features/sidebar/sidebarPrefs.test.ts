@@ -35,7 +35,7 @@ describe("sidebar preferences", () => {
     expect(state().options).toEqual(DEFAULT_SIDEBAR_OPTIONS);
   });
 
-  it("leaves Recent, the row counts and the columns off by default (TablePlus lists names only)", () => {
+  it("leaves Recent and the row counts off but the expandable columns on by default (TablePlus Windows)", () => {
     expect(DEFAULT_SIDEBAR_OPTIONS).toEqual({
       showRecent: false,
       showRowCounts: false,
@@ -43,7 +43,7 @@ describe("sidebar preferences", () => {
       showSequences: false,
       showSystemSchemas: false,
       historyAllConnections: false,
-      showColumns: false,
+      showColumns: true,
       groupByKind: false,
     });
   });

@@ -5,11 +5,10 @@ import { useCustomTags } from "@/features/connections/tags";
 import { useProfiles } from "@/features/connections/useConnections";
 import { actions } from "@/features/palette/actions";
 import { useReconnectInFlight } from "@/hooks/useConnectionEvents";
-import { accentColor } from "@/lib/theme";
+import { accentColor, hexForeground, isHexColor } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useActiveConnection } from "@/stores/connections";
 import { useActiveTab } from "@/stores/tabs";
-import { tagColor } from "./connectionLabels";
 import { StatusDetails } from "./StatusDetails";
 import { useSessionDetails } from "./statusDetailsModel";
 import { pillModel, pillText, tagLabel, type SegmentRole } from "./statusPillModel";
@@ -26,26 +25,54 @@ const SHRINK: Record<SegmentRole, string> = {
   object: "shrink",
 };
 
-const PILL =
-  "focus-visible:ring-ring/50 flex h-8 min-w-48 max-w-160 items-center @max-3xl/toolbar:min-w-28 justify-center gap-2 overflow-hidden rounded-md border px-2 text-[12px] leading-4 outline-none transition-colors focus-visible:ring-2";
-
-/** Without a connection: a plain surface. */
-const NEUTRAL = "border-border bg-surface hover:bg-accent aria-expanded:bg-accent";
+/** The segments TablePlus writes in capitals: the connection's name, its database, SSH / TLS. */
+const UPPER: ReadonlySet<SegmentRole> = new Set<SegmentRole>(["name", "database", "transport"]);
 
 /**
- * Connected: tinted with the connection colour (`--pill-accent`), as TablePlus fills its pill with
- * it, the "which server am I on" cue at a glance. A tint rather than a solid fill keeps the muted
- * segments, the separators and the tag chip readable without recolouring each of them.
+ * TablePlus's pill: a 36px capsule that fills the toolbar between its clusters, its text 12px
+ * monospace, left-aligned and inset 13px.
  */
-const TINTED =
-  "border-[color-mix(in_oklab,var(--pill-accent)_45%,var(--border))] bg-[color-mix(in_oklab,var(--pill-accent)_22%,var(--surface))] hover:bg-[color-mix(in_oklab,var(--pill-accent)_30%,var(--surface))] aria-expanded:bg-[color-mix(in_oklab,var(--pill-accent)_30%,var(--surface))]";
+const PILL =
+  "focus-visible:ring-ring/50 flex h-9 min-w-48 flex-1 items-center @max-3xl/toolbar:min-w-28 justify-start gap-0 overflow-hidden rounded-full border-0 px-3 font-mono text-[12px] leading-4 font-normal outline-none transition-colors focus-visible:ring-2";
+
+/** Without a connection: a faint capsule with a centred note. */
+const NEUTRAL =
+  "bg-foreground/[0.06] hover:bg-foreground/10 aria-expanded:bg-foreground/10 text-muted-foreground font-sans justify-center";
+
+/**
+ * Connected: filled solid with the connection colour (`--pill-accent`, a touch deeper), as
+ * TablePlus fills its pill with it, the "which server am I on" cue at a glance. The text takes
+ * `--pill-fg`: white, or near-black on a light colour.
+ */
+const FILLED =
+  "bg-[color-mix(in_oklab,var(--pill-accent)_85%,black)] hover:bg-[color-mix(in_oklab,var(--pill-accent)_92%,white)] aria-expanded:bg-[color-mix(in_oklab,var(--pill-accent)_92%,white)] text-[var(--pill-fg)]";
+
+/**
+ * A connection with no colour of its own: TablePlus's default solid green (`--status-pill-local`),
+ * as its local sample shows it, not the app accent.
+ */
+const DEFAULT_FILL =
+  "bg-status-pill-local hover:bg-[color-mix(in_oklab,var(--status-pill-local)_92%,white)] aria-expanded:bg-[color-mix(in_oklab,var(--status-pill-local)_92%,white)] text-[var(--pill-fg)]";
 
 /** Lost / reconnecting: the warning colour, whatever the connection's own. */
-const WARNING = "bg-warning/10 border-warning/40 hover:bg-warning/15 aria-expanded:bg-warning/15";
+const WARNING =
+  "bg-warning/10 border border-warning/40 text-foreground hover:bg-warning/15 aria-expanded:bg-warning/15";
+
+/** The pill's text colour on the connection colour: near-black on yellow or a light custom one. */
+function pillForeground(color: string | null | undefined): string {
+  if (color === "yellow") return "oklch(0.2 0 0)";
+  return isHexColor(color) ? hexForeground(color) : "var(--status-pill-fg, #fff)";
+}
+
+/** A separator with its spaces kept (` | ` after the tag, ` : ` between segments). */
+function Sep({ text }: { text: string }) {
+  return <span className="shrink-0 whitespace-pre">{text}</span>;
+}
 
 /**
- * The toolbar's centred status pill: the active connection (tag, server, SSH / TLS, name,
- * database) and what the visible tab shows, tinted with the connection colour. Click → the
+ * The toolbar's status pill: the active connection (tag, server, SSH / TLS, name, database) and
+ * what the visible tab shows, filled with the connection colour
+ * (`LOCAL | SQLite 3.51.1 : TABLER SAMPLE : SAMPLE.SQLITE`). Click → the
  * session's details with the connection colour (TablePlus: "click the status bar to see details
  * and recolour the connection"); without a connection → switch connection (⇧⌘K).
  */
@@ -80,6 +107,7 @@ export function StatusPill() {
   const model = pillModel(active, tab, tag, busy, details?.tls ?? false);
   const text = pillText(model);
   const StateIcon = model.problem === "reconnecting" ? LoaderCircle : Unplug;
+  const color = active.info.color || null;
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <ToolbarTip label="Connection details">
@@ -88,25 +116,26 @@ export function StatusPill() {
             type="button"
             data-slot="status-pill"
             data-state={model.problem ?? "connected"}
+            data-color={color ?? "default"}
             aria-label={`${text} (connection details)`}
-            className={cn(PILL, model.problem ? WARNING : TINTED)}
+            className={cn(PILL, model.problem ? WARNING : color ? FILLED : DEFAULT_FILL)}
             style={
               model.problem
                 ? undefined
-                : ({ "--pill-accent": accentColor(active.info.color) } as CSSProperties)
+                : ({
+                    ...(color ? { "--pill-accent": accentColor(color) } : {}),
+                    "--pill-fg": pillForeground(color),
+                  } as CSSProperties)
             }
           >
-            {model.problem && <StateIcon aria-hidden className="size-4 shrink-0" />}
+            {model.problem && <StateIcon aria-hidden className="mr-1.5 size-4 shrink-0" />}
             {model.tag && (
-              <span
-                data-slot="status-pill-tag"
-                className="text-foreground max-w-24 shrink-0 truncate rounded px-1 text-xs font-medium"
-                style={{
-                  backgroundColor: `color-mix(in oklab, ${tagColor(model.tag)} 18%, var(--surface))`,
-                }}
-              >
-                {tagLabel(model.tag)}
-              </span>
+              <>
+                <span data-slot="status-pill-tag" className="max-w-24 shrink-0 truncate">
+                  {tagLabel(model.tag)}
+                </span>
+                <Sep text=" | " />
+              </>
             )}
             <span className="flex min-w-0 items-center" aria-hidden>
               {model.segments.map((s, i) => (
@@ -119,17 +148,8 @@ export function StatusPill() {
                     s.role === "schema" && "hidden @min-[920px]/toolbar:flex",
                   )}
                 >
-                  {i > 0 && <span className="text-muted-foreground shrink-0 px-0.5">·</span>}
-                  <span
-                    className={cn(
-                      "min-w-0 truncate",
-                      s.role === "object" || s.role === "state" || s.role === "name"
-                        ? "text-foreground font-medium"
-                        : "text-muted-foreground",
-                      (s.role === "database" || s.role === "schema" || s.role === "object") &&
-                        "font-mono",
-                    )}
-                  >
+                  {i > 0 && <Sep text=" : " />}
+                  <span className={cn("min-w-0 truncate", UPPER.has(s.role) && "uppercase")}>
                     {s.text}
                   </span>
                 </span>

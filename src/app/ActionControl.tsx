@@ -1,10 +1,11 @@
-import { ArrowUpFromLine, CircleX, Eye, type LucideIcon } from "lucide-react";
+import { CircleX, Eye, ListStart, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCommitting } from "@/features/commit/store";
 import { useActiveWorkspaceId } from "@/features/commit/workspace";
 import { actions, type ActionId } from "@/features/palette/actions";
 import { cn } from "@/lib/utils";
-import { ToolbarTip } from "./ToolbarButton";
+import { ToolbarSeparator, ToolbarTip } from "./ToolbarButton";
+import { TOOLBAR_ICON } from "./toolbarStyles";
 import { useActivePendingCount } from "./useActivePendingCount";
 
 function Segment({
@@ -32,11 +33,14 @@ function Segment({
       disabled={disabled}
       onClick={() => void actions.run(action)}
       className={cn(
-        "text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring/50 flex h-full min-w-7 items-center justify-center gap-1 px-1.5 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset disabled:pointer-events-none disabled:opacity-50",
+        "text-foreground hover:bg-foreground/[0.08] focus-visible:ring-ring/50 flex h-[34px] min-w-[35px] items-center justify-center gap-1 rounded-full px-0 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset disabled:pointer-events-none disabled:opacity-35",
         className,
       )}
     >
-      <Icon className="size-3.5 shrink-0" />
+      <Icon
+        strokeWidth={TOOLBAR_ICON.strokeWidth}
+        className={cn(TOOLBAR_ICON.className, "shrink-0")}
+      />
       {children}
     </button>
   );
@@ -48,7 +52,7 @@ function Segment({
       action={action}
       disabledReason={disabled ? disabledReason : undefined}
       wrap
-      wrapClassName="flex h-full"
+      wrapClassName="flex items-center"
     >
       {button}
     </ToolbarTip>
@@ -76,7 +80,7 @@ export function ActionControl() {
       role="group"
       aria-label="Staged changes"
       data-slot="action-control"
-      className="border-border bg-surface divide-border flex h-7 shrink-0 items-stretch divide-x overflow-hidden rounded-md border"
+      className="border-capsule-border flex h-9 shrink-0 items-center overflow-hidden rounded-full border bg-transparent px-px"
     >
       <Segment
         label="Discard changes"
@@ -85,6 +89,7 @@ export function ActionControl() {
         disabled={none || committing}
         disabledReason={none ? "No changes to discard" : BUSY_REASON}
       />
+      <ToolbarSeparator />
       <Segment
         label="Preview SQL"
         action="grid.preview"
@@ -92,13 +97,14 @@ export function ActionControl() {
         disabled={none}
         disabledReason="No changes to preview"
       />
+      <ToolbarSeparator />
       <Segment
         label={none ? "Commit changes" : `Commit ${changes}`}
         action="grid.commit"
-        icon={ArrowUpFromLine}
+        icon={ListStart}
         disabled={none || committing}
         disabledReason={none ? "Nothing to commit" : BUSY_REASON}
-        className={cn(!none && "bg-accent text-foreground")}
+        className={cn(!none && "bg-foreground/[0.08] px-2")}
       >
         {!none && (
           <span

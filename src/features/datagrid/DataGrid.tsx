@@ -2304,14 +2304,19 @@ export function DataGrid({
             {selection.focus && !editing && (
               <div
                 data-focus-ring=""
-                className="ring-brand/55 group-focus-within/grid:ring-brand pointer-events-none absolute z-[1] ring-1 ring-inset forced-colors:outline forced-colors:-outline-offset-1 forced-colors:outline-[Highlight]"
+                className="ring-grid-cursor/50 group-focus-within/grid:ring-grid-cursor pointer-events-none absolute z-[1] ring-1 ring-inset forced-colors:outline forced-colors:-outline-offset-1 forced-colors:outline-[Highlight]"
                 style={{
                   left: gutterW + (offsets[selection.focus.c] ?? 0),
                   top: HEADER_H + selection.focus.r * ROW_H,
                   width: widths[selection.focus.c] ?? 0,
                   height: ROW_H,
                 }}
-              />
+              >
+                {/* TablePlus marks the focused cell with a small dot on its top-left corner and a larger
+                    one on its bottom-right (the fill handle's spot). */}
+                <span className="bg-grid-cursor absolute top-0 left-0 size-[5px] -translate-x-1/2 -translate-y-1/2 rounded-full opacity-50 group-focus-within/grid:opacity-100 forced-colors:hidden" />
+                <span className="bg-grid-cursor absolute right-0 bottom-0 size-[7px] translate-x-1/2 translate-y-1/2 rounded-full opacity-50 group-focus-within/grid:opacity-100 forced-colors:hidden" />
+              </div>
             )}
             {editing && editorRect && editingCol && (
               <CellEditor

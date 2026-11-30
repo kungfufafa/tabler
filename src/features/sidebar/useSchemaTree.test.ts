@@ -4,6 +4,7 @@ import type { SidebarGroup } from "./groups";
 import {
   buildTreeRows,
   groupIdOfRow,
+  hideLoneTablesHeader,
   isItemRow,
   mergeObjectRows,
   nodePrefix,
@@ -11,6 +12,7 @@ import {
   pruneEmptyGroups,
   withColumnRows,
   type ColumnState,
+  type TreeRow,
 } from "./useSchemaTree";
 
 function table(
@@ -438,5 +440,42 @@ describe("withColumnRows", () => {
     // Columns are not items: ↑/↓ and the selection skip them.
     expect(out.filter(isItemRow)).toHaveLength(4);
     expect(withColumnRows(rows, new Set(), () => ({ status: "loading" }))).toBe(rows);
+  });
+});
+
+describe("hideLoneTablesHeader", () => {
+  const byName = (pinned = new Set<string>(), collapsed = new Set<"Tables">()) =>
+    buildTreeRows(tables, "", pinned, [], collapsed, [], "fuzzy", false);
+
+  it("leaves out the Tables header when it is the only section", () => {
+    const rows = byName();
+    expect(rows[0]).toMatchObject({ type: "header", label: "Tables" });
+    const out = hideLoneTablesHeader(rows);
+    expect(out.some((r) => r.type === "header")).toBe(false);
+    expect(out).toHaveLength(rows.length - 1);
+  });
+
+  it("keeps it when collapsed, beside another section, or with groups", () => {
+    const collapsed = byName(new Set(), new Set(["Tables"]));
+    expect(hideLoneTablesHeader(collapsed)).toBe(collapsed);
+    const pinned = byName(new Set(["public.users"]));
+    expect(pinned.filter((r) => r.type === "header")).toHaveLength(2);
+    expect(hideLoneTablesHeader(pinned)).toBe(pinned);
+    const functions: TreeRow[] = [
+      ...byName(),
+      { type: "header", key: "h:Functions", label: "Functions", count: 0, collapsed: false },
+    ];
+    expect(hideLoneTablesHeader(functions)).toBe(functions);
+    const grouped: TreeRow[] = [
+      {
+        type: "groupHeader",
+        key: "gh:g1",
+        group: { id: "g1", name: "Core", rules: null } as unknown as SidebarGroup,
+        count: 0,
+        collapsed: false,
+      },
+      ...byName(),
+    ];
+    expect(hideLoneTablesHeader(grouped)).toBe(grouped);
   });
 });

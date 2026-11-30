@@ -1,6 +1,8 @@
+import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ConnectionInfo } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
+import { useTabsStore, type Tab } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import {
   cycleWorkspace,
@@ -10,6 +12,7 @@ import {
   sortWorkspaces,
   stepWorkspace,
   workspaceEntries,
+  useWorkspaceHasTabs,
   workspaceInitials,
 } from "./workspaces";
 
@@ -145,5 +148,21 @@ describe("rail order", () => {
     expect(workspaceInitials("/Users/me/data/sample.sqlite")).toBe("SA");
     expect(workspaceInitials("my-app.db")).toBe("MA");
     expect(workspaceInitials("--")).toBe("?");
+  });
+});
+
+describe("useWorkspaceHasTabs", () => {
+  it("is true only while the workspace on screen has a tab", () => {
+    useTabsStore.setState({ tabs: [], activeId: null, splits: {} });
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: "a" });
+    const { result } = renderHook(() => useWorkspaceHasTabs());
+    expect(result.current).toBe(false);
+    const other: Tab = { id: "t1", kind: "query", connectionId: "b", title: "Query 1" };
+    act(() => useTabsStore.setState({ tabs: [other] }));
+    expect(result.current).toBe(false);
+    act(() => useConnectionsStore.setState({ activeId: "b" }));
+    expect(result.current).toBe(true);
+    act(() => useConnectionsStore.setState({ activeId: null }));
+    expect(result.current).toBe(false);
   });
 });

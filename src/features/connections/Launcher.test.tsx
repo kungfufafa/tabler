@@ -182,7 +182,7 @@ describe("Launcher", () => {
 
     it("lists the connections without a group first, without an “Ungrouped” header", async () => {
       renderLauncher();
-      const sqlite = await row("sample.sqlite");
+      const sqlite = await row("Tabler Sample");
       expect(within(list()).getAllByRole("option")[0]).toBe(sqlite);
       expect(sqlite.closest("[role='group']")).toBeNull();
       expect(screen.queryByText(/ungrouped/i)).toBeNull();
@@ -203,7 +203,7 @@ describe("Launcher", () => {
     it("keeps the ungrouped connections visible even if an older version stored them collapsed", async () => {
       useLauncherPrefs.setState({ collapsedGroups: [""] });
       renderLauncher();
-      expect(await row("sample.sqlite")).toBeVisible();
+      expect(await row("Tabler Sample")).toBeVisible();
       // The stored preference is cleaned up on load, and "" cannot be collapsed any more.
       const migrate = useLauncherPrefs.persist.getOptions().migrate;
       expect(await migrate?.({ collapsedGroups: ["", "Local"] }, 1)).toEqual({
@@ -221,7 +221,7 @@ describe("Launcher", () => {
     it("selects nothing on load: the list only marks its keyboard target", async () => {
       const user = userEvent.setup();
       renderLauncher();
-      const first = await row("sample.sqlite");
+      const first = await row("Tabler Sample");
       expect(list()).toHaveFocus();
       expect(selectedIds()).toEqual([]);
       expect(list()).toHaveAttribute("aria-activedescendant", first.id);
@@ -454,7 +454,7 @@ describe("Launcher", () => {
       const connect = vi.spyOn(ipc.connections, "connect");
       const user = userEvent.setup();
       renderLauncher();
-      await row("sample.sqlite");
+      await row("Tabler Sample");
       await user.keyboard("{Enter}");
       expect(connect).toHaveBeenCalledWith("p-sample-sqlite");
       await vi.waitFor(() => expect(usePaletteStore.getState().connecting).toEqual([]));
@@ -464,7 +464,7 @@ describe("Launcher", () => {
       const connect = vi.spyOn(ipc.connections, "connect");
       const user = userEvent.setup();
       renderLauncher();
-      await row("sample.sqlite");
+      await row("Tabler Sample");
       await user.click(screen.getByRole("textbox", { name: "Search connections" }));
       await user.keyboard("{Enter}");
       expect(connect).not.toHaveBeenCalled();

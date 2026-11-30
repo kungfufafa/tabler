@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { actions } from "@/features/palette/actions";
 import { useConnectionsStore } from "@/stores/connections";
@@ -6,7 +6,7 @@ import { useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { TabContent } from "./TabContent";
 
-describe("the empty workspace hint", () => {
+describe("the empty workspace", () => {
   let unregister: Array<() => void> = [];
   beforeEach(() => {
     useTabsStore.setState({ tabs: [], activeId: null, splits: {} });
@@ -18,32 +18,23 @@ describe("the empty workspace hint", () => {
     unregister = [];
   });
 
-  it("offers Open anything and New query, which run their actions", () => {
-    const open = vi.fn();
-    const newQuery = vi.fn();
-    unregister.push(actions.register("palette.open", open));
-    unregister.push(actions.register("tab.new-query", newQuery));
-    render(<TabContent />);
-    expect(screen.getByText("Select an item in the sidebar, or:")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Open anything/ }));
-    fireEvent.click(screen.getByRole("button", { name: /New query/ }));
-    expect(open).toHaveBeenCalledTimes(1);
-    expect(newQuery).toHaveBeenCalledTimes(1);
-    // Each shows its shortcut.
-    expect(
-      screen.getByRole("button", { name: /Open anything/ }).querySelector("kbd"),
-    ).not.toBeNull();
-    expect(screen.queryByRole("button", { name: /Show sidebar/ })).not.toBeInTheDocument();
+  const hint = (container: HTMLElement) =>
+    container.querySelector<HTMLElement>('[data-slot="workspace-hint"]');
+
+  it.each([true, false])("is blank, like TablePlus (sidebar open: %s)", (sidebarOpen) => {
+    useUiStore.setState({ sidebarOpen });
+    const { container } = render(<TabContent />);
+    const el = hint(container);
+    expect(el).not.toBeNull();
+    expect(el!.textContent).toBe("");
+    expect(el!.querySelector("button")).toBeNull();
   });
 
-  it("does not point at a hidden sidebar, and offers to show it", () => {
-    const toggle = vi.fn();
-    unregister.push(actions.register("ui.toggle-sidebar", toggle));
-    useUiStore.setState({ sidebarOpen: false });
-    render(<TabContent />);
-    expect(screen.queryByText(/sidebar, or/)).not.toBeInTheDocument();
-    expect(screen.getByText("Nothing is open yet.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Show sidebar/ }));
-    expect(toggle).toHaveBeenCalledTimes(1);
+  it("opens a new query on a double-click", () => {
+    const newQuery = vi.fn();
+    unregister.push(actions.register("tab.new-query", newQuery));
+    const { container } = render(<TabContent />);
+    fireEvent.doubleClick(hint(container)!);
+    expect(newQuery).toHaveBeenCalledTimes(1);
   });
 });

@@ -27,6 +27,7 @@ import {
 import { useEffect, useRef } from "react";
 import { editorTheme } from "@/features/editor/cmTheme";
 import type { Scope } from "@/lib/keys/keymap";
+import { windowsChrome } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { languageExtension, type ValueLanguage } from "./languages";
 
@@ -56,7 +57,7 @@ const compactTheme = Prec.high(
   EditorView.theme({
     "&": { height: "auto", maxHeight: "15rem", backgroundColor: "transparent" },
     ".cm-scroller": { overflow: "auto" },
-    ".cm-content": { padding: "3px 0" },
+    ".cm-content": { padding: windowsChrome ? "2px 0" : "3px 0" },
     ".cm-line": { padding: "0 8px 0 6px" },
     ".cm-placeholder": { color: "var(--null)", fontStyle: "italic" },
   }),

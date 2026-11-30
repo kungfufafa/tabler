@@ -542,7 +542,7 @@ describe("ConnectionDialog — form", () => {
 
   it("SQLite profiles show the database file with Choose… and New…", async () => {
     renderDialog({ profile: SQLITE });
-    const form = await screen.findByRole("dialog", { name: "Edit sample.sqlite" });
+    const form = await screen.findByRole("dialog", { name: "Edit Tabler Sample" });
     expect(within(form).getByLabelText("Database file")).toHaveValue(SQLITE.sqlitePath);
     expect(within(form).getByRole("button", { name: "Choose…" })).toBeInTheDocument();
     expect(within(form).getByRole("button", { name: /New…/ })).toBeInTheDocument();
@@ -910,7 +910,7 @@ describe("ConnectionDialog — conn3a options", () => {
     const save = vi.spyOn(ipc.profiles, "save");
     const user = userEvent.setup();
     renderDialog({ profile: SQLITE });
-    const form = await screen.findByRole("dialog", { name: "Edit sample.sqlite" });
+    const form = await screen.findByRole("dialog", { name: "Edit Tabler Sample" });
     await user.type(within(form).getByLabelText("Encryption key"), "s3cret");
     await choose(user, form, "SQLCipher compatibility", "SQLCipher 3");
     await user.type(within(form).getByLabelText("Resource file"), "~/.sqliterc");
@@ -931,7 +931,7 @@ describe("ConnectionDialog — conn3a options", () => {
     const prompt = vi.spyOn(window, "prompt").mockReturnValue("/tmp/vault.sqlite");
     const user = userEvent.setup();
     renderDialog({ profile: SQLITE });
-    const form = await screen.findByRole("dialog", { name: "Edit sample.sqlite" });
+    const form = await screen.findByRole("dialog", { name: "Edit Tabler Sample" });
     await user.type(within(form).getByLabelText("Encryption key"), "k");
     await user.click(within(form).getByRole("button", { name: /New…/ }));
     await vi.waitFor(() => expect(create).toHaveBeenCalledWith("/tmp/vault.sqlite", "k", null));
@@ -942,7 +942,7 @@ describe("ConnectionDialog — conn3a options", () => {
   it("SQLite over SSH: a remote path and the upload switch, no local port", async () => {
     const user = userEvent.setup();
     renderDialog({ profile: SQLITE });
-    const form = await screen.findByRole("dialog", { name: "Edit sample.sqlite" });
+    const form = await screen.findByRole("dialog", { name: "Edit Tabler Sample" });
     await user.click(within(form).getByRole("button", { name: "Over SSH" }));
     expect(within(form).getByLabelText("Remote path")).toBeInTheDocument();
     expect(within(form).queryByRole("button", { name: "Choose…" })).toBeNull();

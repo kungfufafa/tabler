@@ -5,6 +5,7 @@ import { useAction } from "@/features/palette/actions";
 import { ipc, isTauri } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { ToolbarTip } from "./ToolbarButton";
+import { TOOLBAR_BUTTON, TOOLBAR_ICON } from "./toolbarStyles";
 
 async function currentWindow() {
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -37,9 +38,9 @@ export function AppMenuButton() {
         aria-label="Menu"
         data-slot="app-menu"
         onClick={(e) => popupUnder(e.currentTarget)}
-        className="text-muted-foreground hover:bg-accent hover:text-foreground dark:hover:bg-accent aria-expanded:bg-accent transition-colors"
+        className={TOOLBAR_BUTTON}
       >
-        <EllipsisVertical className="size-3.5" />
+        <EllipsisVertical {...TOOLBAR_ICON} />
       </Button>
     </ToolbarTip>
   );
@@ -72,11 +73,12 @@ function useMaximized(): boolean {
 }
 
 const CAPTION =
-  "text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring/50 flex h-full w-11 items-center justify-center transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset";
+  "text-foreground hover:bg-foreground/10 focus-visible:ring-ring/50 flex h-8 w-[46px] items-center justify-center transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset";
 
 /**
  * Minimize, maximize / restore and close at the right end of the toolbar (Windows, no native
- * title bar). Full-height and square-cornered like the system's caption buttons; close turns red.
+ * title bar). 46×32 and square-cornered at the top edge like the system's caption buttons, with
+ * hairline glyphs; close turns red.
  * `maximizable` false (the fixed-size Welcome window): maximize is shown greyed out, as Windows
  * does for a window that cannot be resized.
  */
@@ -94,7 +96,10 @@ export function WindowControls({
   // Named like the system's own caption buttons, in their tooltips too ("Restore Down").
   const resize = maximized ? "Restore Down" : "Maximize";
   return (
-    <div data-slot="window-controls" className={cn("flex h-full shrink-0 self-stretch", className)}>
+    <div
+      data-slot="window-controls"
+      className={cn("flex h-full shrink-0 items-start self-stretch", className)}
+    >
       <ToolbarTip label="Minimize">
         <button
           type="button"
@@ -102,11 +107,11 @@ export function WindowControls({
           className={CAPTION}
           onClick={() => run((w) => w.minimize())}
         >
-          <Minus className="size-4" strokeWidth={1.25} />
+          <Minus className="size-3.5" strokeWidth={1} absoluteStrokeWidth />
         </button>
       </ToolbarTip>
       {/* Wrapped: the greyed-out maximize of a fixed-size window still shows its tooltip. */}
-      <ToolbarTip label={resize} wrap wrapClassName="flex h-full">
+      <ToolbarTip label={resize} wrap wrapClassName="flex">
         <button
           type="button"
           aria-label={resize}
@@ -118,9 +123,9 @@ export function WindowControls({
           onClick={() => run((w) => w.toggleMaximize())}
         >
           {maximized ? (
-            <Copy className="size-3.5 -scale-x-100" strokeWidth={1.25} />
+            <Copy className="size-3.5 -scale-x-100" strokeWidth={1} absoluteStrokeWidth />
           ) : (
-            <Square className="size-3.5" strokeWidth={1.25} />
+            <Square className="size-3" strokeWidth={1} absoluteStrokeWidth />
           )}
         </button>
       </ToolbarTip>
@@ -131,7 +136,7 @@ export function WindowControls({
           className={cn(CAPTION, "hover:bg-[#c42b1c] hover:text-white")}
           onClick={() => run((w) => w.close())}
         >
-          <X className="size-4" strokeWidth={1.25} />
+          <X className="size-3.5" strokeWidth={1} absoluteStrokeWidth />
         </button>
       </ToolbarTip>
     </div>

@@ -20,7 +20,7 @@ function wrap(children: ReactNode) {
   return <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
 }
 
-/** The mock's saved SQLite connection ("sample.sqlite"): a file link that connects it. */
+/** The mock's saved SQLite connection ("Tabler Sample"): a file link that connects it. */
 const SAVED_SQLITE = "/Users/me/dev/fixtures/sample.sqlite";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -53,7 +53,7 @@ describe("DeepLinkHost and the app lock", () => {
     const take = vi.spyOn(ipc.deeplink, "takePending");
     const connect = vi.spyOn(ipc.connections, "connect");
     useLockStore.setState({ status: "locked", reason: "startup", enabled: true });
-    // A saved connection (the mock's sample.sqlite) opened from Finder.
+    // A saved connection (the mock's Tabler Sample) opened from Finder.
     mockOpen(SAVED_SQLITE);
     await mountHost();
     mockOpen(SAVED_SQLITE);

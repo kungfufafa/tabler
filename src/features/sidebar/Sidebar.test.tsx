@@ -154,11 +154,12 @@ describe("Sidebar", () => {
     expect(screen.queryByText("No tables")).toBeNull();
   });
 
-  it("lists tables and views by name under one Tables header until Group Items by Type is on", async () => {
+  it("lists tables and views in one list by name until Group Items by Type is on", async () => {
     setSidebarOption("groupByKind", false);
     renderSidebar();
     expect(await screen.findByRole("button", { name: /^users/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Tables/ })).toBeInTheDocument();
+    // The only section: no Tables header (TablePlus for Windows).
+    expect(screen.queryByRole("button", { name: /^Tables/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /^Views/ })).toBeNull();
     // One list by name: the view sits between the tables.
     const names = screen
@@ -167,6 +168,52 @@ describe("Sidebar", () => {
     expect(names.findIndex((n) => n?.startsWith("user_stats"))).toBeLessThan(
       names.findIndex((n) => n?.startsWith("users")),
     );
+  });
+
+  it("leaves out a lone Tables header (SQLite) and offers its menu on the list's empty area", async () => {
+    connect("sqlite");
+    vi.mocked(ipc.schema.schemas).mockResolvedValue([{ name: "main", isDefault: true }]);
+    setSidebarOption("groupByKind", false);
+    const { container } = renderSidebar();
+    expect(await screen.findByRole("button", { name: /^users/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Tables/ })).toBeNull();
+    // A row keeps its own menu.
+    fireEvent.contextMenu(tableRow("users"));
+    expect(screen.getByRole("menuitem", { name: /Open in New Tab/ })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    // The list's empty area: the hidden header's menu.
+    fireEvent.contextMenu(container.querySelector('[data-slot="tree-list"]')!);
+    expect(await screen.findByRole("menuitem", { name: "Item Overview" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Generate Diagram/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /Open in New Tab/ })).toBeNull();
+  });
+
+  it("offers the hidden Tables header's menu from the Sidebar options button too", async () => {
+    connect("sqlite");
+    vi.mocked(ipc.schema.schemas).mockResolvedValue([{ name: "main", isDefault: true }]);
+    setSidebarOption("groupByKind", false);
+    renderSidebar();
+    expect(await screen.findByRole("button", { name: /^users/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Tables/ })).toBeNull();
+    openMenu("Sidebar options");
+    expect(screen.getByRole("menuitem", { name: "Item Overview" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Generate Diagram/ })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "New" })).toBeInTheDocument();
+    // The view options stay below them.
+    expect(
+      screen.getByRole("menuitemcheckbox", { name: "Show Recently Section" }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps the Sidebar options menu to the view options while the Tables header shows", async () => {
+    renderSidebar();
+    await screen.findByRole("button", { name: /^Tables/ });
+    openMenu("Sidebar options");
+    expect(
+      screen.getByRole("menuitemcheckbox", { name: "Show Recently Section" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Item Overview" })).toBeNull();
   });
 
   it("switches between Items and History and remembers the pane", async () => {

@@ -53,7 +53,7 @@ export function WorkspaceGroups() {
         <ResizablePanel id="tab-group-left" minSize={240}>
           <GroupPane connectionId={connectionId} group={0} />
         </ResizablePanel>
-        <ResizableHandle />
+        <ResizableHandle className="bg-pane-divider" />
         <ResizablePanel id="tab-group-right" minSize={240}>
           <GroupPane connectionId={connectionId} group={1} />
         </ResizablePanel>

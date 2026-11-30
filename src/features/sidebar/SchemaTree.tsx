@@ -30,7 +30,6 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
-import { TableIcon } from "@/components/TypeIcon";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { QuietLoading, QuietStatus } from "@/components/QuietLoading";
@@ -122,8 +121,10 @@ import {
 } from "./groups";
 import { collapseLazyNodes, toggleLazyNode } from "./lazyLoad";
 import { setSectionCollapsed, toggleSection, useSidebarPrefs } from "./sidebarPrefs";
+import { SidebarObjectIcon } from "./SidebarObjectIcon";
 import {
   groupIdOfRow,
+  hideLoneTablesHeader as dropLoneTablesHeader,
   isItemRow,
   itemName,
   mergeObjectRows,
@@ -160,8 +161,8 @@ function rulesSummary(g: SidebarGroup): string {
     .join(" and ");
 }
 
-/** Row height of the tree (headers and items). */
-export const ROW_H = 24;
+/** Row height of the tree (headers and items; TablePlus for Windows: 22px). */
+export const ROW_H = 22;
 
 /**
  * Keyboard focus is a thin inset ring, never a fill: the one filled row is the open table
@@ -210,6 +211,12 @@ export interface SchemaTreeHandle {
    * open); false when the tree lists none.
    */
   openFirstRow: () => boolean;
+  /**
+   * The hidden lone "Tables" header's menu (Item Overview, Generate Diagram…, New ▸), for the
+   * sidebar options button: the list's empty area can be a few pixels. Null while that header
+   * shows (its own right-click has the menu) or the tree is loading, failed or empty.
+   */
+  hiddenHeaderMenu: () => MenuEntry[] | null;
 }
 
 /** Delay before a slow schema node or column list says it is loading (fast loads show nothing). */
@@ -317,6 +324,7 @@ export function SchemaTree({
   lazyKey = null,
   onRetry,
   onSearchDatabase,
+  hideLoneTablesHeader = false,
   ref,
 }: {
   connectionId: string;
@@ -347,6 +355,11 @@ export function SchemaTree({
   onRetry?: () => void;
   /** Search in Database… for `search`, offered when the search matches nothing loaded. */
   onSearchDatabase?: () => void;
+  /**
+   * Leave out the "Tables" header when it is the only section (`hideLoneTablesHeader`); its menu
+   * then opens from the list's empty area. Not for the lazy-loaded tree.
+   */
+  hideLoneTablesHeader?: boolean;
   ref?: Ref<SchemaTreeHandle>;
 }) {
   const qc = useQueryClient();
@@ -375,7 +388,7 @@ export function SchemaTree({
   const routines = useRoutines(connectionId, currentSchema, showFunctions && !lazy);
   const sequences = useSequences(connectionId, currentSchema, showSequences && !lazy);
   useSidebarReload(connectionId, currentSchema, lazy);
-  const baseRows = useMemo(
+  const mergedRows = useMemo(
     () =>
       lazy
         ? tableRows
@@ -405,6 +418,12 @@ export function SchemaTree({
       strategy,
     ],
   );
+  const baseRows = useMemo(
+    () => (hideLoneTablesHeader && !lazy ? dropLoneTablesHeader(mergedRows) : mergedRows),
+    [hideLoneTablesHeader, lazy, mergedRows],
+  );
+  /** The lone "Tables" header was left out: its menu opens from the list's empty area. */
+  const headerHidden = baseRows !== mergedRows;
   /** Routine names with several overloads in one schema (their rows show the argument types). */
   const overloaded = useMemo(() => {
     const seen = new Map<string, number>();
@@ -582,6 +601,28 @@ export function SchemaTree({
       remember(row.table);
     } else openObject(row);
   };
+  /**
+   * The hidden "Tables" header's menu, from a right-click on the list's empty area or from the
+   * sidebar options button (hiddenHeaderMenu).
+   */
+  const blankMenu = () =>
+    headerMenu(
+      {
+        driver,
+        readOnly,
+        overview: dialect !== null,
+        diagram: true,
+        groups: hasGroups,
+        features,
+        dialect,
+      },
+      {
+        ...newHandlers,
+        itemOverview: () => overviewOf(null),
+        generateDiagram: () => openDiagram({ connectionId, schema: currentSchema, tables: null }),
+      },
+    );
+
   useImperativeHandle(ref, () => ({
     focusFirstRow: () => {
       const first = nextItemRow(rows, -1, 1);
@@ -597,6 +638,8 @@ export function SchemaTree({
       openRow(first);
       return true;
     },
+    hiddenHeaderMenu: () =>
+      headerHidden && !loading && !error && rows.length > 0 ? blankMenu() : null,
   }));
 
   if (loading) {
@@ -1074,10 +1117,11 @@ export function SchemaTree({
     e.preventDefault();
   };
 
-  return (
+  const list = (
     <div
       ref={parentRef}
-      className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2"
+      data-slot="tree-list"
+      className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2 pb-6"
       data-scope="sidebar"
     >
       <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
@@ -1332,7 +1376,7 @@ export function SchemaTree({
                 }}
                 className={cn(
                   "hover:bg-row-hover flex items-center gap-2 rounded-md pr-2 text-left text-xs transition-colors select-none",
-                  isNested(row.key) ? "pl-14" : "pl-11",
+                  isNested(row.key) ? "pl-[49px]" : "pl-[37px]",
                   FOCUS_RING,
                 )}
               >
@@ -1359,7 +1403,7 @@ export function SchemaTree({
                 role={row.status === "loading" ? undefined : "status"}
                 className={cn(
                   "text-muted-foreground flex items-center gap-2 pr-2 text-xs",
-                  isNested(row.key) ? "pl-14" : "pl-11",
+                  isNested(row.key) ? "pl-[49px]" : "pl-[37px]",
                 )}
               >
                 {row.status === "loading" ? (
@@ -1383,11 +1427,11 @@ export function SchemaTree({
             (activeTab.table.schema ?? "") === (row.table.schema ?? "");
           const nested = isNested(row.key);
           const rowClass = cn(
-            "flex items-center gap-2 rounded-md pr-2 text-left text-xs transition-colors select-none",
-            nested ? "pl-9" : "pl-6",
+            "flex items-center gap-1 rounded-md pr-2 text-left text-xs transition-colors select-none",
+            nested ? "pl-[29px]" : "pl-[17px]",
             MENU_FOCUS_RING,
             isActive
-              ? "bg-sidebar-accent text-sidebar-accent-foreground before:bg-sidebar-primary font-medium before:pointer-events-none before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full forced-colors:outline forced-colors:-outline-offset-1 forced-colors:outline-[Highlight]"
+              ? "bg-sidebar-accent text-sidebar-accent-foreground before:bg-sidebar-primary before:pointer-events-none before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full forced-colors:outline forced-colors:-outline-offset-1 forced-colors:outline-[Highlight]"
               : selected
                 ? "bg-accent text-accent-foreground"
                 : "hover:bg-row-hover",
@@ -1484,23 +1528,18 @@ export function SchemaTree({
                     }}
                     onDoubleClick={(e) => e.stopPropagation()}
                     className={cn(
-                      "text-muted-foreground hover:text-foreground absolute inset-y-0 flex w-5 items-center justify-center transition-colors",
+                      "text-foreground absolute inset-y-0 -ml-1 flex w-5 items-center justify-center opacity-90 transition-opacity hover:opacity-100",
                       nested ? "left-4" : "left-1",
                     )}
                   >
-                    <ChevronRight className={cn(DISCLOSURE_ICON, open && "rotate-90")} />
+                    <DisclosureTriangle open={open} />
                   </span>
                 )}
-                <TableIcon
-                  kind={t.kind}
-                  className={cn(
-                    "size-4",
-                    isActive ? "text-sidebar-primary" : "text-muted-foreground",
-                  )}
-                />
+                <SidebarObjectIcon kind={t.kind} />
                 <span
+                  data-object-name
                   className={cn(
-                    "truncate",
+                    "truncate text-[12px]",
                     mark === "drop" && "text-muted-foreground line-through",
                   )}
                 >
@@ -1561,10 +1600,11 @@ export function SchemaTree({
                 data-pending={dropping ? "drop" : undefined}
                 className={rowClass}
               >
-                <Icon aria-hidden className="text-muted-foreground size-4 shrink-0" />
+                <Icon aria-hidden className="text-muted-foreground size-3.5 shrink-0" />
                 <span
+                  data-object-name
                   className={cn(
-                    "truncate",
+                    "truncate text-[12px]",
                     isOverloaded && "max-w-[55%] shrink-0",
                     dropping && "text-muted-foreground line-through",
                   )}
@@ -1591,6 +1631,40 @@ export function SchemaTree({
         })}
       </div>
     </div>
+  );
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger
+        asChild
+        disabled={!headerHidden}
+        onContextMenu={(e) => {
+          // A row's own menu (it prevents the default first); the list's menu only off the rows.
+          if (e.target instanceof Element && e.target.closest("[data-row-index]") !== null)
+            e.preventDefault();
+        }}
+      >
+        {list}
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        <LazyEntries build={blankMenu} />
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
+/** The ▸ in front of a table row (filled, as TablePlus draws it); points down while open. */
+function DisclosureTriangle({ open }: { open: boolean }) {
+  return (
+    <svg
+      aria-hidden
+      viewBox="0 0 4 7"
+      className={cn(
+        "h-[7px] w-1 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
+        open && "rotate-90",
+      )}
+    >
+      <path d="M0 0L4 3.5L0 7Z" fill="currentColor" />
+    </svg>
   );
 }
 
