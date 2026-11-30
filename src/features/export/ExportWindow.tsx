@@ -14,7 +14,11 @@ import { windowsChrome } from "@/lib/platform";
 import { currentWindowLabel } from "@/lib/windowKind";
 import { useConnectionsStore } from "@/stores/connections";
 import { type ChildMessage, type ExportSnapshot } from "./nativeWindow";
-import { TablesExportForm, type TablesExportActions } from "./TablesExportForm";
+import {
+  TablesExportForm,
+  type TablesExportActions,
+  type TablesExportDraft,
+} from "./TablesExportForm";
 import { useExportStore } from "./store";
 
 /** This window's label: what the backend pairs with the workspace window that opened it. */
@@ -23,6 +27,8 @@ const ownLabel = () => currentWindowLabel() ?? "";
 const send = (message: ChildMessage) => ipc.windows.exportMessage(ownLabel(), message);
 /** The same, for messages nothing waits on (the owner may be closing: then there is no one to tell). */
 const tell = (message: ChildMessage) => void send(message).catch(() => undefined);
+const tellDraft = (session: number, draft: TablesExportDraft) =>
+  tell({ type: "draft", session, draft });
 
 /** Close from the form, Escape or the menu: never while an export runs (Cancel Export first). */
 function askToClose(): void {
@@ -112,6 +118,7 @@ export function ExportWindow() {
             open: true,
             session: snapshot.session,
             target: snapshot.target,
+            tablesDraft: snapshot.tablesDraft,
             run: pending.current !== null && !snapshot.run ? s.run : snapshot.run,
             error: snapshot.error ?? own,
           };
@@ -233,7 +240,12 @@ export function ExportWindow() {
     >
       {ready && target?.source.kind === "tables" && (
         <Dialog open modal={false}>
-          <TablesExportForm key={session} target={target} actions={actions} />
+          <TablesExportForm
+            key={session}
+            target={target}
+            actions={actions}
+            onDraftChange={tellDraft}
+          />
         </Dialog>
       )}
       {/* The user's preferences, theme, fonts and colours, as in the workspace it belongs to. */}

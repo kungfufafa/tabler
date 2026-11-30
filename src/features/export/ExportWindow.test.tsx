@@ -21,7 +21,7 @@ import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import { registerWindowWork, useTabsStore } from "@/stores/tabs";
 import { ExportWindow } from "./ExportWindow";
 import * as destination from "./destination";
-import type { ExportSnapshot } from "./nativeWindow";
+import type { ChildMessage, ExportSnapshot } from "./nativeWindow";
 import { resetExportStore, useExportStore } from "./store";
 
 const LABEL = "export-abc";
@@ -69,6 +69,7 @@ const snapshot = (over: Partial<ExportSnapshot> = {}): ExportSnapshot => ({
     source: { kind: "tables", schema: "public", tables: [{ schema: "public", name: "users" }] },
   },
   connection,
+  tablesDraft: null,
   run: null,
   error: null,
   ...over,
@@ -158,6 +159,24 @@ describe("ExportWindow", () => {
     ]);
   });
 
+  it("restores the selected tables and format in a newly opened child", async () => {
+    await open();
+    fromOwner(snapshot());
+    const orders = await screen.findByRole("checkbox", { name: "orders" });
+    fireEvent.click(orders);
+    fireEvent.click(screen.getByRole("radio", { name: "SQL" }));
+    const saved = (messages() as ChildMessage[]).reverse().find((m) => m.type === "draft")?.draft;
+    expect(saved).toBeDefined();
+
+    cleanup();
+    resetExportStore();
+    sent.mockClear();
+    await open();
+    fromOwner(snapshot({ tablesDraft: saved! }));
+    expect(await screen.findByRole("checkbox", { name: "orders" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "SQL" })).toBeChecked();
+  });
+
   it("destroys an Export window that cannot show so the workspace can fall back", async () => {
     await open();
     win.show.mockRejectedValueOnce(new Error("cannot show"));
@@ -183,7 +202,7 @@ describe("ExportWindow", () => {
     await screen.findByRole("button", { name: "Cancel" });
     sent.mockClear();
     await act(async () => void actions.run("tab.close"));
-    expect(messages()).toEqual([{ type: "close", session: 7 }]);
+    expect(messages()).toContainEqual({ type: "close", session: 7 });
   });
 
   it("Ctrl+, asks the workspace to open Settings from a focused field", async () => {

@@ -20,6 +20,7 @@ import { useLockStore } from "@/features/lock/store";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore } from "@/stores/tabs";
+import type { TablesExportDraft } from "./TablesExportForm";
 import {
   basename,
   exportsQueries,
@@ -128,6 +129,7 @@ interface ExportState {
   session: number;
   /** The form's state in this session; null until the form first renders. */
   draft: ExportDraft | null;
+  tablesDraft: TablesExportDraft | null;
   run: ExportRun | null;
   /** Failure of the last run, shown inline in the dialog. */
   error: string | null;
@@ -138,6 +140,7 @@ export const useExportStore = create<ExportState>()(() => ({
   target: null,
   session: 0,
   draft: null,
+  tablesDraft: null,
   run: null,
   error: null,
 }));
@@ -188,6 +191,7 @@ export function openExport(args: OpenExportArgs): void {
     target: args,
     session: s.session + 1,
     draft: null,
+    tablesDraft: null,
     error: null,
   }));
 }
@@ -198,6 +202,12 @@ export function openExport(args: OpenExportArgs): void {
  */
 export function closeExport(): void {
   useExportStore.setState({ open: false });
+}
+
+export function saveTablesExportDraft(session: number, tablesDraft: TablesExportDraft): void {
+  const state = useExportStore.getState();
+  if (state.open && state.session === session && state.target?.source.kind === "tables")
+    useExportStore.setState({ tablesDraft });
 }
 
 /** A picker result belongs only to the session that opened it, before any intervening lock. */
@@ -252,7 +262,7 @@ export function exportProgressToast(
  */
 export function releaseExportTarget(): void {
   useExportStore.setState((s) =>
-    s.open || s.run || !s.target ? s : { target: null, draft: null },
+    s.open || s.run || !s.target ? s : { target: null, draft: null, tablesDraft: null },
   );
 }
 
@@ -640,6 +650,7 @@ export function resetExportStore(): void {
     target: null,
     session: 0,
     draft: null,
+    tablesDraft: null,
     run: null,
     error: null,
   });

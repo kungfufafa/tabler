@@ -5,12 +5,14 @@ import { recordOwnedWindowActivity } from "@/features/lock/idle";
 import { openSettings } from "@/features/settings/store";
 import { listenWindowEvent } from "@/lib/ipc/events";
 import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
+import type { TablesExportDraft } from "./TablesExportForm";
 import { useTabsStore } from "@/stores/tabs";
 import {
   cancelExport,
   closeExport,
   openExport,
   runExportTables,
+  saveTablesExportDraft,
   useExportStore,
   type ExportRun,
   type OpenExportArgs,
@@ -23,6 +25,7 @@ export type ExportSnapshot = {
   sequence: number;
   session: number;
   target: OpenExportArgs;
+  tablesDraft: TablesExportDraft | null;
   connection: OpenConnection;
   run: ExportRun | null;
   error: string | null;
@@ -33,6 +36,7 @@ export type ChildMessage =
   | { type: "shown" }
   | { type: "focus"; focused: boolean }
   | { type: "activity"; session: number }
+  | { type: "draft"; session: number; draft: TablesExportDraft }
   | { type: "settings"; session: number }
   | { type: "close"; session: number }
   | { type: "cancel"; session: number }
@@ -89,6 +93,7 @@ export async function startExportWindowHost(
       sequence: ++sequence,
       session: state.s.session,
       target: state.target,
+      tablesDraft: state.s.tablesDraft,
       connection: state.connection,
       run: state.s.run,
       error: state.s.error,
@@ -230,6 +235,9 @@ export async function startExportWindowHost(
       case "activity":
         if (shown) recordOwnedWindowActivity();
         break;
+      case "draft":
+        saveTablesExportDraft(msg.session, msg.draft);
+        break;
       case "settings":
         openSettings();
         break;
@@ -252,7 +260,16 @@ export async function startExportWindowHost(
         break;
     }
   });
-  const offStore = useExportStore.subscribe(reconcile);
+  const offStore = useExportStore.subscribe((state, previous) => {
+    if (
+      state.open !== previous.open ||
+      state.target !== previous.target ||
+      state.session !== previous.session ||
+      state.run !== previous.run ||
+      state.error !== previous.error
+    )
+      reconcile();
+  });
   const offConnections = useConnectionsStore.subscribe(reconcile);
   // The workspace lock screen owns the passcode prompt. Withhold snapshots and close any
   // visible child (including an open destination picker) until the workspace is unlocked.

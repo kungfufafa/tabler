@@ -14,6 +14,7 @@ import {
   type ExportSnapshot,
 } from "./nativeWindow";
 import * as store from "./store";
+import { loadExportOptions } from "./options";
 import {
   closeExport,
   openExport,
@@ -350,6 +351,36 @@ describe("startExportWindowHost", () => {
     fromChild(delayed);
     expect(run).not.toHaveBeenCalled();
     expect(closed).toHaveBeenCalledWith(CHILD);
+  });
+
+  it("restores only the current export draft to the new child after unlocking", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    const options = loadExportOptions();
+    const draft = {
+      options,
+      rememberedEncoding: options.encoding,
+      encodingTouched: false,
+      batchText: "10",
+      search: "users",
+      expanded: [null],
+      opened: [null],
+      checked: ["users"],
+      pending: [],
+    };
+    fromChild({ type: "draft", session: session(), draft });
+    expect(snapshots()).toHaveLength(1);
+    useLockStore.setState({ status: "locked", lockCount: 1 });
+    fromChild({ type: "draft", session: session(), draft: { ...draft, search: "stale" } });
+    open.mockResolvedValueOnce("export-unlocked");
+    useLockStore.setState({ status: "unlocked" });
+    await flush();
+    fromChild({ type: "ready" }, "export-unlocked");
+    expect(snapshots().at(-1)?.message.tablesDraft).toEqual(draft);
+    openExportTables(info.connectionId, [users]);
+    expect(snapshots().at(-1)?.message.tablesDraft).toBeNull();
   });
 
   it("extends the idle deadline only for the current visible Export child", async () => {

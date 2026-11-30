@@ -8,6 +8,7 @@ import { useConnectionsStore } from "@/stores/connections";
 import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import { useTabsStore } from "@/stores/tabs";
 import { NotifyHost } from "@/features/notify/NotifyHost";
+import { resetLockForTests, useLockStore } from "@/features/lock/store";
 import { ExportHost } from "./ExportHost";
 import { openExportTables, resetExportStore } from "./store";
 
@@ -46,6 +47,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   localStorage.clear();
+  resetLockForTests();
   resetPrefsForTests({ ...DEFAULT_PREFS, exportRevealPopup: false });
   resetExportStore();
   useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
@@ -95,6 +97,23 @@ async function checkAllOf(
 describe("exporting several databases whose file names collide", () => {
   const exportButton = (dialog: HTMLElement) =>
     within(dialog).getByRole("button", { name: /^Export…/ });
+
+  it("preserves the fallback dialog's selected databases and format through a lock", async () => {
+    const user = userEvent.setup();
+    const dialog = await openWith(["tabler_dev", "blog"], { tabler_dev: "a", blog: "b" });
+    await checkAllOf(user, dialog, "blog");
+    await user.click(within(dialog).getByRole("radio", { name: "SQL" }));
+    act(() => useLockStore.setState({ status: "locked", lockCount: 1 }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    act(() => useLockStore.setState({ status: "unlocked" }));
+    const restored = await screen.findByRole("dialog");
+    expect(within(restored).getByRole("radio", { name: "SQL" })).toBeChecked();
+    await waitFor(() =>
+      expect(
+        within(restored).getByRole("checkbox", { name: "Select all tables of blog" }),
+      ).toBeChecked(),
+    );
+  });
 
   it("gives each database its own folder", async () => {
     const user = userEvent.setup();

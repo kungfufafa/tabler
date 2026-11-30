@@ -1,6 +1,6 @@
 import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 import { ChevronRight, Database, Eye, FileDown, Search, Table2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { FormError } from "@/components/FormError";
 import { KbdHint } from "@/components/KbdHint";
@@ -52,6 +52,7 @@ import {
   currentExportSelection,
   openExport,
   runExportTables,
+  saveTablesExportDraft,
   useExportStore,
   type ExportSourceSpec,
   type OpenExportArgs,
@@ -85,6 +86,19 @@ const isView = (t: TableSummary) =>
   t.kind === "view" || t.kind === "materializedView" || t.kind === "systemView";
 
 const NO_TABLES: TreeTable[] = [];
+
+/** Serializable form choices for this export session; never includes a destination picker. */
+export interface TablesExportDraft {
+  options: ExportOptions;
+  rememberedEncoding: ExportOptions["encoding"];
+  encodingTouched: boolean;
+  batchText: string;
+  search: string;
+  expanded: Db[];
+  opened: Db[];
+  checked: string[];
+  pending: [Db, Pending][];
+}
 
 /** The part of each database's query the dialog uses (stable while nothing changes). */
 function combineTables(results: ReadonlyArray<UseQueryResult<TableSummary[]>>) {
@@ -133,14 +147,18 @@ export interface TablesExportActions {
 export function TablesExportForm({
   target,
   actions,
+  onDraftChange = saveTablesExportDraft,
 }: {
   target: OpenExportArgs;
   actions?: TablesExportActions;
+  onDraftChange?: (session: number, draft: TablesExportDraft) => void;
 }) {
   const source = target.source as TablesSource;
   const { connectionId } = target;
   const run = useExportStore((s) => s.run);
   const error = useExportStore((s) => s.error);
+  const session = useExportStore((s) => s.session);
+  const [draft] = useState(() => useExportStore.getState().tablesDraft);
   const driver = useConnectionsStore((s) => s.byId[connectionId]?.info.driver ?? null);
   const sessionDb = useConnectionsStore(
     (s) => s.byId[connectionId]?.info.currentDatabase ?? s.byId[connectionId]?.info.name ?? null,
@@ -164,7 +182,10 @@ export function TablesExportForm({
   }, [leveled, dbList.data, currentDb]);
 
   const [options, setOptions] = useState<ExportOptions>(() =>
-    withOfferedFormat(loadExportOptions(), formatsFor(connectionCaps(connectionId))),
+    withOfferedFormat(
+      draft?.options ?? loadExportOptions(),
+      formatsFor(connectionCaps(connectionId)),
+    ),
   );
   // Only the formats the session writes (no SQL script without SQL export).
   const caps = useCaps(connectionId);
@@ -172,33 +193,62 @@ export function TablesExportForm({
   useEffect(() => setOptions((o) => withOfferedFormat(o, formats)), [formats]);
   // Connection ▸ View Using Encoding: the files follow it until the encoding is chosen here (and
   // the remembered choice is not overwritten by it).
-  const rememberedEncoding = useRef(options.encoding);
+  const rememberedEncoding = useRef(draft?.rememberedEncoding ?? options.encoding);
   const charset = useConnectionCharset(connectionId);
   const followed = encodingForCharset(charset);
-  const [encodingTouched, setEncodingTouched] = useState(false);
+  const [encodingTouched, setEncodingTouched] = useState(draft?.encodingTouched ?? false);
   useEffect(() => {
     if (followed && !encodingTouched)
       setOptions((o) => (o.encoding === followed ? o : { ...o, encoding: followed }));
   }, [followed, encodingTouched]);
   const following = followed !== null && !encodingTouched && options.encoding === followed;
-  const [batchText, setBatchText] = useState(() => String(options.sql.batchSize));
-  const [search, setSearch] = useState("");
-  const [expanded, setExpanded] = useState<Set<Db>>(() => new Set([currentDb]));
+  const [batchText, setBatchText] = useState(
+    () => draft?.batchText ?? String(options.sql.batchSize),
+  );
+  const [search, setSearch] = useState(draft?.search ?? "");
+  const [expanded, setExpanded] = useState<Set<Db>>(() => new Set(draft?.expanded ?? [currentDb]));
   // Every database ever opened: their tables stay loaded (and checked) when they are closed.
-  const [opened, setOpened] = useState<Db[]>(() => [currentDb]);
-  const [checked, setChecked] = useState<Set<string>>(() => new Set());
+  const [opened, setOpened] = useState<Db[]>(() => draft?.opened ?? [currentDb]);
+  const [checked, setChecked] = useState<Set<string>>(() => new Set(draft?.checked));
   const [pending, setPending] = useState<Map<Db, Pending>>(
     () =>
-      new Map([
-        [
-          currentDb,
-          source.all
-            ? { kind: "schema", schema: driver === "postgres" ? schema : null }
-            : { kind: "tables", tables: source.tables },
+      new Map(
+        draft?.pending ?? [
+          [
+            currentDb,
+            source.all
+              ? { kind: "schema", schema: driver === "postgres" ? schema : null }
+              : { kind: "tables", tables: source.tables },
+          ],
         ],
-      ]),
+      ),
   );
   const [picking, setPicking] = useState(false);
+
+  useLayoutEffect(() => {
+    onDraftChange(session, {
+      options,
+      rememberedEncoding: rememberedEncoding.current,
+      encodingTouched,
+      batchText,
+      search,
+      expanded: [...expanded],
+      opened,
+      checked: [...checked],
+      pending: [...pending],
+    });
+  }, [
+    onDraftChange,
+    session,
+    options,
+    encodingTouched,
+    batchText,
+    search,
+    expanded,
+    opened,
+    checked,
+    pending,
+  ]);
 
   const queries = useQueries({
     queries: opened.map((db) => ({
