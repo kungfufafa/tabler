@@ -596,7 +596,10 @@ export function DriverPicker({
       aria-label="Database"
       className={cn(
         "grid",
-        wide ? "mx-auto max-w-[43.75rem] grid-cols-7 gap-x-0 gap-y-6" : "grid-cols-4 gap-3",
+        wide
+          ? // TablePlus's seven columns on desktop; phones wrap to as many as fit.
+            "mx-auto max-w-[43.75rem] grid-cols-[repeat(auto-fill,minmax(5.75rem,1fr))] gap-x-2 gap-y-6 sm:grid-cols-7 sm:gap-x-0"
+          : "grid-cols-4 gap-3",
       )}
     >
       {kinds.length === 0 && (
@@ -636,7 +639,7 @@ export function DriverPicker({
           }}
           className={cn(
             "flex flex-col items-center rounded-sm border text-center transition-colors outline-none",
-            wide ? "min-h-[104px] gap-2 px-1.5 py-1" : "min-w-0 gap-3 px-1 pt-6 pb-5",
+            wide ? "min-h-[104px] min-w-0 gap-2 px-1.5 py-1" : "min-w-0 gap-3 px-1 pt-6 pb-5",
             "focus-visible:ring-ring/50 focus-visible:ring-2",
             value === d
               ? wide
