@@ -805,6 +805,8 @@ export const ipc = {
     selectConnectionKind: (kind: DatabaseKind) =>
       invoke<void>("window_select_connection_kind", { kind }),
     closeConnectionPicker: () => invoke<void>("window_close_connection_picker"),
+    hideConnectionChildren: (hidden: boolean) =>
+      invoke<void>("window_hide_connection_children", { hidden }),
     connectionPickerAction: (action: "import" | "new-group") =>
       invoke<void>("window_connection_picker_action", { action }),
     openConnectionForm: (
@@ -817,8 +819,8 @@ export const ipc = {
       invoke<string | null>("window_take_connection_form_profile_id"),
     takeConnectionFormPrefill: () => invoke<unknown>("window_take_connection_form_prefill"),
     closeConnectionForm: () => invoke<void>("window_close_connection_form"),
-    connectionFormResult: (profileId: string, connect: boolean) =>
-      invoke<void>("window_connection_form_result", { profileId, connect }),
+    connectionFormResult: (profileId: string, connect: boolean, notice: string | null = null) =>
+      invoke<void>("window_connection_form_result", { profileId, connect, notice }),
     connectionFormDirty: (dirty: boolean, title: string) =>
       invoke<void>("window_connection_form_dirty", { dirty, title }),
     openExport: () => invoke<string>("window_open_export"),

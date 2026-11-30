@@ -69,6 +69,12 @@ export function ConnectionPickerWindow() {
           <Input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && kinds.length > 0) {
+                event.preventDefault();
+                choose(kind);
+              }
+            }}
             aria-label="Search databases"
             placeholder="Search…"
             className="h-[22px] pl-7 text-xs focus-visible:border-[#26b7dc] focus-visible:ring-0"

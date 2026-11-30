@@ -643,6 +643,22 @@ impl WindowRegistry {
             .and_then(|entry| entry.prefill.clone())
     }
 
+    /// Picker and form children owned by `owner`.
+    pub fn connection_children(&self, owner: &str) -> Vec<String> {
+        let inner = self.lock();
+        let pickers = inner
+            .connection_pickers
+            .iter()
+            .filter(|(_, value)| *value == owner)
+            .map(|(child, _)| child.clone());
+        let forms = inner
+            .connection_forms
+            .iter()
+            .filter(|(_, entry)| entry.owner == owner)
+            .map(|(child, _)| child.clone());
+        pickers.chain(forms).collect()
+    }
+
     /// Removes mappings on either endpoint's destruction and returns child forms to close.
     pub fn forget_connection_form(&self, label: &str) -> Vec<String> {
         let mut inner = self.lock();
@@ -1342,6 +1358,27 @@ pub fn connection_picker_action<R: Runtime>(
     Ok(())
 }
 
+/// Hides an owner's picker and form children while the owner asks about closing, since owned
+/// windows stay above their owner and would cover its prompt; shows them again afterwards.
+pub fn set_connection_children_hidden<R: Runtime>(
+    app: &AppHandle<R>,
+    owner: &str,
+    hidden: bool,
+) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    for child in registry.connection_children(owner) {
+        let Some(window) = app.get_webview_window(&child) else {
+            continue;
+        };
+        if hidden {
+            window.hide()?;
+        } else {
+            window.show()?;
+        }
+    }
+    Ok(())
+}
+
 /// Cancel button / Escape: close only a registered connection picker child.
 pub fn close_connection_picker<R: Runtime>(app: &AppHandle<R>, child: &str) -> tauri::Result<()> {
     let registry = app.state::<WindowRegistry>();
@@ -1523,6 +1560,7 @@ pub fn send_connection_form_result<R: Runtime>(
     child: &str,
     profile_id: Uuid,
     connect: bool,
+    notice: Option<String>,
 ) -> tauri::Result<()> {
     let registry = app.state::<WindowRegistry>();
     let owner = registry
@@ -1531,7 +1569,7 @@ pub fn send_connection_form_result<R: Runtime>(
     app.emit_to(
         EventTarget::webview_window(owner),
         "connection:form-result",
-        serde_json::json!({ "profileId": profile_id, "connect": connect }),
+        serde_json::json!({ "profileId": profile_id, "connect": connect, "notice": notice }),
     )
 }
 
@@ -2088,6 +2126,23 @@ async fn close_connection(state: &crate::state::AppState, connection_id: Uuid) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_connection_children_of_one_owner() {
+        let registry = WindowRegistry::default();
+        let picker = registry.reserve_connection_picker("main").unwrap();
+        let form = registry
+            .reserve_connection_form("main", KindId::Postgres, None, None)
+            .unwrap();
+        registry
+            .reserve_connection_form("welcome", KindId::Postgres, None, None)
+            .unwrap();
+        let mut children = registry.connection_children("main");
+        children.sort();
+        let mut expected = vec![picker, form];
+        expected.sort();
+        assert_eq!(children, expected);
+    }
 
     #[test]
     fn keeps_one_form_per_edited_connection() {

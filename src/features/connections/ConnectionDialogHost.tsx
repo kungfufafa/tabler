@@ -12,9 +12,9 @@ import { PasswordPromptHost } from "./PasswordPrompt";
 import { openConnectionDialog, useConnectionDialog, useLauncherPrefs } from "./store";
 import { profileKeys, useProfiles } from "./useConnections";
 import { useOpenProfile } from "./openProfile";
-import { ipc, type ConnectionProfile } from "@/lib/ipc";
+import { ipc } from "@/lib/ipc";
 import { listenEvent } from "@/lib/ipc/events";
-import { registerWindowWork } from "@/stores/tabs";
+import { registerWindowWork, useTabsStore } from "@/stores/tabs";
 
 /** "New Group…" / "Rename Group…", with the groups it must not clash with. */
 function GroupDialogHost() {
@@ -68,10 +68,8 @@ export function ConnectionDialogHost() {
     let disposed = false;
     let stop: (() => void) | undefined;
     void listenEvent("connection:form-result", (event) => {
-      const known = queryClient.getQueryData<ConnectionProfile[]>(profileKeys.all);
-      const updated = known?.some((p) => p.id === event.profileId) ?? false;
+      if (event.notice) toast.success(event.notice);
       void (async () => {
-        if (!event.connect) toast.success(updated ? "Connection updated" : "Connection created");
         await queryClient.invalidateQueries({ queryKey: profileKeys.all });
         await queryClient.fetchQuery({
           queryKey: profileKeys.all,
@@ -111,6 +109,13 @@ export function ConnectionDialogHost() {
       stop?.();
     };
   }, []);
+  // Owned picker/form windows stay above this window and would cover its close prompt.
+  const closePromptShown = useTabsStore((s) => s.closeRequest?.kind === "window");
+  useEffect(() => {
+    if (!closePromptShown) return;
+    void ipc.windows.hideConnectionChildren(true).catch(() => undefined);
+    return () => void ipc.windows.hideConnectionChildren(false).catch(() => undefined);
+  }, [closePromptShown]);
   useEffect(
     () =>
       registerWindowWork(() =>

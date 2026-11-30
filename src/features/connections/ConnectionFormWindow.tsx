@@ -110,6 +110,9 @@ export function ConnectionFormWindow() {
               });
           }}
           onSaved={(profile) => saved(profile, false)}
+          onSaveNotice={(profile, notice) =>
+            void ipc.windows.connectionFormResult(profile.id, false, notice).catch(() => undefined)
+          }
           onConnect={(profile) => ipc.windows.connectionFormResult(profile.id, true)}
           onDirtyChange={reportDirty}
         />

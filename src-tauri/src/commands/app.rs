@@ -154,6 +154,23 @@ pub fn window_select_connection_kind(
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 
+/// Hides or shows the calling window's connection picker and form children.
+#[tauri::command]
+pub fn window_hide_connection_children(
+    app: AppHandle,
+    webview: Webview,
+    hidden: bool,
+) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, hidden);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::set_connection_children_hidden(&app, webview.label(), hidden)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
 /// Cancel the native picker without changing the owner window.
 #[tauri::command]
 pub fn window_close_connection_picker(app: AppHandle, webview: Webview) -> Result<(), AppError> {
@@ -250,14 +267,15 @@ pub fn window_connection_form_result(
     webview: Webview,
     profile_id: Uuid,
     connect: bool,
+    notice: Option<String>,
 ) -> Result<(), AppError> {
     #[cfg(mobile)]
     {
-        let _ = (app, webview, profile_id, connect);
+        let _ = (app, webview, profile_id, connect, notice);
         Err(windows::one_window())
     }
     #[cfg(desktop)]
-    windows::send_connection_form_result(&app, webview.label(), profile_id, connect)
+    windows::send_connection_form_result(&app, webview.label(), profile_id, connect, notice)
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 

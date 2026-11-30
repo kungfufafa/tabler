@@ -2296,6 +2296,7 @@ export function ConnectionDialog({
   windowMode = false,
   onOpenChange,
   onSaved,
+  onSaveNotice,
   onConnect,
   onDirtyChange,
 }: {
@@ -2313,6 +2314,8 @@ export function ConnectionDialog({
   windowMode?: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved?: (profile: ConnectionProfile) => void;
+  /** Shows the Save toast elsewhere (a native form's owner window) instead of here. */
+  onSaveNotice?: (profile: ConnectionProfile, notice: string) => void;
   onConnect?: (profile: ConnectionProfile) => void | Promise<void>;
   onDirtyChange?: (dirty: boolean, title: string) => void;
 }) {
@@ -2585,9 +2588,12 @@ export function ConnectionDialog({
       setBusy(null);
       // The form stays open when saving failed.
       if (!saved) return;
-      // A native form closes on Save, so its owner window says it saved.
-      if (!connect && !windowMode)
-        toast.success(updating ? "Connection updated" : "Connection created");
+      if (!connect) {
+        const notice = updating ? "Connection updated" : "Connection created";
+        // A native form closes on Save, so its owner window shows the toast.
+        if (onSaveNotice) onSaveNotice(saved, notice);
+        else toast.success(notice);
+      }
       if (!connect) {
         onOpenChange(false);
         return;

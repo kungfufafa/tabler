@@ -44,7 +44,7 @@ type EventMap = {
     | { child: string; action: "select"; kind: DatabaseKind }
     | { child: string; action: "import" | "new-group" | "cancel" };
   /** A profile was saved in a native connection form; connect it when requested. */
-  "connection:form-result": { profileId: string; connect: boolean };
+  "connection:form-result": { profileId: string; connect: boolean; notice: string | null };
   /** Unsaved connection-form edits are counted by the owning window's close / quit guard. */
   "connection:form-dirty": { child: string; dirty: boolean; title: string };
   /** Settings ▸ Locations moved a folder in another window (`queries`: the saved queries' one). */

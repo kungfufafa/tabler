@@ -113,6 +113,7 @@ registerMock("window_select_connection_kind", () => {
   throw new Error("Native connection picker unavailable");
 });
 registerMock("window_close_connection_picker", () => null);
+registerMock("window_hide_connection_children", () => null);
 registerMock("window_connection_picker_action", () => {
   throw new Error("Native connection picker unavailable");
 });

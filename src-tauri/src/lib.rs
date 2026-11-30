@@ -1209,6 +1209,7 @@ pub fn run() {
             commands::app::window_open_connection_picker,
             commands::app::window_select_connection_kind,
             commands::app::window_close_connection_picker,
+            commands::app::window_hide_connection_children,
             commands::app::window_connection_picker_action,
             commands::app::window_open_connection_form,
             commands::app::window_take_connection_form_kind,
