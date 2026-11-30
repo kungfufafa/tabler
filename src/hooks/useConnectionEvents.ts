@@ -2,6 +2,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { profileKeys } from "@/features/connections/useConnections";
+import { retargetTablesExport } from "@/features/export/store";
 import { useAction } from "@/features/palette/actions";
 import {
   IpcError,
@@ -392,6 +393,12 @@ export function migrateConnection(oldId: string, info: ConnectionInfo, qc: Query
     else order.splice(position, 1, newId);
     return { byId, order, activeId: s.activeId === oldId ? newId : s.activeId };
   });
+  if (
+    newId !== oldId &&
+    info.profileId === old.info.profileId &&
+    info.currentDatabase === old.info.currentDatabase
+  )
+    retargetTablesExport(oldId, newId);
 
   qc.removeQueries({ predicate: (q) => q.queryKey.includes(oldId) });
   void qc.invalidateQueries({ queryKey: profileKeys.all });

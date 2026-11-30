@@ -1,4 +1,6 @@
+import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import { migrateConnection } from "@/hooks/useConnectionEvents";
 import { ipc, type ConnectionInfo, type ExportTablesRequest } from "@/lib/ipc";
 import { mockEmit } from "@/lib/ipc/mock/transport";
 import { appInBackground } from "@/features/notify/notify";
@@ -212,6 +214,7 @@ describe("startExportWindowHost", () => {
     await flush();
     fromChild({ type: "ready" });
     useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    await Promise.resolve();
     expect(closed).toHaveBeenCalledWith(CHILD);
     expect(native).toHaveBeenLastCalledWith(false);
     // The export goes with its connection: no dialog for it comes up instead.
@@ -382,6 +385,48 @@ describe("startExportWindowHost", () => {
     openExportTables(info.connectionId, [users]);
     expect(snapshots().at(-1)?.message.tablesDraft).toBeNull();
   });
+
+  it.each([true, false])(
+    "keeps the fallback draft through a reconnect (locked: %s)",
+    async (locked) => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      open.mockRejectedValue(new Error("no window"));
+      await start();
+      openExportTables(info.connectionId, [users]);
+      await flush();
+      const options = loadExportOptions();
+      const draft = {
+        options,
+        rememberedEncoding: options.encoding,
+        encodingTouched: false,
+        batchText: "10",
+        search: "users",
+        expanded: [null],
+        opened: [null],
+        checked: ["users"],
+        pending: [],
+      };
+      store.saveTablesExportDraft(session(), draft);
+      const pickerIsCurrent = store.currentExportSelection();
+      expect(pickerIsCurrent()).toBe(true);
+      if (locked) useLockStore.setState({ status: "locked", lockCount: 1 });
+      const connectionId = "replacement-connection";
+      expect(
+        migrateConnection(info.connectionId, { ...info, connectionId }, new QueryClient()),
+      ).toBe(true);
+      if (locked) useLockStore.setState({ status: "unlocked" });
+      await flush();
+      expect(useExportStore.getState()).toMatchObject({
+        open: true,
+        target: { connectionId },
+        tablesDraft: draft,
+      });
+      expect(pickerIsCurrent()).toBe(false);
+      useConnectionsStore.getState().remove(connectionId);
+      await flush();
+      expect(useExportStore.getState().open).toBe(false);
+    },
+  );
 
   it("extends the idle deadline only for the current visible Export child", async () => {
     await start();

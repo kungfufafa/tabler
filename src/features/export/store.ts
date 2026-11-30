@@ -210,6 +210,14 @@ export function saveTablesExportDraft(session: number, tablesDraft: TablesExport
     useExportStore.setState({ tablesDraft });
 }
 
+export function retargetTablesExport(oldId: string, connectionId: string): void {
+  useExportStore.setState((s) =>
+    s.open && !s.run && s.target?.connectionId === oldId && s.target.source.kind === "tables"
+      ? { target: { ...s.target, connectionId }, session: s.session + 1 }
+      : s,
+  );
+}
+
 /** A picker result belongs only to the session that opened it, before any intervening lock. */
 export function currentExportSelection(): () => boolean {
   const session = useExportStore.getState().session;
@@ -217,10 +225,13 @@ export function currentExportSelection(): () => boolean {
   return () => {
     const state = useExportStore.getState();
     const lock = useLockStore.getState();
+    const connectionId = state.target?.connectionId;
     return (
       state.open &&
       state.session === session &&
-      canPrepareExport(state.target?.connectionId ?? "") &&
+      connectionId !== undefined &&
+      !!useConnectionsStore.getState().byId[connectionId] &&
+      canPrepareExport(connectionId) &&
       lock.lockCount === lockCount
     );
   };

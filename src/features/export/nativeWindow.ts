@@ -119,16 +119,31 @@ export async function startExportWindowHost(
     }
     const state = current();
     if (!state) {
-      const s = useExportStore.getState();
+      const { open, target, session, run } = useExportStore.getState();
       // Its connection is gone (disconnected, dropped): the form goes with it, rather than coming
       // back as the dialog for a connection that is no longer there. A running export goes on
       // with its progress toast, which also shows how it ends.
       if (
-        s.open &&
-        s.target?.source.kind === "tables" &&
-        !useConnectionsStore.getState().byId[s.target.connectionId]
+        open &&
+        target?.source.kind === "tables" &&
+        !useConnectionsStore.getState().byId[target.connectionId]
       ) {
-        closeExport();
+        if (run) {
+          closeExport();
+          return;
+        }
+        // A reconnect replaces the connection and retargets the draft in separate stores.
+        queueMicrotask(() => {
+          const latest = useExportStore.getState();
+          if (
+            !stopped &&
+            latest.open &&
+            latest.session === session &&
+            latest.target === target &&
+            !useConnectionsStore.getState().byId[target.connectionId]
+          )
+            closeExport();
+        });
         return;
       }
       // Also while a child is still being built: `openExport`'s answer closes that one.
