@@ -2585,7 +2585,9 @@ export function ConnectionDialog({
       setBusy(null);
       // The form stays open when saving failed.
       if (!saved) return;
-      if (!connect) toast.success(updating ? "Connection updated" : "Connection created");
+      // A native form closes on Save, so its owner window says it saved.
+      if (!connect && !windowMode)
+        toast.success(updating ? "Connection updated" : "Connection created");
       if (!connect) {
         onOpenChange(false);
         return;

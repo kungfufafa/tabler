@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { ConnectionUrlDialog } from "./ConnectionUrlDialog";
 import { ExportConnectionsDialog } from "./ExportConnectionsDialog";
@@ -11,7 +12,7 @@ import { PasswordPromptHost } from "./PasswordPrompt";
 import { openConnectionDialog, useConnectionDialog, useLauncherPrefs } from "./store";
 import { profileKeys, useProfiles } from "./useConnections";
 import { useOpenProfile } from "./openProfile";
-import { ipc } from "@/lib/ipc";
+import { ipc, type ConnectionProfile } from "@/lib/ipc";
 import { listenEvent } from "@/lib/ipc/events";
 import { registerWindowWork } from "@/stores/tabs";
 
@@ -67,7 +68,10 @@ export function ConnectionDialogHost() {
     let disposed = false;
     let stop: (() => void) | undefined;
     void listenEvent("connection:form-result", (event) => {
+      const known = queryClient.getQueryData<ConnectionProfile[]>(profileKeys.all);
+      const updated = known?.some((p) => p.id === event.profileId) ?? false;
       void (async () => {
+        if (!event.connect) toast.success(updated ? "Connection updated" : "Connection created");
         await queryClient.invalidateQueries({ queryKey: profileKeys.all });
         await queryClient.fetchQuery({
           queryKey: profileKeys.all,
