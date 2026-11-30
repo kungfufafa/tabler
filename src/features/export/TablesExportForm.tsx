@@ -65,6 +65,8 @@ import {
   groupChosen,
   hasSeveralSchemas,
   matchTables,
+  tableKey,
+  tableKeyDatabase,
   tableLabel,
   treeTables,
   uniqueDatabaseBases,
@@ -347,6 +349,20 @@ export function TablesExportForm({
 
   const groups = groupChosen(databases, loaded, checked, currentDb);
   const chosen = groups.flatMap((g) => g.tables);
+  const incompleteSelection = pending.size > 0 || chosen.length !== checked.size;
+  const chosenKeys = incompleteSelection
+    ? new Set(groups.flatMap((g) => g.tables.map((t) => tableKey(g.database, t))))
+    : checked;
+  const missingDbs = new Set(
+    [...checked].filter((key) => !chosenKeys.has(key)).map(tableKeyDatabase),
+  );
+  const loadingSelection =
+    (missingDbs.size > 0 && leveled && dbList.isPending) ||
+    opened.some(
+      (db, i) =>
+        (queries[i]?.isPending && (pending.has(db) || missingDbs.has(db))) ||
+        (pending.has(db) && loaded.has(db)),
+    );
   const severalDbs = groups.length > 1;
   const loadedCount = [...loaded.values()].reduce((n, l) => n + l.length, 0);
 
@@ -358,11 +374,18 @@ export function TablesExportForm({
     !options.sql.structure &&
     !options.sql.dropTable;
   const csvIssue = options.format === "csv" ? csvProblem(options.csv) : null;
-  const canSubmit = !running && !picking && chosen.length > 0 && !nothing && csvIssue === null;
+  const canSubmit =
+    !running &&
+    !picking &&
+    !incompleteSelection &&
+    chosen.length > 0 &&
+    !nothing &&
+    csvIssue === null;
   // Another PostgreSQL database than the session's: read through a session of its own.
   const dbParam = (db: Db) => (db === currentDb ? null : db);
   const single = groups.length === 1 && groups[0]!.tables.length === 1 ? groups[0]! : null;
-  const singleTable = single && single.database === currentDb ? single.tables[0]! : null;
+  const singleTable =
+    !incompleteSelection && single && single.database === currentDb ? single.tables[0]! : null;
 
   const fileBase = (db: Db) =>
     db !== null && db !== currentDb
@@ -739,6 +762,26 @@ export function TablesExportForm({
               )}
               <Progress run={run} />
             </div>
+          ) : incompleteSelection ? (
+            loadingSelection ? (
+              <QuietStatus delay={400}>Loading selected tables</QuietStatus>
+            ) : (
+              <div className="flex flex-col items-start gap-0.5">
+                <FormError>Some selected tables are unavailable.</FormError>
+                <Button
+                  type="button"
+                  variant="link"
+                  size="xs"
+                  className="h-auto px-0"
+                  onClick={() => {
+                    setChecked(chosenKeys);
+                    setPending(new Map());
+                  }}
+                >
+                  Clear unavailable selections
+                </Button>
+              </div>
+            )
           ) : error ? (
             <FormError clamp title={error}>
               {error}

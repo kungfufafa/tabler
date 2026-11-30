@@ -20,6 +20,10 @@ export function tableKey(database: string | null, table: TableRef): string {
   return [database ?? "", table.schema ?? "", table.name].join(SEP);
 }
 
+export function tableKeyDatabase(key: string): string | null {
+  return key.split(SEP, 1)[0] || null;
+}
+
 export function treeTables(database: string | null, list: readonly TableSummary[]): TreeTable[] {
   return list.map((summary) => {
     const table: TableRef = { schema: summary.schema, name: summary.name };
