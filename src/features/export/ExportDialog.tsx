@@ -62,7 +62,7 @@ import {
 import {
   cancelExport,
   closeExport,
-  isExportSessionCurrent,
+  currentExportSelection,
   releaseExportTarget,
   runExport,
   runExportResults,
@@ -358,7 +358,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
   const submitAllResults = async (
     results: readonly RunResult[],
     finalOptions: ExportOptions,
-    session: number,
+    isCurrent: () => boolean,
   ) => {
     const oneFile = resultsLayout(finalOptions.format) === "singleFile";
     let destination: string | null;
@@ -371,13 +371,13 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
           )
         : await pickExportFolder(loadLastDir());
     } catch (e) {
-      if (isExportSessionCurrent(session))
+      if (isCurrent())
         toast.error("Could not open the dialog", { description: toIpcError(e).message });
       return;
     } finally {
       setPicking(false);
     }
-    if (!destination || !isExportSessionCurrent(session)) return;
+    if (!destination || !isCurrent()) return;
     saveExportOptions(storedOptions(finalOptions));
     const dir = oneFile ? dirname(destination) : destination;
     if (dir) saveLastDir(dir);
@@ -399,14 +399,15 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
 
   const submit = async () => {
     if (!canSubmit || !input) return;
-    const session = useExportStore.getState().session;
+    const isCurrent = currentExportSelection();
+    if (!isCurrent()) return;
     const finalOptions: ExportOptions = {
       ...options,
       sql: { ...options.sql, batchSize: clampBatchSize(Number.parseInt(batchText, 10)) },
     };
     setPicking(true);
     if (allResults) {
-      await submitAllResults(allResults, finalOptions, session);
+      await submitAllResults(allResults, finalOptions, isCurrent);
       return;
     }
     let path: string | null;
@@ -414,13 +415,13 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
       const name = defaultFileName(src.fileBase, finalOptions, new Date());
       path = await pickExportPath(name, fileFilter(finalOptions), loadLastDir());
     } catch (e) {
-      if (isExportSessionCurrent(session))
+      if (isCurrent())
         toast.error("Could not open the save dialog", { description: toIpcError(e).message });
       return;
     } finally {
       setPicking(false);
     }
-    if (!path || !isExportSessionCurrent(session)) return;
+    if (!path || !isCurrent()) return;
     saveExportOptions(storedOptions(finalOptions));
     const dir = dirname(path);
     if (dir) saveLastDir(dir);

@@ -27,6 +27,30 @@ export function setOwnedWindowFocused(focused: boolean): void {
   ownedWindowFocused = focused;
 }
 
+const FOCUS_HANDOFF_MS = 180;
+
+async function anyNativeWindowFocused(): Promise<boolean> {
+  const { getAllWindows } = await import("@tauri-apps/api/window");
+  const windows = await getAllWindows();
+  const states = await Promise.allSettled(windows.map((window) => window.isFocused()));
+  return states.some((state) => state.status === "fulfilled" && state.value);
+}
+
+/** Check native focus before closing Export: WebKit's focus can lag after the save picker. */
+export async function exportInBackground(
+  nativeFocus = isMock ? undefined : anyNativeWindowFocused,
+): Promise<boolean> {
+  if (!appInBackground()) return false;
+  if (!nativeFocus) return true;
+  try {
+    if (await nativeFocus()) return false;
+    await new Promise((resolve) => setTimeout(resolve, FOCUS_HANDOFF_MS));
+    return appInBackground() && !(await nativeFocus());
+  } catch {
+    return appInBackground();
+  }
+}
+
 function askedBefore(): boolean {
   try {
     return localStorage.getItem(NOTIFY_ASKED_KEY) === "1";

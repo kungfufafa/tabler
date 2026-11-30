@@ -16,6 +16,12 @@ export const ACTIVITY_EVENTS = [
   "touchstart",
 ] as const;
 
+const OWNED_WINDOW_ACTIVITY = "tabler:owned-window-activity";
+
+export function recordOwnedWindowActivity(): void {
+  window.dispatchEvent(new Event(OWNED_WINDOW_ACTIVITY));
+}
+
 type Target = Pick<Window, "addEventListener" | "removeEventListener">;
 type VisibilityDoc = Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
 
@@ -70,6 +76,7 @@ export function startIdleTimer(opts: IdleTimerOptions): IdleTimer {
   };
   const options = { capture: true, passive: true } as const;
   for (const e of ACTIVITY_EVENTS) target.addEventListener(e, activity, options);
+  target.addEventListener(OWNED_WINDOW_ACTIVITY, activity, options);
   doc.addEventListener("visibilitychange", onVisibility);
   schedule(opts.idleMs);
 
@@ -77,6 +84,7 @@ export function startIdleTimer(opts: IdleTimerOptions): IdleTimer {
     if (timer !== null) clearTimeout(timer);
     timer = null;
     for (const e of ACTIVITY_EVENTS) target.removeEventListener(e, activity, options);
+    target.removeEventListener(OWNED_WINDOW_ACTIVITY, activity, options);
     doc.removeEventListener("visibilitychange", onVisibility);
   }
 

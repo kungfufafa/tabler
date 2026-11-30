@@ -1,6 +1,7 @@
 import { ipc, type ExportTablesRequest, type TableRef } from "@/lib/ipc";
 import { setOwnedWindowFocused } from "@/features/notify/notify";
-import { useLockStore, type LockReason } from "@/features/lock/store";
+import { useLockStore } from "@/features/lock/store";
+import { recordOwnedWindowActivity } from "@/features/lock/idle";
 import { openSettings } from "@/features/settings/store";
 import { listenWindowEvent } from "@/lib/ipc/events";
 import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
@@ -23,7 +24,6 @@ export type ExportSnapshot = {
   session: number;
   target: OpenExportArgs;
   connection: OpenConnection;
-  lock: { count: number; reason: LockReason } | null;
   run: ExportRun | null;
   error: string | null;
 };
@@ -32,6 +32,7 @@ export type ChildMessage =
   | { type: "ready" }
   | { type: "shown" }
   | { type: "focus"; focused: boolean }
+  | { type: "activity"; session: number }
   | { type: "settings"; session: number }
   | { type: "close"; session: number }
   | { type: "cancel"; session: number }
@@ -82,16 +83,13 @@ export async function startExportWindowHost(
   };
   const sendSnapshot = () => {
     const state = current();
-    if (!state || !child || !ready) return;
-    const lock = useLockStore.getState();
+    if (!state || !child || !ready || useLockStore.getState().status === "locked") return;
     const snapshot: ExportSnapshot = {
       type: "snapshot",
       sequence: ++sequence,
       session: state.s.session,
       target: state.target,
       connection: state.connection,
-      lock:
-        lock.status === "locked" ? { count: lock.lockCount, reason: lock.reason ?? "user" } : null,
       run: state.s.run,
       error: state.s.error,
     };
@@ -99,6 +97,7 @@ export async function startExportWindowHost(
   };
   const discardChild = () => {
     const old = child;
+    if (opening && old) earlyDestroyed = old;
     child = null;
     ready = false;
     shown = false;
@@ -109,6 +108,10 @@ export async function startExportWindowHost(
   };
   const reconcile = () => {
     if (stopped) return;
+    if (useLockStore.getState().status === "locked") {
+      discardChild();
+      return;
+    }
     const state = current();
     if (!state) {
       const s = useExportStore.getState();
@@ -150,7 +153,12 @@ export async function startExportWindowHost(
           return;
         }
         const latest = current();
-        if (stopped || !latest || failedSession === latest.s.session) {
+        if (
+          stopped ||
+          !latest ||
+          failedSession === latest.s.session ||
+          useLockStore.getState().status === "locked"
+        ) {
           if (child !== label) void ipc.windows.closeExport(label).catch(() => undefined);
           discardChild();
           return;
@@ -182,6 +190,12 @@ export async function startExportWindowHost(
     const msg = message as ChildMessage | { type: "destroyed" };
     if (msg.type === "ready") {
       if (!current() || (child !== from && !(opening && !child))) return;
+      if (from === earlyDestroyed) return;
+      if (useLockStore.getState().status === "locked") {
+        child = from;
+        discardChild();
+        return;
+      }
       child = from;
       ready = true;
       onNative(true);
@@ -211,12 +225,11 @@ export async function startExportWindowHost(
     }
     const state = current();
     if (!state || msg.session !== state.s.session) return;
-    if (
-      useLockStore.getState().status === "locked" &&
-      (msg.type === "settings" || (!shown && (msg.type === "run" || msg.type === "single")))
-    )
-      return;
+    if (useLockStore.getState().status === "locked") return;
     switch (msg.type) {
+      case "activity":
+        if (shown) recordOwnedWindowActivity();
+        break;
       case "settings":
         openSettings();
         break;
@@ -241,8 +254,10 @@ export async function startExportWindowHost(
   });
   const offStore = useExportStore.subscribe(reconcile);
   const offConnections = useConnectionsStore.subscribe(reconcile);
+  // The workspace lock screen owns the passcode prompt. Withhold snapshots and close any
+  // visible child (including an open destination picker) until the workspace is unlocked.
   const offLock = useLockStore.subscribe((state, previous) => {
-    if (state.status !== previous.status || state.lockCount !== previous.lockCount) sendSnapshot();
+    if (state.status !== previous.status) reconcile();
   });
   // The workspace asks about unsaved work (closing tabs, the window, quitting): that prompt is in
   // this window, under an Export window that stays on top of it. The form gives way, also while

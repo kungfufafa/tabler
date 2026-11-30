@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { AppearanceHost } from "@/features/appearance";
 import { LockHost } from "@/features/lock/LockHost";
-import { lockNow, useLockStore } from "@/features/lock/store";
+import { ACTIVITY_EVENTS } from "@/features/lock/idle";
+import { useLockStore } from "@/features/lock/store";
 import { useAction } from "@/features/palette/actions";
 import { useUiStoreFollowsOtherWindows } from "@/features/settings/crossWindow";
 import { PrefsLoader } from "@/features/settings/SettingsPanel";
@@ -47,7 +48,6 @@ const focusedNow = () => {
 export function ExportWindow() {
   const [ready, setReady] = useState(false);
   const lastSequence = useRef(0);
-  const lastOwnerLock = useRef(0);
   /** The session an export was asked for in, until the owner's snapshot shows it running. */
   const pending = useRef<number | null>(null);
   /** The owner's last error: any other one in this window's store is this window's own. */
@@ -66,6 +66,17 @@ export function ExportWindow() {
     let shown: number | null = null;
     const label = ownLabel();
     const reportFocus = () => tell({ type: "focus", focused: focusedNow() });
+    let lastActivity = -Infinity;
+    const reportActivity = () => {
+      if (shown === null || useLockStore.getState().status === "locked") return;
+      const now = Date.now();
+      if (now - lastActivity < 250) return;
+      lastActivity = now;
+      tell({ type: "activity", session: shown });
+    };
+    const activityOptions = { capture: true, passive: true } as const;
+    for (const event of ACTIVITY_EVENTS)
+      window.addEventListener(event, reportActivity, activityOptions);
     window.addEventListener("focus", reportFocus);
     window.addEventListener("blur", reportFocus);
     document.addEventListener("visibilitychange", reportFocus);
@@ -84,10 +95,6 @@ export function ExportWindow() {
         const snapshot = message as ExportSnapshot;
         if (snapshot.sequence <= lastSequence.current) return;
         lastSequence.current = snapshot.sequence;
-        if (snapshot.lock && snapshot.lock.count > lastOwnerLock.current) {
-          lastOwnerLock.current = snapshot.lock.count;
-          lockNow(snapshot.lock.reason, true);
-        }
         useConnectionsStore.setState({
           byId: { [snapshot.target.connectionId]: snapshot.connection },
           order: [snapshot.target.connectionId],
@@ -146,6 +153,8 @@ export function ExportWindow() {
       gone = true;
       window.removeEventListener("focus", reportFocus);
       window.removeEventListener("blur", reportFocus);
+      for (const event of ACTIVITY_EVENTS)
+        window.removeEventListener(event, reportActivity, activityOptions);
       document.removeEventListener("visibilitychange", reportFocus);
       if (timer) clearTimeout(timer);
       offMessage?.();
@@ -230,7 +239,7 @@ export function ExportWindow() {
       {/* The user's preferences, theme, fonts and colours, as in the workspace it belongs to. */}
       <PrefsLoader />
       <AppearanceHost />
-      <LockHost />
+      <LockHost manageIdle={false} />
     </div>
   );
 }

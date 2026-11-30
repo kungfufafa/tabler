@@ -118,11 +118,11 @@ export async function loadLockStatus(): Promise<void> {
 }
 
 /** Locks now (nothing happens without a passcode). Returns whether the window is locked. */
-export function lockNow(reason: LockReason, knownEnabled = false): boolean {
+export function lockNow(reason: LockReason): boolean {
   const s = useLockStore.getState();
-  if (!s.enabled && !knownEnabled) return false;
+  if (!s.enabled) return false;
   if (s.status === "locked") return true;
-  useLockStore.setState({ enabled: true, status: "locked", reason, lockCount: s.lockCount + 1 });
+  useLockStore.setState({ status: "locked", reason, lockCount: s.lockCount + 1 });
   return true;
 }
 

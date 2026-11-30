@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useAction } from "@/features/palette/actions";
+import { useLockStore } from "@/features/lock/store";
 import { useConnectionsStore } from "@/stores/connections";
 import { ExportDialog } from "./ExportDialog";
 import { createJobToast } from "./jobToast";
@@ -34,6 +35,7 @@ const cancelAction = { label: "Cancel Export", onClick: () => void cancelExport(
 export function ExportHost() {
   const owner = useSingleHost(EXPORT_HOST);
   const [native, setNative] = useState(false);
+  const locked = useLockStore((s) => s.status === "locked");
   useAction("export.open", owner ? openFromShortcut : null);
   useEffect(() => {
     if (!owner) return;
@@ -74,5 +76,5 @@ export function ExportHost() {
       setNative(false);
     };
   }, [owner]);
-  return owner && !native ? <ExportDialog /> : null;
+  return owner && !native && !locked ? <ExportDialog /> : null;
 }

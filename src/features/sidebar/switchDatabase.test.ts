@@ -1,7 +1,18 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { emptyStaging, insertRow } from "@/features/staging/model";
-import { ipc, type ConnectionInfo } from "@/lib/ipc";
+import {
+  openExportTables,
+  resetExportStore,
+  runExportTables,
+  useExportStore,
+} from "@/features/export/store";
+import {
+  ipc,
+  type ConnectionInfo,
+  type ExportTablesRequest,
+  type ExportTablesResult,
+} from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore } from "@/stores/tabs";
@@ -69,6 +80,7 @@ function holdSwitch() {
 }
 
 beforeEach(() => {
+  resetExportStore();
   useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
   useTabsStore.setState({ tabs: [], activeId: null, closed: [], closeRequest: null });
   useTableTabsStore.setState({ slices: {} });
@@ -81,6 +93,59 @@ afterEach(() => {
 });
 
 describe("switchDatabase", () => {
+  it("keeps the current database and its tabs until every export request finishes", async () => {
+    const { qc, tab } = setup();
+    const swap = vi
+      .spyOn(ipc.connections, "switchDatabase")
+      .mockResolvedValue({ ...info, currentDatabase: "shop" });
+    const req = {
+      exportId: "app",
+      target: "/tmp/app.csv",
+      tables: [{ schema: "public", name: "orders" }],
+    } as ExportTablesRequest;
+    const result: ExportTablesResult = {
+      tables: [],
+      paths: [],
+      rows: 0,
+      bytes: 0,
+      durationMs: 0,
+      replaced: 0,
+    };
+    let finish!: (result: ExportTablesResult) => void;
+    const run = vi
+      .spyOn(ipc.exports, "runTables")
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      )
+      .mockResolvedValueOnce(result);
+    const exporting = runExportTables("c1", [
+      req,
+      { ...req, exportId: "other", database: "other" },
+    ]);
+    await expect(switchDatabase(qc, "c1", "shop")).resolves.toBe(false);
+    expect(swap).not.toHaveBeenCalled();
+    expect(useTabsStore.getState().tabs.some((t) => t.id === tab)).toBe(true);
+    finish(result);
+    await exporting;
+    expect(run).toHaveBeenCalledTimes(2);
+    await expect(switchDatabase(qc, "c1", "shop")).resolves.toBe(true);
+  });
+
+  it("invalidates the old database's export form and refuses new exports during a switch", async () => {
+    const { qc } = setup();
+    openExportTables("c1", [{ schema: "public", name: "orders" }]);
+    expect(useExportStore.getState().open).toBe(true);
+    const { resolve } = holdSwitch();
+    const switched = switchDatabase(qc, "c1", "shop");
+    expect(useExportStore.getState().open).toBe(false);
+    openExportTables("c1", [{ schema: "public", name: "orders" }]);
+    expect(useExportStore.getState().open).toBe(false);
+    resolve("shop");
+    await expect(switched).resolves.toBe(true);
+  });
+
   it("switches, drops the connection's tabs and everything cached for the old database", async () => {
     const { qc } = setup();
     const spy = vi

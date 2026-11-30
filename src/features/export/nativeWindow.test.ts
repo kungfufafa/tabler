@@ -3,6 +3,7 @@ import { ipc, type ConnectionInfo, type ExportTablesRequest } from "@/lib/ipc";
 import { mockEmit } from "@/lib/ipc/mock/transport";
 import { appInBackground } from "@/features/notify/notify";
 import { resetLockForTests, useLockStore } from "@/features/lock/store";
+import { startIdleTimer } from "@/features/lock/idle";
 import { closeSettings, useSettingsDialog } from "@/features/settings/store";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTabsStore } from "@/stores/tabs";
@@ -107,13 +108,14 @@ describe("startExportWindowHost", () => {
     expect(native).toHaveBeenLastCalledWith(true);
   });
 
-  it("sends the workspace's lock if it locked before the child could listen", async () => {
+  it("closes the child without a snapshot if the workspace locks during startup", async () => {
     await start();
     openExportTables(info.connectionId, [users]);
     await flush();
     useLockStore.setState({ status: "locked", lockCount: 1, reason: "system" });
     fromChild({ type: "ready" });
-    expect(snapshots().at(-1)?.message.lock).toEqual({ count: 1, reason: "system" });
+    expect(snapshots()).toEqual([]);
+    expect(closed).toHaveBeenCalledWith(CHILD);
   });
 
   it("does not adopt a window destroyed before its open command returned", async () => {
@@ -310,9 +312,67 @@ describe("startExportWindowHost", () => {
     useLockStore.setState({ status: "locked", lockCount: 1 });
     fromChild({ type: "settings", session: session() });
     expect(useSettingsDialog.getState().open).toBe(false);
+    open.mockResolvedValueOnce("export-unlocked");
     useLockStore.setState({ status: "unlocked" });
     fromChild({ type: "settings", session: session() });
+    expect(useSettingsDialog.getState().open).toBe(false);
+    await flush();
+    fromChild({ type: "ready" }, "export-unlocked");
+    fromChild({ type: "settings", session: session() }, "export-unlocked");
     expect(useSettingsDialog.getState().open).toBe(true);
+  });
+
+  it("drops delayed export requests from a visible child closed by a lock", async () => {
+    const run = vi.spyOn(ipc.exports, "runTables");
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    fromChild({ type: "shown" });
+    useLockStore.setState({ status: "locked", lockCount: 1 });
+    const connectionId = info.connectionId;
+    const reqs = [
+      { exportId: "late", target: "/tmp/out", tables: [users] },
+    ] as ExportTablesRequest[];
+    const delayed: ChildMessage = {
+      type: "run",
+      session: session(),
+      connectionId,
+      reqs,
+      labels: [],
+    };
+    fromChild(delayed);
+    fromChild({ type: "single", session: session(), connectionId, table: users });
+    expect(useExportStore.getState().target?.source.kind).toBe("tables");
+    open.mockResolvedValueOnce("export-unlocked");
+    useLockStore.setState({ status: "unlocked" });
+    await flush();
+    fromChild(delayed);
+    expect(run).not.toHaveBeenCalled();
+    expect(closed).toHaveBeenCalledWith(CHILD);
+  });
+
+  it("extends the idle deadline only for the current visible Export child", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    fromChild({ type: "shown" });
+    vi.useFakeTimers();
+    const onIdle = vi.fn();
+    const timer = startIdleTimer({ idleMs: 1_000, onIdle });
+    try {
+      vi.advanceTimersByTime(800);
+      fromChild({ type: "activity", session: session() });
+      vi.advanceTimersByTime(900);
+      expect(onIdle).not.toHaveBeenCalled();
+      fromChild({ type: "activity", session: session() - 1 });
+      fromChild({ type: "activity", session: session() }, "export-other");
+      vi.advanceTimersByTime(100);
+      expect(onIdle).toHaveBeenCalledOnce();
+    } finally {
+      timer.stop();
+    }
   });
 
   it("gives way to the workspace's unsaved-changes prompt (close window, quit)", async () => {

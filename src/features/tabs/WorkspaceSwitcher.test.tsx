@@ -110,6 +110,26 @@ describe("Show Workspaces", () => {
     await waitFor(() => expect(screen.getByLabelText("Active grid")).toHaveFocus());
   });
 
+  it("focuses the active right pane rather than the first grid in a split workspace", async () => {
+    render(
+      <KeyboardProvider>
+        <div data-slot="tab-group" data-tab-group="0">
+          <div data-scope="grid" tabIndex={-1} aria-label="Left grid" />
+        </div>
+        <div data-slot="tab-group" data-tab-group="1" data-focused="true">
+          <div data-scope="grid" tabIndex={-1} aria-label="Right grid" />
+        </div>
+        <WorkspaceSwitcherHost />
+      </KeyboardProvider>,
+    );
+    act(() => useWorkspaceSwitcher.setState({ open: true }));
+    const search = screen.getByRole("textbox", { name: "Search workspaces" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(useConnectionsStore.getState().activeId).toBe("b");
+    await waitFor(() => expect(screen.getByLabelText("Right grid")).toHaveFocus());
+  });
+
   it("filters, and its last row opens the connection manager", () => {
     const launcher = vi.fn();
     unregister.push(actions.register("ui.launcher", launcher));

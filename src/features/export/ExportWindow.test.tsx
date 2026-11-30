@@ -69,7 +69,6 @@ const snapshot = (over: Partial<ExportSnapshot> = {}): ExportSnapshot => ({
     source: { kind: "tables", schema: "public", tables: [{ schema: "public", name: "users" }] },
   },
   connection,
-  lock: null,
   run: null,
   error: null,
   ...over,
@@ -146,21 +145,17 @@ describe("ExportWindow", () => {
     expect(useExportStore.getState().error).toBe("new");
   });
 
-  it("applies the owner's lock before showing, even if the child missed the lock broadcast", async () => {
+  it("reports user input from the visible Export form to the workspace", async () => {
     await open();
-    let statusAtShow: string | undefined;
-    win.show.mockImplementationOnce(async () => {
-      statusAtShow = useLockStore.getState().status;
-    });
-    fromOwner(snapshot({ lock: { count: 1, reason: "system" } }));
-    await waitFor(() => expect(win.show).toHaveBeenCalledOnce());
-    expect(statusAtShow).toBe("locked");
-
-    act(() => useLockStore.setState({ status: "unlocked" }));
-    fromOwner(snapshot({ sequence: 2, lock: { count: 1, reason: "system" } }));
-    expect(useLockStore.getState().status).toBe("unlocked");
-    fromOwner(snapshot({ sequence: 3, lock: { count: 2, reason: "user" } }));
-    expect(useLockStore.getState().status).toBe("locked");
+    fireEvent.mouseMove(document.body);
+    expect(messages()).not.toContainEqual({ type: "activity", session: 7 });
+    fromOwner(snapshot());
+    const search = await screen.findByPlaceholderText(/Search tables/);
+    fireEvent.keyDown(search, { key: "u" });
+    fireEvent.mouseMove(search);
+    expect(messages().filter((m) => (m as { type: string }).type === "activity")).toEqual([
+      { type: "activity", session: 7 },
+    ]);
   });
 
   it("destroys an Export window that cannot show so the workspace can fall back", async () => {
@@ -179,7 +174,7 @@ describe("ExportWindow", () => {
 
     sent.mockClear();
     fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(messages()).toEqual([{ type: "close", session: 7 }]);
+    expect(messages()).toContainEqual({ type: "close", session: 7 });
   });
 
   it("File ▸ Close (the tab.close action) closes this window's export", async () => {
@@ -307,6 +302,27 @@ describe("ExportWindow", () => {
     expect(useExportStore.getState().run).toBeNull();
   });
 
+  it("ignores a save dialog result when the app locked and unlocked while it was open", async () => {
+    let pick!: (path: string) => void;
+    const selection = new Promise<string>((resolve) => {
+      pick = resolve;
+    });
+    const file = vi.spyOn(destination, "pickExportPath").mockReturnValue(selection);
+    const folder = vi.spyOn(destination, "pickExportFolder").mockReturnValue(selection);
+    await open();
+    fromOwner(snapshot());
+    const exportButton = await screen.findByRole("button", { name: /Export…/ });
+    await waitFor(() => expect(screen.getByText(/· 1 of [0-9]+ tables/)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("radio", { name: "CSV" }));
+    fireEvent.click(exportButton);
+    expect(file.mock.calls.length + folder.mock.calls.length).toBe(1);
+    act(() => useLockStore.setState({ status: "locked", lockCount: 1 }));
+    act(() => useLockStore.setState({ status: "unlocked" }));
+    await act(async () => pick("/tmp/out.csv"));
+    expect(messages()).not.toContainEqual(expect.objectContaining({ type: "run" }));
+    expect(useExportStore.getState().run).toBeNull();
+  });
+
   it("a run the workspace cannot be told about shows its error, and keeps it", async () => {
     vi.spyOn(destination, "pickExportFolder").mockResolvedValue("/tmp/out");
     vi.spyOn(destination, "pickExportPath").mockResolvedValue("/tmp/out.sql");
@@ -359,7 +375,7 @@ describe("ExportWindow", () => {
     );
     sent.mockClear();
     fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(sent).not.toHaveBeenCalled();
+    expect(messages()).not.toContainEqual({ type: "close", session: 7 });
     fireEvent.click(await screen.findByRole("button", { name: "Cancel Export" }));
     expect(messages()).toContainEqual({ type: "cancel", session: 7 });
   });

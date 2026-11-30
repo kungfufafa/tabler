@@ -49,7 +49,7 @@ import {
 import {
   cancelExport,
   closeExport,
-  isExportSessionCurrent,
+  currentExportSelection,
   openExport,
   runExportTables,
   useExportStore,
@@ -321,7 +321,8 @@ export function TablesExportForm({
 
   const submit = async () => {
     if (!canSubmit) return;
-    const session = useExportStore.getState().session;
+    const isCurrent = currentExportSelection();
+    if (!isCurrent()) return;
     const finalOptions: ExportOptions = {
       ...options,
       sql: { ...options.sql, batchSize: clampBatchSize(Number.parseInt(batchText, 10)) },
@@ -340,13 +341,13 @@ export function TablesExportForm({
             )
           : await pickExportFolder(loadLastDir());
     } catch (e) {
-      if (isExportSessionCurrent(session))
+      if (isCurrent())
         toast.error("Could not open the dialog", { description: toIpcError(e).message });
       return;
     } finally {
       setPicking(false);
     }
-    if (!destination || !isExportSessionCurrent(session)) return;
+    if (!destination || !isCurrent()) return;
     saveExportOptions(
       following ? { ...finalOptions, encoding: rememberedEncoding.current } : finalOptions,
     );

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import {
   appInBackground,
+  exportInBackground,
   notifyInBackground,
   NOTIFY_ASKED_KEY,
   setOwnedWindowFocused,
@@ -18,6 +19,31 @@ function fakeApi(granted: boolean, answer = "granted") {
 }
 
 const inBackground = () => true;
+
+describe("export completion focus", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("suppresses notifications when native focus returns after the save picker closes", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const nativeFocus = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const background = exportInBackground(nativeFocus);
+    await vi.runAllTimersAsync();
+    await expect(background).resolves.toBe(false);
+    expect(nativeFocus).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows notifications if no Tabler window regains focus", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const background = exportInBackground(async () => false);
+    await vi.runAllTimersAsync();
+    await expect(background).resolves.toBe(true);
+  });
+});
 
 describe("notifyInBackground", () => {
   beforeEach(() => {
