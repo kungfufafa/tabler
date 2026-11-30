@@ -3,9 +3,11 @@ import { isMock } from "@/lib/ipc/transport";
 /** The Settings window's label (`SETTINGS_WINDOW` in src-tauri/src/windows.rs). */
 export const SETTINGS_WINDOW_LABEL = "settings";
 export const EXPORT_WINDOW_PREFIX = "export-";
+export const CONNECTION_PICKER_WINDOW_PREFIX = "connection-picker-";
+export const CONNECTION_FORM_WINDOW_PREFIX = "connection-form-";
 
-/** What a window shows: the app (workspace / Welcome) or the Settings window. */
-export type WindowView = "app" | "settings" | "export";
+/** What a window shows: the app, Settings, Export, or the native connection picker. */
+export type WindowView = "app" | "settings" | "export" | "connection-picker" | "connection-form";
 
 /**
  * This window's label, synchronously (Tauri puts it in `__TAURI_INTERNALS__` before the page
@@ -34,6 +36,8 @@ function viewParam(): string | null {
 /** What this window shows, decided before the first render: its label, else `?view=`. */
 export function windowView(): WindowView {
   if (currentWindowLabel()?.startsWith(EXPORT_WINDOW_PREFIX)) return "export";
+  if (currentWindowLabel()?.startsWith(CONNECTION_PICKER_WINDOW_PREFIX)) return "connection-picker";
+  if (currentWindowLabel()?.startsWith(CONNECTION_FORM_WINDOW_PREFIX)) return "connection-form";
   if (currentWindowLabel() === SETTINGS_WINDOW_LABEL) return "settings";
   return viewParam() === "settings" ? "settings" : "app";
 }

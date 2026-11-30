@@ -115,6 +115,7 @@ import { ContextMenuEntries, DropdownMenuEntries, type MenuEntry } from "./menuM
 import { useOpenProfile } from "./openProfile";
 import {
   openConnectionDialog,
+  openConnectionPicker,
   openNewConnectionInGroup,
   useConnectionDialog,
   useLauncherPrefs,
@@ -975,7 +976,7 @@ export function Launcher() {
               variant={
                 !profiles.isPending && !profiles.isError && all.length === 0 ? "default" : "outline"
               }
-              onClick={() => openConnectionDialog()}
+              onClick={() => openConnectionPicker()}
             >
               Create a new connection…
             </WelcomeAction>
@@ -1029,7 +1030,7 @@ export function Launcher() {
                 aria-label="New connection"
                 title="Create a new connection"
                 className="transition-colors"
-                onClick={() => openConnectionDialog()}
+                onClick={() => openConnectionPicker()}
               >
                 <Plus />
               </Button>

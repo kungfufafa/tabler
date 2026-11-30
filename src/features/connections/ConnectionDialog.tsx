@@ -106,7 +106,6 @@ import {
   DRIVER_LABEL,
   DRIVERS,
   KIND_LABEL,
-  KIND_TINT,
   kindDriver,
   type DatabaseKind,
 } from "./colors";
@@ -373,13 +372,32 @@ function Row({
   error,
   hint,
   children,
+  fullWidth = false,
 }: {
   label: string;
   htmlFor?: string;
   error?: string;
   hint?: React.ReactNode;
   children: React.ReactNode;
+  fullWidth?: boolean;
 }) {
+  if (fullWidth) {
+    return (
+      <div className="col-span-2 flex min-w-0 flex-col gap-1">
+        {label !== "" && (
+          <Label htmlFor={htmlFor} className="text-muted-foreground text-xs font-normal">
+            {label}
+          </Label>
+        )}
+        {children}
+        {error ? (
+          <p className="text-error text-xs leading-4">{error}</p>
+        ) : hint ? (
+          <p className="text-muted-foreground text-xs leading-4">{hint}</p>
+        ) : null}
+      </div>
+    );
+  }
   return (
     <>
       <Label
@@ -536,19 +554,72 @@ function SslFileButton({
 }
 
 /** The databases whose name contains `query` (all of them for a blank one), in the picker's order. */
-function matchingKinds(kinds: readonly DatabaseKind[], query: string): DatabaseKind[] {
+export function matchingKinds(kinds: readonly DatabaseKind[], query: string): DatabaseKind[] {
   const q = query.trim().toLowerCase();
-  if (q === "") return [...kinds];
-  return kinds.filter(
+  const ordered = [...kinds].sort((a, b) => pickerOrder(a) - pickerOrder(b));
+  if (q === "") return ordered;
+  return ordered.filter(
     (k) => KIND_LABEL[k].toLowerCase().includes(q) || k.toLowerCase().includes(q),
   );
+}
+
+const TABLEPLUS_PICKER_ORDER: readonly DatabaseKind[] = [
+  "mysql",
+  "mariadb",
+  "sqlite",
+  "duckdb",
+  "cassandra",
+  "cockroachdb",
+  "snowflake",
+  "postgres",
+  "greenplum",
+  "redshift",
+  "sqlserver",
+  "redis",
+  "mongodb",
+  "dynamodb",
+  "elasticsearch",
+  "vertica",
+  "clickhouse",
+  "bigquery",
+  "libsql",
+  "d1",
+];
+
+const PICKER_BADGE: Readonly<Record<DatabaseKind, { text: string; color: string; label: string }>> =
+  {
+    postgres: { text: "Pg", color: "#1599d4", label: "PostgreSQL" },
+    cockroachdb: { text: "Cr", color: "#55b800", label: "Cockroach" },
+    greenplum: { text: "Gp", color: "#87c700", label: "Greenplum" },
+    redshift: { text: "Rs", color: "#2169a6", label: "Amazon Redshift" },
+    mysql: { text: "Ms", color: "#f7941d", label: "MySQL" },
+    mariadb: { text: "Ma", color: "#2b9ea8", label: "MariaDB" },
+    sqlite: { text: "Sl", color: "#9700f8", label: "SQLite" },
+    libsql: { text: "Ls", color: "#2ab195", label: "LibSQL" },
+    d1: { text: "D1", color: "#f3942b", label: "Cloudflare D1" },
+    duckdb: { text: "Du", color: "#050505", label: "DuckDB" },
+    sqlserver: { text: "Ss", color: "#8e9eb2", label: "Microsoft SQL Server" },
+    clickhouse: { text: "Ch", color: "#e2c900", label: "ClickHouse" },
+    snowflake: { text: "Nf", color: "#20afd3", label: "Snowflake" },
+    bigquery: { text: "Bq", color: "#4177d4", label: "BigQuery" },
+    vertica: { text: "Ve", color: "#00274a", label: "Vertica" },
+    cassandra: { text: "Cs", color: "#333333", label: "Cassandra" },
+    redis: { text: "Re", color: "#bd210b", label: "Redis (Beta)" },
+    mongodb: { text: "Mg", color: "#08794b", label: "MongoDB" },
+    elasticsearch: { text: "Es", color: "#08aaa8", label: "Elasticsearch" },
+    dynamodb: { text: "Dn", color: "#1764a5", label: "DynamoDB" },
+  };
+
+function pickerOrder(kind: DatabaseKind): number {
+  const index = TABLEPLUS_PICKER_ORDER.indexOf(kind);
+  return index < 0 ? TABLEPLUS_PICKER_ORDER.length : index;
 }
 
 /**
  * New connection, step 1: one big tile per database (TablePlus's list; MariaDB apart from MySQL). A click selects, a double-click or ↩ (or the
  * dialog's Create button) goes on to the form; ←/→ move between the tiles.
  */
-function DriverPicker({
+export function DriverPicker({
   kinds,
   wide = kinds.length > 4,
   value,
@@ -586,7 +657,7 @@ function DriverPicker({
       aria-label="Database"
       className={cn(
         "grid",
-        wide ? "grid-cols-[repeat(auto-fill,minmax(5.75rem,1fr))] gap-2.5" : "grid-cols-4 gap-3",
+        wide ? "mx-auto max-w-[43.75rem] grid-cols-7 gap-x-0 gap-y-6" : "grid-cols-4 gap-3",
       )}
     >
       {kinds.length === 0 && (
@@ -625,17 +696,32 @@ function DriverPicker({
             tiles.current.get(next)?.focus();
           }}
           className={cn(
-            "flex flex-col items-center rounded-xl border text-center transition-colors outline-none",
-            wide ? "gap-2 px-1.5 pt-3.5 pb-2.5" : "gap-3 px-3 pt-6 pb-5",
+            "flex flex-col items-center rounded-sm border text-center transition-colors outline-none",
+            wide ? "min-h-[104px] gap-2 px-1.5 py-1" : "gap-3 px-3 pt-6 pb-5",
             "focus-visible:ring-ring/50 focus-visible:ring-2",
             value === d
-              ? "border-brand bg-brand-soft"
-              : "border-border hover:border-border-strong hover:bg-row-hover",
+              ? wide
+                ? "border-[#26b7dc]"
+                : "border-brand"
+              : wide
+                ? "hover:bg-row-hover border-transparent"
+                : "border-border hover:border-border-strong hover:bg-row-hover",
           )}
         >
-          <DriverBadge kind={d} color={KIND_TINT[d]} size="lg" />
-          <span className={cn("font-medium", wide ? "text-xs leading-tight" : "text-sm")}>
-            {KIND_LABEL[d]}
+          <span
+            aria-hidden
+            className="flex size-[52px] shrink-0 items-center justify-center rounded-full text-[22px] font-medium text-white"
+            style={{ backgroundColor: PICKER_BADGE[d].color }}
+          >
+            {PICKER_BADGE[d].text}
+          </span>
+          <span
+            className={cn(
+              "max-w-full text-center font-medium",
+              wide ? "text-[13px] leading-tight" : "text-sm",
+            )}
+          >
+            {PICKER_BADGE[d].label}
           </span>
         </button>
       ))}
@@ -685,153 +771,27 @@ function tagOptions(current: string | null, custom: readonly CustomTag[]): strin
   return out;
 }
 
-function GeneralFields({
+/** Tabler-only organization and driver controls, kept under Advanced in the compact native form. */
+function ConnectionMetaFields({
   form,
-  kindUi,
-  built,
-  hasStoredPassword,
   groups,
-  onBootstrap,
-  onEditTags,
+  built,
   onSwitchKind,
 }: {
   form: Form;
-  /** The lane form of the form's database: null for a core one, undefined while it loads. */
-  kindUi: KindUi | null | undefined;
-  /** The databases this build has. */
-  built: readonly DatabaseKind[];
-  hasStoredPassword: boolean;
-  /** Existing group names, suggested in the Group field. */
   groups: readonly string[];
-  onBootstrap: () => void;
-  onEditTags: () => void;
-  /** Driver ▸ another database with a form of its own (a lane's). */
+  built: readonly DatabaseKind[];
   onSwitchKind: (kind: DatabaseKind) => void;
 }) {
-  const { register, control, formState, watch, setValue, getValues } = form;
-  const customTags = useCustomTags();
-  const mysqlVersion = watch("mysqlVersion");
+  const { control, formState, getValues, setValue, watch } = form;
   const errors = formState.errors;
   const uid = useId();
   const chosen = watch("driver");
-  // A lane's database has its own rows; the core rows below read a core driver.
-  const lane = !isCoreDriver(chosen);
   const driver: CoreDriver = isCoreDriver(chosen) ? chosen : "postgres";
-  const kind = formKind({ driver: chosen, mysqlVersion, pgFlavor: watch("pgFlavor") });
-  const kindFacts = KIND_DESCRIPTORS[kind];
-  // An edited profile changes driver within its family only (each has its form).
   const choices = driverChoices(chosen, built);
-  const clearPassword = watch("clearPassword");
-  const passwordMode = watch("passwordMode");
-  const ssl = watch("ssl");
-  const sqlite = driver === "sqlite";
-  const keychain = passwordMode === "keychain";
-  const socket = driver === "mysql" && watch("useSocket");
-  const socketOverSsh = socket && watch("sshEnabled");
-  /** MySQL "Use socket": swaps Host / Port for the socket path. */
-  const socketToggle = driver === "mysql" && (
-    <label className="text-muted-foreground flex shrink-0 items-center gap-1.5 text-xs whitespace-nowrap">
-      <Controller
-        control={control}
-        name="useSocket"
-        render={({ field }) => (
-          <Checkbox
-            checked={field.value}
-            onCheckedChange={(v) => field.onChange(v === true)}
-            aria-label="Use socket"
-          />
-        )}
-      />
-      Use socket
-    </label>
-  );
-  const sslKeys =
-    ssl !== "disable" ||
-    [watch("sslKeyPath"), watch("sslCertPath"), watch("sslCaPath")].some((p) => p.trim() !== "");
+
   return (
-    <div className={GRID}>
-      <Row label="Name" htmlFor={`${uid}-name`} error={errors.name?.message}>
-        <Input
-          id={`${uid}-name`}
-          {...register("name")}
-          placeholder="My database"
-          aria-invalid={errors.name ? true : undefined}
-          autoFocus
-          className="text-sm"
-        />
-      </Row>
-      <Row label="Tag" htmlFor={`${uid}-tag`}>
-        <div className="flex h-8 items-center gap-3">
-          <Controller
-            control={control}
-            name="tag"
-            render={({ field }) => (
-              <Select
-                value={field.value ?? ""}
-                onValueChange={(v) => {
-                  // "Edit Tags…" opens the tag editor and keeps the current tag.
-                  if (v === EDIT_TAGS) onEditTags();
-                  else field.onChange(v);
-                }}
-              >
-                <SelectTrigger id={`${uid}-tag`} className="w-36">
-                  <SelectValue placeholder="None" />
-                </SelectTrigger>
-                <SelectContent>
-                  {tagOptions(field.value, customTags).map((t) => (
-                    <SelectItem key={t} value={t}>
-                      <span
-                        aria-hidden
-                        className="size-2 shrink-0 rounded-full"
-                        style={{ background: cssColor(tagColorOf(t, customTags)) }}
-                      />
-                      <span className="truncate">{tagLabel(t)}</span>
-                    </SelectItem>
-                  ))}
-                  <SelectSeparator />
-                  <SelectItem value={EDIT_TAGS}>
-                    <Tags aria-hidden className="size-3.5" />
-                    Edit Tags…
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-            )}
-          />
-          <span className="text-muted-foreground text-xs">Status color</span>
-          <Controller
-            control={control}
-            name="color"
-            render={({ field }) => (
-              <div
-                role="radiogroup"
-                aria-label="Status color"
-                className="flex items-center gap-1.5"
-              >
-                {ACCENT_PRESETS.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    role="radio"
-                    aria-checked={field.value === c}
-                    aria-label={c}
-                    title={c}
-                    onClick={() => field.onChange(c)}
-                    className={cn(
-                      "ring-offset-background size-4 rounded-full ring-offset-2 transition-shadow outline-none",
-                      "focus-visible:ring-ring focus-visible:ring-2",
-                      field.value === c
-                        ? "ring-foreground/60 ring-2"
-                        : "hover:ring-foreground/25 hover:ring-2",
-                    )}
-                    style={{ background: accentColor(c) }}
-                  />
-                ))}
-                <CustomColorSwatch value={field.value} onChange={field.onChange} />
-              </div>
-            )}
-          />
-        </div>
-      </Row>
+    <>
       <Row label="Group" htmlFor={`${uid}-group`} error={errors.group?.message}>
         <Controller
           control={control}
@@ -858,8 +818,6 @@ function GeneralFields({
               <Select
                 value={field.value}
                 onValueChange={(v) => {
-                  // A lane's database has a form of its own: switching to another driver of
-                  // its family starts that driver's form over.
                   const other = choices.find((d) => d === v && !isCoreDriver(d));
                   if (other) {
                     onSwitchKind(databaseKind(other));
@@ -869,10 +827,8 @@ function GeneralFields({
                   if (!next) return;
                   const port = getValues("port").trim();
                   field.onChange(next);
-                  // Follow the driver unless the port was typed in.
                   if (next !== "sqlite" && (port === "" || port === "5432" || port === "3306"))
                     setValue("port", DEFAULT_PORT[next]);
-                  // The user follows too, unless it was typed in.
                   if (isDefaultUser(getValues("user")))
                     setValue("user", defaultUserOf(databaseKind(next)));
                 }}
@@ -907,7 +863,6 @@ function GeneralFields({
                     onValueChange={(v) => {
                       const version = v as MysqlVersion;
                       field.onChange(version);
-                      // The MariaDB / old MySQL list has its own three SSL modes.
                       setValue("ssl", sslForVersion(getValues("ssl"), version), {
                         shouldDirty: true,
                       });
@@ -930,6 +885,184 @@ function GeneralFields({
           )}
         </div>
       </Row>
+    </>
+  );
+}
+
+function GeneralFields({
+  form,
+  kindUi,
+  built,
+  hasStoredPassword,
+  groups,
+  onBootstrap,
+  onEditTags,
+  onSwitchKind,
+  windowMode,
+}: {
+  form: Form;
+  /** The lane form of the form's database: null for a core one, undefined while it loads. */
+  kindUi: KindUi | null | undefined;
+  /** The databases this build has. */
+  built: readonly DatabaseKind[];
+  hasStoredPassword: boolean;
+  /** Existing group names, suggested in the Group field. */
+  groups: readonly string[];
+  onBootstrap: () => void;
+  onEditTags: () => void;
+  /** Driver ▸ another database with a form of its own (a lane's). */
+  onSwitchKind: (kind: DatabaseKind) => void;
+  windowMode: boolean;
+}) {
+  const { register, control, formState, watch, setValue } = form;
+  const customTags = useCustomTags();
+  const mysqlVersion = watch("mysqlVersion");
+  const errors = formState.errors;
+  const uid = useId();
+  const chosen = watch("driver");
+  // A lane's database has its own rows; the core rows below read a core driver.
+  const lane = !isCoreDriver(chosen);
+  const driver: CoreDriver = isCoreDriver(chosen) ? chosen : "postgres";
+  const kind = formKind({ driver: chosen, mysqlVersion, pgFlavor: watch("pgFlavor") });
+  const kindFacts = KIND_DESCRIPTORS[kind];
+  const clearPassword = watch("clearPassword");
+  const passwordMode = watch("passwordMode");
+  const ssl = watch("ssl");
+  const sqlite = driver === "sqlite";
+  const mysqlWindowFields = windowMode && driver === "mysql";
+  const keychain = passwordMode === "keychain";
+  const socket = driver === "mysql" && watch("useSocket");
+  const socketOverSsh = socket && watch("sshEnabled");
+  /** MySQL "Use socket": swaps Host / Port for the socket path. */
+  const socketToggle = driver === "mysql" && (
+    <label className="text-muted-foreground flex shrink-0 items-center gap-1.5 text-xs whitespace-nowrap">
+      <Controller
+        control={control}
+        name="useSocket"
+        render={({ field }) => (
+          <Checkbox
+            checked={field.value}
+            onCheckedChange={(v) => field.onChange(v === true)}
+            aria-label="Use socket"
+          />
+        )}
+      />
+      Use socket
+    </label>
+  );
+  const sslKeys =
+    ssl !== "disable" ||
+    [watch("sslKeyPath"), watch("sslCertPath"), watch("sslCaPath")].some((p) => p.trim() !== "");
+  const tagPicker = (
+    <Controller
+      control={control}
+      name="tag"
+      render={({ field }) => (
+        <Select
+          value={field.value ?? ""}
+          onValueChange={(v) => {
+            if (v === EDIT_TAGS) onEditTags();
+            else field.onChange(v);
+          }}
+        >
+          <SelectTrigger id={`${uid}-tag`} className={windowMode ? "w-32" : "w-36"}>
+            <SelectValue placeholder="None" />
+          </SelectTrigger>
+          <SelectContent>
+            {tagOptions(field.value, customTags).map((t) => (
+              <SelectItem key={t} value={t}>
+                <span
+                  aria-hidden
+                  className="size-2 shrink-0 rounded-full"
+                  style={{ background: cssColor(tagColorOf(t, customTags)) }}
+                />
+                <span className="truncate">{tagLabel(t)}</span>
+              </SelectItem>
+            ))}
+            <SelectSeparator />
+            <SelectItem value={EDIT_TAGS}>
+              <Tags aria-hidden className="size-3.5" />
+              Edit Tags…
+            </SelectItem>
+          </SelectContent>
+        </Select>
+      )}
+    />
+  );
+  const statusColors = (
+    <Controller
+      control={control}
+      name="color"
+      render={({ field }) => (
+        <div role="radiogroup" aria-label="Status color" className="flex items-center gap-1.5">
+          {ACCENT_PRESETS.map((c) => (
+            <button
+              key={c}
+              type="button"
+              role="radio"
+              aria-checked={field.value === c}
+              aria-label={c}
+              title={c}
+              onClick={() => field.onChange(c)}
+              className={cn(
+                "ring-offset-background ring-offset-2 transition-shadow outline-none",
+                windowMode ? "size-5 rounded-sm" : "size-4 rounded-full",
+                "focus-visible:ring-ring focus-visible:ring-2",
+                field.value === c
+                  ? "ring-foreground/60 ring-2"
+                  : "hover:ring-foreground/25 hover:ring-2",
+              )}
+              style={{ background: accentColor(c) }}
+            />
+          ))}
+          <CustomColorSwatch value={field.value} onChange={field.onChange} />
+        </div>
+      )}
+    />
+  );
+  return (
+    <div
+      className={cn(
+        windowMode ? "mt-5 grid grid-cols-[75px_minmax(0,1fr)] items-start gap-x-3 gap-y-4" : GRID,
+        windowMode &&
+          "[&_[role=combobox]]:h-[22px] [&_[role=combobox]]:text-xs [&_input]:h-[22px] [&_input]:text-xs [&>label]:h-[22px] [&>label]:text-xs",
+      )}
+    >
+      <Row label="Name" htmlFor={`${uid}-name`} error={errors.name?.message}>
+        <Input
+          id={`${uid}-name`}
+          {...register("name")}
+          placeholder="My database"
+          aria-invalid={errors.name ? true : undefined}
+          autoFocus
+          className="text-sm"
+        />
+      </Row>
+      <Row label={windowMode ? "Status color" : "Tag"} htmlFor={`${uid}-tag`}>
+        <div className={cn("flex items-center gap-3", windowMode ? "h-[22px] gap-2" : "h-8")}>
+          {windowMode ? (
+            <>
+              {statusColors}
+              <span className="text-muted-foreground text-xs">Tag</span>
+              {tagPicker}
+            </>
+          ) : (
+            <>
+              {tagPicker}
+              <span className="text-muted-foreground text-xs">Status color</span>
+              {statusColors}
+            </>
+          )}
+        </div>
+      </Row>
+      {!windowMode && (
+        <ConnectionMetaFields
+          form={form}
+          groups={groups}
+          built={built}
+          onSwitchKind={onSwitchKind}
+        />
+      )}
 
       {lane ? (
         <LaneRows
@@ -945,294 +1078,411 @@ function GeneralFields({
       {lane ? null : sqlite ? (
         <BootstrapRow form={form} onOpen={onBootstrap} />
       ) : (
-        <>
-          {socket ? (
-            <Row
-              label="Socket"
-              htmlFor={`${uid}-socket`}
-              error={errors.socketPath?.message}
-              hint={
-                socketOverSsh
-                  ? "The socket file on the SSH server, forwarded through the tunnel. Leave empty to try /var/run/mysqld/mysqld.sock, /tmp/mysql.sock and /var/lib/mysql/mysql.sock there"
-                  : "Leave empty to detect it (/tmp/mysql.sock, /var/run/mysqld/mysqld.sock, Homebrew's)"
-              }
-            >
-              <div className="flex items-center gap-2">
-                <Input
-                  id={`${uid}-socket`}
-                  {...register("socketPath")}
-                  placeholder={
-                    socketOverSsh ? MYSQL_REMOTE_SOCKET_PLACEHOLDER : MYSQL_SOCKET_PLACEHOLDER
-                  }
-                  className="font-mono text-sm"
-                  aria-invalid={errors.socketPath ? true : undefined}
-                />
-                {socketToggle}
-              </div>
-            </Row>
-          ) : (
-            <Row
-              label="Host"
-              htmlFor={`${uid}-host`}
-              error={errors.host?.message ?? errors.port?.message}
-            >
-              <div className="flex items-center gap-2">
-                <Input
-                  id={`${uid}-host`}
-                  {...register("host")}
-                  placeholder="127.0.0.1"
-                  className="font-mono text-sm"
-                  aria-invalid={errors.host ? true : undefined}
-                />
-                <Label
-                  htmlFor={`${uid}-port`}
-                  className="text-muted-foreground shrink-0 text-xs font-normal"
-                >
-                  Port
-                </Label>
-                <Input
-                  id={`${uid}-port`}
-                  {...register("port")}
-                  placeholder={
-                    kindFacts.defaultPort === null
-                      ? DEFAULT_PORT[driver]
-                      : String(kindFacts.defaultPort)
-                  }
-                  className="w-20 shrink-0 font-mono text-sm"
-                  inputMode="numeric"
-                  aria-invalid={errors.port ? true : undefined}
-                />
-                {socketToggle}
-              </div>
-            </Row>
-          )}
-          <Row label="User" htmlFor={`${uid}-user`} error={errors.user?.message}>
-            <Input
-              id={`${uid}-user`}
-              {...register("user")}
-              placeholder={defaultUserOf(kind)}
-              className="font-mono text-sm"
-              autoComplete="off"
-              aria-invalid={errors.user ? true : undefined}
-            />
-          </Row>
-          <Row
-            label="Password"
-            htmlFor={`${uid}-password`}
-            hint={
-              !keychain
-                ? PASSWORD_HINT[passwordMode]
-                : hasStoredPassword && !clearPassword
-                  ? `Stored in the ${SECRET_STORE} — leave empty to keep`
-                  : clearPassword
-                    ? "The stored password is removed on save"
-                    : `Stored in the ${SECRET_STORE}`
-            }
+        <div
+          className={cn(mysqlWindowFields ? "bg-muted/45 col-span-2 rounded-lg p-3" : "contents")}
+        >
+          <div
+            className={cn(
+              mysqlWindowFields
+                ? "grid grid-cols-[68px_minmax(0,1fr)] items-start gap-x-3 gap-y-3 [&_[role=combobox]]:h-[22px] [&_[role=combobox]]:text-xs [&_input]:h-[22px] [&_input]:text-xs [&>label]:h-[22px] [&>label]:text-xs"
+                : "contents",
+            )}
           >
-            <div className="flex items-center gap-2">
-              <Input
-                id={`${uid}-password`}
-                {...register("password")}
-                type="password"
-                placeholder={
-                  !keychain
-                    ? PASSWORD_PLACEHOLDER[passwordMode]
-                    : hasStoredPassword && !clearPassword
-                      ? "••••••••"
-                      : ""
-                }
-                className="font-mono text-sm"
-                autoComplete="new-password"
-                disabled={clearPassword || !keychain}
-              />
-              <Controller
-                control={control}
-                name="passwordMode"
-                render={({ field }) => (
-                  <Select
-                    value={field.value}
-                    onValueChange={(v) => {
-                      field.onChange(v as PasswordMode);
-                      // Only the secret store keeps a typed password.
-                      if (v !== "keychain") setValue("password", "");
-                    }}
-                  >
-                    <SelectTrigger aria-label="Password storage" className="w-52 shrink-0">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {passwordModesFor("postgres").map((m) => (
-                        <SelectItem key={m} value={m}>
-                          {PASSWORD_MODE_LABEL[m]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
-              />
-              {hasStoredPassword && keychain && (
-                <label
-                  className="text-muted-foreground flex shrink-0 items-center gap-1.5 text-xs whitespace-nowrap"
-                  title={`Remove the password stored in the ${SECRET_STORE}`}
+            <>
+              {windowMode && driver === "mysql" ? (
+                <Row
+                  label=""
+                  htmlFor={socket ? `${uid}-socket` : `${uid}-host`}
+                  error={errors.host?.message ?? errors.port?.message ?? errors.socketPath?.message}
+                  fullWidth={mysqlWindowFields}
                 >
-                  <Controller
-                    control={control}
-                    name="clearPassword"
-                    render={({ field }) => (
-                      <Checkbox
-                        checked={field.value}
-                        onCheckedChange={(v) => field.onChange(v === true)}
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Controller
+                      control={control}
+                      name="useSocket"
+                      render={({ field }) => (
+                        <Select
+                          value={field.value ? "socket" : "host"}
+                          onValueChange={(value) => field.onChange(value === "socket")}
+                        >
+                          <SelectTrigger className="w-[76px] shrink-0">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="host">Host/IP</SelectItem>
+                            <SelectItem value="socket">Socket</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      )}
+                    />
+                    {socket ? (
+                      <Input
+                        id={`${uid}-socket`}
+                        {...register("socketPath")}
+                        placeholder={
+                          socketOverSsh ? MYSQL_REMOTE_SOCKET_PLACEHOLDER : MYSQL_SOCKET_PLACEHOLDER
+                        }
+                        className="min-w-0 flex-1 font-mono text-sm"
+                        aria-invalid={errors.socketPath ? true : undefined}
                       />
+                    ) : (
+                      <>
+                        <Input
+                          id={`${uid}-host`}
+                          {...register("host")}
+                          placeholder="127.0.0.1"
+                          className="min-w-0 flex-1 font-mono text-sm"
+                          aria-invalid={errors.host ? true : undefined}
+                        />
+                        <Label
+                          htmlFor={`${uid}-port`}
+                          className="text-muted-foreground shrink-0 text-xs font-normal"
+                        >
+                          Port
+                        </Label>
+                        <Input
+                          id={`${uid}-port`}
+                          {...register("port")}
+                          placeholder={
+                            kindFacts.defaultPort === null
+                              ? DEFAULT_PORT[driver]
+                              : String(kindFacts.defaultPort)
+                          }
+                          className="w-24 shrink-0 font-mono text-sm"
+                          inputMode="numeric"
+                          aria-invalid={errors.port ? true : undefined}
+                        />
+                      </>
                     )}
-                  />
-                  Clear
-                </label>
+                  </div>
+                </Row>
+              ) : socket ? (
+                <Row
+                  label="Socket"
+                  htmlFor={`${uid}-socket`}
+                  error={errors.socketPath?.message}
+                  hint={
+                    socketOverSsh
+                      ? "The socket file on the SSH server, forwarded through the tunnel. Leave empty to try /var/run/mysqld/mysqld.sock, /tmp/mysql.sock and /var/lib/mysql/mysql.sock there"
+                      : "Leave empty to detect it (/tmp/mysql.sock, /var/run/mysqld/mysqld.sock, Homebrew's)"
+                  }
+                >
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id={`${uid}-socket`}
+                      {...register("socketPath")}
+                      placeholder={
+                        socketOverSsh ? MYSQL_REMOTE_SOCKET_PLACEHOLDER : MYSQL_SOCKET_PLACEHOLDER
+                      }
+                      className="font-mono text-sm"
+                      aria-invalid={errors.socketPath ? true : undefined}
+                    />
+                    {socketToggle}
+                  </div>
+                </Row>
+              ) : (
+                <Row
+                  label={windowMode && driver === "mysql" ? "Host/IP" : "Host"}
+                  htmlFor={`${uid}-host`}
+                  error={errors.host?.message ?? errors.port?.message}
+                >
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id={`${uid}-host`}
+                      {...register("host")}
+                      placeholder="127.0.0.1"
+                      className="font-mono text-sm"
+                      aria-invalid={errors.host ? true : undefined}
+                    />
+                    <Label
+                      htmlFor={`${uid}-port`}
+                      className="text-muted-foreground shrink-0 text-xs font-normal"
+                    >
+                      Port
+                    </Label>
+                    <Input
+                      id={`${uid}-port`}
+                      {...register("port")}
+                      placeholder={
+                        kindFacts.defaultPort === null
+                          ? DEFAULT_PORT[driver]
+                          : String(kindFacts.defaultPort)
+                      }
+                      className={cn("shrink-0 font-mono text-sm", windowMode ? "w-24" : "w-20")}
+                      inputMode="numeric"
+                      aria-invalid={errors.port ? true : undefined}
+                    />
+                    {socketToggle}
+                  </div>
+                </Row>
               )}
-            </div>
-          </Row>
-          {passwordMode === "command" && (
-            <Row
-              label="Command"
-              htmlFor={`${uid}-command`}
-              error={errors.passwordCommand?.message}
-              hint={
-                <>
-                  Runs in your login shell (<span className="font-mono">$SHELL -lc</span>, 30 s
-                  limit); its output is the password
-                </>
-              }
-            >
-              <Textarea
-                id={`${uid}-command`}
-                {...register("passwordCommand")}
-                placeholder={IAM_COMMAND_EXAMPLE[driver]}
-                rows={2}
-                spellCheck={false}
-                autoComplete="off"
-                className="min-h-0 resize-none font-mono text-xs md:text-xs"
-                aria-invalid={errors.passwordCommand ? true : undefined}
-              />
-            </Row>
-          )}
-          <Row
-            label="Database"
-            htmlFor={`${uid}-database`}
-            hint={
-              kindFacts.defaultDatabase ? `Defaults to ${kindFacts.defaultDatabase}` : "Optional"
-            }
-          >
-            <Input id={`${uid}-database`} {...register("database")} className="font-mono text-sm" />
-          </Row>
-          <BootstrapRow form={form} onOpen={onBootstrap} />
-          <Row
-            label="SSL mode"
-            htmlFor={`${uid}-ssl`}
-            error={errors.pgSslNegotiation?.message}
-            hint={
-              driver === "mysql" && ssl === "verify-ca"
-                ? "Checks the certificate chain (the CA file, else the system's roots) but not the host name; VERIFY-IDENTITY checks the name too"
-                : driver === "mysql" && mysqlVersion === "old"
-                  ? OLD_MYSQL_TLS_NOTE
-                  : driver === "postgres" && watch("pgSslNegotiation") === "direct"
-                    ? "Direct: TLS right away, without asking the server first (PostgreSQL 17+)"
-                    : undefined
-            }
-          >
-            <div className="flex items-center gap-2">
-              <Controller
-                control={control}
-                name="ssl"
-                render={({ field }) => (
-                  <Select value={field.value} onValueChange={field.onChange}>
-                    <SelectTrigger id={`${uid}-ssl`} className="w-48">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {sslModesOf(driver, mysqlVersion).map(([m, label]) => (
-                        <SelectItem key={m} value={m}>
-                          {label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
-              />
-              {driver === "postgres" && (
-                <>
-                  <Label
-                    htmlFor={`${uid}-negotiation`}
-                    className="text-muted-foreground shrink-0 text-xs font-normal"
-                  >
-                    Negotiation
-                  </Label>
+              <Row label="User" htmlFor={`${uid}-user`} error={errors.user?.message}>
+                <div
+                  className={cn(
+                    "flex min-w-0 items-center gap-2",
+                    windowMode && "grid grid-cols-[minmax(0,1fr)_auto]",
+                  )}
+                >
+                  <Input
+                    id={`${uid}-user`}
+                    {...register("user")}
+                    placeholder={defaultUserOf(kind)}
+                    className={cn("font-mono text-sm", windowMode && "w-full min-w-0")}
+                    autoComplete="off"
+                    aria-invalid={errors.user ? true : undefined}
+                  />
+                  {windowMode && <OtherOptionsMenu form={form} compact />}
+                </div>
+              </Row>
+              <Row
+                label="Password"
+                htmlFor={`${uid}-password`}
+                hint={
+                  windowMode
+                    ? undefined
+                    : !keychain
+                      ? PASSWORD_HINT[passwordMode]
+                      : hasStoredPassword && !clearPassword
+                        ? `Stored in the ${SECRET_STORE} — leave empty to keep`
+                        : clearPassword
+                          ? "The stored password is removed on save"
+                          : `Stored in the ${SECRET_STORE}`
+                }
+              >
+                <div className="flex items-center gap-2">
+                  <Input
+                    id={`${uid}-password`}
+                    {...register("password")}
+                    type="password"
+                    placeholder={
+                      !keychain
+                        ? PASSWORD_PLACEHOLDER[passwordMode]
+                        : hasStoredPassword && !clearPassword
+                          ? "••••••••"
+                          : ""
+                    }
+                    className="font-mono text-sm"
+                    autoComplete="new-password"
+                    disabled={clearPassword || !keychain}
+                  />
                   <Controller
                     control={control}
-                    name="pgSslNegotiation"
+                    name="passwordMode"
                     render={({ field }) => (
                       <Select
                         value={field.value}
-                        onValueChange={(v) => field.onChange(v as SslNegotiation)}
+                        onValueChange={(v) => {
+                          field.onChange(v as PasswordMode);
+                          // Only the secret store keeps a typed password.
+                          if (v !== "keychain") setValue("password", "");
+                        }}
                       >
                         <SelectTrigger
-                          id={`${uid}-negotiation`}
-                          aria-label="SSL negotiation"
-                          className="w-28"
-                          aria-invalid={errors.pgSslNegotiation ? true : undefined}
+                          aria-label="Password storage"
+                          className={cn("shrink-0", windowMode ? "w-40" : "w-52")}
                         >
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {(["postgres", "direct"] as const).map((m) => (
+                          {passwordModesFor("postgres").map((m) => (
                             <SelectItem key={m} value={m}>
-                              {SSL_NEGOTIATION_LABEL[m]}
+                              {PASSWORD_MODE_LABEL[m]}
                             </SelectItem>
                           ))}
                         </SelectContent>
                       </Select>
                     )}
                   />
-                </>
+                  {hasStoredPassword && keychain && (
+                    <label
+                      className="text-muted-foreground flex shrink-0 items-center gap-1.5 text-xs whitespace-nowrap"
+                      title={`Remove the password stored in the ${SECRET_STORE}`}
+                    >
+                      <Controller
+                        control={control}
+                        name="clearPassword"
+                        render={({ field }) => (
+                          <Checkbox
+                            checked={field.value}
+                            onCheckedChange={(v) => field.onChange(v === true)}
+                          />
+                        )}
+                      />
+                      Clear
+                    </label>
+                  )}
+                </div>
+              </Row>
+              {passwordMode === "command" && (
+                <Row
+                  label="Command"
+                  htmlFor={`${uid}-command`}
+                  error={errors.passwordCommand?.message}
+                  hint={
+                    <>
+                      Runs in your login shell (<span className="font-mono">$SHELL -lc</span>, 30 s
+                      limit); its output is the password
+                    </>
+                  }
+                >
+                  <Textarea
+                    id={`${uid}-command`}
+                    {...register("passwordCommand")}
+                    placeholder={IAM_COMMAND_EXAMPLE[driver]}
+                    rows={2}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className="min-h-0 resize-none font-mono text-xs md:text-xs"
+                    aria-invalid={errors.passwordCommand ? true : undefined}
+                  />
+                </Row>
               )}
-            </div>
-          </Row>
-          {sslKeys && (
-            <Row
-              label="SSL keys"
-              error={errors.sslKeyPath?.message ?? errors.sslCertPath?.message}
-              hint="PEM files: an unencrypted key (PKCS#8, PKCS#1 or SEC1) and the client certificate followed by its intermediates (one file with both works for Key… and Cert…); the CA certificate for verify-ca / verify-full"
-            >
-              <div
-                role="group"
-                aria-label="SSL keys"
-                className="flex min-h-8 flex-wrap items-center gap-1.5"
+              <Row
+                label="Database"
+                htmlFor={`${uid}-database`}
+                hint={
+                  windowMode
+                    ? undefined
+                    : kindFacts.defaultDatabase
+                      ? `Defaults to ${kindFacts.defaultDatabase}`
+                      : "Optional"
+                }
               >
-                <SslFileButton
-                  form={form}
-                  field="sslKeyPath"
-                  label="Key…"
-                  title="Choose the client private key (PEM)"
-                />
-                <SslFileButton
-                  form={form}
-                  field="sslCertPath"
-                  label="Cert…"
-                  title="Choose the client certificate (PEM)"
-                />
-                <SslFileButton
-                  form={form}
-                  field="sslCaPath"
-                  label="CA Cert…"
-                  title="Choose the CA certificate (PEM)"
-                />
-              </div>
-            </Row>
-          )}
-          <OtherOptionsRow form={form} />
-          {/* A PostgreSQL flavor's lane may add fields of its own to the PostgreSQL form. */}
-          {kindUi?.Fields && (
-            <kindUi.Fields form={form} kind={kind} hasStoredPassword={hasStoredPassword} />
-          )}
-        </>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id={`${uid}-database`}
+                    {...register("database")}
+                    className={cn("font-mono text-sm", windowMode && "min-w-0 flex-1")}
+                  />
+                  {windowMode && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      className="min-w-[8.75rem]"
+                      onClick={onBootstrap}
+                    >
+                      Bootstrap commands
+                    </Button>
+                  )}
+                </div>
+              </Row>
+              {!windowMode && <BootstrapRow form={form} onOpen={onBootstrap} />}
+              <Row
+                label="SSL mode"
+                htmlFor={`${uid}-ssl`}
+                error={errors.pgSslNegotiation?.message}
+                hint={
+                  driver === "mysql" && ssl === "verify-ca"
+                    ? "Checks the certificate chain (the CA file, else the system's roots) but not the host name; VERIFY-IDENTITY checks the name too"
+                    : driver === "mysql" && mysqlVersion === "old"
+                      ? OLD_MYSQL_TLS_NOTE
+                      : driver === "postgres" && watch("pgSslNegotiation") === "direct"
+                        ? "Direct: TLS right away, without asking the server first (PostgreSQL 17+)"
+                        : undefined
+                }
+              >
+                <div className="flex items-center gap-2">
+                  <Controller
+                    control={control}
+                    name="ssl"
+                    render={({ field }) => (
+                      <Select value={field.value} onValueChange={field.onChange}>
+                        <SelectTrigger id={`${uid}-ssl`} className="w-48">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {sslModesOf(driver, mysqlVersion).map(([m, label]) => (
+                            <SelectItem key={m} value={m}>
+                              {label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+                  />
+                  {driver === "postgres" && (
+                    <>
+                      <Label
+                        htmlFor={`${uid}-negotiation`}
+                        className="text-muted-foreground shrink-0 text-xs font-normal"
+                      >
+                        Negotiation
+                      </Label>
+                      <Controller
+                        control={control}
+                        name="pgSslNegotiation"
+                        render={({ field }) => (
+                          <Select
+                            value={field.value}
+                            onValueChange={(v) => field.onChange(v as SslNegotiation)}
+                          >
+                            <SelectTrigger
+                              id={`${uid}-negotiation`}
+                              aria-label="SSL negotiation"
+                              className="w-28"
+                              aria-invalid={errors.pgSslNegotiation ? true : undefined}
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {(["postgres", "direct"] as const).map((m) => (
+                                <SelectItem key={m} value={m}>
+                                  {SSL_NEGOTIATION_LABEL[m]}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
+                      />
+                    </>
+                  )}
+                </div>
+              </Row>
+              {sslKeys && (
+                <Row
+                  label="SSL keys"
+                  error={errors.sslKeyPath?.message ?? errors.sslCertPath?.message}
+                  hint={
+                    windowMode
+                      ? undefined
+                      : "PEM files: an unencrypted key (PKCS#8, PKCS#1 or SEC1) and the client certificate followed by its intermediates (one file with both works for Key… and Cert…); the CA certificate for verify-ca / verify-full"
+                  }
+                >
+                  <div
+                    role="group"
+                    aria-label="SSL keys"
+                    className="flex min-h-8 flex-wrap items-center gap-1.5"
+                  >
+                    <SslFileButton
+                      form={form}
+                      field="sslKeyPath"
+                      label="Key…"
+                      title="Choose the client private key (PEM)"
+                    />
+                    <SslFileButton
+                      form={form}
+                      field="sslCertPath"
+                      label="Cert…"
+                      title="Choose the client certificate (PEM)"
+                    />
+                    <SslFileButton
+                      form={form}
+                      field="sslCaPath"
+                      label="CA Cert…"
+                      title="Choose the CA certificate (PEM)"
+                    />
+                  </div>
+                </Row>
+              )}
+              {!windowMode && <OtherOptionsRow form={form} />}
+              {/* A PostgreSQL flavor's lane may add fields of its own to the PostgreSQL form. */}
+              {kindUi?.Fields && (
+                <kindUi.Fields form={form} kind={kind} hasStoredPassword={hasStoredPassword} />
+              )}
+            </>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -1406,7 +1656,46 @@ const OTHER_OPTIONS: Record<
   ],
 };
 
-/** "Other options": a menu of the driver's toggles, with the ones that are on listed beside it. */
+/** "Other options": the driver's toggles, beside User in the compact native form. */
+function OtherOptionsMenu({ form, compact = false }: { form: Form; compact?: boolean }) {
+  const driver = form.watch("driver");
+  const flags = {
+    mysqlCleartextPlugin: form.watch("mysqlCleartextPlugin"),
+    mysqlLocalInfile: form.watch("mysqlLocalInfile"),
+    pgDisableChannelBinding: form.watch("pgDisableChannelBinding"),
+  };
+  if (!isCoreDriver(driver) || driver === "sqlite") return null;
+  const options = OTHER_OPTIONS[driver];
+  return (
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <Button
+          type="button"
+          variant="outline"
+          size={compact ? "xs" : "sm"}
+          aria-label={compact ? "Other options" : undefined}
+          className={compact ? "min-w-[6.5rem] justify-between" : undefined}
+        >
+          {compact ? "Other options" : "Other Options"}
+          <ChevronDown aria-hidden />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start">
+        {options.map(([field, label]) => (
+          <DropdownMenuCheckboxItem
+            key={field}
+            checked={flags[field]}
+            onCheckedChange={(v) => form.setValue(field, v === true, { shouldDirty: true })}
+          >
+            {label}
+          </DropdownMenuCheckboxItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/** "Other options": a menu and a summary of the toggles that are on. */
 function OtherOptionsRow({ form }: { form: Form }) {
   const driver = form.watch("driver");
   const flags = {
@@ -1423,25 +1712,7 @@ function OtherOptionsRow({ form }: { form: Form }) {
       hint={on.length > 0 ? on.map(([, , hint]) => hint).join(" · ") : undefined}
     >
       <div className="flex h-8 min-w-0 items-center gap-2">
-        <DropdownMenu modal={false}>
-          <DropdownMenuTrigger asChild>
-            <Button type="button" variant="outline" size="sm">
-              Other Options
-              <ChevronDown aria-hidden />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="start">
-            {options.map(([field, label]) => (
-              <DropdownMenuCheckboxItem
-                key={field}
-                checked={flags[field]}
-                onCheckedChange={(v) => form.setValue(field, v === true, { shouldDirty: true })}
-              >
-                {label}
-              </DropdownMenuCheckboxItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <OtherOptionsMenu form={form} />
         {on.length > 0 && (
           <span
             className="text-muted-foreground min-w-0 truncate text-xs"
@@ -2076,8 +2347,12 @@ export function ConnectionDialog({
   open,
   profile,
   prefill = null,
+  initialKind = null,
+  windowMode = false,
   onOpenChange,
   onSaved,
+  onConnect,
+  onDirtyChange,
 }: {
   open: boolean;
   /** Existing profile to edit, or null to create. */
@@ -2087,8 +2362,14 @@ export function ConnectionDialog({
    * this group…"); skips the driver picker when it sets the driver.
    */
   prefill?: ParsedConnectionUrl | null;
+  /** Database selected in the Welcome window's native provider picker. */
+  initialKind?: DatabaseKind | null;
+  /** Render inside a native connection-form child window instead of a modal overlay. */
+  windowMode?: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved?: (profile: ConnectionProfile) => void;
+  onConnect?: (profile: ConnectionProfile) => void | Promise<void>;
+  onDirtyChange?: (dirty: boolean, title: string) => void;
 }) {
   const [id, setId] = useState<string>(() => crypto.randomUUID());
   /** The lane form of the form's database, for the resolver (its own checks). */
@@ -2149,10 +2430,16 @@ export function ConnectionDialog({
     unread.current = profile;
     test.reset();
     // A prefill without a driver ("New ▸ Connection in this group…") still picks one first.
-    setStep(profile || prefill?.values.driver !== undefined ? "form" : "driver");
+    setStep(profile || prefill?.values.driver !== undefined || initialKind ? "form" : "driver");
     // The picker starts on the database chosen last time, while this build has it.
     const last = useLauncherPrefs.getState().lastKind;
-    setPickedDriver(last && built.includes(last) ? last : "postgres");
+    setPickedDriver(
+      initialKind && built.includes(initialKind)
+        ? initialKind
+        : last && built.includes(last)
+          ? last
+          : (matchingKinds(built, "")[0] ?? "postgres"),
+    );
     setKindQuery("");
     setAdvancedOpen(false);
     setBootstrapOpen(false);
@@ -2164,7 +2451,7 @@ export function ConnectionDialog({
     askedPassword.current = null;
     unlocked.current = false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, profile?.id, prefill]);
+  }, [open, profile?.id, prefill, initialKind]);
 
   const driver = form.watch("driver");
   const sshEnabled = form.watch("sshEnabled");
@@ -2219,6 +2506,9 @@ export function ConnectionDialog({
     if (!dirty) return;
     return registerWindowWork(() => [{ id: "connection-details", title, count: 1 }]);
   }, [dirty, title]);
+  useEffect(() => {
+    if (windowMode) onDirtyChange?.(dirty, title);
+  }, [dirty, onDirtyChange, title, windowMode]);
   const guard = useDirtyDialogGuard({
     dirty,
     onClose: () => onOpenChange(false),
@@ -2232,7 +2522,11 @@ export function ConnectionDialog({
    * Starts the form over for `kind` (a tile, or Driver ▸ a lane's database): its driver, flavor,
    * port and its lane's defaults, once its lane has loaded. Resolves false when it failed to load.
    */
-  const startKind = async (kind: DatabaseKind): Promise<boolean> => {
+  const startKind = async (
+    kind: DatabaseKind,
+    prefill: ParsedConnectionUrl | null = null,
+    cleanStart = false,
+  ): Promise<boolean> => {
     const opened = session.current;
     let ui: KindUi | null;
     try {
@@ -2250,18 +2544,22 @@ export function ConnectionDialog({
     // From the picker this is where the form starts; inside the form (Driver ▸ another database)
     // it is an edit, so what was typed still counts as unsaved.
     form.reset(
-      { ...current, user, ...kindValues(kind, ui, current.ssl) },
-      { keepDefaultValues: step === "form" },
+      { ...current, user, ...kindValues(kind, ui, current.ssl), ...prefill?.values },
+      { keepDefaultValues: !cleanStart && step === "form" },
     );
     return true;
   };
 
-  const pickDriver = (kind: DatabaseKind) => {
+  const pickDriver = (
+    kind: DatabaseKind,
+    prefill: ParsedConnectionUrl | null = null,
+    cleanStart = false,
+  ) => {
     useLauncherPrefs.getState().setLastKind(kind);
     const d = kindDriver(kind);
     // A lane's database (a PostgreSQL flavor too) waits for its lane's form.
     if (!isCoreDriver(d) || !isCoreKind(kind)) {
-      void startKind(kind).then((ok) => ok && setStep("form"));
+      void startKind(kind, prefill, cleanStart).then((ok) => ok && setStep("form"));
       return;
     }
     const current = form.getValues();
@@ -2277,10 +2575,18 @@ export function ConnectionDialog({
       next.mysqlVersion = version;
       next.ssl = sslForVersion(current.ssl, version);
     }
+    if (prefill) Object.assign(next, prefill.values);
     // A reset, not edits: the chosen database is where the form starts, with nothing unsaved.
     form.reset(next);
     setStep("form");
   };
+
+  useEffect(() => {
+    if (!open || !initialKind) return;
+    pickDriver(initialKind, prefill, true);
+    // The selected kind belongs to this open session; the dialog state clears it on close.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialKind, prefill]);
 
   /** Reveals the hidden block holding the first invalid field. */
   const onInvalid = (errors: FieldErrors<ConnectionFormValues>) => {
@@ -2335,16 +2641,31 @@ export function ConnectionDialog({
       // The form stays open when saving failed.
       if (!saved) return;
       if (!connect) toast.success(updating ? "Connection updated" : "Connection created");
-      onOpenChange(false);
-      if (!connect) return;
-      if (values.passwordMode === "ask" && askedPassword.current !== null)
+      if (!connect) {
+        onOpenChange(false);
+        return;
+      }
+      if (!windowMode && values.passwordMode === "ask" && askedPassword.current !== null)
         handOverPassword(saved.id, askedPassword.current);
       // An open session keeps its old settings: Connect switches to it, so say how to apply them.
       if (profile && openConnectionOf(saved.id))
         toast.message("Connection updated", {
           description: `Reconnect (${formatCombo(shortcutFor("connection.reconnect") ?? "Mod+Shift+R")}) to apply the changes to the open session.`,
         });
-      openProfile(saved.id);
+      if (onConnect) {
+        try {
+          await onConnect(saved);
+        } catch (error) {
+          toast.error("Could not start the connection", {
+            description: error instanceof Error ? error.message : String(error),
+          });
+          return;
+        }
+        onOpenChange(false);
+      } else {
+        onOpenChange(false);
+        openProfile(saved.id);
+      }
     }, onInvalid)(e);
   };
 
@@ -2389,6 +2710,10 @@ export function ConnectionDialog({
    * under the URL dialog, which fills it in without losing what was typed (`mergeUrlIntoForm`).
    */
   const importFromUrl = () => {
+    if (windowMode) {
+      setUrlOpen(true);
+      return;
+    }
     if (dirty) {
       setUrlOpen(true);
       return;
@@ -2426,86 +2751,83 @@ export function ConnectionDialog({
       requestAnimationFrame(() => advancedRef.current?.scrollIntoView?.({ block: "nearest" }));
   };
 
-  return (
-    <Dialog open={open} onOpenChange={guard.onOpenChange}>
-      {/* Header and footer stay put; the body scrolls when the window is short (min 600px). */}
-      <DialogContent
-        {...guard.contentProps}
-        className={cn(
-          "flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0",
-          step === "form"
-            ? "sm:max-w-[600px]"
-            : built.length > 4
-              ? "h-[min(34rem,calc(100dvh-4rem))] sm:max-w-[min(48rem,calc(100%-2rem))]"
-              : "sm:max-w-[34rem]",
-        )}
-      >
-        {step === "driver" ? (
-          <>
-            <DialogHeader className="shrink-0 gap-3 border-b px-4 py-3 pr-12">
-              <div className="flex flex-col gap-1">
-                <DialogTitle className="text-sm">New Connection</DialogTitle>
-                <DialogDescription className="text-xs">
-                  Choose the database you are connecting to.
-                </DialogDescription>
-              </div>
-              {built.length > 4 && (
-                <div className="relative">
-                  <Search
-                    aria-hidden
-                    className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2"
-                  />
-                  <Input
-                    value={kindQuery}
-                    onChange={(e) => {
-                      const q = e.target.value;
-                      setKindQuery(q);
-                      // The selection follows the search: the first match once the picked one is gone.
-                      const shown = matchingKinds(built, q);
-                      if (shown.length > 0 && !shown.includes(pickedDriver))
-                        setPickedDriver(shown[0]!);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && matchingKinds(built, kindQuery).length > 0) {
-                        e.preventDefault();
-                        pickDriver(pickedDriver);
-                      }
-                    }}
-                    aria-label="Search databases"
-                    placeholder="Search"
-                    className="h-7 rounded-md pl-7 text-xs md:text-xs"
-                    spellCheck={false}
-                    autoComplete="off"
-                    autoFocus
-                  />
-                </div>
-              )}
-            </DialogHeader>
-            <div className="min-h-0 flex-1 overflow-y-auto p-4">
-              <DriverPicker
-                kinds={matchingKinds(built, kindQuery)}
-                wide={built.length > 4}
-                value={pickedDriver}
-                onChange={setPickedDriver}
-                onConfirm={pickDriver}
-              />
+  const modalClassName = cn(
+    "flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0",
+    step === "form"
+      ? "sm:max-w-[600px]"
+      : built.length > 4
+        ? "h-[min(34rem,calc(100dvh-4rem))] sm:max-w-[min(48rem,calc(100%-2rem))]"
+        : "sm:max-w-[34rem]",
+  );
+  const content = (
+    <>
+      {step === "driver" ? (
+        <>
+          <DialogHeader className="shrink-0 gap-3 border-b px-4 py-3 pr-12">
+            <div className="flex flex-col gap-1">
+              <DialogTitle className="text-sm">New Connection</DialogTitle>
+              <DialogDescription className="text-xs">
+                Choose the database you are connecting to.
+              </DialogDescription>
             </div>
-            <DialogFooter className="m-0 shrink-0 items-center sm:justify-between">
-              <Button type="button" variant="ghost" size="sm" onClick={importFromUrl}>
-                <Link2 aria-hidden /> Import from URL…
-              </Button>
-              <div className="flex items-center gap-2">
-                <Button type="button" variant="outline" size="sm" onClick={guard.requestClose}>
-                  Cancel
-                </Button>
-                <Button type="button" size="sm" onClick={() => pickDriver(pickedDriver)}>
-                  Create
-                </Button>
+            {built.length > 4 && (
+              <div className="relative">
+                <Search
+                  aria-hidden
+                  className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2"
+                />
+                <Input
+                  value={kindQuery}
+                  onChange={(e) => {
+                    const q = e.target.value;
+                    setKindQuery(q);
+                    // The selection follows the search: the first match once the picked one is gone.
+                    const shown = matchingKinds(built, q);
+                    if (shown.length > 0 && !shown.includes(pickedDriver))
+                      setPickedDriver(shown[0]!);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && matchingKinds(built, kindQuery).length > 0) {
+                      e.preventDefault();
+                      pickDriver(pickedDriver);
+                    }
+                  }}
+                  aria-label="Search databases"
+                  placeholder="Search"
+                  className="h-7 rounded-md pl-7 text-xs md:text-xs"
+                  spellCheck={false}
+                  autoComplete="off"
+                  autoFocus
+                />
               </div>
-            </DialogFooter>
-          </>
-        ) : (
-          <form onSubmit={submit(true)} className="flex min-h-0 flex-1 flex-col">
+            )}
+          </DialogHeader>
+          <div className="min-h-0 flex-1 overflow-y-auto p-4">
+            <DriverPicker
+              kinds={matchingKinds(built, kindQuery)}
+              wide={built.length > 4}
+              value={pickedDriver}
+              onChange={setPickedDriver}
+              onConfirm={pickDriver}
+            />
+          </div>
+          <DialogFooter className="m-0 shrink-0 items-center sm:justify-between">
+            <Button type="button" variant="ghost" size="sm" onClick={importFromUrl}>
+              <Link2 aria-hidden /> Import from URL…
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={guard.requestClose}>
+                Cancel
+              </Button>
+              <Button type="button" size="sm" onClick={() => pickDriver(pickedDriver)}>
+                Create
+              </Button>
+            </div>
+          </DialogFooter>
+        </>
+      ) : (
+        <form onSubmit={submit(true)} className="flex min-h-0 flex-1 flex-col">
+          {!windowMode && (
             <DialogHeader className="shrink-0 flex-row items-center gap-3 border-b px-4 py-3 pr-12">
               <DriverBadge kind={kind} color={form.watch("color")} />
               <div className="flex min-w-0 flex-col gap-1">
@@ -2527,130 +2849,186 @@ export function ConnectionDialog({
                 </Button>
               )}
             </DialogHeader>
-            <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4">
-              <GeneralFields
-                form={form}
-                kindUi={kindUi}
-                built={built}
-                hasStoredPassword={secret.data?.hasPassword ?? false}
-                groups={groups}
-                onBootstrap={() => setBootstrapOpen(true)}
-                onEditTags={() => setTagsOpen(true)}
-                onSwitchKind={(next) => void startKind(next)}
-              />
-              {sshEnabled && desc.ssh !== "none" && (
-                <Section title={sftp ? "SSH (SFTP)" : "SSH tunnel"} sectionRef={sshRef}>
-                  <SshFields form={form} />
-                </Section>
-              )}
-              {advancedOpen && (
-                <Section title="Advanced" sectionRef={advancedRef}>
-                  <AdvancedFields form={form} />
-                </Section>
-              )}
-            </div>
-            {testFailure !== null && !testRunning && (
-              <TestFailure key={testFailure} message={testFailure} />
+          )}
+          <div
+            className={cn(
+              "flex min-h-0 flex-1 flex-col overflow-y-auto",
+              windowMode ? "gap-3 p-4" : "gap-5 p-4",
             )}
-            <DialogFooter className="m-0 shrink-0 flex-row items-center sm:justify-between">
-              <div className="flex shrink-0 items-center gap-2">
-                {desc.ssh !== "none" && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    aria-pressed={sshEnabled}
-                    onClick={toggleSsh}
-                    title={
-                      sftp
-                        ? "Open a database file on an SSH server (downloaded over SFTP)"
-                        : "Connect through an SSH tunnel"
-                    }
-                    className={cn(
-                      sshEnabled &&
-                        "border-brand/50 bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand dark:border-brand/50 dark:bg-brand-soft",
-                    )}
-                  >
-                    <Network aria-hidden /> Over SSH
-                  </Button>
-                )}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  aria-expanded={advancedOpen}
-                  onClick={toggleAdvanced}
-                >
-                  <ChevronRight
-                    aria-hidden
-                    className={cn(
-                      "transition-transform duration-150 motion-reduce:transition-none",
-                      advancedOpen && "rotate-90",
-                    )}
+          >
+            <GeneralFields
+              form={form}
+              kindUi={kindUi}
+              built={built}
+              hasStoredPassword={secret.data?.hasPassword ?? false}
+              groups={groups}
+              onBootstrap={() => setBootstrapOpen(true)}
+              onEditTags={() => setTagsOpen(true)}
+              onSwitchKind={(next) => void startKind(next)}
+              windowMode={windowMode}
+            />
+            {sshEnabled && desc.ssh !== "none" && (
+              <Section title={sftp ? "SSH (SFTP)" : "SSH tunnel"} sectionRef={sshRef}>
+                <SshFields form={form} />
+              </Section>
+            )}
+            {advancedOpen && (
+              <Section title="Advanced" sectionRef={advancedRef}>
+                {windowMode && (
+                  <ConnectionMetaFields
+                    form={form}
+                    groups={groups}
+                    built={built}
+                    onSwitchKind={(next) => void startKind(next)}
                   />
-                  Advanced
-                </Button>
-              </div>
-              <div className="flex min-w-0 flex-1 justify-center">
-                <TestStatus result={testResult} error={testError} testing={testRunning} />
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
+                )}
+                <AdvancedFields form={form} />
+              </Section>
+            )}
+          </div>
+          {testFailure !== null && !testRunning && (
+            <TestFailure key={testFailure} message={testFailure} />
+          )}
+          <DialogFooter
+            className={cn(
+              "m-0 shrink-0 flex-row items-center sm:justify-between",
+              windowMode && "gap-2 border-t px-3 py-2",
+            )}
+          >
+            <div className="flex shrink-0 items-center gap-2">
+              {desc.ssh !== "none" && (
                 <Button
                   type="button"
                   variant="outline"
-                  size="sm"
-                  onClick={onTest}
-                  disabled={testRunning || busy !== null}
-                  aria-busy={testRunning || undefined}
-                  title="Save and test the connection"
+                  size={windowMode ? "xs" : "sm"}
+                  aria-pressed={sshEnabled}
+                  onClick={toggleSsh}
+                  title={
+                    sftp
+                      ? "Open a database file on an SSH server (downloaded over SFTP)"
+                      : "Connect through an SSH tunnel"
+                  }
+                  className={cn(
+                    sshEnabled &&
+                      "border-brand/50 bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand dark:border-brand/50 dark:bg-brand-soft",
+                  )}
                 >
-                  Test
+                  <Network aria-hidden /> Over SSH
                 </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={submit(false)}
-                  disabled={busy !== null}
-                  aria-busy={busy === "save" || undefined}
-                >
-                  {busy === "save" && <LoaderCircle aria-hidden className="animate-spin" />}
-                  {busy === "save" ? "Saving…" : "Save"}
-                </Button>
-                <Button
-                  type="submit"
-                  size="sm"
-                  disabled={busy !== null}
-                  aria-busy={busy === "connect" || undefined}
-                >
-                  {busy === "connect" && <LoaderCircle aria-hidden className="animate-spin" />}
-                  {busy === "connect" ? "Connecting…" : "Connect"}
-                </Button>
-              </div>
-            </DialogFooter>
-          </form>
-        )}
-        {/* Nested inside the form's content, so clicks in it do not dismiss the form. */}
-        <BootstrapCommandsDialog
-          open={bootstrapOpen}
-          value={form.watch("startupSql")}
-          script={form.watch("bootstrapScript")}
-          driver={driver}
-          onOpenChange={setBootstrapOpen}
-          onSave={(sql, script) => {
-            form.setValue("startupSql", sql, { shouldDirty: true });
-            form.setValue("bootstrapScript", script, { shouldDirty: true });
-          }}
-        />
-        <EditTagsDialog
-          open={tagsOpen}
-          onOpenChange={setTagsOpen}
-          current={form.watch("tag")}
-          onRenamed={(from, to) => {
-            if (form.getValues("tag") === from) form.setValue("tag", to, { shouldDirty: true });
-          }}
-        />
-        <ConnectionUrlDialog open={urlOpen} onOpenChange={setUrlOpen} onParsed={mergeUrl} />
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size={windowMode ? "xs" : "sm"}
+                aria-expanded={advancedOpen}
+                onClick={toggleAdvanced}
+              >
+                <ChevronRight
+                  aria-hidden
+                  className={cn(
+                    "transition-transform duration-150 motion-reduce:transition-none",
+                    advancedOpen && "rotate-90",
+                  )}
+                />
+                Advanced
+              </Button>
+            </div>
+            <div className="flex min-w-0 flex-1 justify-center">
+              <TestStatus result={testResult} error={testError} testing={testRunning} />
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size={windowMode ? "xs" : "sm"}
+                onClick={submit(false)}
+                disabled={busy !== null}
+                aria-busy={busy === "save" || undefined}
+              >
+                {busy === "save" && <LoaderCircle aria-hidden className="animate-spin" />}
+                {busy === "save" ? "Saving…" : "Save"}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size={windowMode ? "xs" : "sm"}
+                onClick={onTest}
+                disabled={testRunning || busy !== null}
+                aria-busy={testRunning || undefined}
+                title="Save and test the connection"
+              >
+                Test
+              </Button>
+              <Button
+                type="submit"
+                size={windowMode ? "xs" : "sm"}
+                disabled={busy !== null}
+                aria-busy={busy === "connect" || undefined}
+              >
+                {busy === "connect" && <LoaderCircle aria-hidden className="animate-spin" />}
+                {busy === "connect" ? "Connecting…" : "Connect"}
+              </Button>
+            </div>
+          </DialogFooter>
+        </form>
+      )}
+      {/* Nested inside the form's content, so clicks in it do not dismiss the form. */}
+      <BootstrapCommandsDialog
+        open={bootstrapOpen}
+        value={form.watch("startupSql")}
+        script={form.watch("bootstrapScript")}
+        driver={driver}
+        onOpenChange={setBootstrapOpen}
+        onSave={(sql, script) => {
+          form.setValue("startupSql", sql, { shouldDirty: true });
+          form.setValue("bootstrapScript", script, { shouldDirty: true });
+        }}
+      />
+      <EditTagsDialog
+        open={tagsOpen}
+        onOpenChange={setTagsOpen}
+        current={form.watch("tag")}
+        onRenamed={(from, to) => {
+          if (form.getValues("tag") === from) form.setValue("tag", to, { shouldDirty: true });
+        }}
+      />
+      <ConnectionUrlDialog open={urlOpen} onOpenChange={setUrlOpen} onParsed={mergeUrl} />
+    </>
+  );
+
+  if (windowMode)
+    return (
+      <main
+        className="bg-background text-foreground flex h-screen w-screen flex-col overflow-hidden"
+        onKeyDown={(event) => {
+          if (event.key !== "Escape" || event.defaultPrevented) return;
+          event.preventDefault();
+          guard.requestClose();
+        }}
+      >
+        <header className="border-border relative flex h-8 shrink-0 items-center justify-center border-b px-8 text-xs font-medium">
+          {KIND_LABEL[kind]}
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Close connection form"
+            className="absolute top-1 right-1"
+            onClick={guard.requestClose}
+          >
+            <X aria-hidden />
+          </Button>
+        </header>
+        <div className="flex min-h-0 flex-1 flex-col">{content}</div>
+        {guard.confirm}
+      </main>
+    );
+
+  return (
+    <Dialog open={open} onOpenChange={guard.onOpenChange}>
+      {/* Header and footer stay put; the body scrolls when the window is short (min 600px). */}
+      <DialogContent {...guard.contentProps} className={modalClassName}>
+        {content}
       </DialogContent>
       {guard.confirm}
     </Dialog>

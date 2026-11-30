@@ -5,6 +5,7 @@ import { AppearanceHost } from "@/features/appearance";
 import { AssistantHost } from "@/features/assistant/AssistantHost";
 import { BackupHost } from "@/features/backup/BackupHost";
 import { ConnectionDialogHost } from "@/features/connections/ConnectionDialogHost";
+import { ConnectionPickerHost } from "@/features/connections/ConnectionPickerHost";
 import { ConnectionExtrasHost } from "@/features/connections/EncodingDialog";
 import { HostKeyPromptHost } from "@/features/connections/HostKeyPrompt";
 import { useKeepAlive } from "@/features/connections/keepAlive";
@@ -174,6 +175,7 @@ export function AppShell() {
       <SshPromptHost />
       <DeepLinkHost />
       <ConnectionDialogHost />
+      <ConnectionPickerHost />
       {/* Connection ▸ View Using Encoding…. */}
       <ConnectionExtrasHost />
       {/* Process List…, User Management…, the database / schema dialogs. */}

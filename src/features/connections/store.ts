@@ -2,7 +2,7 @@ import { toast } from "sonner";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { isCoreDriver, kindOf, visibleKinds } from "@/features/drivers/catalog";
-import type { ConnectionProfile, DatabaseKind } from "@/lib/ipc";
+import { ipc, isMock, type ConnectionProfile, type DatabaseKind } from "@/lib/ipc";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { liftPath, normalizePath, rebasePath } from "./groups";
 import { CONNECTION_SORTS, type ConnectionSort } from "./list";
@@ -12,8 +12,12 @@ interface ConnectionDialogState {
   open: boolean;
   /** Profile being edited, or null for a new connection. */
   profile: ConnectionProfile | null;
+  /** Database chosen in the native Welcome picker, if this is a new connection. */
+  initialKind: DatabaseKind | null;
   /** A new connection's starting values ("New connection from URL…"); null for the defaults. */
   prefill: ParsedConnectionUrl | null;
+  /** Carry group/URL defaults through the native provider picker until a database is chosen. */
+  pendingPickerPrefill: ParsedConnectionUrl | null;
   /** The "New connection from URL…" dialog. */
   urlOpen: boolean;
   /** The profile the form saved last (the welcome list selects it). */
@@ -29,11 +33,13 @@ interface ConnectionDialogState {
 export const useConnectionDialog = create<ConnectionDialogState>()((set) => ({
   open: false,
   profile: null,
+  initialKind: null,
   prefill: null,
+  pendingPickerPrefill: null,
   urlOpen: false,
   savedId: null,
   // Keep `profile` while closing so the dialog's content doesn't change during the exit animation.
-  setOpen: (open) => set({ open }),
+  setOpen: (open) => set((s) => ({ open, initialKind: open ? s.initialKind : null })),
   setUrlOpen: (urlOpen) => set({ urlOpen }),
 }));
 
@@ -44,6 +50,7 @@ export const useConnectionDialog = create<ConnectionDialogState>()((set) => ({
 export function openConnectionDialog(
   profile: ConnectionProfile | null = null,
   prefill: ParsedConnectionUrl | null = null,
+  initialKind: DatabaseKind | null = null,
 ): void {
   // The form has the fields of the core drivers (their flavors too) and of the databases this
   // build has (a newer or fuller Tabler may have saved another).
@@ -51,7 +58,65 @@ export function openConnectionDialog(
     toast.error(`“${profile.name}” cannot be edited in this version of Tabler`);
     return;
   }
-  useConnectionDialog.setState({ open: true, profile, prefill: profile ? null : prefill });
+  if (isDesktopNative()) {
+    if (profile) {
+      void openNativeConnectionForm(kindOf(profile), profile.id);
+      return;
+    }
+    const kind = initialKind ?? (prefill?.values.driver as DatabaseKind | undefined);
+    if (prefill && !kind) {
+      openConnectionPicker(prefill);
+      return;
+    }
+    if (kind) {
+      void openNativeConnectionForm(kind, null, prefill);
+      return;
+    }
+    openConnectionPicker();
+    return;
+  }
+  useConnectionDialog.setState({
+    open: true,
+    profile,
+    prefill: profile ? null : prefill,
+    initialKind: profile ? null : initialKind,
+    pendingPickerPrefill: null,
+  });
+}
+
+/** The Welcome window's Add Connection action: TablePlus opens its provider picker as a window. */
+export function openConnectionPicker(prefill: ParsedConnectionUrl | null = null): void {
+  if (!isDesktopNative()) {
+    openConnectionDialog();
+    return;
+  }
+  useConnectionDialog.setState({ pendingPickerPrefill: prefill });
+  void ipc.windows.openConnectionPicker().catch((error: unknown) => {
+    useConnectionDialog.setState({ pendingPickerPrefill: null });
+    toast.error("Could not open the connection picker", {
+      description: error instanceof Error ? error.message : String(error),
+    });
+  });
+}
+
+function isDesktopNative(): boolean {
+  const mobile =
+    typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  return !isMock && !mobile;
+}
+
+async function openNativeConnectionForm(
+  kind: DatabaseKind,
+  profileId: string | null = null,
+  prefill: ParsedConnectionUrl | null = null,
+): Promise<void> {
+  try {
+    await ipc.windows.openConnectionForm(kind, profileId, prefill);
+  } catch (error) {
+    toast.error("Could not open the connection form", {
+      description: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 /** Whether this build has the database of `profile` (`AppInfo.kinds`). */
@@ -61,7 +126,7 @@ function builtKind(profile: ConnectionProfile): boolean {
 
 /**
  * "New ▸ Connection in this group…" on a group header: a new connection with its Group field
- * set to `group` (a path). It starts on the form (PostgreSQL), like any prefilled connection.
+ * set to `group` (a path). It starts on the form (MySQL), like any prefilled connection.
  */
 export function openNewConnectionInGroup(group: string): void {
   openConnectionDialog(null, { values: { group: normalizePath(group) }, password: null });
@@ -93,7 +158,7 @@ interface LauncherPrefsState {
   renameCollapsed: (from: string, to: string | null) => void;
   /**
    * The database last chosen in the New Connection picker: the next picker starts on its tile, so
-   * someone who mostly adds MySQL connections does not hunt for it every time. Null: PostgreSQL.
+   * someone who mostly adds MySQL connections does not hunt for it every time. Null: MySQL.
    */
   lastKind: DatabaseKind | null;
   setLastKind: (kind: DatabaseKind) => void;

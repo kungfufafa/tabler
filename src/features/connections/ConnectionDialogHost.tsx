@@ -1,4 +1,5 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { ConnectionUrlDialog } from "./ConnectionUrlDialog";
 import { ExportConnectionsDialog } from "./ExportConnectionsDialog";
@@ -8,7 +9,11 @@ import { ImportConnectionsDialog } from "./ImportConnectionsDialog";
 import { useConnectionsIo, type GroupDialogRequest } from "./ioStore";
 import { PasswordPromptHost } from "./PasswordPrompt";
 import { openConnectionDialog, useConnectionDialog, useLauncherPrefs } from "./store";
-import { useProfiles } from "./useConnections";
+import { profileKeys, useProfiles } from "./useConnections";
+import { useOpenProfile } from "./openProfile";
+import { ipc } from "@/lib/ipc";
+import { listenEvent } from "@/lib/ipc/events";
+import { registerWindowWork } from "@/stores/tabs";
 
 /** "New Group…" / "Rename Group…", with the groups it must not clash with. */
 function GroupDialogHost() {
@@ -46,19 +51,79 @@ function GroupDialogHost() {
  * whole app so they open over the workspace as well as on the welcome screen.
  */
 export function ConnectionDialogHost() {
+  const queryClient = useQueryClient();
+  const openProfile = useOpenProfile();
+  const [nativeFormWork, setNativeFormWork] = useState<Record<string, string>>({});
   const open = useConnectionDialog((s) => s.open);
   const profile = useConnectionDialog((s) => s.profile);
+  const initialKind = useConnectionDialog((s) => s.initialKind);
   const prefill = useConnectionDialog((s) => s.prefill);
   const setOpen = useConnectionDialog((s) => s.setOpen);
   const urlOpen = useConnectionDialog((s) => s.urlOpen);
   const setUrlOpen = useConnectionDialog((s) => s.setUrlOpen);
   const exportScope = useConnectionsIo((s) => s.exportScope);
   const importPath = useConnectionsIo((s) => s.importPath);
+  useEffect(() => {
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void listenEvent("connection:form-result", (event) => {
+      void (async () => {
+        await queryClient.invalidateQueries({ queryKey: profileKeys.all });
+        await queryClient.fetchQuery({
+          queryKey: profileKeys.all,
+          queryFn: ipc.profiles.list,
+          staleTime: 0,
+        });
+        useConnectionDialog.setState({ savedId: event.profileId });
+        if (event.connect) openProfile(event.profileId);
+      })().catch((error: unknown) => {
+        console.warn("[connection-form] could not refresh the saved connection", error);
+      });
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else stop = unlisten;
+    });
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [openProfile, queryClient]);
+  useEffect(() => {
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void listenEvent("connection:form-dirty", (event) => {
+      setNativeFormWork((current) => {
+        const next = { ...current };
+        if (event.dirty && event.title) next[event.child] = event.title;
+        else delete next[event.child];
+        return next;
+      });
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else stop = unlisten;
+    });
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, []);
+  useEffect(
+    () =>
+      registerWindowWork(() =>
+        Object.entries(nativeFormWork).map(([child, title]) => ({
+          id: `connection-form:${child}`,
+          title,
+          count: 1,
+        })),
+      ),
+    [nativeFormWork],
+  );
   return (
     <>
       <ConnectionDialog
         open={open}
         profile={profile}
+        initialKind={initialKind}
         prefill={prefill}
         onOpenChange={setOpen}
         onSaved={(p) => useConnectionDialog.setState({ savedId: p.id })}

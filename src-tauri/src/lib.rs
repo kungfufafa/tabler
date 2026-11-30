@@ -1133,7 +1133,8 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .menu(shell::build_menu)
-        .on_menu_event(|app, event| shell::on_menu_event(app, event.id().as_ref()));
+        .on_menu_event(|app, event| shell::on_menu_event(app, event.id().as_ref()))
+        .on_page_load(windows::on_page_load);
     let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
     #[cfg(desktop)]
     let builder = builder.plugin(windows::window_state_plugin());
@@ -1205,6 +1206,17 @@ pub fn run() {
             commands::app::window_open,
             commands::app::window_open_settings,
             commands::app::window_open_export,
+            commands::app::window_open_connection_picker,
+            commands::app::window_select_connection_kind,
+            commands::app::window_close_connection_picker,
+            commands::app::window_connection_picker_action,
+            commands::app::window_open_connection_form,
+            commands::app::window_take_connection_form_kind,
+            commands::app::window_take_connection_form_profile_id,
+            commands::app::window_take_connection_form_prefill,
+            commands::app::window_close_connection_form,
+            commands::app::window_connection_form_result,
+            commands::app::window_connection_form_dirty,
             commands::app::window_export_message,
             commands::app::window_close_export,
             commands::app::window_take_settings_section,

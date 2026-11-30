@@ -23,6 +23,7 @@ use tauri::{
 };
 use uuid::Uuid;
 
+use crate::types::driver::KindId;
 use crate::types::window::WindowHandoff;
 
 /// The window the app starts with (tauri.conf.json).
@@ -49,6 +50,10 @@ pub const SETTINGS_WINDOW: &str = "settings";
 /// workspace window, owned by it. The workspace keeps the connection and runs the export; its
 /// renderer and the child's talk through [`send_export_message`].
 pub const EXPORT_WINDOW_PREFIX: &str = "export-";
+/// Native database picker opened from the Welcome window.
+pub const CONNECTION_PICKER_PREFIX: &str = "connection-picker-";
+/// Native child connection forms (`connection-form-<id>`), owned by the Welcome window.
+pub const CONNECTION_FORM_PREFIX: &str = "connection-form-";
 /// Its client area in logical pixels (TablePlus's Export window is about this wide).
 #[cfg(desktop)]
 const EXPORT_SIZE: (f64, f64) = (768.0, 544.0);
@@ -146,11 +151,14 @@ pub fn reveal_if_still_hidden<R: Runtime>(window: tauri::WebviewWindow<R>) {
 /// Sent to a workspace window: open this profile here (picked in the Welcome window).
 pub const EVENT_OPEN_PROFILE: &str = "window:open-profile";
 
-/// Whether `label` is a window of its own kind beside the app's windows (the Settings window): it
-/// runs no workspace, so it owns no connection or session, never holds unsaved work, does not keep
-/// the app open and is not waited for by a quit.
+/// Whether `label` is an auxiliary window beside the app's workspaces (Settings, Export, or a
+/// connection picker/form): it runs no workspace, owns no connection or session, does not keep the app
+/// open, and is not waited for by a quit.
 pub fn is_aux_window(label: &str) -> bool {
-    label == SETTINGS_WINDOW || label.starts_with(EXPORT_WINDOW_PREFIX)
+    label == SETTINGS_WINDOW
+        || label.starts_with(EXPORT_WINDOW_PREFIX)
+        || label.starts_with(CONNECTION_PICKER_PREFIX)
+        || label.starts_with(CONNECTION_FORM_PREFIX)
 }
 
 /// How many of `labels` are app windows (workspace, Welcome): what the last-window rules count.
@@ -269,6 +277,18 @@ struct Inner {
     settings_building: bool,
     /// Export child label → owner; kept before building to route the startup handshake.
     exports: HashMap<String, String>,
+    /// Connection picker child label → owner; kept before building so selection returns safely.
+    connection_pickers: HashMap<String, String>,
+    /// Connection form child label → owner, selected database kind, and optional starting data.
+    connection_forms: HashMap<String, ConnectionFormWindow>,
+}
+
+#[derive(Debug, Clone)]
+struct ConnectionFormWindow {
+    owner: String,
+    kind: KindId,
+    profile_id: Option<Uuid>,
+    prefill: Option<serde_json::Value>,
 }
 
 impl Inner {
@@ -496,6 +516,125 @@ impl WindowRegistry {
             .collect();
         for child in &children {
             inner.exports.remove(child);
+        }
+        children
+    }
+
+    /// Reserves one native provider picker for an app window; `None` if one is already opening.
+    pub fn reserve_connection_picker(&self, owner: &str) -> Option<String> {
+        if is_aux_window(owner) {
+            return None;
+        }
+        let mut inner = self.lock();
+        if inner
+            .connection_pickers
+            .values()
+            .any(|value| value == owner)
+        {
+            return None;
+        }
+        let label = format!("{CONNECTION_PICKER_PREFIX}{}", Uuid::new_v4().simple());
+        inner
+            .connection_pickers
+            .insert(label.clone(), owner.to_string());
+        Some(label)
+    }
+
+    /// Existing picker owned by `owner`, including one still being built.
+    pub fn connection_picker_for(&self, owner: &str) -> Option<String> {
+        self.lock()
+            .connection_pickers
+            .iter()
+            .find_map(|(child, value)| (value == owner).then(|| child.clone()))
+    }
+
+    /// The Welcome window paired with a picker (`None` when `child` is not registered).
+    pub fn connection_picker_owner(&self, child: &str) -> Option<String> {
+        self.lock().connection_pickers.get(child).cloned()
+    }
+
+    /// Removes a picker mapping when either end closes; returns children to destroy with an owner.
+    pub fn forget_connection_picker(&self, label: &str) -> Vec<String> {
+        let mut inner = self.lock();
+        inner.connection_pickers.remove(label);
+        let children: Vec<_> = inner
+            .connection_pickers
+            .iter()
+            .filter_map(|(child, owner)| (owner == label).then_some(child.clone()))
+            .collect();
+        for child in &children {
+            inner.connection_pickers.remove(child);
+        }
+        children
+    }
+
+    /// Reserves a native connection form owned by an app window.
+    pub fn reserve_connection_form(
+        &self,
+        owner: &str,
+        kind: KindId,
+        profile_id: Option<Uuid>,
+        prefill: Option<serde_json::Value>,
+    ) -> Option<String> {
+        if is_aux_window(owner) {
+            return None;
+        }
+        let label = format!("{CONNECTION_FORM_PREFIX}{}", Uuid::new_v4().simple());
+        self.lock().connection_forms.insert(
+            label.clone(),
+            ConnectionFormWindow {
+                owner: owner.to_string(),
+                kind,
+                profile_id,
+                prefill,
+            },
+        );
+        Some(label)
+    }
+
+    /// The Welcome/workspace window a native connection form belongs to.
+    pub fn connection_form_owner(&self, child: &str) -> Option<String> {
+        self.lock()
+            .connection_forms
+            .get(child)
+            .map(|entry| entry.owner.clone())
+    }
+
+    /// The database kind chosen for a native connection form.
+    pub fn connection_form_kind(&self, child: &str) -> Option<KindId> {
+        self.lock()
+            .connection_forms
+            .get(child)
+            .map(|entry| entry.kind)
+    }
+
+    /// The profile being edited in a native connection form, if any.
+    pub fn connection_form_profile_id(&self, child: &str) -> Option<Uuid> {
+        self.lock()
+            .connection_forms
+            .get(child)
+            .and_then(|entry| entry.profile_id)
+    }
+
+    /// Starting form values passed from the owning renderer, if any.
+    pub fn connection_form_prefill(&self, child: &str) -> Option<serde_json::Value> {
+        self.lock()
+            .connection_forms
+            .get(child)
+            .and_then(|entry| entry.prefill.clone())
+    }
+
+    /// Removes mappings on either endpoint's destruction and returns child forms to close.
+    pub fn forget_connection_form(&self, label: &str) -> Vec<String> {
+        let mut inner = self.lock();
+        inner.connection_forms.remove(label);
+        let children: Vec<_> = inner
+            .connection_forms
+            .iter()
+            .filter_map(|(child, entry)| (entry.owner == label).then_some(child.clone()))
+            .collect();
+        for child in &children {
+            inner.connection_forms.remove(child);
         }
         children
     }
@@ -997,6 +1136,444 @@ pub fn open_export_window<R: Runtime>(app: &AppHandle<R>, owner: &str) -> tauri:
     result
 }
 
+/// Builds the Welcome screen's native provider picker as an owned child window.
+#[cfg(desktop)]
+pub fn open_connection_picker<R: Runtime>(
+    app: &AppHandle<R>,
+    owner: &str,
+) -> tauri::Result<String> {
+    let registry = app.state::<WindowRegistry>();
+    if let Some(label) = registry.connection_picker_for(owner) {
+        if let Some(window) = app.get_webview_window(&label) {
+            raise(&window)?;
+        }
+        return Ok(label);
+    }
+    let label = registry.reserve_connection_picker(owner).ok_or_else(|| {
+        tauri::Error::Io(std::io::Error::other(
+            "a connection picker is already opening for this window",
+        ))
+    })?;
+    let result = (|| {
+        let parent = app
+            .get_webview_window(owner)
+            .ok_or_else(|| tauri::Error::Io(std::io::Error::other("picker owner has closed")))?;
+        let mut config = main_window_config(app);
+        config.label = label.clone();
+        config.title = "ConnectionListWindow".to_string();
+        // TablePlus's observed outer frame is 764×490 at 96 DPI. Correct the built native frame
+        // below because Tauri's configured dimensions describe the client area.
+        (config.width, config.height) = (764.0, 490.0);
+        (config.min_width, config.min_height) = (None, None);
+        (config.max_width, config.max_height) = (None, None);
+        config.resizable = false;
+        config.maximizable = false;
+        config.minimizable = false;
+        config.maximized = false;
+        config.fullscreen = false;
+        #[cfg(target_os = "windows")]
+        {
+            // TablePlus's owned picker has no visible titlebar or system buttons.
+            config.decorations = false;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            config.decorations = true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            config.title_bar_style = tauri::TitleBarStyle::Visible;
+            config.hidden_title = false;
+            config.traffic_light_position = None;
+        }
+        config.visible = false;
+        config.center = true;
+        (config.x, config.y) = (None, None);
+        #[cfg(not(target_os = "windows"))]
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            parent.outer_position(),
+            parent.outer_size(),
+            parent.scale_factor(),
+        ) && scale > 0.0
+        {
+            let (x, y) = centered_on(
+                (
+                    f64::from(pos.x) / scale,
+                    f64::from(pos.y) / scale,
+                    f64::from(size.width) / scale,
+                    f64::from(size.height) / scale,
+                ),
+                (764.0, 490.0),
+            );
+            config.center = false;
+            (config.x, config.y) = (Some(x), Some(y));
+        }
+        let child = WebviewWindowBuilder::from_config(app, &config)?
+            .parent(&parent)?
+            .build()?;
+        if app.get_webview_window(owner).is_none() {
+            let _ = child.destroy();
+            return Err(tauri::Error::Io(std::io::Error::other(
+                "picker owner has closed",
+            )));
+        }
+        #[cfg(target_os = "windows")]
+        if let Err(e) = child.set_shadow(true) {
+            log::warn!("could not add a shadow to the connection picker: {e}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Err(e) = hide_menu_bar(&child) {
+            log::warn!("could not hide the connection picker's menu bar: {e}");
+        }
+        #[cfg(target_os = "windows")]
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            parent.outer_position(),
+            parent.outer_size(),
+            parent.scale_factor(),
+        ) && let Some((x, y)) = centered_physical_on(
+            (pos.x, pos.y, size.width, size.height),
+            (764.0, 490.0),
+            scale,
+        ) {
+            let _ = child.set_position(tauri::PhysicalPosition { x, y });
+            if let (Ok(inner), Ok(outer), Ok(child_scale)) =
+                (child.inner_size(), child.outer_size(), child.scale_factor())
+                && child_scale.is_finite()
+                && child_scale > 0.0
+            {
+                let frame_width = outer.width.saturating_sub(inner.width);
+                let frame_height = outer.height.saturating_sub(inner.height);
+                let target_width = (764.0 * child_scale).round() as u32;
+                let target_height = (490.0 * child_scale).round() as u32;
+                if let Err(e) = child.set_size(tauri::PhysicalSize {
+                    width: target_width.saturating_sub(frame_width),
+                    height: target_height.saturating_sub(frame_height),
+                }) {
+                    log::warn!("could not size the connection picker to the observed frame: {e}");
+                }
+            }
+            if let Ok(outer) = child.outer_size()
+                && outer.width > 0
+                && outer.height > 0
+            {
+                let centre = |at: i32, of: u32, own: u32| {
+                    let gap = (i64::from(of) - i64::from(own)) / 2;
+                    i32::try_from(i64::from(at) + gap).unwrap_or(at)
+                };
+                let _ = child.set_position(tauri::PhysicalPosition {
+                    x: centre(pos.x, size.width, outer.width),
+                    y: centre(pos.y, size.height, outer.height),
+                });
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = fit_to_work_area(&child, false);
+        Ok(label.clone())
+    })();
+    if result.is_err() {
+        registry.forget_connection_picker(&label);
+    }
+    result
+}
+
+/// Routes a selected provider from its registered child to the Welcome window and closes the child.
+pub fn select_connection_kind<R: Runtime>(
+    app: &AppHandle<R>,
+    child: &str,
+    kind: KindId,
+) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    let owner = registry.connection_picker_owner(child).ok_or_else(|| {
+        tauri::Error::Io(std::io::Error::other("invalid connection picker window"))
+    })?;
+    app.emit_to(
+        EventTarget::webview_window(owner),
+        "connection:picker-selected",
+        serde_json::json!({ "child": child, "action": "select", "kind": kind }),
+    )?;
+    registry.forget_connection_picker(child);
+    if let Some(window) = app.get_webview_window(child) {
+        let _ = window.destroy();
+    }
+    Ok(())
+}
+
+/// Routes footer actions that belong to the Welcome window (import connections / new group).
+pub fn connection_picker_action<R: Runtime>(
+    app: &AppHandle<R>,
+    child: &str,
+    action: &str,
+) -> tauri::Result<()> {
+    if !matches!(action, "import" | "new-group") {
+        return Err(tauri::Error::Io(std::io::Error::other(
+            "invalid connection picker action",
+        )));
+    }
+    let registry = app.state::<WindowRegistry>();
+    let owner = registry.connection_picker_owner(child).ok_or_else(|| {
+        tauri::Error::Io(std::io::Error::other("invalid connection picker window"))
+    })?;
+    app.emit_to(
+        EventTarget::webview_window(owner),
+        "connection:picker-selected",
+        serde_json::json!({ "child": child, "action": action }),
+    )?;
+    registry.forget_connection_picker(child);
+    if let Some(window) = app.get_webview_window(child) {
+        let _ = window.destroy();
+    }
+    Ok(())
+}
+
+/// Cancel button / Escape: close only a registered connection picker child.
+pub fn close_connection_picker<R: Runtime>(app: &AppHandle<R>, child: &str) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    let owner = registry.connection_picker_owner(child).ok_or_else(|| {
+        tauri::Error::Io(std::io::Error::other("invalid connection picker window"))
+    })?;
+    app.emit_to(
+        EventTarget::webview_window(owner),
+        "connection:picker-selected",
+        serde_json::json!({ "child": child, "action": "cancel" }),
+    )?;
+    registry.forget_connection_picker(child);
+    if let Some(window) = app.get_webview_window(child) {
+        window.destroy()?;
+    }
+    Ok(())
+}
+
+/// Builds a native connection form as a compact child of the Welcome / workspace window.
+#[cfg(desktop)]
+pub fn open_connection_form<R: Runtime>(
+    app: &AppHandle<R>,
+    owner: &str,
+    kind: KindId,
+    profile_id: Option<Uuid>,
+    prefill: Option<serde_json::Value>,
+) -> tauri::Result<String> {
+    let registry = app.state::<WindowRegistry>();
+    let label = registry
+        .reserve_connection_form(owner, kind, profile_id, prefill)
+        .ok_or_else(|| tauri::Error::Io(std::io::Error::other("invalid connection form owner")))?;
+    let result = (|| {
+        let parent = app.get_webview_window(owner).ok_or_else(|| {
+            tauri::Error::Io(std::io::Error::other("connection form owner has closed"))
+        })?;
+        let mut config = main_window_config(app);
+        config.label = label.clone();
+        config.title = kind.descriptor().label.to_string();
+        (config.width, config.height) = (530.0, 500.0);
+        (config.min_width, config.min_height) = (None, None);
+        (config.max_width, config.max_height) = (None, None);
+        config.resizable = false;
+        config.maximizable = false;
+        config.minimizable = false;
+        config.maximized = false;
+        config.fullscreen = false;
+        config.center = true;
+        (config.x, config.y) = (None, None);
+        #[cfg(target_os = "windows")]
+        {
+            // TablePlus renders its own compact title row and close control in this child window.
+            config.decorations = false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            config.decorations = true;
+            config.title_bar_style = tauri::TitleBarStyle::Visible;
+            config.hidden_title = false;
+            config.traffic_light_position = None;
+        }
+        config.visible = false;
+        #[cfg(not(target_os = "windows"))]
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            parent.outer_position(),
+            parent.outer_size(),
+            parent.scale_factor(),
+        ) && scale > 0.0
+        {
+            let (x, y) = centered_on(
+                (
+                    f64::from(pos.x) / scale,
+                    f64::from(pos.y) / scale,
+                    f64::from(size.width) / scale,
+                    f64::from(size.height) / scale,
+                ),
+                (530.0, 500.0),
+            );
+            config.center = false;
+            (config.x, config.y) = (Some(x), Some(y));
+        }
+        let child = WebviewWindowBuilder::from_config(app, &config)?
+            .parent(&parent)?
+            .build()?;
+        if app.get_webview_window(owner).is_none() {
+            let _ = child.destroy();
+            return Err(tauri::Error::Io(std::io::Error::other(
+                "connection form owner has closed",
+            )));
+        }
+        #[cfg(target_os = "windows")]
+        if let Err(e) = child.set_shadow(true) {
+            log::warn!("could not add a shadow to the connection form: {e}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Err(e) = hide_menu_bar(&child) {
+            log::warn!("could not hide the connection form menu bar: {e}");
+        }
+        #[cfg(target_os = "windows")]
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            parent.outer_position(),
+            parent.outer_size(),
+            parent.scale_factor(),
+        ) && let Some((x, y)) = centered_physical_on(
+            (pos.x, pos.y, size.width, size.height),
+            (530.0, 500.0),
+            scale,
+        ) {
+            let _ = child.set_position(tauri::PhysicalPosition { x, y });
+            let child_scale = child
+                .scale_factor()
+                .ok()
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(scale);
+            let (frame_width, frame_height) = match (child.inner_size(), child.outer_size()) {
+                (Ok(inner), Ok(outer)) => (
+                    outer.width.saturating_sub(inner.width),
+                    outer.height.saturating_sub(inner.height),
+                ),
+                _ => (0, 0),
+            };
+            if let Err(e) = child.set_size(tauri::PhysicalSize {
+                width: ((530.0 * child_scale).round() as u32).saturating_sub(frame_width),
+                height: ((500.0 * child_scale).round() as u32).saturating_sub(frame_height),
+            }) {
+                log::warn!("could not size the connection form to the observed frame: {e}");
+            }
+            if let Ok(outer) = child.outer_size()
+                && outer.width > 0
+                && outer.height > 0
+            {
+                let centre = |at: i32, of: u32, own: u32| {
+                    let gap = (i64::from(of) - i64::from(own)) / 2;
+                    i32::try_from(i64::from(at) + gap).unwrap_or(at)
+                };
+                let _ = child.set_position(tauri::PhysicalPosition {
+                    x: centre(pos.x, size.width, outer.width),
+                    y: centre(pos.y, size.height, outer.height),
+                });
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = fit_to_work_area(&child, false);
+        Ok(label.clone())
+    })();
+    if result.is_err() {
+        registry.forget_connection_form(&label);
+    }
+    result
+}
+
+/// Closes a registered native connection form.
+pub fn close_connection_form<R: Runtime>(app: &AppHandle<R>, child: &str) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    let owner = registry
+        .connection_form_owner(child)
+        .ok_or_else(|| tauri::Error::Io(std::io::Error::other("invalid connection form window")))?;
+    let _ = app.emit_to(
+        EventTarget::webview_window(owner),
+        "connection:form-dirty",
+        serde_json::json!({ "child": child, "dirty": false, "title": "" }),
+    );
+    registry.forget_connection_form(child);
+    if let Some(window) = app.get_webview_window(child) {
+        window.destroy()?;
+    }
+    Ok(())
+}
+
+/// Routes a saved profile action from the native form to its owner window.
+pub fn send_connection_form_result<R: Runtime>(
+    app: &AppHandle<R>,
+    child: &str,
+    profile_id: Uuid,
+    connect: bool,
+) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    let owner = registry
+        .connection_form_owner(child)
+        .ok_or_else(|| tauri::Error::Io(std::io::Error::other("invalid connection form window")))?;
+    app.emit_to(
+        EventTarget::webview_window(owner),
+        "connection:form-result",
+        serde_json::json!({ "profileId": profile_id, "connect": connect }),
+    )
+}
+
+/// Reports unsaved connection-form work to its owning app window's close/quit guard.
+pub fn send_connection_form_dirty<R: Runtime>(
+    app: &AppHandle<R>,
+    child: &str,
+    dirty: bool,
+    title: &str,
+) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    let owner = registry
+        .connection_form_owner(child)
+        .ok_or_else(|| tauri::Error::Io(std::io::Error::other("invalid connection form window")))?;
+    app.emit_to(
+        EventTarget::webview_window(owner),
+        "connection:form-dirty",
+        serde_json::json!({ "child": child, "dirty": dirty, "title": title }),
+    )
+}
+
+/// A workspace window's page (re)loads (its renderer was reloaded or restarted after a crash):
+/// its picker and Export children go, since the new page knows nothing of them and would leave a
+/// child open with no owner-side event handler.
+#[cfg(desktop)]
+pub fn on_page_load<R: Runtime>(
+    webview: &tauri::Webview<R>,
+    payload: &tauri::webview::PageLoadPayload<'_>,
+) {
+    let app = webview.app_handle();
+    if payload.event() == tauri::webview::PageLoadEvent::Finished
+        && webview.label().starts_with(CONNECTION_FORM_PREFIX)
+    {
+        if let Some(window) = app.get_webview_window(webview.label()) {
+            if let Err(error) = window.show() {
+                log::warn!("could not show the connection form after loading: {error}");
+            }
+            if let Err(error) = window.set_focus() {
+                log::warn!("could not focus the connection form after loading: {error}");
+            }
+        }
+        return;
+    }
+    if payload.event() != tauri::webview::PageLoadEvent::Started || is_aux_window(webview.label()) {
+        return;
+    }
+    let Some(registry) = app.try_state::<WindowRegistry>() else {
+        return;
+    };
+    for child in registry.forget_connection_picker(webview.label()) {
+        if let Some(window) = app.get_webview_window(&child) {
+            let _ = window.destroy();
+        }
+    }
+    for child in registry.forget_connection_form(webview.label()) {
+        if let Some(window) = app.get_webview_window(&child) {
+            let _ = window.destroy();
+        }
+    }
+    for child in registry.forget_export(webview.label()) {
+        if let Some(window) = app.get_webview_window(&child) {
+            let _ = window.destroy();
+        }
+    }
+}
+
 /// Send only between a registered owner and its own export child.
 pub fn send_export_message<R: Runtime>(
     app: &AppHandle<R>,
@@ -1338,6 +1915,24 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
         }
         WindowEvent::Destroyed => {
             let label = window.label().to_string();
+            if let Some(owner) = registry.connection_picker_owner(&label) {
+                let _ = app.emit_to(
+                    EventTarget::webview_window(owner),
+                    "connection:picker-selected",
+                    serde_json::json!({ "child": label, "action": "cancel" }),
+                );
+            }
+            if let Some(owner) = registry.connection_form_owner(&label) {
+                let _ = app.emit_to(
+                    EventTarget::webview_window(owner),
+                    "connection:form-dirty",
+                    serde_json::json!({
+                        "child": label,
+                        "dirty": false,
+                        "title": "",
+                    }),
+                );
+            }
             if let Some(owner) = registry.export_peer(&label, &label) {
                 let _ = app.emit_to(
                     EventTarget::webview_window(owner),
@@ -1346,6 +1941,16 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
                 );
             }
             for child in registry.forget_export(&label) {
+                if let Some(window) = app.get_webview_window(&child) {
+                    let _ = window.destroy();
+                }
+            }
+            for child in registry.forget_connection_picker(&label) {
+                if let Some(window) = app.get_webview_window(&child) {
+                    let _ = window.destroy();
+                }
+            }
+            for child in registry.forget_connection_form(&label) {
                 if let Some(window) = app.get_webview_window(&child) {
                     let _ = window.destroy();
                 }
