@@ -636,7 +636,7 @@ export function DriverPicker({
           }}
           className={cn(
             "flex flex-col items-center rounded-sm border text-center transition-colors outline-none",
-            wide ? "min-h-[104px] gap-2 px-1.5 py-1" : "gap-3 px-3 pt-6 pb-5",
+            wide ? "min-h-[104px] gap-2 px-1.5 py-1" : "min-w-0 gap-3 px-1 pt-6 pb-5",
             "focus-visible:ring-ring/50 focus-visible:ring-2",
             value === d
               ? wide
@@ -656,8 +656,8 @@ export function DriverPicker({
           </span>
           <span
             className={cn(
-              "max-w-full text-center font-medium",
-              wide ? "text-[13px] leading-tight" : "text-sm",
+              "max-w-full text-center leading-tight font-medium",
+              wide ? "text-[13px]" : "text-[13px] sm:text-sm",
             )}
           >
             {pickerBadge(d).label}

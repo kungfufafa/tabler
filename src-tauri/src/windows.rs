@@ -580,7 +580,16 @@ impl WindowRegistry {
             return None;
         }
         let label = format!("{CONNECTION_FORM_PREFIX}{}", Uuid::new_v4().simple());
-        self.lock().connection_forms.insert(
+        let mut inner = self.lock();
+        if profile_id.is_some()
+            && inner
+                .connection_forms
+                .values()
+                .any(|entry| entry.profile_id == profile_id)
+        {
+            return None;
+        }
+        inner.connection_forms.insert(
             label.clone(),
             ConnectionFormWindow {
                 owner: owner.to_string(),
@@ -590,6 +599,16 @@ impl WindowRegistry {
             },
         );
         Some(label)
+    }
+
+    /// The open form editing `profile_id`, including one still being built.
+    pub fn connection_form_editing(&self, profile_id: Uuid) -> Option<String> {
+        self.lock()
+            .connection_forms
+            .iter()
+            .find_map(|(child, entry)| {
+                (entry.profile_id == Some(profile_id)).then(|| child.clone())
+            })
     }
 
     /// The Welcome/workspace window a native connection form belongs to.
@@ -1172,17 +1191,14 @@ pub fn open_connection_picker<R: Runtime>(
         config.minimizable = false;
         config.maximized = false;
         config.fullscreen = false;
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         {
             // TablePlus's owned picker has no visible titlebar or system buttons.
             config.decorations = false;
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            config.decorations = true;
-        }
         #[cfg(target_os = "macos")]
         {
+            config.decorations = true;
             config.title_bar_style = tauri::TitleBarStyle::Visible;
             config.hidden_title = false;
             config.traffic_light_position = None;
@@ -1218,7 +1234,7 @@ pub fn open_connection_picker<R: Runtime>(
                 "picker owner has closed",
             )));
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(not(target_os = "macos"))]
         if let Err(e) = child.set_shadow(true) {
             log::warn!("could not add a shadow to the connection picker: {e}");
         }
@@ -1354,6 +1370,13 @@ pub fn open_connection_form<R: Runtime>(
     prefill: Option<serde_json::Value>,
 ) -> tauri::Result<String> {
     let registry = app.state::<WindowRegistry>();
+    // Editing a connection that already has a form open brings that form forward.
+    if let Some(label) = profile_id.and_then(|id| registry.connection_form_editing(id)) {
+        if let Some(window) = app.get_webview_window(&label) {
+            raise(&window)?;
+        }
+        return Ok(label);
+    }
     let label = registry
         .reserve_connection_form(owner, kind, profile_id, prefill)
         .ok_or_else(|| tauri::Error::Io(std::io::Error::other("invalid connection form owner")))?;
@@ -2065,6 +2088,33 @@ async fn close_connection(state: &crate::state::AppState, connection_id: Uuid) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_one_form_per_edited_connection() {
+        let registry = WindowRegistry::default();
+        let id = Uuid::new_v4();
+        let form = registry
+            .reserve_connection_form("welcome", KindId::Postgres, Some(id), None)
+            .unwrap();
+        assert_eq!(registry.connection_form_editing(id), Some(form.clone()));
+        assert_eq!(
+            registry.reserve_connection_form("main", KindId::Postgres, Some(id), None),
+            None
+        );
+        // New connections are not deduplicated.
+        assert!(
+            registry
+                .reserve_connection_form("welcome", KindId::Postgres, None, None)
+                .is_some()
+        );
+        assert!(
+            registry
+                .reserve_connection_form("welcome", KindId::Postgres, None, None)
+                .is_some()
+        );
+        registry.forget_connection_form(&form);
+        assert_eq!(registry.connection_form_editing(id), None);
+    }
 
     fn labels(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()
