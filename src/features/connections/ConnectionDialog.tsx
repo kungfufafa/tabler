@@ -656,7 +656,7 @@ export function DriverPicker({
           </span>
           <span
             className={cn(
-              "max-w-full text-center leading-tight font-medium",
+              "text-center leading-tight font-medium",
               wide ? "text-[13px]" : "text-[13px] sm:text-sm",
             )}
           >
