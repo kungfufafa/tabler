@@ -12,7 +12,13 @@ import { Input } from "@/components/ui/input";
 import { useCurrentSchema, useDatabases } from "@/features/sidebar/useSchemaTree";
 import { Segmented } from "@/features/settings/controls";
 import { connectionCaps, useCaps } from "@/lib/caps";
-import { ipc, toIpcError, type TableRef, type TableSummary } from "@/lib/ipc";
+import {
+  ipc,
+  toIpcError,
+  type ExportTablesRequest,
+  type TableRef,
+  type TableSummary,
+} from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useConnectionsStore } from "@/stores/connections";
 import { Progress } from "./ExportDialog";
@@ -43,11 +49,13 @@ import {
 import {
   cancelExport,
   closeExport,
+  isExportSessionCurrent,
   openExport,
   runExportTables,
   useExportStore,
   type ExportSourceSpec,
   type OpenExportArgs,
+  type TablesGroupLabel,
 } from "./store";
 import { useConnectionCharset } from "./useConnectionCharset";
 import {
@@ -115,7 +123,20 @@ function pendingKeys(pending: Pending, tables: readonly TreeTable[]): string[] {
  * databases go into one folder, a file or folder per database. "Export Single Table…" switches to
  * the single-table export of the one table checked.
  */
-export function TablesExportForm({ target }: { target: OpenExportArgs }) {
+export interface TablesExportActions {
+  run: (connectionId: string, reqs: ExportTablesRequest[], labels: TablesGroupLabel[]) => void;
+  cancel: () => void;
+  close: () => void;
+  single: (connectionId: string, table: TableRef) => void;
+}
+
+export function TablesExportForm({
+  target,
+  actions,
+}: {
+  target: OpenExportArgs;
+  actions?: TablesExportActions;
+}) {
   const source = target.source as TablesSource;
   const { connectionId } = target;
   const run = useExportStore((s) => s.run);
@@ -300,6 +321,7 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
 
   const submit = async () => {
     if (!canSubmit) return;
+    const session = useExportStore.getState().session;
     const finalOptions: ExportOptions = {
       ...options,
       sql: { ...options.sql, batchSize: clampBatchSize(Number.parseInt(batchText, 10)) },
@@ -318,12 +340,13 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
             )
           : await pickExportFolder(loadLastDir());
     } catch (e) {
-      toast.error("Could not open the dialog", { description: toIpcError(e).message });
+      if (isExportSessionCurrent(session))
+        toast.error("Could not open the dialog", { description: toIpcError(e).message });
       return;
     } finally {
       setPicking(false);
     }
-    if (!destination) return;
+    if (!destination || !isExportSessionCurrent(session)) return;
     saveExportOptions(
       following ? { ...finalOptions, encoding: rememberedEncoding.current } : finalOptions,
     );
@@ -354,9 +377,9 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
       useExportStore.setState({ error: toIpcError(e).message });
       return;
     }
-    void runExportTables(connectionId, reqs, {
-      labels: groups.map((g) => ({ database: g.database })),
-    });
+    const labels = groups.map((g) => ({ database: g.database }));
+    if (actions) actions.run(connectionId, reqs, labels);
+    else void runExportTables(connectionId, reqs, { labels });
   };
 
   const onSubmit = (e: FormEvent) => {
@@ -481,7 +504,10 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
       }}
       className="flex min-h-0 flex-1 flex-col"
     >
-      <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
+      {/* The dialog's close button sits at the right; the window has its title bar's. */}
+      <DialogHeader
+        className={cn("border-border shrink-0 gap-1 border-b px-4 py-3", !actions && "pr-12")}
+      >
         <DialogTitle className="flex items-center gap-2 text-sm">
           <FileDown aria-hidden className="text-brand size-4 shrink-0" />
           Export
@@ -674,7 +700,9 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
               className="h-auto px-0"
               title="Export this table with a filter, a column choice or the current page"
               onClick={() =>
-                openExport({ connectionId, source: { kind: "table", table: singleTable } })
+                actions
+                  ? actions.single(connectionId, singleTable)
+                  : openExport({ connectionId, source: { kind: "table", table: singleTable } })
               }
             >
               Export Single Table…
@@ -696,14 +724,19 @@ export function TablesExportForm({ target }: { target: OpenExportArgs }) {
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => void cancelExport()}
+            onClick={() => (actions ? actions.cancel() : void cancelExport())}
             disabled={run.cancelling}
           >
             Cancel Export
           </Button>
         ) : (
           <>
-            <Button type="button" variant="outline" size="sm" onClick={closeExport}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={actions?.close ?? closeExport}
+            >
               Cancel
             </Button>
             <Button type="submit" size="sm" disabled={!canSubmit}>

@@ -233,7 +233,7 @@ export function CommandPalette() {
           else if (el) focusTabSurface();
           flush();
         }}
-        className="bg-popover ring-foreground/10 top-[14vh] max-w-[calc(100%-2rem)] translate-y-0 gap-0 overflow-hidden rounded-xl p-0 shadow-2xl sm:max-w-[620px]"
+        className="bg-popover ring-foreground/10 top-[14dvh] flex max-h-[calc(86dvh-1rem)] max-w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0 shadow-2xl sm:max-w-[min(620px,calc(100%-2rem))]"
       >
         <DialogTitle className="sr-only">{MODE_TEXT[mode].title}</DialogTitle>
         <DialogDescription className="sr-only">{MODE_TEXT[mode].description}</DialogDescription>
@@ -353,7 +353,7 @@ function PaletteBody({
       onKeyDown={onKeyDown}
       className="flex min-h-0 flex-col"
     >
-      <div className="border-border flex h-11 items-center gap-2.5 border-b px-3.5">
+      <div className="border-border flex h-11 shrink-0 items-center gap-2.5 border-b px-3.5">
         <Search aria-hidden className="text-muted-foreground size-4 shrink-0" />
         <div className="relative h-full min-w-0 flex-1">
           {ghost && (
@@ -388,7 +388,7 @@ function PaletteBody({
       <CommandPrimitive.List
         ref={listRef}
         className={cn(
-          "max-h-[min(440px,58vh)] scroll-py-1 overflow-x-hidden overflow-y-auto overscroll-contain px-1.5 pb-1.5",
+          "max-h-[min(440px,58dvh)] min-h-0 scroll-py-1 overflow-x-hidden overflow-y-auto overscroll-contain px-1.5 pb-1.5",
           "**:[[cmdk-group-heading]]:text-muted-foreground **:[[cmdk-group-heading]]:flex **:[[cmdk-group-heading]]:h-7 **:[[cmdk-group-heading]]:items-end **:[[cmdk-group-heading]]:px-2 **:[[cmdk-group-heading]]:pb-1 **:[[cmdk-group-heading]]:text-xs **:[[cmdk-group-heading]]:font-medium",
         )}
       >

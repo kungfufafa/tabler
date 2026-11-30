@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
-import { appInBackground, notifyInBackground, NOTIFY_ASKED_KEY, type NotifyApi } from "./notify";
+import {
+  appInBackground,
+  notifyInBackground,
+  NOTIFY_ASKED_KEY,
+  setOwnedWindowFocused,
+  type NotifyApi,
+} from "./notify";
 
 function fakeApi(granted: boolean, answer = "granted") {
   const api = {
@@ -80,5 +86,16 @@ describe("notifyInBackground", () => {
     expect(appInBackground({ hasFocus: () => true, visibilityState: "visible" })).toBe(false);
     expect(appInBackground({ hasFocus: () => false, visibilityState: "visible" })).toBe(true);
     expect(appInBackground({ hasFocus: () => true, visibilityState: "hidden" })).toBe(true);
+  });
+
+  it("is not in the background while a window it owns (Export) has the focus", () => {
+    const blurred = { hasFocus: () => false, visibilityState: "visible" as const };
+    setOwnedWindowFocused(true);
+    try {
+      expect(appInBackground(blurred)).toBe(false);
+    } finally {
+      setOwnedWindowFocused(false);
+    }
+    expect(appInBackground(blurred)).toBe(true);
   });
 });

@@ -42,6 +42,8 @@ import { parseWkt } from "../geometry/wkt";
 import type { GridColumn } from "../types";
 import { sniffBase64Image } from "./bytes";
 import { useLacksFields } from "../lacksFields";
+import { floatPanel, type FloatBox } from "./floatPanel";
+import { useDraftWork } from "../useDraftWork";
 import { CodeView } from "./CodeView";
 import { Seg, Toggle } from "./controls";
 import { readSortKeys, writeSortKeys } from "./jsonPrefs";
@@ -342,8 +344,14 @@ function useShieldShortcuts(save: () => void, close: () => void, enabled = true)
   }, [enabled]);
 }
 
-/** Where the floating Quick Look sits (kept while it follows the focused cell, and between opens). */
-let floatBox: { x: number; y: number; w: number; h: number } | null = null;
+function fitFloatBox(box: FloatBox) {
+  if (typeof window === "undefined") return box;
+  return {
+    ...box,
+    x: Math.max(0, Math.min(box.x, window.innerWidth - Math.min(box.w, window.innerWidth))),
+    y: Math.max(0, Math.min(box.y, window.innerHeight - Math.min(box.h, window.innerHeight))),
+  };
+}
 
 function initialFloatBox() {
   const w = 460;
@@ -368,15 +376,42 @@ function FloatingPanel({
   onFocusChange: (focused: boolean) => void;
   children: ReactNode;
 }) {
-  const [box, setBox] = useState(() => (floatBox ??= initialFloatBox()));
+  const [box, setBox] = useState(
+    () => (floatPanel.box = fitFloatBox(floatPanel.box ?? initialFloatBox())),
+  );
   const ref = useRef<HTMLDivElement>(null);
   const drag = useRef<{ x: number; y: number; bx: number; by: number } | null>(null);
+  useEffect(() => {
+    const fit = () => {
+      if (!floatPanel.box) return;
+      floatPanel.box = fitFloatBox(floatPanel.box);
+      setBox(floatPanel.box);
+    };
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, []);
   useEffect(() => {
     const el = ref.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
-      if (!floatBox) return;
-      floatBox = { ...floatBox, w: el.offsetWidth || floatBox.w, h: el.offsetHeight || floatBox.h };
+      if (!floatPanel.box) return;
+      const previous = floatPanel.box;
+      floatPanel.box = fitFloatBox({
+        ...previous,
+        // A viewport constraint is temporary; keep the user's chosen size for when it grows.
+        w:
+          el.offsetWidth &&
+          !(el.offsetWidth >= window.innerWidth && previous.w >= window.innerWidth)
+            ? el.offsetWidth
+            : previous.w,
+        h:
+          el.offsetHeight &&
+          !(el.offsetHeight >= window.innerHeight && previous.h >= window.innerHeight)
+            ? el.offsetHeight
+            : previous.h,
+      });
+      if (floatPanel.box.x !== previous.x || floatPanel.box.y !== previous.y)
+        setBox(floatPanel.box);
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -389,10 +424,12 @@ function FloatingPanel({
   const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const d = drag.current;
     if (!d) return;
-    const x = Math.max(0, Math.min(window.innerWidth - 80, d.bx + e.clientX - d.x));
-    const y = Math.max(0, Math.min(window.innerHeight - 40, d.by + e.clientY - d.y));
-    setBox((b) => ({ ...b, x, y }));
-    floatBox = { ...(floatBox ?? box), x, y };
+    floatPanel.box = fitFloatBox({
+      ...(floatPanel.box ?? box),
+      x: d.bx + e.clientX - d.x,
+      y: d.by + e.clientY - d.y,
+    });
+    setBox(floatPanel.box);
   };
   const endDrag = () => {
     drag.current = null;
@@ -407,7 +444,16 @@ function FloatingPanel({
       data-shortcut-scope="editor"
       data-quick-look="detached"
       className="border-border bg-popover text-popover-foreground fixed z-40 flex min-h-56 min-w-80 resize flex-col gap-2 overflow-hidden rounded-lg border p-2.5 shadow-xl"
-      style={{ left: box.x, top: box.y, width: box.w, height: box.h }}
+      style={{
+        left: box.x,
+        top: box.y,
+        width: box.w,
+        height: box.h,
+        minWidth: "min(20rem, 100vw)",
+        minHeight: "min(14rem, 100vh)",
+        maxWidth: "100vw",
+        maxHeight: "100vh",
+      }}
       onPointerDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.stopPropagation()}
@@ -499,6 +545,9 @@ export function QuickLook({
   const [wrap, setWrap] = useState(json ? false : true);
   const [focused, setFocused] = useState(false);
   const dirty = text !== base;
+  // Until Save stages it, the editor text exists only in this window. Include it in
+  // the same close and quit guard as an inline cell editor.
+  useDraftWork(dirty, column.name);
   useEffect(() => {
     onDirtyChange?.(dirty);
     return () => onDirtyChange?.(false);

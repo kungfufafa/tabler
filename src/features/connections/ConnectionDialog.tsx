@@ -93,6 +93,7 @@ import { ACCENT_PRESETS } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useAppInfo } from "@/stores/appInfo";
 import { getPrefs } from "@/stores/prefs";
+import { registerWindowWork } from "@/stores/tabs";
 import { writeClipboard } from "@/features/datagrid/clipboard";
 import { useDirtyDialogGuard } from "@/hooks/useDirtyDialogGuard";
 import { DriverBadge } from "./badges";
@@ -2212,6 +2213,12 @@ export function ConnectionDialog({
   }, [open, form]);
 
   const dirty = open && step === "form" && form.formState.isDirty;
+  // The native window close / app quit guard also needs to know about a form in progress.
+  // Its ordinary dialog guard only handles closing the dialog itself.
+  useEffect(() => {
+    if (!dirty) return;
+    return registerWindowWork(() => [{ id: "connection-details", title, count: 1 }]);
+  }, [dirty, title]);
   const guard = useDirtyDialogGuard({
     dirty,
     onClose: () => onOpenChange(false),

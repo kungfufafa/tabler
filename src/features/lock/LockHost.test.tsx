@@ -48,6 +48,23 @@ afterEach(() => {
 });
 
 describe("lock store", () => {
+  it("an Export window does not start locked: it opens from an unlocked workspace", async () => {
+    await setPasscode("1234");
+    await loadLockStatus();
+    const globals = globalThis as { __TAURI_INTERNALS__?: unknown };
+    globals.__TAURI_INTERNALS__ = { metadata: { currentWindow: { label: "export-1f" } } };
+    try {
+      resetLockForTests();
+      expect(useLockStore.getState()).toMatchObject({ status: "unlocked", enabled: true });
+      await loadLockStatus();
+      expect(useLockStore.getState().status).toBe("unlocked");
+      // It still locks with the others.
+      expect(lockNow("user")).toBe(true);
+    } finally {
+      delete globals.__TAURI_INTERNALS__;
+    }
+  });
+
   it("starts unlocked without a passcode and locked from the first paint with one", async () => {
     expect(useLockStore.getState().status).toBe("unlocked");
     await loadLockStatus();

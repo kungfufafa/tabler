@@ -62,6 +62,7 @@ import {
 import {
   cancelExport,
   closeExport,
+  isExportSessionCurrent,
   releaseExportTarget,
   runExport,
   runExportResults,
@@ -354,7 +355,11 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
     fieldsIssue === null;
 
   /** "All results": one file (Excel, HTML, SQL) or a folder with a file per result (CSV, JSON). */
-  const submitAllResults = async (results: readonly RunResult[], finalOptions: ExportOptions) => {
+  const submitAllResults = async (
+    results: readonly RunResult[],
+    finalOptions: ExportOptions,
+    session: number,
+  ) => {
     const oneFile = resultsLayout(finalOptions.format) === "singleFile";
     let destination: string | null;
     try {
@@ -366,12 +371,13 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
           )
         : await pickExportFolder(loadLastDir());
     } catch (e) {
-      toast.error("Could not open the dialog", { description: toIpcError(e).message });
+      if (isExportSessionCurrent(session))
+        toast.error("Could not open the dialog", { description: toIpcError(e).message });
       return;
     } finally {
       setPicking(false);
     }
-    if (!destination) return;
+    if (!destination || !isExportSessionCurrent(session)) return;
     saveExportOptions(storedOptions(finalOptions));
     const dir = oneFile ? dirname(destination) : destination;
     if (dir) saveLastDir(dir);
@@ -393,13 +399,14 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
 
   const submit = async () => {
     if (!canSubmit || !input) return;
+    const session = useExportStore.getState().session;
     const finalOptions: ExportOptions = {
       ...options,
       sql: { ...options.sql, batchSize: clampBatchSize(Number.parseInt(batchText, 10)) },
     };
     setPicking(true);
     if (allResults) {
-      await submitAllResults(allResults, finalOptions);
+      await submitAllResults(allResults, finalOptions, session);
       return;
     }
     let path: string | null;
@@ -407,12 +414,13 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
       const name = defaultFileName(src.fileBase, finalOptions, new Date());
       path = await pickExportPath(name, fileFilter(finalOptions), loadLastDir());
     } catch (e) {
-      toast.error("Could not open the save dialog", { description: toIpcError(e).message });
+      if (isExportSessionCurrent(session))
+        toast.error("Could not open the save dialog", { description: toIpcError(e).message });
       return;
     } finally {
       setPicking(false);
     }
-    if (!path) return;
+    if (!path || !isExportSessionCurrent(session)) return;
     saveExportOptions(storedOptions(finalOptions));
     const dir = dirname(path);
     if (dir) saveLastDir(dir);

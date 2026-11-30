@@ -37,6 +37,7 @@ type EventMap = {
   "lock:changed": { from: string; enabled: boolean };
   /** The Settings window is asked to show this section (Settings… from another window). */
   "settings:section": string | null;
+  "export:message": { child: string; message: unknown };
   /** Settings ▸ Locations moved a folder in another window (`queries`: the saved queries' one). */
   "locations:changed": { from: string; info: LocationsInfo; queries: boolean };
   /** Settings ▸ AI Assistant stored or removed an API key in another window. */

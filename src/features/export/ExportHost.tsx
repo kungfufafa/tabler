@@ -1,8 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useAction } from "@/features/palette/actions";
 import { ExportDialog } from "./ExportDialog";
 import { createJobToast } from "./jobToast";
 import { useSingleHost } from "./singleHost";
+import { isMock } from "@/lib/ipc/transport";
+import { startExportWindowHost } from "./nativeWindow";
 import {
   exportProgressToast,
   openExportTablesForActiveTab,
@@ -28,6 +30,7 @@ const openFromShortcut = () => void openExportTablesForActiveTab();
  */
 export function ExportHost() {
   const owner = useSingleHost(EXPORT_HOST);
+  const [native, setNative] = useState(false);
   useAction("export.open", owner ? openFromShortcut : null);
   useEffect(() => {
     if (!owner) return;
@@ -39,5 +42,23 @@ export function ExportHost() {
       job.sync(null);
     };
   }, [owner]);
-  return owner ? <ExportDialog /> : null;
+  useEffect(() => {
+    if (!owner || isMock) return;
+    let gone = false;
+    let dispose: (() => void) | undefined;
+    void startExportWindowHost((active) => {
+      if (!gone) setNative(active);
+    })
+      .then((stop) => {
+        if (gone) stop();
+        else dispose = stop;
+      })
+      .catch((error: unknown) => console.warn("[export] native window host failed", error));
+    return () => {
+      gone = true;
+      dispose?.();
+      setNative(false);
+    };
+  }, [owner]);
+  return owner && !native ? <ExportDialog /> : null;
 }

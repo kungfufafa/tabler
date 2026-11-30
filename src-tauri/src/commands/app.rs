@@ -106,13 +106,59 @@ pub async fn window_open_settings(
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 
+#[tauri::command]
+pub async fn window_open_export(app: AppHandle, webview: Webview) -> Result<String, AppError> {
+    // Android and iOS: refused, and the renderer shows Export Tables as the dialog in the one
+    // window (`windows::one_window`).
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::open_export_window(&app, webview.label())
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub fn window_export_message(
+    app: AppHandle,
+    webview: Webview,
+    child: String,
+    message: serde_json::Value,
+) -> Result<(), AppError> {
+    windows::send_export_message(&app, webview.label(), &child, message)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub fn window_close_export(
+    app: AppHandle,
+    webview: Webview,
+    child: String,
+) -> Result<(), AppError> {
+    use tauri::Manager;
+    let registry = app.state::<WindowRegistry>();
+    if registry.export_peer(webview.label(), &child).as_deref() != Some(child.as_str()) {
+        return Err(AppError::Internal("invalid export window owner".into()));
+    }
+    // Unpaired before it is destroyed (the event comes later): the owner may open another at once.
+    registry.forget_export(&child);
+    if let Some(window) = app.get_webview_window(&child) {
+        window
+            .destroy()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// The section the Settings window was opened on (once; `None` in any other window).
 #[tauri::command]
 pub fn window_take_settings_section(
     webview: Webview,
     registry: State<'_, WindowRegistry>,
 ) -> Option<String> {
-    windows::is_aux_window(webview.label())
+    (webview.label() == windows::SETTINGS_WINDOW)
         .then(|| registry.take_settings_section())
         .flatten()
 }

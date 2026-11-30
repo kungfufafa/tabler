@@ -173,6 +173,12 @@ export function closeExport(): void {
   useExportStore.setState({ open: false });
 }
 
+/** A picker result belongs only to the dialog session that opened it. */
+export function isExportSessionCurrent(session: number): boolean {
+  const state = useExportStore.getState();
+  return state.open && state.session === session;
+}
+
 /** "Show" on the progress toast: the dialog again, on the running export's progress. */
 export function reopenExport(): void {
   useExportStore.setState((s) => (s.run ? { open: true } : s));

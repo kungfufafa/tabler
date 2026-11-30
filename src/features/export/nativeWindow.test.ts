@@ -1,0 +1,348 @@
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import { ipc, type ConnectionInfo, type ExportTablesRequest } from "@/lib/ipc";
+import { mockEmit } from "@/lib/ipc/mock/transport";
+import { appInBackground } from "@/features/notify/notify";
+import { useConnectionsStore } from "@/stores/connections";
+import { useTabsStore } from "@/stores/tabs";
+import {
+  EXPORT_WINDOW_READY_MS,
+  startExportWindowHost,
+  type ChildMessage,
+  type ExportSnapshot,
+} from "./nativeWindow";
+import * as store from "./store";
+import {
+  closeExport,
+  openExport,
+  openExportTables,
+  resetExportStore,
+  useExportStore,
+} from "./store";
+
+const CHILD = "export-abc";
+const users = { schema: "public", name: "users" };
+
+let info: ConnectionInfo;
+let stop: (() => void) | undefined;
+let open: MockInstance<typeof ipc.windows.openExport>;
+let sent: MockInstance<typeof ipc.windows.exportMessage>;
+let closed: MockInstance<typeof ipc.windows.closeExport>;
+const native = vi.fn<(active: boolean) => void>();
+
+/** What the child window (or the backend, for `destroyed`) sends to this workspace window. */
+const fromChild = (message: ChildMessage | { type: "destroyed" }, child = CHILD) =>
+  mockEmit("export:message", { child, message });
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const snapshots = () =>
+  sent.mock.calls.map(([child, message]) => ({ child, message: message as ExportSnapshot }));
+const session = () => useExportStore.getState().session;
+
+async function start() {
+  stop = await startExportWindowHost(native);
+}
+
+beforeEach(async () => {
+  resetExportStore();
+  useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+  info = await ipc.connections.connect("p-local-pg");
+  useConnectionsStore.getState().add(info);
+  native.mockReset();
+  open = vi.spyOn(ipc.windows, "openExport").mockResolvedValue(CHILD);
+  sent = vi.spyOn(ipc.windows, "exportMessage").mockResolvedValue(undefined);
+  closed = vi.spyOn(ipc.windows, "closeExport").mockResolvedValue(undefined);
+});
+
+afterEach(() => {
+  stop?.();
+  stop = undefined;
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("startExportWindowHost", () => {
+  it("opens a window for Export Tables and hides the in-window dialog while it is built", async () => {
+    await start();
+    expect(open).not.toHaveBeenCalled();
+    openExportTables(info.connectionId, [users]);
+    expect(open).toHaveBeenCalledOnce();
+    // Before the window exists: no flash of the dialog it replaces.
+    expect(native).toHaveBeenLastCalledWith(true);
+    await flush();
+    // Nothing is sent before the child listens.
+    expect(sent).not.toHaveBeenCalled();
+    fromChild({ type: "ready" });
+    expect(snapshots()).toHaveLength(1);
+    expect(snapshots()[0]).toMatchObject({
+      child: CHILD,
+      message: {
+        type: "snapshot",
+        session: session(),
+        target: { connectionId: info.connectionId, source: { kind: "tables" } },
+        connection: { info: { connectionId: info.connectionId } },
+        run: null,
+        error: null,
+      },
+    });
+    // A change of the export's state reaches the child, in order.
+    useExportStore.setState({ error: "disk full" });
+    expect(snapshots()).toHaveLength(2);
+    expect(snapshots()[1]!.message.error).toBe("disk full");
+    expect(snapshots()[1]!.message.sequence).toBeGreaterThan(snapshots()[0]!.message.sequence);
+  });
+
+  it("takes the child's ready that arrives before the open call answers", async () => {
+    let answer!: (label: string) => void;
+    open.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await start();
+    openExportTables(info.connectionId, [users]);
+    fromChild({ type: "ready" });
+    expect(snapshots()).toHaveLength(1);
+    answer(CHILD);
+    await flush();
+    expect(closed).not.toHaveBeenCalled();
+    expect(native).toHaveBeenLastCalledWith(true);
+  });
+
+  it("leaves a single-result export to the in-window dialog", async () => {
+    await start();
+    openExport({ connectionId: info.connectionId, source: { kind: "table", table: users } });
+    await flush();
+    expect(open).not.toHaveBeenCalled();
+    expect(native).not.toHaveBeenCalledWith(true);
+  });
+
+  it("falls back to the in-window dialog when the window cannot be opened", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    open.mockRejectedValue(new Error("no window"));
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    expect(native).toHaveBeenLastCalledWith(false);
+    expect(warn).toHaveBeenCalled();
+    // Not tried again for this export; the next one gets a new try.
+    useExportStore.setState({ error: "x" });
+    expect(open).toHaveBeenCalledOnce();
+    closeExport();
+    open.mockResolvedValue(CHILD);
+    openExportTables(info.connectionId, [users]);
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back when the window never becomes ready", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await start();
+    vi.useFakeTimers();
+    openExportTables(info.connectionId, [users]);
+    await vi.advanceTimersByTimeAsync(EXPORT_WINDOW_READY_MS - 1);
+    expect(native).toHaveBeenLastCalledWith(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(native).toHaveBeenLastCalledWith(false);
+    expect(closed).toHaveBeenCalledWith(CHILD);
+    expect(warn).toHaveBeenCalled();
+    expect(useExportStore.getState().open).toBe(true);
+  });
+
+  it("closes the window with the export, and one that was still being built", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    closeExport();
+    expect(closed).toHaveBeenCalledWith(CHILD);
+    expect(native).toHaveBeenLastCalledWith(false);
+
+    closed.mockClear();
+    let answer!: (label: string) => void;
+    open.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    openExportTables(info.connectionId, [users]);
+    closeExport();
+    expect(native).toHaveBeenLastCalledWith(false);
+    answer("export-late");
+    await flush();
+    expect(closed).toHaveBeenCalledWith("export-late");
+    expect(sent).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes the window when its connection goes away", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    expect(closed).toHaveBeenCalledWith(CHILD);
+    expect(native).toHaveBeenLastCalledWith(false);
+    // The export goes with its connection: no dialog for it comes up instead.
+    expect(useExportStore.getState().open).toBe(false);
+  });
+
+  it("a connection lost mid-export closes the form; the progress toast carries on", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    useExportStore.setState({
+      run: {
+        exportId: "e1",
+        connectionId: info.connectionId,
+        path: "/tmp/out",
+        startedAt: 0,
+        expectedRows: null,
+        rows: 0,
+        bytes: 0,
+        cancelling: false,
+      },
+    });
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    expect(closed).toHaveBeenCalledWith(CHILD);
+    // Closed, so the run's failure (if any) is reported in a toast, not in a hidden form.
+    expect(useExportStore.getState().open).toBe(false);
+    useExportStore.setState({ run: null });
+  });
+
+  it("reopened while the closed one is still being built: no dialog shows in between", async () => {
+    let answer!: (label: string) => void;
+    open.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    await start();
+    openExportTables(info.connectionId, [users]);
+    closeExport();
+    expect(native).toHaveBeenLastCalledWith(false);
+    openExportTables(info.connectionId, [users]);
+    expect(native).toHaveBeenLastCalledWith(true);
+    // The window being built is the one this export gets.
+    expect(open).toHaveBeenCalledOnce();
+    answer(CHILD);
+    await flush();
+    fromChild({ type: "ready" });
+    expect(closed).not.toHaveBeenCalled();
+    expect(snapshots()).toHaveLength(1);
+    expect(native).toHaveBeenLastCalledWith(true);
+  });
+
+  it("counts its focused Export window as Tabler in front (no OS notification)", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    const blurred = { hasFocus: () => false, visibilityState: "visible" as const };
+    // Another window's says nothing about this one.
+    fromChild({ type: "focus", focused: true }, "export-other");
+    expect(appInBackground(blurred)).toBe(true);
+    fromChild({ type: "ready" });
+    fromChild({ type: "focus", focused: true });
+    expect(appInBackground(blurred)).toBe(false);
+    fromChild({ type: "focus", focused: false });
+    expect(appInBackground(blurred)).toBe(true);
+    fromChild({ type: "focus", focused: true });
+    // Gone with the window.
+    closeExport();
+    expect(appInBackground(blurred)).toBe(true);
+  });
+
+  it("gives way to the workspace's unsaved-changes prompt (close window, quit)", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    // Any prompt of the workspace (closing tabs, the window, quitting) is under the Export window.
+    useTabsStore.setState({ closeRequest: { kind: "tabs", ids: [] } as never });
+    expect(useExportStore.getState().open).toBe(false);
+    expect(closed).toHaveBeenCalledWith(CHILD);
+    useTabsStore.setState({ closeRequest: null });
+
+    // Also while the window is still being built.
+    closed.mockClear();
+    let answer!: (label: string) => void;
+    open.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    openExportTables(info.connectionId, [users]);
+    useTabsStore.setState({ closeRequest: { kind: "window" } as never });
+    expect(useExportStore.getState().open).toBe(false);
+    answer("export-late");
+    await flush();
+    expect(closed).toHaveBeenCalledWith("export-late");
+    useTabsStore.setState({ closeRequest: null });
+  });
+
+  it("does what the child asks, for the current export only", async () => {
+    const run = vi.spyOn(store, "runExportTables").mockResolvedValue(null);
+    const cancel = vi.spyOn(ipc.exports, "cancel").mockResolvedValue(undefined);
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    const reqs = [{ exportId: "e1", target: "/tmp/out", tables: [users] }] as ExportTablesRequest[];
+    const labels = [{ database: null }];
+
+    // Another window's child, an earlier export and another connection are ignored.
+    fromChild({ type: "close", session: session() }, "export-other");
+    fromChild({ type: "close", session: session() - 1 });
+    fromChild({ type: "run", session: session(), connectionId: "other", reqs, labels });
+    expect(useExportStore.getState().open).toBe(true);
+    expect(run).not.toHaveBeenCalled();
+
+    fromChild({ type: "run", session: session(), connectionId: info.connectionId, reqs, labels });
+    expect(run).toHaveBeenCalledWith(info.connectionId, reqs, { labels });
+    // Cancel Export: the running export of this session only.
+    useExportStore.setState({
+      run: {
+        exportId: "e1",
+        connectionId: info.connectionId,
+        path: "/tmp/out",
+        startedAt: 0,
+        expectedRows: null,
+        rows: 0,
+        bytes: 0,
+        cancelling: false,
+      },
+    });
+    fromChild({ type: "cancel", session: session() - 1 });
+    expect(cancel).not.toHaveBeenCalled();
+    fromChild({ type: "cancel", session: session() });
+    expect(cancel).toHaveBeenCalledWith("e1");
+    await flush();
+    useExportStore.setState({ run: null });
+
+    // "Export Single Table…": the in-window dialog takes over with that table.
+    fromChild({
+      type: "single",
+      session: session(),
+      connectionId: info.connectionId,
+      table: users,
+    });
+    expect(useExportStore.getState().target?.source).toEqual({ kind: "table", table: users });
+    expect(closed).toHaveBeenCalledWith(CHILD);
+    expect(native).toHaveBeenLastCalledWith(false);
+  });
+
+  it("closes the export when the child asks, and shows the dialog if the child dies", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    fromChild({ type: "close", session: session() });
+    expect(useExportStore.getState().open).toBe(false);
+
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    // Destroyed without asking (its page crashed): the export is still open, in the dialog.
+    fromChild({ type: "destroyed" });
+    expect(native).toHaveBeenLastCalledWith(false);
+    expect(useExportStore.getState().open).toBe(true);
+    const opens = open.mock.calls.length;
+    useExportStore.setState({ error: "x" });
+    expect(open).toHaveBeenCalledTimes(opens);
+  });
+
+  it("stops: closes its window and no longer follows the store", async () => {
+    await start();
+    openExportTables(info.connectionId, [users]);
+    await flush();
+    fromChild({ type: "ready" });
+    stop?.();
+    stop = undefined;
+    expect(closed).toHaveBeenCalledWith(CHILD);
+    sent.mockClear();
+    useExportStore.setState({ error: "x" });
+    fromChild({ type: "ready" });
+    expect(sent).not.toHaveBeenCalled();
+  });
+});

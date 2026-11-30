@@ -800,6 +800,10 @@ export const ipc = {
      */
     openSettings: (section: string | null = null) =>
       invoke<void>("window_open_settings", { section }),
+    openExport: () => invoke<string>("window_open_export"),
+    exportMessage: (child: string, message: unknown) =>
+      invoke<void>("window_export_message", { child, message }),
+    closeExport: (child: string) => invoke<void>("window_close_export", { child }),
     /** The section the Settings window was opened on (once; null in any other window). */
     takeSettingsSection: () => invoke<string | null>("window_take_settings_section"),
   },

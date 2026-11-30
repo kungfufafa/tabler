@@ -25,6 +25,7 @@ import { openExportCurrentPage } from "@/features/table-tab/gridActions";
 import { runResultsOf } from "./allResults";
 import { NotifyHost } from "@/features/notify/NotifyHost";
 import { ExportHost } from "./ExportHost";
+import * as destination from "./destination";
 import { EXPORT_OPTIONS_KEY } from "./options";
 import {
   closeExport,
@@ -134,6 +135,55 @@ afterEach(() => {
 });
 
 describe("ExportDialog", () => {
+  it("ignores a save picker result from a closed and reopened export", async () => {
+    const user = userEvent.setup();
+    await setup();
+    const dialog = await openFromShortcut();
+    let finish!: (path: string | null) => void;
+    const picker = vi.spyOn(destination, "pickExportPath").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const run = vi.spyOn(ipc.exports, "run");
+    await user.click(exportButton(dialog));
+    expect(picker).toHaveBeenCalledOnce();
+    act(() => closeExport());
+    await openFromShortcut();
+    await act(async () => {
+      finish("/tmp/old.csv");
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(useExportStore.getState().open).toBe(true);
+    expect(localStorage.getItem(EXPORT_OPTIONS_KEY)).toBeNull();
+  });
+
+  it("ignores a folder picker result after the tables export was closed", async () => {
+    const user = userEvent.setup();
+    await setup();
+    act(() => openExportTables(info.connectionId, [{ schema: "public", name: "users" }]));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(within(dialog).getByText(/· 1 of \d+ tables/)).toBeInTheDocument());
+    await user.click(within(dialog).getByRole("radio", { name: "CSV" }));
+    let finish!: (path: string | null) => void;
+    const picker = vi.spyOn(destination, "pickExportFolder").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const run = vi.spyOn(ipc.exports, "runTables");
+    await user.click(exportButton(dialog));
+    expect(picker).toHaveBeenCalledOnce();
+    act(() => closeExport());
+    await act(async () => {
+      finish("/tmp/old-export");
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(localStorage.getItem(EXPORT_OPTIONS_KEY)).toBeNull();
+  });
+
   it("the table tab\u2019s Export button exports its rows with its filter and sort", async () => {
     const user = userEvent.setup();
     const tabId = await setup();

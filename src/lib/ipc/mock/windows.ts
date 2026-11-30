@@ -102,6 +102,15 @@ registerMock("window_open_settings", ({ section }) => {
   return null;
 });
 
+// The browser has no native child webview; the export host falls back to its in-page dialog.
+registerMock("window_open_export", () => {
+  throw new Error("Native export window unavailable");
+});
+registerMock("window_export_message", () => {
+  throw new Error("Native export window unavailable");
+});
+registerMock("window_close_export", () => null);
+
 let settingsSectionTaken = false;
 
 /** A `?view=settings` tab's `?section=`, once (the parked section of the real window). */

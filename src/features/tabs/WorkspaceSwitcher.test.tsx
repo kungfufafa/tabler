@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { actions } from "@/features/palette/actions";
 import type { ConnectionInfo } from "@/lib/ipc";
@@ -75,6 +75,39 @@ describe("Show Workspaces", () => {
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Search workspaces" }), { key: "Enter" });
     expect(useConnectionsStore.getState().activeId).toBe("b");
     expect(useWorkspaceSwitcher.getState().open).toBe(false);
+  });
+
+  it("restores focus after closing without switching workspaces", async () => {
+    render(
+      <KeyboardProvider>
+        <button type="button">Previous focus</button>
+        <WorkspaceSwitcherHost />
+      </KeyboardProvider>,
+    );
+    const previous = screen.getByRole("button", { name: "Previous focus" });
+    previous.focus();
+    act(() => useWorkspaceSwitcher.setState({ open: true }));
+    const search = screen.getByRole("textbox", { name: "Search workspaces" });
+    expect(search).toHaveFocus();
+    fireEvent.keyDown(search, { key: "Escape" });
+    await waitFor(() => expect(previous).toHaveFocus());
+  });
+
+  it("focuses the active tab surface after switching workspaces", async () => {
+    render(
+      <KeyboardProvider>
+        <button type="button">Previous focus</button>
+        <div data-scope="grid" tabIndex={-1} aria-label="Active grid" />
+        <WorkspaceSwitcherHost />
+      </KeyboardProvider>,
+    );
+    const previous = screen.getByRole("button", { name: "Previous focus" });
+    previous.focus();
+    act(() => useWorkspaceSwitcher.setState({ open: true }));
+    const search = screen.getByRole("textbox", { name: "Search workspaces" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "Enter" });
+    await waitFor(() => expect(screen.getByLabelText("Active grid")).toHaveFocus());
   });
 
   it("filters, and its last row opens the connection manager", () => {

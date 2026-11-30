@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { ipc, toIpcError } from "@/lib/ipc";
 import { broadcastEvent, listenEvent, RENDERER_ID } from "@/lib/ipc/events";
-import { isSettingsWindow } from "@/lib/windowKind";
+import { windowView } from "@/lib/windowKind";
 import { authenticateOwner } from "./biometric";
 import {
   attemptsLeft,
@@ -58,12 +58,13 @@ export interface LockState {
 }
 
 /**
- * Whether this window starts locked when a passcode is set. Not the Settings window: it opens only
- * from a window that is unlocked (a locked window refuses Settings…), so it is no app startup. It
- * still locks like the others (Lock Tabler, the idle timer, the system).
+ * Whether this window starts locked when a passcode is set: the app windows only. The Settings
+ * window and an Export window open only from a window that is unlocked (a locked window refuses
+ * Settings… and Export…), so they are no app startup. They still lock like the others (Lock
+ * Tabler, the idle timer, the system).
  */
 function startsLocked(): boolean {
-  return !isSettingsWindow();
+  return windowView() === "app";
 }
 
 function initialState(): LockState {

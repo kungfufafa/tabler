@@ -11,11 +11,20 @@ export interface OsNotice {
 
 /** Whether the window is in the background (another app is active, or it is hidden). */
 export function appInBackground(doc: Pick<Document, "hasFocus" | "visibilityState"> = document) {
+  if (ownedWindowFocused) return false;
   try {
     return doc.visibilityState === "hidden" || !doc.hasFocus();
   } catch {
     return false;
   }
+}
+
+/** A window this one owns (its Export window) has the focus: the user is in Tabler. */
+let ownedWindowFocused = false;
+
+/** Set by the owner of such a window (`features/export/nativeWindow.ts`). */
+export function setOwnedWindowFocused(focused: boolean): void {
+  ownedWindowFocused = focused;
 }
 
 function askedBefore(): boolean {
