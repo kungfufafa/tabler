@@ -992,9 +992,10 @@ fn show_welcome_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Option<S
 
 /// Settings… (⌘,): brings the one Settings window ([`SETTINGS_WINDOW`]) to the front, building it
 /// when it is not open, and shows `section` in it (none: the section it shows, or showed last).
-/// A new window is centred on the window it was opened from (`from`, else the window menu items
-/// act on), at TablePlus's size; it is hidden until its renderer has laid the section out. Windows
-/// and Linux: no native title bar (the renderer draws its close button and drag area, like
+/// On Windows it opens centred in the active work area, like TablePlus Preferences; on macOS and
+/// Linux it is centred on the window it was opened from (`from`, else the window menu items act
+/// on). It uses TablePlus's size and stays hidden until its renderer has laid the section out.
+/// Windows and Linux: no native title bar (the renderer draws its close button and drag area, like
 /// TablePlus); macOS: a standard title bar titled "Settings".
 pub fn open_settings_window<R: Runtime>(
     app: &AppHandle<R>,
@@ -1062,8 +1063,8 @@ pub fn open_export_window<R: Runtime>(app: &AppHandle<R>, owner: &str) -> tauri:
         config.visible = false;
         config.center = true;
         (config.x, config.y) = (None, None);
-        // Centred on its workspace, like the Settings window: logical coordinates in the
-        // configuration here, physical ones after the build on Windows (mixed-DPI monitors).
+        // Centred on its workspace: logical coordinates in the configuration here, physical
+        // ones after the build on Windows (mixed-DPI monitors).
         #[cfg(not(target_os = "windows"))]
         if let (Ok(pos), Ok(size), Ok(scale)) = (
             parent.outer_position(),
@@ -1610,7 +1611,7 @@ fn ask_settings_section<R: Runtime>(
 }
 
 /// Builds the Settings window (see [`open_settings_window`]).
-fn build_settings_window<R: Runtime>(app: &AppHandle<R>, from: Option<&str>) -> tauri::Result<()> {
+fn build_settings_window<R: Runtime>(app: &AppHandle<R>, _from: Option<&str>) -> tauri::Result<()> {
     let mut config = main_window_config(app);
     config.label = SETTINGS_WINDOW.to_string();
     config.title = "Settings".to_string();
@@ -1629,7 +1630,8 @@ fn build_settings_window<R: Runtime>(app: &AppHandle<R>, from: Option<&str>) -> 
         config.hidden_title = false;
         config.traffic_light_position = None;
     }
-    let from = from
+    #[cfg(not(target_os = "windows"))]
+    let from = _from
         .filter(|l| !is_aux_window(l))
         .map(str::to_string)
         .or_else(|| target_label(app))
@@ -1660,22 +1662,6 @@ fn build_settings_window<R: Runtime>(app: &AppHandle<R>, from: Option<&str>) -> 
     // Shown by its renderer once the section is laid out, so it never shows empty.
     config.visible = false;
     let window = WebviewWindowBuilder::from_config(app, &config)?.build()?;
-    #[cfg(target_os = "windows")]
-    if let Some(from) = from
-        && let (Ok(pos), Ok(size), Ok(scale)) = (
-            from.outer_position(),
-            from.outer_size(),
-            from.scale_factor(),
-        )
-        && let Some((x, y)) = centered_physical_on(
-            (pos.x, pos.y, size.width, size.height),
-            SETTINGS_SIZE,
-            scale,
-        )
-        && let Err(e) = window.set_position(tauri::PhysicalPosition { x, y })
-    {
-        log::warn!("could not centre the Settings window on its parent: {e}");
-    }
     #[cfg(all(desktop, not(target_os = "macos")))]
     if let Err(e) = own_title_bar(&window).and_then(|()| fit_to_work_area(&window, false)) {
         log::warn!("could not set up the Settings window: {e}");
