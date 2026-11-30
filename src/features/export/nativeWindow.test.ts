@@ -6,6 +6,7 @@ import { mockEmit } from "@/lib/ipc/mock/transport";
 import { appInBackground } from "@/features/notify/notify";
 import { resetLockForTests, useLockStore } from "@/features/lock/store";
 import { startIdleTimer } from "@/features/lock/idle";
+import { changeSafeModeLevel } from "@/features/safety/setLevel";
 import { closeSettings, useSettingsDialog } from "@/features/settings/store";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTabsStore } from "@/stores/tabs";
@@ -434,26 +435,37 @@ describe("startExportWindowHost", () => {
     },
   );
 
-  it.each(["host changed", "could not verify"] as const)(
-    "closes the draft when the same profile reconnects (%s)",
-    async (reason) => {
+  it.each([
+    { change: "host", keepsDraft: false },
+    { change: "unverified source", keepsDraft: false },
+    { change: "Safe Mode", keepsDraft: true },
+  ])(
+    "retains draft: $keepsDraft when reconnecting after $change",
+    async ({ change, keepsDraft }) => {
       const profile = await ipc.profiles.duplicate(info.profileId);
       const old = await ipc.connections.connect(profile.id);
       try {
         useConnectionsStore.getState().add(old);
         await start();
         openExportTables(old.connectionId, [users]);
-        store.saveTablesExportDraft(session(), selectedTablesDraft());
+        const draft = selectedTablesDraft();
+        store.saveTablesExportDraft(session(), draft);
         const pickerIsCurrent = store.currentExportSelection();
         expect(pickerIsCurrent()).toBe(true);
 
-        if (reason === "host changed") {
+        if (change === "host") {
           await ipc.profiles.save({
             profile: { ...profile, host: "other-db.example.com" },
             password: null,
             sshPassword: null,
             sshPassphrase: null,
             clearPassword: false,
+          });
+        } else if (change === "Safe Mode") {
+          const oldMode = profile.options.safeMode;
+          const nextMode = oldMode === "alert" ? "alertNonSelect" : "alert";
+          expect(await changeSafeModeLevel(old, nextMode)).toMatchObject({
+            options: { safeMode: nextMode },
           });
         } else {
           vi.spyOn(ipc.connections, "sameSource").mockRejectedValueOnce(new Error("not found"));
@@ -468,7 +480,11 @@ describe("startExportWindowHost", () => {
           currentDatabase: old.currentDatabase,
         });
         expect(replacement.connectionId).not.toBe(old.connectionId);
-        expect(useExportStore.getState()).toMatchObject({ open: false, tablesDraft: null });
+        expect(useExportStore.getState()).toMatchObject(
+          keepsDraft
+            ? { open: true, target: { connectionId: replacement.connectionId }, tablesDraft: draft }
+            : { open: false, tablesDraft: null },
+        );
         expect(pickerIsCurrent()).toBe(false);
         await ipc.connections.disconnect(replacement.connectionId);
       } finally {
