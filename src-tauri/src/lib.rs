@@ -1229,6 +1229,7 @@ pub fn run() {
             commands::connections::connect,
             commands::connections::disconnect,
             commands::connections::list_connections,
+            commands::connections::same_connection_source,
             commands::connections::ping,
             commands::connections::switch_database,
             commands::conn_extras::get_connection_encoding,

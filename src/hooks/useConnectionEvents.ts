@@ -2,7 +2,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { profileKeys } from "@/features/connections/useConnections";
-import { retargetTablesExport } from "@/features/export/store";
+import { reconcileTablesExportReconnect, useExportStore } from "@/features/export/store";
 import { useAction } from "@/features/palette/actions";
 import {
   IpcError,
@@ -375,7 +375,12 @@ export function bannerState(conn: OpenConnection | null, busy: boolean): BannerS
  * focus and schema, open tabs follow it, and caches keyed by the old id are dropped. Returns false
  * (and changes nothing) when the old connection is no longer open.
  */
-export function migrateConnection(oldId: string, info: ConnectionInfo, qc: QueryClient): boolean {
+export function migrateConnection(
+  oldId: string,
+  info: ConnectionInfo,
+  qc: QueryClient,
+  sameSource = false,
+): boolean {
   const old = useConnectionsStore.getState().byId[oldId];
   if (!old) return false;
   const newId = info.connectionId;
@@ -393,12 +398,14 @@ export function migrateConnection(oldId: string, info: ConnectionInfo, qc: Query
     else order.splice(position, 1, newId);
     return { byId, order, activeId: s.activeId === oldId ? newId : s.activeId };
   });
-  if (
-    newId !== oldId &&
-    info.profileId === old.info.profileId &&
-    info.currentDatabase === old.info.currentDatabase
-  )
-    retargetTablesExport(oldId, newId);
+  if (newId !== oldId) {
+    const keepDraft =
+      sameSource &&
+      info.profileId === old.info.profileId &&
+      info.currentDatabase === old.info.currentDatabase &&
+      info.currentUser === old.info.currentUser;
+    reconcileTablesExportReconnect(oldId, keepDraft ? newId : null);
+  }
 
   qc.removeQueries({ predicate: (q) => q.queryKey.includes(oldId) });
   void qc.invalidateQueries({ queryKey: profileKeys.all });
@@ -502,10 +509,17 @@ async function runReconnect(
     opened = fresh.connectionId;
     const current = openConnection(connectionId) ?? conn;
     const info = await restoreDatabase(fresh, current.info.currentDatabase);
+    const { open, target, run } = useExportStore.getState();
+    const sameSource =
+      open &&
+      !run &&
+      target?.source.kind === "tables" &&
+      target.connectionId === connectionId &&
+      (await ipc.connections.sameSource(connectionId, info.connectionId).catch(() => false));
     // Counted just before the old session is released (that is what stops them).
     const stopped = force ? runningQueryCount(connectionId) : 0;
     // `migrateConnection` also releases the old session on the server.
-    if (!migrateConnection(connectionId, info, qc)) {
+    if (!migrateConnection(connectionId, info, qc, sameSource)) {
       release(fresh.connectionId);
       return "failed";
     }

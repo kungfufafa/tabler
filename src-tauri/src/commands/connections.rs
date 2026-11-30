@@ -613,6 +613,36 @@ pub async fn list_connections(state: State<'_, AppState>) -> Result<Vec<Connecti
     Ok(out)
 }
 
+fn same_source_settings(a: &ConnectionProfile, b: &ConnectionProfile) -> bool {
+    a.id == b.id
+        && a.driver == b.driver
+        && a.host == b.host
+        && a.port == b.port
+        && a.user == b.user
+        && a.sqlite_path == b.sqlite_path
+        && a.ssh == b.ssh
+        && a.ssl == b.ssl
+        && a.ssl_ca_path == b.ssl_ca_path
+        && a.options == b.options
+}
+
+/// Compare the settings used to open the two sessions, not the mutable saved profile.
+#[tauri::command]
+pub async fn same_connection_source(
+    state: State<'_, AppState>,
+    old_id: Uuid,
+    new_id: Uuid,
+) -> Result<bool, AppError> {
+    let old = state.connection(old_id).await?;
+    let new = state.connection(new_id).await?;
+    if !same_source_settings(&old.profile, &new.profile) {
+        return Ok(false);
+    }
+    let old = old.info().await;
+    let new = new.info().await;
+    Ok(old.current_database == new.current_database && old.current_user == new.current_user)
+}
+
 #[tauri::command]
 pub async fn ping(
     app: AppHandle,
@@ -795,6 +825,26 @@ mod tests {
             updated_at: String::new(),
             last_connected_at: None,
         }
+    }
+
+    #[test]
+    fn reconnect_checks_the_session_settings_even_when_the_profile_id_and_database_match() {
+        let original = mysql_over_ssh();
+        let mut restored = original.clone();
+        restored.name = "Renamed".into();
+        assert!(same_source_settings(&original, &restored));
+
+        let mut different_host = restored.clone();
+        different_host.host = Some("10.0.0.6".into());
+        assert!(!same_source_settings(&original, &different_host));
+
+        let mut different_tunnel = restored.clone();
+        different_tunnel.ssh.as_mut().unwrap().host = "other-bastion".into();
+        assert!(!same_source_settings(&original, &different_tunnel));
+
+        let mut different_file = restored;
+        different_file.sqlite_path = Some("/other.sqlite".into());
+        assert!(!same_source_settings(&original, &different_file));
     }
 
     #[test]

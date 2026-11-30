@@ -900,6 +900,8 @@ export const ipc = {
       }),
     disconnect: (connectionId: string) => invoke<void>("disconnect", { connectionId }),
     list: () => invoke<ConnectionInfo[]>("list_connections"),
+    sameSource: (oldId: string, newId: string) =>
+      invoke<boolean>("same_connection_source", { oldId, newId }),
     ping: (connectionId: string) => invoke<ConnStatus>("ping", { connectionId }),
     acceptHostKey: (profileId: string, fingerprint: string, persistToKnownHosts = false) =>
       invoke<void>("accept_host_key", { profileId, fingerprint, persistToKnownHosts }),

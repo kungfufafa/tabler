@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
-import { migrateConnection } from "@/hooks/useConnectionEvents";
+import { reconnectConnection } from "@/hooks/useConnectionEvents";
 import { ipc, type ConnectionInfo, type ExportTablesRequest } from "@/lib/ipc";
 import { mockEmit } from "@/lib/ipc/mock/transport";
 import { appInBackground } from "@/features/notify/notify";
@@ -17,6 +17,7 @@ import {
 } from "./nativeWindow";
 import * as store from "./store";
 import { loadExportOptions } from "./options";
+import type { TablesExportDraft } from "./TablesExportForm";
 import {
   closeExport,
   openExport,
@@ -42,6 +43,21 @@ const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const snapshots = () =>
   sent.mock.calls.map(([child, message]) => ({ child, message: message as ExportSnapshot }));
 const session = () => useExportStore.getState().session;
+
+function selectedTablesDraft(): TablesExportDraft {
+  const options = loadExportOptions();
+  return {
+    options,
+    rememberedEncoding: options.encoding,
+    encodingTouched: false,
+    batchText: "10",
+    search: "users",
+    expanded: [null],
+    opened: [null],
+    checked: ["users"],
+    pending: [],
+  };
+}
 
 async function start() {
   stop = await startExportWindowHost(native);
@@ -394,26 +410,16 @@ describe("startExportWindowHost", () => {
       await start();
       openExportTables(info.connectionId, [users]);
       await flush();
-      const options = loadExportOptions();
-      const draft = {
-        options,
-        rememberedEncoding: options.encoding,
-        encodingTouched: false,
-        batchText: "10",
-        search: "users",
-        expanded: [null],
-        opened: [null],
-        checked: ["users"],
-        pending: [],
-      };
+      const draft = selectedTablesDraft();
       store.saveTablesExportDraft(session(), draft);
       const pickerIsCurrent = store.currentExportSelection();
       expect(pickerIsCurrent()).toBe(true);
       if (locked) useLockStore.setState({ status: "locked", lockCount: 1 });
-      const connectionId = "replacement-connection";
-      expect(
-        migrateConnection(info.connectionId, { ...info, connectionId }, new QueryClient()),
-      ).toBe(true);
+      expect(await reconnectConnection(info.connectionId, new QueryClient(), { force: true })).toBe(
+        "reconnected",
+      );
+      const connectionId = useConnectionsStore.getState().activeId!;
+      expect(connectionId).not.toBe(info.connectionId);
       if (locked) useLockStore.setState({ status: "unlocked" });
       await flush();
       expect(useExportStore.getState()).toMatchObject({
@@ -425,6 +431,50 @@ describe("startExportWindowHost", () => {
       useConnectionsStore.getState().remove(connectionId);
       await flush();
       expect(useExportStore.getState().open).toBe(false);
+    },
+  );
+
+  it.each(["host changed", "could not verify"] as const)(
+    "closes the draft when the same profile reconnects (%s)",
+    async (reason) => {
+      const profile = await ipc.profiles.duplicate(info.profileId);
+      const old = await ipc.connections.connect(profile.id);
+      try {
+        useConnectionsStore.getState().add(old);
+        await start();
+        openExportTables(old.connectionId, [users]);
+        store.saveTablesExportDraft(session(), selectedTablesDraft());
+        const pickerIsCurrent = store.currentExportSelection();
+        expect(pickerIsCurrent()).toBe(true);
+
+        if (reason === "host changed") {
+          await ipc.profiles.save({
+            profile: { ...profile, host: "other-db.example.com" },
+            password: null,
+            sshPassword: null,
+            sshPassphrase: null,
+            clearPassword: false,
+          });
+        } else {
+          vi.spyOn(ipc.connections, "sameSource").mockRejectedValueOnce(new Error("not found"));
+        }
+        expect(
+          await reconnectConnection(old.connectionId, new QueryClient(), { force: true }),
+        ).toBe("reconnected");
+        const replacement =
+          useConnectionsStore.getState().byId[useConnectionsStore.getState().activeId!]!.info;
+        expect(replacement).toMatchObject({
+          profileId: old.profileId,
+          currentDatabase: old.currentDatabase,
+        });
+        expect(replacement.connectionId).not.toBe(old.connectionId);
+        expect(useExportStore.getState()).toMatchObject({ open: false, tablesDraft: null });
+        expect(pickerIsCurrent()).toBe(false);
+        await ipc.connections.disconnect(replacement.connectionId);
+      } finally {
+        await ipc.connections.disconnect(old.connectionId);
+        await ipc.profiles.delete(profile.id);
+      }
     },
   );
 

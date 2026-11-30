@@ -210,12 +210,14 @@ export function saveTablesExportDraft(session: number, tablesDraft: TablesExport
     useExportStore.setState({ tablesDraft });
 }
 
-export function retargetTablesExport(oldId: string, connectionId: string): void {
-  useExportStore.setState((s) =>
-    s.open && !s.run && s.target?.connectionId === oldId && s.target.source.kind === "tables"
+export function reconcileTablesExportReconnect(oldId: string, connectionId: string | null): void {
+  useExportStore.setState((s) => {
+    if (!s.open || s.run || s.target?.connectionId !== oldId || s.target.source.kind !== "tables")
+      return s;
+    return connectionId
       ? { target: { ...s.target, connectionId }, session: s.session + 1 }
-      : s,
-  );
+      : { open: false, tablesDraft: null };
+  });
 }
 
 /** A picker result belongs only to the session that opened it, before any intervening lock. */
