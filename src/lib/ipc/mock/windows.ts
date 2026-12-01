@@ -106,6 +106,26 @@ registerMock("window_open_settings", ({ section }) => {
 registerMock("window_open_export", () => {
   throw new Error("Native export window unavailable");
 });
+registerMock("window_open_connection_picker", () => {
+  throw new Error("Native connection picker unavailable");
+});
+registerMock("window_select_connection_kind", () => {
+  throw new Error("Native connection picker unavailable");
+});
+registerMock("window_close_connection_picker", () => null);
+registerMock("window_hide_connection_children", () => null);
+registerMock("window_connection_picker_action", () => {
+  throw new Error("Native connection picker unavailable");
+});
+registerMock("window_open_connection_form", () => {
+  throw new Error("Native connection form unavailable");
+});
+registerMock("window_take_connection_form_kind", () => null);
+registerMock("window_take_connection_form_profile_id", () => null);
+registerMock("window_take_connection_form_prefill", () => null);
+registerMock("window_close_connection_form", () => null);
+registerMock("window_connection_form_result", () => null);
+registerMock("window_connection_form_dirty", () => null);
 registerMock("window_export_message", () => {
   throw new Error("Native export window unavailable");
 });

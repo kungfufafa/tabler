@@ -26,9 +26,8 @@ function GlobalEffects() {
 }
 
 /**
- * The Settings window's share of `GlobalEffects`: the theme, the menu items it handles
- * (`menu:action`, see `menu_route` in src-tauri/src/windows.rs) and the build's info (General ▸
- * the running version). No tabs, connections or workspace actions.
+ * Auxiliary windows share the theme, their native menu handling, and the build info. They do not
+ * install workspace-wide connection or tab effects.
  */
 function AuxEffects() {
   useTheme();

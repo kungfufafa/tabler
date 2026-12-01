@@ -19,6 +19,7 @@ import type { CompletionMetadata } from "./bindings/CompletionMetadata";
 import type { ConnStatus } from "./bindings/ConnStatus";
 import type { ConnectionInfo } from "./bindings/ConnectionInfo";
 import type { ConnectionProfile } from "./bindings/ConnectionProfile";
+import type { DatabaseKind } from "./bindings/DatabaseKind";
 import type { ConnectionTag } from "./bindings/ConnectionTag";
 import type { ConnectionsFilePreview } from "./bindings/ConnectionsFilePreview";
 import type { ExportConnectionsRequest } from "./bindings/ExportConnectionsRequest";
@@ -800,6 +801,28 @@ export const ipc = {
      */
     openSettings: (section: string | null = null) =>
       invoke<void>("window_open_settings", { section }),
+    openConnectionPicker: () => invoke<string>("window_open_connection_picker"),
+    selectConnectionKind: (kind: DatabaseKind) =>
+      invoke<void>("window_select_connection_kind", { kind }),
+    closeConnectionPicker: () => invoke<void>("window_close_connection_picker"),
+    hideConnectionChildren: (hidden: boolean) =>
+      invoke<void>("window_hide_connection_children", { hidden }),
+    connectionPickerAction: (action: "import" | "new-group") =>
+      invoke<void>("window_connection_picker_action", { action }),
+    openConnectionForm: (
+      kind: DatabaseKind,
+      profileId: string | null = null,
+      prefill: unknown = null,
+    ) => invoke<string>("window_open_connection_form", { kind, profileId, prefill }),
+    takeConnectionFormKind: () => invoke<DatabaseKind | null>("window_take_connection_form_kind"),
+    takeConnectionFormProfileId: () =>
+      invoke<string | null>("window_take_connection_form_profile_id"),
+    takeConnectionFormPrefill: () => invoke<unknown>("window_take_connection_form_prefill"),
+    closeConnectionForm: () => invoke<void>("window_close_connection_form"),
+    connectionFormResult: (profileId: string, connect: boolean, notice: string | null = null) =>
+      invoke<void>("window_connection_form_result", { profileId, connect, notice }),
+    connectionFormDirty: (dirty: boolean, title: string) =>
+      invoke<void>("window_connection_form_dirty", { dirty, title }),
     openExport: () => invoke<string>("window_open_export"),
     exportMessage: (child: string, message: unknown) =>
       invoke<void>("window_export_message", { child, message }),

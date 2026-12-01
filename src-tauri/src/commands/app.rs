@@ -5,6 +5,7 @@ use crate::drivers::registry;
 use crate::error::AppError;
 use crate::shell::QuitState;
 use crate::types::app::AppInfo;
+use crate::types::driver::KindId;
 use crate::types::window::WindowHandoff;
 use crate::windows::{self, WindowRegistry};
 
@@ -117,6 +118,182 @@ pub async fn window_open_export(app: AppHandle, webview: Webview) -> Result<Stri
     }
     #[cfg(desktop)]
     windows::open_export_window(&app, webview.label())
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Opens one native database picker owned by the current Welcome / workspace window.
+#[tauri::command]
+pub async fn window_open_connection_picker(
+    app: AppHandle,
+    webview: Webview,
+) -> Result<String, AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::open_connection_picker(&app, webview.label())
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Routes a selected provider from the native picker to its registered owner.
+#[tauri::command]
+pub fn window_select_connection_kind(
+    app: AppHandle,
+    webview: Webview,
+    kind: KindId,
+) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, kind);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::select_connection_kind(&app, webview.label(), kind)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Hides or shows the calling window's connection picker and form children.
+#[tauri::command]
+pub fn window_hide_connection_children(
+    app: AppHandle,
+    webview: Webview,
+    hidden: bool,
+) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, hidden);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::set_connection_children_hidden(&app, webview.label(), hidden)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Cancel the native picker without changing the owner window.
+#[tauri::command]
+pub fn window_close_connection_picker(app: AppHandle, webview: Webview) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::close_connection_picker(&app, webview.label())
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Runs a Welcome-owned footer action from the connection picker.
+#[tauri::command]
+pub fn window_connection_picker_action(
+    app: AppHandle,
+    webview: Webview,
+    action: String,
+) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, action);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::connection_picker_action(&app, webview.label(), &action)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Opens a native connection form for the selected database, owned by the current window.
+#[tauri::command]
+pub async fn window_open_connection_form(
+    app: AppHandle,
+    webview: Webview,
+    kind: KindId,
+    profile_id: Option<Uuid>,
+    prefill: Option<serde_json::Value>,
+) -> Result<String, AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, kind, profile_id, prefill);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::open_connection_form(&app, webview.label(), kind, profile_id, prefill)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// The provider selected for this native connection form.
+#[tauri::command]
+pub fn window_take_connection_form_kind(
+    webview: Webview,
+    registry: State<'_, WindowRegistry>,
+) -> Option<KindId> {
+    registry.connection_form_kind(webview.label())
+}
+
+/// Profile being edited in this native connection form, if it was opened for editing.
+#[tauri::command]
+pub fn window_take_connection_form_profile_id(
+    webview: Webview,
+    registry: State<'_, WindowRegistry>,
+) -> Option<Uuid> {
+    registry.connection_form_profile_id(webview.label())
+}
+
+/// Starting values supplied when this native connection form was opened.
+#[tauri::command]
+pub fn window_take_connection_form_prefill(
+    webview: Webview,
+    registry: State<'_, WindowRegistry>,
+) -> Option<serde_json::Value> {
+    registry.connection_form_prefill(webview.label())
+}
+
+/// Closes this registered native connection form.
+#[tauri::command]
+pub fn window_close_connection_form(app: AppHandle, webview: Webview) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::close_connection_form(&app, webview.label())
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Routes a profile saved or connected in a native form to its owning Welcome/workspace window.
+#[tauri::command]
+pub fn window_connection_form_result(
+    app: AppHandle,
+    webview: Webview,
+    profile_id: Uuid,
+    connect: bool,
+    notice: Option<String>,
+) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, profile_id, connect, notice);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::send_connection_form_result(&app, webview.label(), profile_id, connect, notice)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Reports unsaved edits in a native connection form to its owner window.
+#[tauri::command]
+pub fn window_connection_form_dirty(
+    app: AppHandle,
+    webview: Webview,
+    dirty: bool,
+    title: String,
+) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, dirty, title);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::send_connection_form_dirty(&app, webview.label(), dirty, &title)
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 

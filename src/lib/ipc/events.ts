@@ -1,4 +1,5 @@
 import type { ConnectionStatusEvent } from "./bindings/ConnectionStatusEvent";
+import type { DatabaseKind } from "./bindings/DatabaseKind";
 import type { LocationsInfo } from "./bindings/LocationsInfo";
 import type { SqliteSshEvent } from "./bindings/SqliteSshEvent";
 import type { SshPromptDone } from "./bindings/SshPromptDone";
@@ -38,6 +39,14 @@ type EventMap = {
   /** The Settings window is asked to show this section (Settings… from another window). */
   "settings:section": string | null;
   "export:message": { child: string; message: unknown };
+  /** The Welcome window's native connection picker selected a database. */
+  "connection:picker-selected":
+    | { child: string; action: "select"; kind: DatabaseKind }
+    | { child: string; action: "import" | "new-group" | "cancel" };
+  /** A profile was saved in a native connection form; connect it when requested. */
+  "connection:form-result": { profileId: string; connect: boolean; notice: string | null };
+  /** Unsaved connection-form edits are counted by the owning window's close / quit guard. */
+  "connection:form-dirty": { child: string; dirty: boolean; title: string };
   /** Settings ▸ Locations moved a folder in another window (`queries`: the saved queries' one). */
   "locations:changed": { from: string; info: LocationsInfo; queries: boolean };
   /** Settings ▸ AI Assistant stored or removed an API key in another window. */
