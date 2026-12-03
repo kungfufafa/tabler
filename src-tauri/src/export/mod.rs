@@ -1002,7 +1002,11 @@ pub async fn run_export(
             creates_table = true;
             Some(script_layout(
                 core,
-                &[ScriptTable { meta, context }],
+                &[ScriptTable {
+                    meta,
+                    context,
+                    flags: None,
+                }],
                 s,
                 true,
                 zone.as_deref(),

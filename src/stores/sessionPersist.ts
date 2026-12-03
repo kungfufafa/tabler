@@ -99,6 +99,63 @@ export function rememberedWorkspace(
   return opts.exact ? null : (own[0] ?? null);
 }
 
+/** The most recently closed workspace snapshot, for File ▸ Reopen last closed workspace…. */
+export function mostRecentlyClosedWorkspace(): SessionWorkspace | null {
+  const ws = remembered.find((entry) => !entry.open);
+  return ws ? { ...ws } : null;
+}
+
+/** Connections whose workspace was saved before their tabs closed (`snapshotWorkspaceForClose`). */
+const snapshotted = new Set<string>();
+
+/**
+ * Saves a connection's workspace NOW, while its tabs are still open, and makes the later
+ * `rememberClosedWorkspace` of its disconnect a no-op (it would find the tabs gone and save an
+ * empty workspace over this one).
+ */
+export function snapshotWorkspaceForClose(connectionId: string): void {
+  snapshotted.delete(connectionId);
+  rememberClosedWorkspace(connectionId);
+  snapshotted.add(connectionId);
+}
+
+/** Forgets a snapshot mark whose close did not go on (the next real close saves its own). */
+export function clearWorkspaceSnapshotMark(connectionId: string): void {
+  snapshotted.delete(connectionId);
+}
+
+/** Saves a connection's workspace before disconnect removes its tabs and live connection. */
+export function rememberClosedWorkspace(connectionId: string): void {
+  if (snapshotted.delete(connectionId)) return;
+  const connections = useConnectionsStore.getState();
+  const conn = connections.byId[connectionId];
+  if (!conn) return;
+  const key = workspaceKey({
+    profileId: conn.info.profileId,
+    database: conn.info.currentDatabase,
+  });
+  // A duplicate session of the same profile/database still keeps this workspace open.
+  if (
+    connections.order.some(
+      (id) =>
+        id !== connectionId &&
+        connections.byId[id] !== undefined &&
+        workspaceKey({
+          profileId: connections.byId[id]!.info.profileId,
+          database: connections.byId[id]!.info.currentDatabase,
+        }) === key,
+    )
+  )
+    return;
+  const snapshot = currentSession().workspaces.find((ws) => workspaceKey(ws) === key);
+  if (!snapshot) return;
+  remembered = [
+    { ...snapshot, open: false },
+    ...remembered.filter((ws) => workspaceKey(ws) !== key),
+  ];
+  scheduleSave();
+}
+
 /** Replaces the remembered workspaces (startup). */
 export function setRemembered(workspaces: readonly SessionWorkspace[]): void {
   remembered = workspaces.map((w) => ({ ...w }));
@@ -341,6 +398,7 @@ export function resetSessionForTests(): void {
   teardown?.();
   teardown = null;
   remembered = [];
+  snapshotted.clear();
   restoring.splice(0);
   lastWritten = null;
 }

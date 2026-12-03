@@ -1,7 +1,7 @@
 import { toast } from "sonner";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import { isCoreDriver, kindOf, visibleKinds } from "@/features/drivers/catalog";
+import { databaseKind, isCoreDriver, kindOf, visibleKinds } from "@/features/drivers/catalog";
 import { ipc, isMock, type ConnectionProfile, type DatabaseKind } from "@/lib/ipc";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { liftPath, normalizePath, rebasePath } from "./groups";
@@ -63,7 +63,8 @@ export function openConnectionDialog(
       void openNativeConnectionForm(kindOf(profile), profile.id);
       return;
     }
-    const kind = initialKind ?? (prefill?.values.driver as DatabaseKind | undefined);
+    const prefillDriver = prefill?.values.driver;
+    const kind = initialKind ?? (prefillDriver ? databaseKind(prefillDriver) : undefined);
     if (prefill && !kind) {
       openConnectionPicker(prefill);
       return;

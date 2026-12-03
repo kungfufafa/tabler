@@ -5,6 +5,7 @@ import { ipc, isTauri } from "@/lib/ipc";
 import { broadcastEvent, listenEvent } from "@/lib/ipc/events";
 import { comboFromEvent, isMac } from "@/lib/keys/combo";
 import { windowsChrome } from "@/lib/platform";
+import { useQueryTabsStore } from "@/stores/queryTabs";
 import { hasUnsaved, subscribeWindowWork, useTabsStore } from "@/stores/tabs";
 import { useTableTabsStore } from "@/stores/tableTabs";
 
@@ -281,12 +282,15 @@ export const subscribeUnsaved = (onChange: () => void) => {
   const c = useStructureStore.subscribe(onChange);
   const d = useResultsStore.subscribe(onChange);
   const e = subscribeWindowWork(onChange);
+  // A run starting or finishing changes whether a query tab counts (`registerRunningSource`).
+  const f = useQueryTabsStore.subscribe(onChange);
   return () => {
     a();
     b();
     c();
     d();
     e();
+    f();
   };
 };
 

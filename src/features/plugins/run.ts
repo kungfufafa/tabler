@@ -37,7 +37,7 @@ export async function runPluginCommand(runId: RunId, inv: PluginInvocation): Pro
   const command = findCommand(runId, usePluginsStore.getState().list, pluginStates());
   if (!command) {
     toast.error("This plugin command is not available", {
-      description: "The plugin was disabled or removed (Plugins ▸ Manage Plugins…).",
+      description: "The plugin was disabled or removed (Tools ▸ Manage Plugins…).",
     });
     return;
   }

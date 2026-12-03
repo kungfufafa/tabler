@@ -1,7 +1,9 @@
-import { Check, Plus, Search } from "lucide-react";
+import { Check, Lock, Plus, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { ColorDot } from "@/components/ColorDot";
+import { TagPill } from "@/features/connections/badges";
+import { useProfiles } from "@/features/connections/useConnections";
 import { Kbd } from "@/components/Kbd";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { actions, useAction } from "@/features/palette/actions";
@@ -34,10 +36,11 @@ function Switcher({ onClose }: { onClose: () => void }) {
     for (const id of counts) m.set(id, (m.get(id) ?? 0) + 1);
     return m;
   }, [counts]);
-  const entries = useMemo(
-    () => workspaceEntries(order, byId, tabCounts, query),
-    [order, byId, tabCounts, query],
-  );
+  const profiles = useProfiles().data;
+  const entries = useMemo(() => {
+    const tags = new Map(profiles?.map((p) => [p.id, p.options.tag ?? null]));
+    return workspaceEntries(order, byId, tabCounts, query, (id) => tags.get(id) ?? null);
+  }, [order, byId, tabCounts, query, profiles]);
   // The last row opens the connection manager ("add a workspace").
   const total = entries.length + 1;
   const [selected, setSelected] = useState(() =>
@@ -146,6 +149,10 @@ function Switcher({ onClose }: { onClose: () => void }) {
                 <span className="text-muted-foreground min-w-0 shrink-[3] truncate text-xs">
                   {e.database}
                 </span>
+              )}
+              {e.tag && <TagPill tag={e.tag} />}
+              {e.readOnly && (
+                <Lock className="text-muted-foreground size-3 shrink-0" aria-label="Read-only" />
               )}
               <span className="ml-auto flex shrink-0 items-center gap-2 pl-3">
                 <span className="text-muted-foreground text-xs tabular-nums">

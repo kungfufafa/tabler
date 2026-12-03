@@ -13,6 +13,7 @@ import {
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { DataGrid, type FocusedCell, type GridAction } from "@/features/datagrid/DataGrid";
+import { insertTarget, mysqlLongLat } from "@/features/datagrid/clipboard";
 import { nowValue } from "@/features/datagrid/setValue";
 import {
   acceptsEmpty,
@@ -83,9 +84,11 @@ import { resultData, useResultRowCount } from "@/stores/resultData";
 import { rowsLabel } from "./labels";
 import { resultGridColumns as readOnlyGridColumns, sortedOrder } from "./resultColumns";
 import type { ResultSetInfo } from "./runModel";
+import { useAction } from "@/features/palette/actions";
+import { JumpBar } from "@/features/table-tab/JumpBar";
 import { FindBar } from "./search/FindBar";
 import type { ReplaceEdit } from "./search/model";
-import { useFind } from "./search/store";
+import { closeFind, useFind } from "./search/store";
 
 const NULL: Value = { t: "null" };
 const NO_ROWS: Value[][] = [];
@@ -193,6 +196,10 @@ export function ResultGrid({
   const rows = resultData.get(info.id)?.rows ?? NO_ROWS;
   const editability = useResultEditability(connectionId, info, sql, dialect);
   const target = editability.kind === "editable" ? editability.target : null;
+  const insert = useMemo(() => insertTarget(info.columns), [info.columns]);
+  const serverVersion = useConnectionsStore((s) =>
+    connectionId ? (s.byId[connectionId]?.info.serverVersion ?? "") : "",
+  );
   const staging = useResultsStore((s) => stagingOf(s, info.id));
   const driver = useConnectionsStore((s) =>
     connectionId ? s.byId[connectionId]?.info.driver : undefined,
@@ -445,7 +452,22 @@ export function ResultGrid({
   const find = useFind(tabId);
   const showFind = active && find.open && info.columns.length > 0;
   const [reveal, setReveal] = useState<CellPos | null>(null);
-  const onReveal = useCallback((cell: CellPos) => setReveal({ r: cell.r, c: cell.c }), []);
+  const [jumpOpen, setJumpOpen] = useState(false);
+  const [jumpReveal, setJumpReveal] = useState(false);
+  const [jumpColumn, setJumpColumn] = useState<{ id: string; request: number } | null>(null);
+  const jumpSequence = useRef(0);
+  const onReveal = useCallback((cell: CellPos) => {
+    setJumpReveal(false);
+    setReveal({ r: cell.r, c: cell.c });
+  }, []);
+  const openJump = useCallback(() => {
+    closeFind(tabId);
+    setJumpOpen(true);
+  }, [tabId]);
+  useAction("grid.jump-column", active && info.columns.length > 0 ? openJump : null);
+  useEffect(() => {
+    if (!active) setJumpOpen(false);
+  }, [active]);
   const gridBox = useRef<HTMLDivElement>(null);
   const readOnlyReason = editable
     ? null
@@ -481,6 +503,32 @@ export function ResultGrid({
       className="flex min-h-0 flex-col"
       style={height === undefined ? { height: "100%" } : { height }}
     >
+      <JumpBar
+        open={jumpOpen && active}
+        onOpenChange={setJumpOpen}
+        columns={columns}
+        hidden={columnState.hidden}
+        rowCount={rowCount + inserted.length}
+        getRow={getRow}
+        visibleColumns={visibleColumns}
+        onSelectColumn={(id) => {
+          const column = columns.find((c) => c.id === id);
+          setColumnState((state) => ({
+            ...state,
+            hidden: state.hidden.filter((h) => h !== id && h !== column?.name),
+          }));
+          setJumpColumn({ id, request: ++jumpSequence.current });
+        }}
+        onJumpCell={(cell) => {
+          setJumpReveal(true);
+          setReveal({ r: cell.r, c: cell.c });
+        }}
+        onJumpRow={(rowNumber) => {
+          setJumpReveal(true);
+          setReveal({ r: rowNumber - 1, c: visibleColumns[0] ?? 0 });
+        }}
+        onClose={focusGrid}
+      />
       {showFind && (
         <FindBar
           tabId={tabId}
@@ -514,8 +562,9 @@ export function ResultGrid({
             dialect
               ? {
                   dialect,
-                  schema: target?.table.schema ?? null,
-                  table: target?.table.name ?? info.columns.find((c) => c.table)?.table ?? "result",
+                  schema: insert.schema,
+                  table: insert.name,
+                  mysqlLongLat: mysqlLongLat(dialect, serverVersion),
                 }
               : undefined
           }
@@ -526,8 +575,9 @@ export function ResultGrid({
           onEditCommit={onEditCommit}
           onAction={onAction}
           onFocusCell={onFocusCell}
-          onExportResult={onExport}
-          revealCell={showFind ? reveal : null}
+          onExportResult={info.done ? onExport : undefined}
+          revealCell={showFind || jumpReveal ? reveal : null}
+          jumpColumn={jumpColumn}
         />
       </div>
       {footer}
@@ -615,6 +665,8 @@ export function ResultFooter({
         size="xs"
         className={cn("text-muted-foreground hover:text-foreground px-2 text-[12px]", BAR_HOVER)}
         onClick={onExport}
+        // A running result has nothing to export yet; Export… would read the editor instead.
+        disabled={!info.done}
       >
         Export…
       </Button>

@@ -821,6 +821,9 @@ export function SchemaTree({
     const manual = groups.filter((g) => g.rules === null);
     const inGroup = groupIdOfRow(row.key);
     const current = manual.find((g) => g.id === inGroup) ?? null;
+    // Keep the ordinary TablePlus item menu compact until a manual group exists. New Group…
+    // remains available under New; once groups are in use, these entries make membership handy.
+    if (manual.length === 0 && current === null) return [];
     return groupEntries(
       {
         manual: manual.map((g) => ({ id: g.id, name: g.name })),
@@ -857,9 +860,9 @@ export function SchemaTree({
         readOnly,
         count: tables.length,
         truncatable: tables.filter(canTruncate).length,
+        scriptable: tables.filter((x) => isAlterable(x.kind)).length,
         droppable: tables.filter(canDrop).length,
         isTable: isAlterable(t.kind),
-        renamable: isAlterable(t.kind),
         allPinned: pinScope === null ? null : tables.every((x) => pinned.has(tableKey(x))),
         groups: hasGroups,
         features,
@@ -887,7 +890,6 @@ export function SchemaTree({
         importJson: () => importInto(ctx, "json", t),
         importSql: () => importInto(ctx, "sql", null),
         clone: () => dialog({ kind: "clone", table: t }),
-        rename: () => dialog({ kind: "renameTable", table: t }),
         truncate: () => truncateTables(tables),
         drop: () => dropTables(tables, {}),
         copyScript: (kind) =>
@@ -983,13 +985,6 @@ export function SchemaTree({
         // Instead of the button's click (a preview open): Enter keeps the tab.
         handled();
         openRow(row);
-        return;
-      case "F2":
-        // Rename… from the keyboard (the Windows convention; the grid's F2 edits a cell), only
-        // where the row's menu offers it.
-        handled();
-        if (row.type === "table" && enabledItem(tableEntries(row), "rename"))
-          dialog({ kind: "renameTable", table: row.table });
         return;
       case "Backspace":
       case "Delete":

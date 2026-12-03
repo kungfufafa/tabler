@@ -76,10 +76,10 @@ const GRID_PASSTHROUGH: ReadonlySet<ActionId> = new Set(["grid.quick-look"]);
 
 /**
  * Grid keys that share their chord with a global binding: with no grid handler to run, the global
- * action answers. ⇧⌘C copies the cell value in a grid, but a grid-scoped area with nothing to copy
- * (the structure tab) is still where the console log toggles.
+ * action answers. On Windows, Ctrl+Shift+C copies selected cells in a data grid and toggles the
+ * console log when no grid action is registered.
  */
-const FALLS_BACK_TO_GLOBAL: ReadonlySet<ActionId> = new Set(["grid.copy-cell"]);
+const FALLS_BACK_TO_GLOBAL: ReadonlySet<ActionId> = new Set(["grid.copy-selected-cells"]);
 
 /** ⌘R / ⌥⌘R: the webview would reload the page (and lose every buffer) if nothing stopped it. */
 const RELOAD_KEYS: ReadonlySet<ActionId> = new Set(["workspace.reload", "view.refresh"]);
@@ -94,7 +94,7 @@ let dispatching = 0;
 /**
  * Runs `id` as its keyboard shortcut. Its handler is called synchronously inside, so it can tell
  * (`isShortcutDispatch`) a key from the menu bar or the palette: ⌘. cancels the running query,
- * Connection ▸ Process List… always opens the list.
+ * Tools ▸ Process List… always opens the list.
  */
 export function runShortcut(id: ActionId): void {
   dispatching++;
@@ -121,6 +121,17 @@ export function KeyboardProvider({ children }: { children: ReactNode }) {
       // key types nothing: F10 still pops the app menu from the SQL editor.
       if (!e.metaKey && !e.ctrlKey && !e.altKey && !isFunctionKey(e) && isTextEntry(target)) return;
       const scope = resolveScope(target);
+      // The key that opens Jump, pressed inside the open Jump bar, selects its text again; it is
+      // not the global binding of the same chord (Manage Plugins).
+      if (
+        target?.closest("[data-jump-bar]") &&
+        findShortcut(combo, "grid")?.id === "grid.jump-column"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        target.closest("[data-jump-bar]")?.querySelector("input")?.select();
+        return;
+      }
       const def = findShortcut(combo, scope);
       if (!def) return;
       // The focused CodeMirror editor runs it itself (Toggle Line / Block Comment): its keymap is

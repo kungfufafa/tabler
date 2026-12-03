@@ -8,27 +8,27 @@ export const MOCK_IMPORT_FILES: Record<ImportKind, string> = {
   sql: "/Users/me/Downloads/tabler_dev.sql",
 };
 
-const TITLES: Record<ImportKind, string> = {
+const PROMPT_TITLES: Record<ImportKind, string> = {
   csv: "Import from CSV",
   json: "Import from JSON",
   sql: "Import from SQL Dump",
 };
 
 const FILTERS: Record<ImportKind, Array<{ name: string; extensions: string[] }>> = {
-  csv: [{ name: "CSV", extensions: ["csv", "tsv", "txt"] }],
-  json: [{ name: "JSON", extensions: ["json", "ndjson", "jsonl"] }],
-  sql: [{ name: "SQL dump", extensions: ["sql", "gz"] }],
+  csv: [{ name: "CSV files", extensions: ["csv", "tsv", "txt"] }],
+  json: [{ name: "JSON files", extensions: ["json"] }],
+  sql: [{ name: "SQL dump files", extensions: ["sql", "gz"] }],
 };
 
 /**
- * Asks for the file to import: the native open panel in Tauri (CSV: .csv / .tsv / .txt; JSON:
- * .json / .ndjson / .jsonl; SQL: .sql or gzip-compressed .sql.gz), `window.prompt` in the browser
- * mock. Null = cancelled.
+ * Asks for the file to import: the native Windows panel is titled "Open" like TablePlus (JSON's
+ * filter is `*.json`; the parser also accepts NDJSON when selected through the system's other
+ * files view); `window.prompt` in the browser mock. Null = cancelled.
  */
 export async function pickImportFile(kind: ImportKind): Promise<string | null> {
   if (isMock) {
     const answer = window.prompt(
-      kind === "csv" ? "Import CSV file" : kind === "json" ? "Import JSON file" : "Import SQL dump",
+      PROMPT_TITLES[kind],
       MOCK_IMPORT_FILES[kind],
     );
     const path = answer?.trim();
@@ -36,7 +36,7 @@ export async function pickImportFile(kind: ImportKind): Promise<string | null> {
   }
   const { open } = await import("@tauri-apps/plugin-dialog");
   const picked = await open({
-    title: TITLES[kind],
+    title: "Open",
     multiple: false,
     directory: false,
     filters: FILTERS[kind],

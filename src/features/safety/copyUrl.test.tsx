@@ -113,7 +113,7 @@ describe("Copy as URL", () => {
     render(<SafetyHost />);
     const run = copyConnectionUrl(profile, true);
     const dialog = await screen.findByRole("alertdialog", {
-      name: "Enter the password of Local Postgres to continue",
+      name: /^Enter the password of Local Postgres : [^ ]+ to continue$/,
     });
     expect(dialog).toHaveTextContent("Copy as URL includes the connection's password.");
     expect(within(dialog).queryByRole("button", { name: "Use Touch ID" })).toBeNull();
@@ -148,7 +148,7 @@ describe("Copy as URL", () => {
     render(<SafetyHost />);
     const run = copyConnectionUrl(profile, true);
     const dialog = await screen.findByRole("alertdialog", {
-      name: "Enter the password of Local Postgres to continue",
+      name: /^Enter the password of Local Postgres : [^ ]+ to continue$/,
     });
     const touchId = await within(dialog).findByRole("button", { name: "Use Touch ID" });
     await waitFor(() => expect(touchId).toBeEnabled());

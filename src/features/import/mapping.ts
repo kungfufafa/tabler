@@ -79,6 +79,9 @@ export const QUOTES: ReadonlyArray<{ value: string; label: string }> = [
   { value: " ", label: "Space" },
 ];
 
+const isPrintableAscii = (value: string) =>
+  value.length === 1 && value.charCodeAt(0) >= 0x20 && value.charCodeAt(0) <= 0x7e;
+
 /**
  * The table column each CSV column goes into (null = "Do not import"), by `strategy`:
  * - by name: the header's name equals the column's (case-insensitively for the "Case
@@ -217,7 +220,7 @@ export function loadCsvPrefs(s: StorageLike | null = storage()): CsvWizardPrefs 
     const r = raw as Record<string, unknown>;
     return {
       header: typeof r.header === "boolean" ? r.header : d.header,
-      quote: QUOTES.some((q) => q.value === r.quote) ? (r.quote as string) : d.quote,
+      quote: typeof r.quote === "string" && isPrintableAscii(r.quote) ? r.quote : d.quote,
       emptyAsNull: typeof r.emptyAsNull === "boolean" ? r.emptyAsNull : d.emptyAsNull,
       strategy: MATCH_STRATEGIES.some((m) => m.value === r.strategy)
         ? (r.strategy as MatchStrategy)

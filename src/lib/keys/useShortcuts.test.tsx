@@ -377,15 +377,16 @@ describe("⌘↩, ⌘R and the comment keys", () => {
     expect(discard).toHaveBeenCalledTimes(1);
   });
 
-  it("copies the cell value with ⇧⌘C in a grid and toggles the console log everywhere else", () => {
-    const copyCell = register("grid.copy-cell");
+  it("copies selected cells with ⇧⌘C in a grid and uses the platform console shortcut elsewhere", () => {
+    const copySelected = register("grid.copy-selected-cells");
     const console_ = register("ui.toggle-console");
     const shiftC = { shiftKey: true };
     const grid = mount(`<div data-scope="grid" data-testid="target" tabindex="0"></div>`);
     expect(press(grid, "C", "KeyC", shiftC).defaultPrevented).toBe(true);
-    expect(copyCell).toHaveBeenCalledTimes(1);
+    expect(copySelected).toHaveBeenCalledTimes(1);
     expect(console_).not.toHaveBeenCalled();
     let toggles = 0;
+    const consoleChord = isMac ? { ctrlKey: true } : shiftC;
     for (const markup of [
       `<button type="button" data-testid="target">chrome</button>`,
       `<div data-scope="sidebar"><button data-testid="target">item</button></div>`,
@@ -393,17 +394,17 @@ describe("⌘↩, ⌘R and the comment keys", () => {
     ]) {
       document.body.innerHTML = "";
       const target = mount(markup);
-      expect(press(target, "C", "KeyC", shiftC).defaultPrevented, markup).toBe(true);
+      expect(press(target, "C", "KeyC", consoleChord).defaultPrevented, markup).toBe(true);
       expect(console_, markup).toHaveBeenCalledTimes(++toggles);
     }
-    expect(copyCell).toHaveBeenCalledTimes(1);
+    expect(copySelected).toHaveBeenCalledTimes(1);
   });
 
-  it("⇧⌘C in a grid area with nothing to copy (the structure tab) still toggles the console", () => {
+  it("a shared copy shortcut falls back to the console only on non-Mac platforms", () => {
     const console_ = register("ui.toggle-console");
     const grid = mount(`<div data-scope="grid" data-testid="target" tabindex="0"></div>`);
     expect(press(grid, "C", "KeyC", { shiftKey: true }).defaultPrevented).toBe(true);
-    expect(console_).toHaveBeenCalledTimes(1);
+    expect(console_).toHaveBeenCalledTimes(isMac ? 0 : 1);
     // Neither handler: the key is spent in a grid like any grid key it refuses.
     document.body.innerHTML = "";
     offs.splice(0).forEach((off) => off());

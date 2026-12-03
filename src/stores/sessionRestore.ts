@@ -7,7 +7,7 @@ import { editorOf } from "@/features/editor/language";
 import { LARGE_FILE_BYTES, LARGE_GZ_BYTES } from "@/features/editor/largeFile";
 import { applyToEditor, markSaved, seedEditor } from "@/features/editor/editorStates";
 import { usePaletteStore } from "@/features/palette/store";
-import { connectWorkspace, switchDatabase } from "@/features/sidebar/switchDatabase";
+import { connectWorkspace, switchDatabase, workspaceOf } from "@/features/sidebar/switchDatabase";
 import { schemaKeys } from "@/features/sidebar/useSchemaTree";
 import { filterMemoryKey } from "@/features/table-tab/filterMemory";
 import { recallColumnLayout } from "@/features/table-tab/tableViewMemory";
@@ -35,6 +35,7 @@ import {
   installSessionPersistence,
   isRestoring,
   loadSession,
+  mostRecentlyClosedWorkspace,
   rememberedWorkspace,
   setRemembered,
 } from "./sessionPersist";
@@ -67,6 +68,11 @@ export interface RestoreResult {
   restored: number;
   /** Tabs left out, by title (missing table or file). */
   skipped: string[];
+  /**
+   * Table tabs reopened without checking that their table exists (the lookup failed: a lost
+   * connection or a refused catalog query is not a missing table).
+   */
+  unchecked?: string[];
 }
 
 /** The schema whose table list a saved table lives in (`null`: the connection's default). */
@@ -100,7 +106,7 @@ async function existingTables(
         });
         out.set(schema, new Set(tables.map((t) => t.name)));
       } catch {
-        // Cannot tell: leave those tabs out rather than open tabs that fail.
+        // Cannot tell: the tabs come back and say so (a failed lookup is not a missing table).
         out.set(schema, null);
       }
     }),
@@ -162,14 +168,19 @@ export async function restoreWorkspaceTabs(
   const dialect = editorOf(conn.info)?.dialect ?? null;
   const restored: Tab[] = [];
   const skipped: string[] = [];
+  const unchecked: string[] = [];
   let activeId: string | null = null;
   for (const t of wanted) {
     const id = crypto.randomUUID();
     if (t.kind === "table") {
-      if (!tables?.get(t.table.schema)?.has(t.table.name)) {
-        skipped.push(t.title === t.table.name ? tableKey(t.table).replace(/^\./, "") : t.title);
+      const label = t.title === t.table.name ? tableKey(t.table).replace(/^\./, "") : t.title;
+      const known = tables?.get(t.table.schema) ?? null;
+      if (known && !known.has(t.table.name)) {
+        skipped.push(label);
         continue;
       }
+      // A failed lookup is not a missing table: the tab comes back (and says it was not checked).
+      if (!known) unchecked.push(label);
       restored.push({ id, kind: t.view, connectionId, table: { ...t.table }, title: t.title });
       // A tab handed over with its filter bar (a link's windowMode=isolated, Move Tab to New
       // Window): its rows seed the tab's state before it mounts, from the first page. The
@@ -224,7 +235,7 @@ export async function restoreWorkspaceTabs(
   const onScreen = useConnectionsStore.getState().activeId === connectionId;
   if (activeId && onScreen && visible?.connectionId !== connectionId)
     useTabsStore.getState().activate(activeId);
-  return { restored: restored.length, skipped };
+  return { restored: restored.length, skipped, ...(unchecked.length > 0 ? { unchecked } : {}) };
 }
 
 /**
@@ -245,12 +256,22 @@ function reportMoved(
   });
 }
 
-function reportSkipped(name: string, skipped: readonly string[]): void {
-  if (skipped.length === 0) return;
-  const list = skipped.slice(0, 5).join(", ") + (skipped.length > 5 ? "…" : "");
-  toast.warning(`Some tabs of ${name} were not reopened`, {
-    description: `No longer there: ${list}.`,
-  });
+const shortList = (names: readonly string[]) =>
+  names.slice(0, 5).join(", ") + (names.length > 5 ? "…" : "");
+
+function reportSkipped(
+  name: string,
+  skipped: readonly string[],
+  unchecked: readonly string[] = [],
+): void {
+  if (skipped.length > 0)
+    toast.warning(`Some tabs of ${name} were not reopened`, {
+      description: `No longer there: ${shortList(skipped)}.`,
+    });
+  if (unchecked.length > 0)
+    toast.warning(`Could not check some tabs of ${name}`, {
+      description: `Reopened without checking that they still exist: ${shortList(unchecked)}.`,
+    });
 }
 
 /**
@@ -370,12 +391,17 @@ export async function restoreAtStartup(deps: StartupDeps): Promise<void> {
         reopened.set(workspaceKey(ws), connectionId);
         const located = await restoreLocation(deps.qc, connectionId, ws);
         // Off the saved database only the SQL Query tabs come back (`restored` counts them).
-        const { restored, skipped } = await restoreWorkspaceTabs(deps.qc, connectionId, ws, {
-          tables: located && getPrefs().reopenWorkspaces,
-        });
+        const { restored, skipped, unchecked } = await restoreWorkspaceTabs(
+          deps.qc,
+          connectionId,
+          ws,
+          {
+            tables: located && getPrefs().reopenWorkspaces,
+          },
+        );
         const info = useConnectionsStore.getState().byId[connectionId]?.info;
         const name = info?.name ?? "the workspace";
-        reportSkipped(name, skipped);
+        reportSkipped(name, skipped, unchecked);
         if (!located && ws.database)
           reportMoved(name, restored, info?.currentDatabase, ws.database);
       } catch (err) {
@@ -402,6 +428,65 @@ export async function restoreAtStartup(deps: StartupDeps): Promise<void> {
   if (target && useConnectionsStore.getState().byId[target]) {
     useConnectionsStore.getState().setActive(target);
     useUiStore.getState().setView("workspace");
+  }
+}
+
+let reopeningLastClosed = false;
+
+/** File ▸ Reopen last closed workspace…: reconnects and restores the full saved workspace. */
+export async function reopenLastClosedWorkspace(qc: QueryClient | undefined): Promise<void> {
+  const ws = mostRecentlyClosedWorkspace();
+  if (!ws) {
+    toast.info("No recently closed workspace");
+    return;
+  }
+  if (!qc) {
+    toast.error("Could not reopen the workspace");
+    return;
+  }
+  if (reopeningLastClosed) return;
+  reopeningLastClosed = true;
+  try {
+    const existing = workspaceOf(ws.profileId, ws.database);
+    if (existing) {
+      useConnectionsStore.getState().setActive(existing);
+      useUiStore.getState().setView("workspace");
+      return;
+    }
+
+    const token = beginRestoring(ws);
+    let connectionId: string | null = null;
+    try {
+      // Suppress the ordinary connect-time restore: an explicit Reopen action always brings back
+      // table and tool tabs even when automatic workspace restoration is disabled in Preferences.
+      connectionId = await connectWorkspace(qc, ws.profileId, ws.database);
+      if (!connectionId) return;
+      bindRestoring(token, connectionId);
+      const located = await restoreLocation(qc, connectionId, ws);
+      const { restored, skipped, unchecked } = await restoreWorkspaceTabs(qc, connectionId, ws, {
+        tables: located,
+      });
+      const name = useConnectionsStore.getState().byId[connectionId]?.info.name ?? "the workspace";
+      reportSkipped(name, skipped, unchecked);
+      if (!located && ws.database)
+        reportMoved(
+          name,
+          restored,
+          useConnectionsStore.getState().byId[connectionId]?.info.currentDatabase,
+          ws.database,
+        );
+      useConnectionsStore.getState().setActive(connectionId);
+      useUiStore.getState().setView("workspace");
+    } catch (err) {
+      console.warn("[session] reopen workspace failed", err);
+      toast.error("Could not restore the workspace", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      endRestoring(token, connectionId !== null);
+    }
+  } finally {
+    reopeningLastClosed = false;
   }
 }
 
@@ -464,8 +549,8 @@ export function installConnectRestore(qc: QueryClient): void {
             tables: getPrefs().reopenWorkspaces && sameDatabase,
           });
       void restore
-        .then(({ restored, skipped }) => {
-          reportSkipped(conn.info.name, skipped);
+        .then(({ restored, skipped, unchecked }) => {
+          reportSkipped(conn.info.name, skipped, unchecked);
           // Off the saved database only the SQL Query tabs come back (`restored` counts them).
           if (!sameDatabase && ws.database)
             reportMoved(conn.info.name, restored, currentDatabase, ws.database);
@@ -569,11 +654,11 @@ export async function openHandoff(deps: HandoffDeps): Promise<string | null> {
   }
   if (ws.tabs.length > 0) {
     const name = useConnectionsStore.getState().byId[connectionId]?.info.name ?? "the workspace";
-    const { skipped } = await restoreWorkspaceTabs(deps.qc, connectionId, ws, {
+    const { skipped, unchecked } = await restoreWorkspaceTabs(deps.qc, connectionId, ws, {
       tables: true,
       autoSave: false,
     });
-    reportSkipped(name, skipped);
+    reportSkipped(name, skipped, unchecked);
   }
   return connectionId;
 }

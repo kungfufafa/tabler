@@ -712,6 +712,7 @@ export function TriggersSection({
                 what="Trigger"
                 name={r.name}
                 status={r.status}
+                addKeys={shortcutFor("grid.new-row")}
                 onAdd={editable ? onAdd : undefined}
                 onEdit={() => onOpen(r.key)}
                 editLabel={editable ? "Edit Trigger…" : "Show Trigger"}

@@ -1,4 +1,5 @@
 import { QuietLoading } from "@/components/QuietLoading";
+import { Square } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -27,8 +28,10 @@ import { nowValue } from "@/features/datagrid/setValue";
 import {
   acceptsEmpty,
   buildGridColumns,
+  layoutColumns,
   fkPairs,
   fksOf,
+  type CellPos,
   type ColumnState,
   type FkRef,
   type GridColumn,
@@ -38,6 +41,9 @@ import { MISSING } from "@/features/documents/formats";
 import { driverLabel } from "@/features/drivers/catalog";
 import { useDriverUi } from "@/features/drivers/registry";
 import { openSqlInNewQueryTab } from "@/features/editor/openSql";
+import { FindBar } from "@/features/editor/search/FindBar";
+import type { ReplaceEdit } from "@/features/editor/search/model";
+import { closeFind, openFind, useFind } from "@/features/editor/search/store";
 import { openExportForActiveTab } from "@/features/export/store";
 import { openImport } from "@/features/import/store";
 import { setRowContext } from "@/features/commit/rowContext";
@@ -63,6 +69,7 @@ import { rowKeyFor } from "@/features/staging/toPayload";
 import { ViewSwitch } from "@/features/tabs/ViewSwitch";
 import {
   ipc,
+  isCancelled,
   type BrowsePage,
   type Conjunction,
   type RowKey,
@@ -88,6 +95,7 @@ import {
 import { BottomBarFrame } from "./BarParts";
 import { TableBottomBar } from "./BottomBar";
 import { FilterBar } from "./FilterBar";
+import { JumpBar } from "./JumpBar";
 import { focusFilterRow } from "./filterFocus";
 import { filterMemoryKey, initialFilterState, rememberFilters } from "./filterMemory";
 import { joinSql } from "./joinSql";
@@ -114,7 +122,7 @@ import {
   rememberColumnLayout,
   useDefaultOrder,
 } from "./tableViewMemory";
-import { rowKeys, useRowCount, useTableMeta, useTableRows } from "./useTableRows";
+import { rowKeys, useLoadStop, useRowCount, useTableMeta, useTableRows } from "./useTableRows";
 
 const NULL: Value = { t: "null" };
 
@@ -256,6 +264,7 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
   }, [memoryKey, tab.id, state.filters, state.conjunction, state.filtersVisible]);
   const staging = state.staging;
   const pending = pendingCount(staging);
+  const find = useFind(tab.id);
   const setInspector = useInspectorStore((s) => s.set);
   const rootRef = useRef<HTMLDivElement>(null);
   const focusGrid = () =>
@@ -352,7 +361,15 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
     }),
     [state.offset, state.limit, cursorAt, state.sort, state.filters],
   );
-  const rows = useTableRows(connectionId, table, request, state.refreshToken, pending > 0);
+  const loadStop = useLoadStop();
+  const rows = useTableRows(
+    connectionId,
+    table,
+    request,
+    state.refreshToken,
+    pending > 0,
+    loadStop,
+  );
   // A slow page, sort or filter: the old rows stay (no dimming) and a thin bar under the header
   // says new ones are coming. Fast loads show nothing.
   const refreshing = useDelayedFlag(rows.isFetching && !rows.isPending, 400);
@@ -374,7 +391,13 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
     state.refreshToken,
     meta.data !== undefined && countAuto,
     estimate,
+    loadStop,
   );
+  // A load that takes a while (a big table, a slow server) can be stopped; the page and the count
+  // are stopped together. A stopped page shows "Load cancelled", not an error.
+  const [exactCounting, setExactCounting] = useState(false);
+  const stoppable = useDelayedFlag(rows.isFetching || count.isFetching || exactCounting, 1000);
+  const loadCancelled = rows.isError && isCancelled(rows.error);
 
   useEffect(() => {
     if (rows.data)
@@ -501,6 +524,22 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
     if (!key) return;
     setStaging((s) => setCell(s, key, c, value, originalOf(r)));
   };
+  /** Find & Replace stages the loaded page as one undo step, just like query-result replacement. */
+  const stageFindReplacements = useCallback(
+    (values: readonly ReplaceEdit[]) => {
+      if (!editable || !page) return false;
+      const edits: CellEdit[] = [];
+      for (const { r, c, value } of values) {
+        const row = viewRows[r];
+        if (!row || !columns[c]?.editable || row.status === "deleted") continue;
+        edits.push({ rowKey: row.key, col: c, value, original: page.rows[r] });
+      }
+      if (edits.length === 0) return false;
+      setStaging((s) => setCells(s, edits));
+      return true;
+    },
+    [editable, page, viewRows, columns, setStaging],
+  );
 
   // ---- the right sidebar's row details ----------------------------------------
   /** The latest rows, for callbacks handed out earlier (the inspector's `edit`). */
@@ -581,6 +620,53 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
   /** Rows selected in the grid (indexes into `viewRows`): several make the sidebar a bulk edit. */
   const [selectedIdx, setSelectedIdx] = useState<number[]>([]);
   const hiddenColumns = state.columnState.hidden;
+  const visibleSearchColumns = useMemo(
+    () => layoutColumns(columns, state.columnState).src,
+    [columns, state.columnState],
+  );
+  const [columnsOpen, setColumnsOpen] = useState(false);
+  const [jumpColumnOpen, setJumpColumnOpen] = useState(false);
+  const [jumpColumn, setJumpColumn] = useState<{ id: string; request: number } | null>(null);
+  const [revealCell, setRevealCell] = useState<CellPos | null>(null);
+  const jumpColumnSequence = useRef(0);
+  const [pendingJumpPage, setPendingJumpPage] = useState<{
+    offset: number;
+    localRow: number;
+  } | null>(null);
+
+  const openJump = useCallback(() => {
+    closeFind(tab.id);
+    update(tab.id, { filtersVisible: false });
+    setJumpColumnOpen(true);
+  }, [tab.id, update]);
+  useAction("grid.columns", isActive ? () => setColumnsOpen((open) => !open) : null);
+  useAction("grid.jump-column", isActive && metaColumns?.length ? openJump : null);
+
+  useEffect(() => {
+    if (!pendingJumpPage) return;
+    // The page was turned (or sorted) away before the jump landed: it is over.
+    if (state.offset !== pendingJumpPage.offset) {
+      setPendingJumpPage(null);
+      return;
+    }
+    if (rows.isFetching) return;
+    setPendingJumpPage(null);
+    if (rows.isError) return;
+    if (pendingJumpPage.localRow >= viewRows.length) {
+      toast.message(`Row ${pendingJumpPage.offset + pendingJumpPage.localRow + 1} does not exist`);
+      if (viewRows.length > 0)
+        setRevealCell({ r: viewRows.length - 1, c: visibleSearchColumns[0] ?? 0 });
+      return;
+    }
+    setRevealCell({ r: pendingJumpPage.localRow, c: visibleSearchColumns[0] ?? 0 });
+  }, [
+    pendingJumpPage,
+    state.offset,
+    rows.isFetching,
+    rows.isError,
+    viewRows.length,
+    visibleSearchColumns,
+  ]);
   /**
    * The selected rows as one bulk edit, when there are several and `r` is one of them: the first
    * row's values, the columns that differ, and every changed column.
@@ -946,10 +1032,8 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
   );
   useAction("grid.redo", isActive && canRedo(staging) ? () => setStaging((s) => redo(s)) : null);
   useAction("view.structure", isActive ? () => setView(tab.id, "structure") : null);
-  const [columnsOpen, setColumnsOpen] = useState(false);
   /** Rows selected in the grid (the bottom bar's "N of M rows selected"). */
   const [selectedRows, setSelectedRows] = useState(0);
-  useAction("grid.columns", isActive ? () => setColumnsOpen((open) => !open) : null);
   // ⌘J (the foreign key of the focused cell) is the grid's own: with several keys it asks which.
   /** ⌘← / ⌘→ in the grid: the previous / next page (like the bottom bar's ‹ ›). */
   const turnPage = (dir: -1 | 1) => {
@@ -1007,12 +1091,12 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
     };
   };
   /** Quick Look on a blob cut to its preview: the whole stored value. */
-  const loadFullValue = async (r: number, c: number): Promise<Value> => {
+  const loadFullValue = async (r: number, c: number, signal?: AbortSignal): Promise<Value> => {
     const row = viewRows[r];
     const key = row && row.status !== "inserted" ? backendKeys.get(row.key) : undefined;
     const column = columns[c];
     if (!key || !column) throw new Error("This value is not stored yet");
-    return ipc.browse.cell(connectionId, table, key, column.name);
+    return ipc.browse.cell(connectionId, table, key, column.name, { signal });
   };
 
   /**
@@ -1102,18 +1186,35 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
    * Replaces the (estimated) row count with an exact one (`count.data`, then the tab's slice): it
    * goes under the key the shown count was fetched with, estimate setting included.
    */
-  const countExactly = () =>
-    void ipc.browse
-      .count(connectionId, table, filterGroup, true)
+  // The exact count the user asked for can scan the whole table: it is stoppable like the loads
+  // (and cancelled with the tab).
+  const exactCount = useRef<AbortController | null>(null);
+  useEffect(() => () => exactCount.current?.abort(), []);
+  const countExactly = () => {
+    const ctl = new AbortController();
+    const linked = loadStop.link(ctl.signal);
+    exactCount.current = ctl;
+    setExactCounting(true);
+    ipc.browse
+      .count(connectionId, table, filterGroup, true, null, { signal: linked.signal })
       .then((c) =>
         qc.setQueryData(
           rowKeys.count(connectionId, table, filterGroup, state.refreshToken, estimate),
           c,
         ),
       )
-      .catch((e: unknown) =>
-        toast.error("Could not count the rows", { description: errorWithHint(e) }),
-      );
+      .catch((e: unknown) => {
+        if (!isCancelled(e))
+          toast.error("Could not count the rows", { description: errorWithHint(e) });
+      })
+      .finally(() => {
+        linked.release();
+        if (exactCount.current === ctl) {
+          exactCount.current = null;
+          setExactCounting(false);
+        }
+      });
+  };
   /** `[+ Row]`: the grid's own "new row" (it focuses the row once it shows up). */
   const addRow = () => {
     focusGrid();
@@ -1124,19 +1225,48 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
     if (!state.filtersVisible) setFilterFocus((n) => n + 1);
     update(tab.id, (s) => ({ filtersVisible: !s.filtersVisible }));
   };
-  const onToggleColumn = (name: string, visible: boolean) =>
+  const onApplyColumns = (visible: string[]) =>
     update(tab.id, (s) => {
-      const hidden = visible
-        ? s.columnState.hidden.filter((h) => h !== name)
-        : [...s.columnState.hidden, name];
-      // Never every column: an empty grid has no header left to bring them back from.
       const all = meta.data?.columns ?? [];
-      if (!visible && all.length > 0 && all.every((c) => hidden.includes(c.name))) return {};
+      if (visible.length === 0) return {};
+      const visibleSet = new Set(visible);
+      const hidden = all
+        .filter((column) => !visibleSet.has(column.name))
+        .map((column) => column.name);
       return { columnState: { ...s.columnState, hidden } };
     });
 
   const onSortChange = (sort: SortSpec[]) => guarded(() => update(tab.id, { sort, offset: 0 }));
   const onColumnStateChange = (columnState: ColumnState) => update(tab.id, { columnState });
+  const selectJumpColumn = (columnId: string) => {
+    const column = meta.data?.columns.find((c) => c.name === columnId);
+    update(tab.id, (s) => ({
+      columnState: {
+        ...s.columnState,
+        hidden: s.columnState.hidden.filter((id) => id !== columnId && id !== column?.name),
+      },
+    }));
+    setJumpColumn({ id: columnId, request: ++jumpColumnSequence.current });
+    setJumpColumnOpen(false);
+  };
+  const jumpToRow = (rowNumber: number, scope: "page" | "table") => {
+    const firstColumn = visibleSearchColumns[0] ?? 0;
+    if (scope === "page" || byCursor) {
+      setRevealCell({ r: rowNumber - 1, c: firstColumn });
+      return;
+    }
+    const { limit, offset } = state;
+    const target = Math.floor((rowNumber - 1) / limit) * limit;
+    const localRow = rowNumber - 1 - target;
+    if (target === offset) {
+      setRevealCell({ r: localRow, c: firstColumn });
+      return;
+    }
+    guarded(() => {
+      setPendingJumpPage({ offset: target, localRow });
+      update(tab.id, { offset: target });
+    });
+  };
 
   // The view switch stays reachable while the metadata loads or failed to.
   if (meta.isPending || meta.isError) {
@@ -1196,16 +1326,68 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
           onFocusData={focusGrid}
         />
       )}
+      <JumpBar
+        open={jumpColumnOpen}
+        onOpenChange={setJumpColumnOpen}
+        columns={columns}
+        hidden={hiddenColumns}
+        rowCount={viewRows.length}
+        getRow={getRow}
+        visibleColumns={visibleSearchColumns}
+        rowOffset={byCursor ? 0 : state.offset}
+        totalRows={count.data?.count ?? null}
+        canJumpWholeTable={!byCursor && countable}
+        onSelectColumn={selectJumpColumn}
+        onJumpCell={setRevealCell}
+        onJumpRow={jumpToRow}
+        onClose={focusGrid}
+      />
+      {find.open && (
+        <FindBar
+          tabId={tab.id}
+          targetLabel="table"
+          rowCount={viewRows.length}
+          getRow={getRow}
+          columns={columns}
+          visibleColumns={visibleSearchColumns}
+          readOnlyReason={readOnlyReason ?? null}
+          onReveal={setRevealCell}
+          onReplace={stageFindReplacements}
+          onClose={focusGrid}
+        />
+      )}
       {noKey && editable && (
         <div className="border-warning/40 bg-warning/10 text-warning min-h-6 shrink-0 border-b px-3 py-1 text-xs">
           This table has no primary key: edits match every column of the original row and affect at
           most one row.
         </div>
       )}
-      <div className="min-h-0 flex-1">
+      <div className="relative min-h-0 flex-1">
+        {stoppable && (
+          <Button
+            variant="outline"
+            size="xs"
+            className="bg-surface absolute top-8 right-3 z-10 shadow-sm"
+            aria-label="Stop loading"
+            onClick={loadStop.stop}
+          >
+            <Square className="fill-current" aria-hidden />
+            Stop
+          </Button>
+        )}
         {rows.isError ? (
-          <EmptyState title="Could not load the rows" description={errorWithHint(rows.error)}>
-            <Button variant="outline" size="sm" onClick={() => void rows.refetch()}>
+          <EmptyState
+            title={loadCancelled ? "Load cancelled" : "Could not load the rows"}
+            description={loadCancelled ? "The load was stopped." : errorWithHint(rows.error)}
+          >
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                void rows.refetch();
+                if (count.isError) void count.refetch();
+              }}
+            >
               Try Again
             </Button>
             {clearFiltersButton}
@@ -1262,6 +1444,8 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
             scrollResetKey={pageKey}
             viewport={state.viewport}
             deselectKey={committedGeneration}
+            jumpColumn={jumpColumn}
+            revealCell={revealCell}
           />
         )}
       </div>
@@ -1291,10 +1475,9 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
         hidden={hiddenColumns}
         columnsOpen={columnsOpen}
         onColumnsOpenChange={setColumnsOpen}
-        onToggleColumn={onToggleColumn}
-        onShowAllColumns={() =>
-          update(tab.id, (s) => ({ columnState: { ...s.columnState, hidden: [] } }))
-        }
+        onApplyColumns={onApplyColumns}
+        onJumpToColumn={openJump}
+        onSearchReplace={() => openFind(tab.id, { replace: true })}
         onExport={() => void openExportForActiveTab()}
         defaultOrder={defaultOrder}
         onDefaultOrderChange={memoryKey ? setDefaultOrder : undefined}

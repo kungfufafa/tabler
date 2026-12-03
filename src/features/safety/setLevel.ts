@@ -24,7 +24,8 @@ import {
 import { effectiveLevel, isPasswordLevel, lowersSafeLevel, SAFE_MODE_LABEL } from "./levels";
 import { requestSafetyPrompt } from "./store";
 
-type PromptInfo = Pick<ConnectionInfo, "profileId" | "name" | "driver">;
+type PromptInfo = Pick<ConnectionInfo, "profileId" | "name" | "driver"> &
+  Partial<Pick<ConnectionInfo, "currentDatabase">>;
 
 const profileInfo = (profile: ConnectionProfile): PromptInfo => ({
   profileId: profile.id,
@@ -51,7 +52,7 @@ export async function confirmProtectedChange(
     kind: "password",
     secret,
     target,
-    title: passwordTitle(secret, target.name),
+    title: passwordTitle(secret, target.name, target.database),
     description: lines(description, nameReason(secret, profile)),
     statements: [],
     confirmLabel: "Continue",

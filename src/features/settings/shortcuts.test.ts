@@ -107,7 +107,8 @@ describe("reference shortcuts", () => {
     expect(firstRef).toBeGreaterThan(0);
     expect(grid.slice(0, firstRef).some(isRef)).toBe(false);
     expect(grid.slice(firstRef).every(isRef)).toBe(true);
-    // The grid selects rows (TablePlus): typing never edits, ⌫ / ⌦ delete the selected rows.
+    // The grid selects rows (TablePlus): typing never edits; deletion is in the keymap so the
+    // platform's Backspace / Delete binding appears once and stays remappable.
     expect(grid.find((r) => r.label.startsWith("Edit Cell"))).toEqual({
       id: "ref:Enter",
       label: "Edit Cell (typing does not edit)",
@@ -128,9 +129,11 @@ describe("reference shortcuts", () => {
       "Tab",
       "Shift+Tab",
     ]);
-    expect(grid.find((r) => r.id.startsWith("ref:") && r.label === "Delete Selected Rows")).toEqual(
-      { id: "ref:Backspace", label: "Delete Selected Rows", keys: ["Backspace", "Delete"] },
-    );
+    expect(grid.find((r) => r.id === "grid.delete-rows")).toEqual({
+      id: "grid.delete-rows",
+      label: "Delete Selected Rows",
+      keys: [KEYMAP.find((d) => d.id === "grid.delete-rows")!.keys],
+    });
     expect(grid.find((r) => r.id === "grid.copy")?.label).toBe("Copy Selected Rows");
     expect(grid.map((r) => r.label)).toEqual(
       expect.arrayContaining([

@@ -179,14 +179,14 @@ describe("Sidebar", () => {
     expect(screen.queryByRole("button", { name: /^Tables/ })).toBeNull();
     // A row keeps its own menu.
     fireEvent.contextMenu(tableRow("users"));
-    expect(screen.getByRole("menuitem", { name: /Open in New Tab/ })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Open in new tab/ })).toBeInTheDocument();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     // The list's empty area: the hidden header's menu.
     fireEvent.contextMenu(container.querySelector('[data-slot="tree-list"]')!);
     expect(await screen.findByRole("menuitem", { name: "Item Overview" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /Generate Diagram/ })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: /Open in New Tab/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /Open in new tab/ })).toBeNull();
   });
 
   it("offers the hidden Tables header's menu from the Sidebar options button too", async () => {

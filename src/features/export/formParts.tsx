@@ -9,10 +9,9 @@ import {
 } from "@/components/ui/select";
 import { Segmented } from "@/features/settings/controls";
 import { cn } from "@/lib/utils";
+import { DelimiterChoice } from "./DelimiterChoice";
 import { DecimalChoice } from "./DecimalChoice";
-import { glyphOptions } from "./glyph";
 import {
-  CSV_DELIMITERS,
   CSV_LINE_BREAKS,
   CSV_QUOTES,
   ENCODINGS,
@@ -192,7 +191,8 @@ function FormatSpecificOptions({
   ) => setOptions((o) => ({ ...o, [key]: { ...o[key], ...patch } }));
   const structureTitle = tableSource ? undefined : "Only table exports carry a structure";
   const decimalIssue = decimalProblem(options.csv.decimal, options.csv.delimiter);
-  const spaceQuoteIssue = decimalIssue === null ? csvProblem(options.csv) : null;
+  const spaceQuoteIssue =
+    options.csv.quote === "space" && options.csv.delimiter === " " ? csvProblem(options.csv) : null;
 
   switch (options.format) {
     case "csv":
@@ -226,11 +226,10 @@ function FormatSpecificOptions({
             </div>
           </Row>
           <Row id="export-delimiter" label="Delimiter">
-            <Segmented
+            <DelimiterChoice
               id="export-delimiter"
               value={options.csv.delimiter}
               onChange={(delimiter) => set("csv", { delimiter })}
-              options={glyphOptions(CSV_DELIMITERS)}
             />
           </Row>
           <Row
@@ -240,20 +239,68 @@ function FormatSpecificOptions({
               spaceQuoteIssue ? <span className="text-warning">{spaceQuoteIssue}</span> : undefined
             }
           >
-            <Segmented
-              id="export-quote"
+            <Select
               value={options.csv.quote}
-              onChange={(quote) => set("csv", { quote })}
-              options={glyphOptions(CSV_QUOTES)}
-            />
+              onValueChange={(quote) =>
+                set("csv", { quote: quote as ExportOptions["csv"]["quote"] })
+              }
+            >
+              <SelectTrigger
+                id="export-quote"
+                size="sm"
+                aria-label="Quote"
+                className="w-32 text-xs"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {CSV_QUOTES.map((quote) => (
+                  <SelectItem
+                    key={quote.value}
+                    value={quote.value}
+                    title={quote.title}
+                    className="text-xs"
+                  >
+                    {quote.value === "double"
+                      ? '"'
+                      : quote.value === "single"
+                        ? "'"
+                        : quote.value === "space"
+                          ? "Space"
+                          : "Quote if needed"}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </Row>
           <Row id="export-line-break" label="Line break">
-            <Segmented
-              id="export-line-break"
+            <Select
               value={options.csv.lineBreak}
-              onChange={(lineBreak) => set("csv", { lineBreak })}
-              options={glyphOptions(CSV_LINE_BREAKS)}
-            />
+              onValueChange={(lineBreak) =>
+                set("csv", { lineBreak: lineBreak as ExportOptions["csv"]["lineBreak"] })
+              }
+            >
+              <SelectTrigger
+                id="export-line-break"
+                size="sm"
+                aria-label="Line break"
+                className="w-32 text-xs"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {CSV_LINE_BREAKS.map((lineBreak) => (
+                  <SelectItem
+                    key={lineBreak.value}
+                    value={lineBreak.value}
+                    title={lineBreak.title}
+                    className="text-xs"
+                  >
+                    {lineBreak.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </Row>
           <Row
             id="export-decimal"

@@ -312,11 +312,15 @@ export function WorkspaceSheet() {
   const sheet = useCommitStore((s) => s.sheet);
   const failure = useCommitStore((s) => s.failure);
   const connectionId = sheet?.connectionId ?? null;
-  const { dialect, name } = useConnectionsStore(
+  const { dialect, name, database } = useConnectionsStore(
     useShallow((s) => {
       const c = connectionId ? s.byId[connectionId] : undefined;
       // Null for a session that speaks no core dialect: its statements show plain.
-      return { dialect: c ? connectionDialect(c.info) : "postgres", name: c?.info.name ?? "" };
+      return {
+        dialect: c ? connectionDialect(c.info) : "postgres",
+        name: c?.info.name ?? "",
+        database: c?.info.currentDatabase ?? "",
+      };
     }),
   );
   // Without the workspace commit each tab commits on its own (`perTabNote`).
@@ -377,7 +381,7 @@ export function WorkspaceSheet() {
         <SheetHeader className="gap-1 border-b px-4 py-3 pr-12">
           <SheetTitle className="text-sm">Preview Changes</SheetTitle>
           <SheetDescription className="text-xs">
-            {name ? `${name}: ` : ""}
+            {name ? `${name}${database ? ` : ${database}` : ""}: ` : ""}
             {plural(total, "pending change")} in {plural(tabs, "tab")}.{" "}
             {atomic
               ? "They run in a single transaction: if one fails, all changes are reverted."

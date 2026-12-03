@@ -19,7 +19,6 @@ import {
   type TabGroup,
 } from "@/stores/tabs";
 import { groupDropId, onTabDragEnd, useTabSensors } from "./tabDrag";
-import { startTabRename } from "./renameStore";
 import { TabItem } from "./TabItem";
 import { wheelToScrollLeft } from "./wheel";
 
@@ -131,8 +130,8 @@ function TabList({ group, workspace }: { group: TabGroup; workspace: string | nu
 
   /**
    * WAI-ARIA tabs on the focused tab only (never while focus is in the grid or the editor):
-   * ← → Home End show and focus another tab, Delete closes it, F2 renames it. The context menu
-   * (Shift+F10, the Menu key) comes from the browser's own contextmenu event on the focused tab.
+   * ← → Home End show and focus another tab, Delete closes it. Rename stays in the context menu
+   * (Shift+F10, the Menu key) on the focused tab.
    */
   const onKeyDown = (e: React.KeyboardEvent) => {
     const el = e.target;
@@ -162,10 +161,6 @@ function TabList({ group, workspace }: { group: TabGroup; workspace: string | nu
         // handler). One waiting in the unsaved-work dialog leaves the focus to the dialog: an
         // armed flag would otherwise pull the focus to the strip at some later, unrelated change.
         refocus.current = !useTabsStore.getState().tabs.some((t) => t.id === tab.id);
-        return;
-      case "F2":
-        e.preventDefault();
-        startTabRename(tab.id);
         return;
       default:
         return;

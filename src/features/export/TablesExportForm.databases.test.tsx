@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { actions } from "@/features/palette/actions";
@@ -198,6 +198,34 @@ describe("exporting several databases whose file names collide", () => {
     ]);
     expect(new Set(targets.map((t) => t.toLowerCase())).size).toBe(3);
     expect(run.mock.calls.map((c) => c[1].database)).toEqual([null, "tabler dev", "Tabler_Dev"]);
+  });
+
+  it("customizes per-table names from database, schema and table tokens", async () => {
+    const user = userEvent.setup();
+    const dialog = await openWith(["tabler_dev", "blog"], { tabler_dev: "a", blog: "b" });
+    await checkAllOf(user, dialog, "blog");
+    await user.click(within(dialog).getByRole("radio", { name: "CSV" }));
+    await user.click(within(dialog).getByRole("button", { name: "Customize" }));
+    const customize = await screen.findByRole("dialog", { name: "Customize file name" });
+    const pattern = within(customize).getByRole("textbox", { name: "Patterns" });
+    await user.clear(pattern);
+    fireEvent.change(pattern, {
+      target: { value: "{database}{slash}{schema}{underscore}{table}" },
+    });
+    expect(within(customize).getByLabelText("File name preview")).toHaveTextContent(
+      "tabler_dev/public_a",
+    );
+    await user.click(within(customize).getByRole("button", { name: "OK" }));
+    await waitFor(() => expect(dialog).not.toHaveAttribute("aria-hidden", "true"));
+
+    vi.spyOn(window, "prompt").mockReturnValue("/Users/me/Exports");
+    const run = vi.spyOn(ipc.exports, "runTables");
+    await user.click(exportButton(dialog));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledOnce());
+    expect(run.mock.calls.map((call) => call[1].fileNames)).toEqual([
+      ["tabler_dev/public_a"],
+      ["blog/public_b"],
+    ]);
   });
 
   it("gives each database its own file when everything goes into one file", async () => {

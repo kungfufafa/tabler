@@ -284,9 +284,9 @@ const fileNameOf = (s: string) => s.replace(/[/\\:*?"<>|]+/g, "-").trim() || "Co
  * Right: the saved connections, the ungrouped ones first without a header, then the group tree
  * (nested, collapsible headers; empty groups too); click selects, Connect / double-click / ↩ opens,
  * ↑/↓ move, ←/→ close and open groups, ⌘I (F2 on Windows) edits, ⌘C copies as URL, ⌫ deletes,
- * ⌘F searches (matches listed flat, with their group path). New Connection
- * has no key (⌘N is New Window, ⇧⌘O New SQL Viewer): it is "Create a new connection…" here, the
- * context menu's New ▸ Connection… and File ▸ New Connection….
+ * ⌘F searches (matches listed flat, with their group path). New Connection has no key (⌘N / Ctrl+N
+ * is New Workspace, ⇧⌘O New SQL Viewer); it is "Create a new connection…" here, the context
+ * menu's New ▸ Connection… and Connection ▸ New….
  * Rows can be dragged onto a group header, headers onto another header (nesting) or the
  * top-level strip. Right-click (or "…") offers New ▸, Sort by ▸, Import / Export Connections,
  * Move to Group ▸ and the group actions. Nothing is selected on load: the list only rings its
@@ -358,8 +358,8 @@ export function Launcher() {
     ? results.length > 0
     : tree.ungrouped.length > 0 || tree.groups.length > 0;
 
-  // ⌘F search — while the launcher (or nothing) has the focus. (⌘N is File ▸ New Window, handled
-  // before this listener by the shortcut layer; New Connection has no key.)
+  // ⌘F search — while the launcher (or nothing) has the focus. Ctrl+N is File ▸ New Workspace,
+  // handled before this listener by the shortcut layer; New Connection has no key.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;

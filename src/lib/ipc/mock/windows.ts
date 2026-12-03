@@ -120,6 +120,8 @@ registerMock("window_open_connection_form", () => {
   throw new Error("Native connection form unavailable");
 });
 registerMock("window_take_connection_form_kind", () => null);
+registerMock("window_take_connection_form_profile_id", () => null);
+registerMock("window_take_connection_form_prefill", () => null);
 registerMock("window_close_connection_form", () => null);
 registerMock("window_connection_form_result", () => null);
 registerMock("window_connection_form_dirty", () => null);

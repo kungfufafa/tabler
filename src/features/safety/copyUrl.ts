@@ -56,7 +56,7 @@ export async function confirmRevealPassword(profile: ConnectionProfile): Promise
     kind: "password",
     secret,
     target,
-    title: passwordTitle(secret, target.name),
+    title: passwordTitle(secret, target.name, target.database),
     description: "Copy as URL includes the connection's password.",
     statements: [],
     confirmLabel: "Copy",

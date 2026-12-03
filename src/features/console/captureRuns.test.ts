@@ -72,8 +72,8 @@ describe("a SQL dump import", () => {
 
   it("logs the statements of the dump, not a description of the file", async () => {
     const path = "/tmp/fx3-dump.sql";
-    await ipc.imports.previewSql(c, path);
-    await ipc.imports.sql(c, request(path), () => undefined);
+    await ipc.imports.previewSql(c, path, null);
+    await ipc.imports.sql(c, request(path), null, () => undefined);
     expect(entries().length).toBeGreaterThan(3);
     expect(entries().every((e) => !e.meta && !e.sql.startsWith("--"))).toBe(true);
     expect(texts()[0]).toBe("SET NAMES utf8mb4");
@@ -88,15 +88,15 @@ describe("a SQL dump import", () => {
 
   it("logs the failing statement with its error", async () => {
     const path = "/tmp/fx3-bad-dump.sql";
-    await ipc.imports.previewSql(c, path);
-    await ipc.imports.sql(c, request(path), () => undefined);
+    await ipc.imports.previewSql(c, path, null);
+    await ipc.imports.sql(c, request(path), null, () => undefined);
     const failed = entries().filter((e) => e.error !== undefined);
     expect(failed.map((e) => e.sql)).toEqual(["INSERT INTO `missing_table` VALUES (1)"]);
     expect(failed[0]!.error).toContain("missing_table");
   });
 
   it("falls back to the description when the backend recorded nothing", async () => {
-    await ipc.imports.sql(c, request("/tmp/fx3-unpreviewed.sql"), () => undefined);
+    await ipc.imports.sql(c, request("/tmp/fx3-unpreviewed.sql"), null, () => undefined);
     expect(entries().map((e) => [e.sql, e.meta])).toEqual([
       ["-- import SQL dump fx3-unpreviewed.sql", true],
     ]);

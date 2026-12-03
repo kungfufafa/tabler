@@ -430,6 +430,33 @@ describe("QueryTab", () => {
     expect(screen.getByText(/Seq Scan on posts/)).toBeInTheDocument();
   });
 
+  it("passes the selected schema to the explain, like a run does", async () => {
+    const { id, type } = setup();
+    const explain = vi.spyOn(ipc.query, "explain");
+    try {
+      type("select * from posts");
+      await act(() => explainQuery(id, "plan"));
+      expect(explain.mock.calls.at(-1)).toEqual([
+        info.connectionId,
+        "select * from posts",
+        "plan",
+        expect.any(String),
+        undefined,
+      ]);
+      act(() => useConnectionsStore.getState().setCurrentSchema(info.connectionId, "sales"));
+      await act(() => explainQuery(id, "analyze"));
+      expect(explain.mock.calls.at(-1)).toEqual([
+        info.connectionId,
+        "select * from posts",
+        "analyze",
+        expect.any(String),
+        "sales",
+      ]);
+    } finally {
+      explain.mockRestore();
+    }
+  });
+
   it("says that an Explain Analyze was rolled back", async () => {
     const { id, type } = setup();
     type("delete from posts where id = 1");

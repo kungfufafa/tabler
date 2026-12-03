@@ -83,7 +83,9 @@ export async function connectProfile(
   password: string | null,
   sshPassword: string | null,
 ): Promise<string | null> {
-  const open = openConnectionOf(profileId);
+  const profile = (await profiles(qc)).find((p) => p.id === profileId);
+  // A link to a database opens that database's workspace (a profile matches a URL by database).
+  const open = openConnectionOf(profileId, profile?.database, true);
   if (open) {
     useConnectionsStore.getState().setActive(open);
     useUiStore.getState().setView("workspace");
@@ -91,7 +93,6 @@ export async function connectProfile(
   }
   const palette = usePaletteStore.getState();
   if (!palette.beginConnect(profileId)) return null;
-  const profile = (await profiles(qc)).find((p) => p.id === profileId);
   const name = profile?.name ?? null;
   try {
     if (sshPassword) presetSshPassword(profileId, sshPassword);

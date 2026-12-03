@@ -93,6 +93,16 @@ pub fn set_menu_accelerators(
                 item.set_accelerator(accelerator.as_deref())
                     .map_err(|e| AppError::Internal(e.to_string()))?;
             }
+            // A second menu item for the same action (Navigate ▸ Close Tab) follows its key.
+            for (alias, action) in crate::shell::MENU_ACTION_ALIASES {
+                if *action != id.as_str() {
+                    continue;
+                }
+                if let Some(item) = find_item(&menu, alias) {
+                    item.set_accelerator(accelerator.as_deref())
+                        .map_err(|e| AppError::Internal(e.to_string()))?;
+                }
+            }
         }
         Ok(())
     }

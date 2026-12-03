@@ -173,7 +173,7 @@ export interface ReplacePlan {
 /**
  * The cell edits that replace every match of `matcher` in `cells` with `replacement`. Values are
  * re-typed for their column (`parseEditText`): a cell whose new text its type rejects (letters in
- * an integer column) is skipped, as are read-only columns and deleted rows.
+ * an integer column) is skipped, as are read-only columns, boolean cells and deleted rows.
  */
 export function planReplace(
   cells: readonly CellPos[],
@@ -190,7 +190,14 @@ export function planReplace(
     const column = columns[c];
     const cell = row?.cells[c];
     const text = cell ? searchText(cell, lacksFields) : null;
-    if (!row || !column?.editable || row.status === "deleted" || !cell || text === null) {
+    if (
+      !row ||
+      !column?.editable ||
+      row.status === "deleted" ||
+      !cell ||
+      cell.t === "bool" ||
+      text === null
+    ) {
       skipped++;
       continue;
     }

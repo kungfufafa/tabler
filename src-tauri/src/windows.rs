@@ -2555,12 +2555,7 @@ mod tests {
         for action in ["settings.open", "app.lock", "app.check-updates"] {
             assert_eq!(export_menu(action), ExportMenu::Workspace, "{action}");
         }
-        for action in [
-            "tab.close-all",
-            "tab.new-query",
-            "export.open",
-            "recent.connection.1",
-        ] {
+        for action in ["tab.new-query", "export.open", "recent.connection.1"] {
             assert_eq!(export_menu(action), ExportMenu::Ignored, "{action}");
         }
         // Those go to its workspace, never to the Settings window's own handlers.

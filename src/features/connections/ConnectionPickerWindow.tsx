@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { visibleKinds } from "@/features/drivers/catalog";
+import { KINDS, visibleKinds } from "@/features/drivers/catalog";
 import { ipc, isMock, type DatabaseKind } from "@/lib/ipc";
 import { useAppInfo } from "@/stores/appInfo";
 import { DriverPicker, matchingKinds } from "./ConnectionDialog";
@@ -19,7 +19,8 @@ export function ConnectionPickerWindow() {
   const kinds = matchingKinds(built, query);
 
   useEffect(() => {
-    const available = builtKindsKey ? (builtKindsKey.split("|") as DatabaseKind[]) : [];
+    const keys = builtKindsKey.split("|");
+    const available = KINDS.map((k) => k.kind).filter((k) => keys.includes(k));
     setKind(
       lastKind && available.includes(lastKind)
         ? lastKind

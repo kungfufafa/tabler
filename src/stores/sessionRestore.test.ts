@@ -168,6 +168,24 @@ describe("restoreWorkspaceTabs", () => {
     expect(useTabsStore.getState().tabs.at(-1)?.title).toBe("Query 8");
   });
 
+  it("reopens table tabs when the table lookup fails and reports them as unchecked", async () => {
+    const qc = new QueryClient();
+    const c = await connect("p-local-pg");
+    vi.spyOn(ipc.schema, "tables").mockRejectedValue(new Error("connection lost"));
+    const result = await restoreWorkspaceTabs(
+      qc,
+      c,
+      workspace({
+        activeTab: 0,
+        tabs: [{ kind: "table", table: users, view: "table", title: "users" }],
+      }),
+      { tables: true },
+    );
+    expect(result.skipped).toEqual([]);
+    expect(result.unchecked).toEqual(["public.users"]);
+    expect(ofConnection(c).map((t) => t.title)).toEqual(["users"]);
+  });
+
   it("does not read a big file at start-up: its clean tab is left out, a dirty one keeps its text", async () => {
     const qc = new QueryClient();
     const c = await connect("p-local-pg");
@@ -389,6 +407,7 @@ describe("restoreAtStartup", () => {
   });
 
   it("restores only query tabs on a later connect when table tab restoration is off", async () => {
+    setPref("startupAction", "welcome");
     setPref("reopenWorkspaces", false);
     await stored({
       activeProfileId: null,
@@ -492,6 +511,7 @@ describe("restoring onto another database", () => {
   });
 
   it("a later connect on another database brings back the SQL tabs only, and says so", async () => {
+    setPref("startupAction", "welcome");
     const warning = vi.spyOn(toast, "warning");
     await stored({
       activeProfileId: null,

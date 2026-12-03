@@ -266,7 +266,7 @@ export function EditorSection() {
               <SelectValue />
             </SelectTrigger>
             {/* The listbox is portaled outside [role=dialog]; keep it in the dialog's keyboard
-                scope so global shortcuts (⌘1, ⌘B, ⌘⇧W…) don't reach the workspace behind the
+                scope so global shortcuts (⌘1, ⌘⇧W…) don't reach the workspace behind the
                 modal and ⌘1–4 / ⌘F still bubble to the dialog through the React tree. */}
             <SelectContent data-scope="dialog">
               {EDITOR_FONT_SIZES.map((n) => (

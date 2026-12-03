@@ -487,6 +487,8 @@ async fn struct2_pg_triggers_include_columns_and_partition_scripts() {
             database: None,
             create_folder: false,
             target: file.to_string_lossy().into_owned(),
+            file_names: None,
+        table_scripts: None,
         };
         run_export_tables(s.as_ref(), &req, &metas, |_| {}, CancellationToken::new())
             .await

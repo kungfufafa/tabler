@@ -139,8 +139,9 @@ export interface TableBottomBarProps {
   hidden: string[];
   columnsOpen: boolean;
   onColumnsOpenChange: (open: boolean) => void;
-  onToggleColumn: (name: string, visible: boolean) => void;
-  onShowAllColumns: () => void;
+  onApplyColumns: (visible: string[]) => void;
+  onJumpToColumn: () => void;
+  onSearchReplace: () => void;
   onExport: () => void;
   /** ⚙ ▸ Default order (the table's Default content order). */
   defaultOrder?: DefaultOrder;
@@ -237,8 +238,9 @@ export function TableBottomBar(p: TableBottomBarProps) {
         hidden={p.hidden}
         open={p.columnsOpen}
         onOpenChange={p.onColumnsOpenChange}
-        onToggleColumn={p.onToggleColumn}
-        onShowAll={p.onShowAllColumns}
+        onApplyColumns={p.onApplyColumns}
+        onJumpToColumn={p.onJumpToColumn}
+        onSearchReplace={p.onSearchReplace}
       />
       {/* ⇧⌘E is the multi-table export; this one exports this table's filtered rows. */}
       <BarIconButton

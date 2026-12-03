@@ -26,6 +26,7 @@ pub mod objects;
 // Builders of the extension dialects, reached through `sql`.
 pub mod portable;
 pub mod quote;
+pub mod search_path;
 pub mod security;
 pub mod select;
 pub mod split;

@@ -57,6 +57,7 @@ function selectedTablesDraft(): TablesExportDraft {
     opened: [null],
     checked: ["users"],
     pending: [],
+    namePattern: "{table}",
   };
 }
 
@@ -389,6 +390,7 @@ describe("startExportWindowHost", () => {
       opened: [null],
       checked: ["users"],
       pending: [],
+      namePattern: "{table}",
     };
     fromChild({ type: "draft", session: session(), draft });
     expect(snapshots()).toHaveLength(1);

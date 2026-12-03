@@ -25,6 +25,7 @@ import type { ValueKind } from "../bindings/ValueKind";
 import type { MockSession } from "./drivers";
 import { tableMetaFor, tablesFor } from "./fixtures";
 import { mockLaneSession } from "./handlers";
+import { cancelLoad } from "./loads";
 import { rowsFor } from "./rows";
 import { mockError, mockInvoke, registerMock } from "./transport";
 
@@ -1184,6 +1185,7 @@ registerMock("run_sql", async ({ connectionId, queryId, sql, options, onEvent })
 });
 
 registerMock("cancel_query", ({ queryId }) => {
+  cancelLoad(queryId);
   const run = running.get(String(queryId));
   if (run) run.cancelled = true;
   return null;

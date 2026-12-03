@@ -3,6 +3,11 @@ import { emptyStaging, insertRow } from "@/features/staging/model";
 import type { ConnectionInfo } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
+import {
+  mostRecentlyClosedWorkspace,
+  rememberClosedWorkspace,
+  setRemembered,
+} from "@/stores/sessionPersist";
 import { useTabsStore } from "@/stores/tabs";
 import { closeConnectionTabs } from "./closeGuard";
 
@@ -72,5 +77,60 @@ describe("closeConnectionTabs", () => {
     await expect(result).resolves.toBe(false);
     expect(proceed).not.toHaveBeenCalled();
     expect(tabIds()).toEqual([other]);
+  });
+});
+
+describe("closeConnectionTabs workspace snapshot", () => {
+  beforeEach(() => setRemembered([]));
+
+  it("saves the workspace with its tabs before they close, and disconnect keeps that", async () => {
+    setup();
+    await closeConnectionTabs("c1", vi.fn());
+    expect(mostRecentlyClosedWorkspace()?.tabs.length).toBe(1);
+    // The disconnect that follows sees no tab left: it must not save an empty workspace over it.
+    rememberClosedWorkspace("c1");
+    expect(mostRecentlyClosedWorkspace()?.tabs.length).toBe(1);
+  });
+
+  it("saves it at Discard, before the dirty tabs close", async () => {
+    const { orders } = setup();
+    stage(orders);
+    const result = closeConnectionTabs("c1", vi.fn());
+    expect(mostRecentlyClosedWorkspace()).toBeNull();
+    useTabsStore.getState().confirmClose();
+    await result;
+    expect(mostRecentlyClosedWorkspace()?.tabs.length).toBe(1);
+  });
+});
+
+describe("closeConnectionTabs with keepTabs", () => {
+  it("is a check only: clean tabs stay", async () => {
+    const { orders } = setup();
+    const proceed = vi.fn();
+    await expect(closeConnectionTabs("c1", proceed, { keepTabs: true })).resolves.toBe(true);
+    expect(proceed).toHaveBeenCalledOnce();
+    expect(tabIds()).toContain(orders);
+  });
+
+  it("proceeds on Discard without closing the tabs or dropping their work", async () => {
+    const { orders } = setup();
+    stage(orders);
+    const proceed = vi.fn();
+    const result = closeConnectionTabs("c1", proceed, { keepTabs: true });
+    useTabsStore.getState().confirmClose();
+    await expect(result).resolves.toBe(true);
+    expect(proceed).toHaveBeenCalledOnce();
+    expect(tabIds()).toContain(orders);
+    expect(useTableTabsStore.getState().slices[orders]).toBeDefined();
+  });
+
+  it("does not proceed on cancel", async () => {
+    const { orders } = setup();
+    stage(orders);
+    const proceed = vi.fn();
+    const result = closeConnectionTabs("c1", proceed, { keepTabs: true });
+    useTabsStore.getState().cancelClose();
+    await expect(result).resolves.toBe(false);
+    expect(proceed).not.toHaveBeenCalled();
   });
 });

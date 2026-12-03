@@ -103,6 +103,10 @@ export interface DirtyTab {
    * truncates): it survives closing tabs and is lost only on disconnect or quit.
    */
   connectionId?: string;
+  /** The connection a tab belongs to, so the close dialog can tell equal titles apart. */
+  workspaceId?: string;
+  /** The tab is still executing a query; it counts one of `count` and is lost on close. */
+  running?: boolean;
 }
 
 /**
@@ -118,6 +122,21 @@ export interface CloseRequest {
   total: number;
   /** Tab to activate once the close went through ("Close Others" keeps and shows this one). */
   activateAfter?: string;
+  /**
+   * A check only: confirming closes no tab and tells no discard hook (the caller decides what
+   * goes, e.g. after a database switch succeeded); `onConfirm` is the only thing that runs.
+   */
+  keepTabs?: boolean;
+  /** Called by `confirmClose`, after the request is cleared and before the tabs go. */
+  onConfirm?: () => void;
+}
+
+/** What `requestCloseConnection` does besides asking. */
+export interface CloseConnectionOptions {
+  keepTabs?: boolean;
+  onConfirm?: () => void;
+  /** Runs when nothing needs asking, before the clean tabs close (not for keepTabs). */
+  beforeClose?: () => void;
 }
 
 interface TabsState {
@@ -178,7 +197,7 @@ interface TabsState {
    * Closes every tab of a connection before it disconnects or switches database: also asks for the
    * connection's own unsaved work (see `registerConnectionWork`), even when it has no tab open.
    */
-  requestCloseConnection: (connectionId: string) => boolean;
+  requestCloseConnection: (connectionId: string, opts?: CloseConnectionOptions) => boolean;
   /** Same check for the whole window. True when the window may close right away. */
   requestWindowClose: () => boolean;
   /** Discards the pending request's work; closes its tabs (kind "tabs") and returns the request. */
@@ -316,7 +335,7 @@ export function focusedGroup(s: GroupState, connectionId: string): TabGroup {
  * What ⌘1…9, ⌘] / ⌘[ and Close Others / to the Right move within: a split workspace's focused
  * group (the group of `anchor`, default the active tab), else the whole workspace.
  */
-function scopeTabs(s: GroupState, connectionId: string | null, anchor?: Tab): Tab[] {
+export function scopeTabs(s: GroupState, connectionId: string | null, anchor?: Tab): Tab[] {
   if (connectionId === null) return [...s.tabs];
   if (!s.splits[connectionId]) return workspaceTabs(s.tabs, connectionId);
   const group = anchor ? groupOf(s.splits, anchor) : focusedGroup(s, connectionId);
@@ -348,6 +367,24 @@ export function registerUnsavedSource(count: (tab: Tab) => number): () => void {
   return () => {
     const i = unsavedSources.indexOf(count);
     if (i >= 0) unsavedSources.splice(i, 1);
+  };
+}
+
+/** Tabs whose work is still executing (a running query): closing them would kill it. */
+const runningSources: ((tab: Tab) => boolean)[] = [];
+
+/**
+ * Counts a tab that is still running something as one unit of unsaved work, so every close /
+ * disconnect / switch-database / quit guard asks first. It never marks the tab dirty in the strip
+ * (that reads `tab.dirty`). Returns its removal.
+ */
+export function registerRunningSource(isRunning: (tab: Tab) => boolean): () => void {
+  runningSources.push(isRunning);
+  const removeCount = registerUnsavedSource((tab) => (isRunning(tab) ? 1 : 0));
+  return () => {
+    removeCount();
+    const i = runningSources.indexOf(isRunning);
+    if (i >= 0) runningSources.splice(i, 1);
   };
 }
 
@@ -484,7 +521,17 @@ export function dirtyTabs(tabs: readonly Tab[]): DirtyTab[] {
   const out: DirtyTab[] = [];
   for (const t of tabs) {
     const count = unsavedCount(t);
-    if (count > 0) out.push({ id: t.id, kind: t.kind, title: t.title, count });
+    if (count > 0) {
+      const running = runningSources.some((isRunning) => isRunning(t));
+      out.push({
+        id: t.id,
+        kind: t.kind,
+        title: t.title,
+        count,
+        workspaceId: t.connectionId,
+        ...(running ? { running: true } : {}),
+      });
+    }
   }
   return out;
 }
@@ -906,15 +953,23 @@ export const useTabsStore = create<TabsState>()(
       return true;
     },
 
-    requestCloseConnection: (connectionId) => {
+    requestCloseConnection: (connectionId, opts = {}) => {
       const s = get();
       if (s.closeRequest) return false;
       const targets = s.tabs.filter((t) => t.connectionId === connectionId);
       const request = buildRequest("tabs", targets, connectionWork(new Set([connectionId])));
       if (request) {
-        set({ closeRequest: request });
+        set({
+          closeRequest: {
+            ...request,
+            ...(opts.keepTabs ? { keepTabs: true } : {}),
+            ...(opts.onConfirm ? { onConfirm: opts.onConfirm } : {}),
+          },
+        });
         return false;
       }
+      if (opts.keepTabs) return true;
+      opts.beforeClose?.();
       if (targets.length > 0) get().forceClose(targets.map((t) => t.id));
       return true;
     },
@@ -941,6 +996,8 @@ export const useTabsStore = create<TabsState>()(
       const request = get().closeRequest;
       if (!request) return null;
       set({ closeRequest: null });
+      request.onConfirm?.();
+      if (request.keepTabs) return request;
       for (const hook of [...confirmedCloseHooks]) hook(request);
       if (request.kind === "tabs") {
         get().forceClose(request.ids);

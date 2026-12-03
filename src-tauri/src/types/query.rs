@@ -148,6 +148,10 @@ pub struct RunOptions {
     /// Who started the run: a plugin's `context.execute` is `Plugin`, which a session may
     /// refuse more of (`DbSession::admit_plugin_run`).
     pub origin: RunOrigin,
+    /// The schema selected in the workspace. A PostgreSQL run resolves unqualified names against
+    /// it first (its `search_path` is set for the run and put back after); other dialects ignore
+    /// it. `None`: the session's own path.
+    pub schema: Option<String>,
 }
 
 /// Who started a `run_sql` call.
@@ -172,6 +176,7 @@ impl Default for RunOptions {
             explain: None,
             timeout_secs: 0,
             origin: RunOrigin::User,
+            schema: None,
         }
     }
 }

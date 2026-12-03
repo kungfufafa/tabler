@@ -38,8 +38,8 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
 
   it("records a new shortcut for the clicked binding", () => {
     renderSection();
-    fireEvent.click(slot("New Query Tab", "Mod+T"));
-    const recorder = screen.getByLabelText("New Query Tab: type a shortcut");
+    fireEvent.click(slot("New Tab", "Mod+T"));
+    const recorder = screen.getByLabelText("New Tab: type a shortcut");
     expect(recorder).toHaveFocus();
     expect(recorder).toHaveTextContent("Type a shortcut…");
     // A modifier alone keeps waiting.
@@ -47,7 +47,7 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
     fireEvent.keyDown(recorder, { key: "y", code: "KeyY", ...mod });
     expect(getPrefs().keymapOverrides).toEqual({ "tab.new-query": ["Mod+Y", "Mod+E"] });
     expect(shortcutFor("tab.new-query")).toBe("Mod+Y");
-    expect(slot("New Query Tab", "Mod+Y")).toBeInTheDocument();
+    expect(slot("New Tab", "Mod+Y")).toBeInTheDocument();
     // Its alternative row (Open SQL editor ⌘E) is untouched.
     expect(slot("Open SQL Editor", "Mod+E")).toBeInTheDocument();
   });
@@ -103,7 +103,7 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
 
   it("resets a row and everything", () => {
     renderSection();
-    fireEvent.click(slot("New Query Tab", "Mod+T"));
+    fireEvent.click(slot("New Tab", "Mod+T"));
     fireEvent.keyDown(screen.getByLabelText(/type a shortcut/), {
       key: "y",
       code: "KeyY",
@@ -117,7 +117,7 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
       altKey: true,
     });
     expect(Object.keys(getPrefs().keymapOverrides)).toEqual(["tab.new-query", "tab.next"]);
-    fireEvent.click(screen.getByLabelText("Reset New Query Tab"));
+    fireEvent.click(screen.getByLabelText("Reset New Tab"));
     expect(getPrefs().keymapOverrides).toEqual({
       "tab.next": ["Mod+Alt+J", "Mod+Tab"],
     });
@@ -165,7 +165,7 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
   it("searches the current keys", () => {
     setPref("keymapOverrides", { "tab.new-query": ["Mod+Y", "Mod+E"] });
     renderSection("ctrl+y");
-    expect(screen.getByText("New Query Tab")).toBeInTheDocument();
+    expect(screen.getByText("New Tab")).toBeInTheDocument();
     expect(screen.queryByText("Open SQL Editor")).not.toBeInTheDocument();
   });
 });

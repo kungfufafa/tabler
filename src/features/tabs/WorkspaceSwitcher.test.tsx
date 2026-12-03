@@ -9,6 +9,14 @@ import { useUiStore } from "@/stores/ui";
 import { WorkspaceSwitcherHost } from "./WorkspaceSwitcher";
 import { useWorkspaceSwitcher } from "./workspaces";
 
+const profilesData = vi.hoisted(() => ({
+  list: [] as { id: string; options: { tag?: string } }[],
+}));
+vi.mock("@/features/connections/useConnections", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/connections/useConnections")>()),
+  useProfiles: () => ({ data: profilesData.list }),
+}));
+
 const info = (id: string, name: string, db: string): ConnectionInfo => ({
   connectionId: id,
   profileId: `p-${id}`,
@@ -64,6 +72,21 @@ describe("Show Workspaces", () => {
       "Open Connection…",
     ]);
     expect(options[0]).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("shows the environment tag and the read-only lock of a workspace", () => {
+    profilesData.list = [{ id: "p-b", options: { tag: "production" } }];
+    useConnectionsStore.setState((s) => ({
+      byId: { ...s.byId, b: { ...s.byId.b!, info: { ...s.byId.b!.info, readOnly: true } } },
+    }));
+    renderHost();
+    act(() => useWorkspaceSwitcher.setState({ open: true }));
+    const [local, analytics] = screen.getAllByRole("option");
+    expect(within(analytics!).getByText("production")).toBeInTheDocument();
+    expect(within(analytics!).getByLabelText("Read-only")).toBeInTheDocument();
+    expect(within(local!).queryByText("production")).toBeNull();
+    expect(within(local!).queryByLabelText("Read-only")).toBeNull();
+    profilesData.list = [];
   });
 
   it("switches with the arrow keys and Return", () => {

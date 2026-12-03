@@ -43,12 +43,14 @@ use crate::types::import::{
 use crate::types::query::ResultColumn;
 use crate::types::value::Value;
 
-use super::text::{CountingReader, single_byte_char};
+use super::text::{CP1252_HIGH, CountingReader, Utf8Reader, single_byte_char};
 
-/// Statements the preview shows.
+/// Statements the preview keeps for the Import button's empty-file check.
 pub const PREVIEW_STATEMENTS: usize = 20;
-/// Text read for the preview.
-const PREVIEW_BYTES: usize = 256 * 1024;
+/// Characters shown in the SQL import preview, as in TablePlus.
+const PREVIEW_CHARS: usize = 100_000;
+/// Read enough for that many worst-case UTF-8 characters plus one more character.
+const PREVIEW_BYTES: usize = PREVIEW_CHARS * 4 + 4;
 /// Bytes read from the file at a time.
 const READ_CHUNK: usize = 4 * 1024 * 1024;
 /// Text split at a time (grows while one statement is longer).
@@ -103,10 +105,32 @@ fn raw_byte(c: char) -> Option<u8> {
         .and_then(|b| u8::try_from(b).ok())
 }
 
+/// Decodes the preview's private raw-byte markers using the same fallback as the importer.
+fn preview_text(text: &str) -> String {
+    text.chars()
+        .map(|c| raw_byte(c).map_or(c, |b| single_byte_char(TextEncoding::Windows1252, b)))
+        .collect()
+}
+
 /// Decodes the dump as UTF-8 (a byte order mark dropped). Each byte sequence that is not UTF-8
 /// becomes raw-byte characters (`RAW_BYTE_BASE`) and is counted, with the line of the first.
+enum DumpReader<R: Read> {
+    Raw(R),
+    Encoded(Utf8Reader<R>),
+}
+
+impl<R: Read> Read for DumpReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Raw(inner) => inner.read(buf),
+            Self::Encoded(inner) => inner.read(buf),
+        }
+    }
+}
+
 pub struct DumpText<R: Read> {
-    inner: R,
+    inner: DumpReader<R>,
+    selected_encoding: Option<TextEncoding>,
     pending: Vec<u8>,
     started: bool,
     eof: bool,
@@ -118,8 +142,20 @@ pub struct DumpText<R: Read> {
 
 impl<R: Read> DumpText<R> {
     pub fn new(inner: R) -> DumpText<R> {
+        Self::from_reader(DumpReader::Raw(inner), None)
+    }
+
+    pub fn with_encoding(inner: R, encoding: TextEncoding) -> DumpText<R> {
+        Self::from_reader(
+            DumpReader::Encoded(Utf8Reader::new(inner, encoding)),
+            Some(encoding),
+        )
+    }
+
+    fn from_reader(inner: DumpReader<R>, selected_encoding: Option<TextEncoding>) -> DumpText<R> {
         DumpText {
             inner,
+            selected_encoding,
             pending: Vec::new(),
             started: false,
             eof: false,
@@ -131,11 +167,20 @@ impl<R: Read> DumpText<R> {
 
     /// UTF-8, or Windows-1252 once some bytes were not UTF-8 (only those are decoded so).
     pub fn encoding(&self) -> TextEncoding {
-        if self.invalid > 0 {
+        if let Some(encoding) = self.selected_encoding {
+            encoding
+        } else if self.invalid > 0 {
             TextEncoding::Windows1252
         } else {
             TextEncoding::Utf8
         }
+    }
+
+    /// The encoding of the characters in a `_binary '…'` literal: the chosen one when the user
+    /// chose, else UTF-8 (in Auto mode only the invalid bytes are Windows-1252, as raw-byte
+    /// markers; valid characters keep their UTF-8 bytes).
+    pub fn literal_encoding(&self) -> TextEncoding {
+        self.selected_encoding.unwrap_or(TextEncoding::Utf8)
     }
 
     /// Byte sequences that were not UTF-8, and the line of the first.
@@ -224,12 +269,23 @@ impl<R: Read> DumpText<R> {
 /// become a hex literal holding exactly those bytes, every other raw byte its Windows-1252
 /// character.
 pub fn restore_bytes(sql: &str, dialect: Dialect) -> Cow<'_, str> {
+    restore_bytes_with_encoding(sql, dialect, TextEncoding::Utf8)
+}
+
+/// Rewrites MySQL `_binary` literals before a decoded dump is sent through the UTF-8 driver.
+pub fn restore_bytes_with_encoding(
+    sql: &str,
+    dialect: Dialect,
+    encoding: TextEncoding,
+) -> Cow<'_, str> {
     // Raw-byte characters are encoded F4 8F BC 80 … F4 8F BF BF.
-    if !sql.as_bytes().contains(&0xF4) || !sql.chars().any(|c| raw_byte(c).is_some()) {
+    let has_raw_bytes =
+        sql.as_bytes().contains(&0xF4) && sql.chars().any(|c| raw_byte(c).is_some());
+    if !has_raw_bytes && (dialect != Dialect::Mysql || encoding == TextEncoding::Utf8) {
         return Cow::Borrowed(sql);
     }
     let sql: Cow<'_, str> = if dialect == Dialect::Mysql {
-        Cow::Owned(binary_literals_as_hex(sql))
+        Cow::Owned(binary_literals_as_hex(sql, encoding))
     } else {
         Cow::Borrowed(sql)
     };
@@ -262,13 +318,51 @@ fn mysql_quoted_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
-/// The bytes of a MySQL string literal's body: escapes resolved, raw-byte characters as their
-/// byte, other characters as UTF-8.
-fn mysql_string_bytes(body: &[char]) -> Vec<u8> {
+/// Encodes one decoded character back into the dump's source encoding.
+fn source_bytes(c: char, encoding: TextEncoding, out: &mut Vec<u8>) {
+    match encoding {
+        TextEncoding::Utf8 => {
+            let mut buf = [0; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+        TextEncoding::Windows1252 => {
+            if c <= '\u{7f}' || ('\u{a0}'..='\u{ff}').contains(&c) {
+                out.push(c as u8);
+            } else if let Some(i) = CP1252_HIGH.iter().position(|&mapped| mapped == c) {
+                out.push((0x80 + i) as u8);
+            } else {
+                let mut buf = [0; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        TextEncoding::Latin1 => {
+            if c as u32 <= 0xff {
+                out.push(c as u8);
+            } else {
+                let mut buf = [0; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
+            for unit in c.encode_utf16(&mut [0; 2]).iter().copied() {
+                let bytes = if encoding == TextEncoding::Utf16Le {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                };
+                out.extend_from_slice(&bytes);
+            }
+        }
+    }
+}
+
+/// The bytes of a MySQL string literal's body: escapes resolved and decoded characters encoded
+/// back into the dump's source encoding.
+fn mysql_string_bytes(body: &[char], encoding: TextEncoding) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len());
     let push = |out: &mut Vec<u8>, c: char| match raw_byte(c) {
         Some(b) => out.push(b),
-        None => out.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+        None => source_bytes(c, encoding, out),
     };
     let mut i = 0;
     while i < body.len() {
@@ -304,8 +398,8 @@ fn mysql_string_bytes(body: &[char]) -> Vec<u8> {
     out
 }
 
-/// MySQL: every `_binary '…'` literal holding raw bytes rewritten as `_binary X'…'`.
-fn binary_literals_as_hex(sql: &str) -> String {
+/// MySQL: `_binary '…'` literals holding raw bytes or non-UTF-8 text rewritten as `_binary X'…'`.
+fn binary_literals_as_hex(sql: &str, encoding: TextEncoding) -> String {
     let chars: Vec<char> = sql.chars().collect();
     let n = chars.len();
     let mut out = String::with_capacity(sql.len());
@@ -347,11 +441,12 @@ fn binary_literals_as_hex(sql: &str) -> String {
                     }
                     if chars.get(j) == Some(&'\'')
                         && let Some(end) = mysql_quoted_end(&chars, j)
-                        && chars[j + 1..end - 1].iter().any(|&c| raw_byte(c).is_some())
+                        && (encoding != TextEncoding::Utf8
+                            || chars[j + 1..end - 1].iter().any(|&c| raw_byte(c).is_some()))
                     {
                         out.extend(&chars[i..j]);
                         out.push_str("X'");
-                        for b in mysql_string_bytes(&chars[j + 1..end - 1]) {
+                        for b in mysql_string_bytes(&chars[j + 1..end - 1], encoding) {
                             out.push_str(&format!("{b:02X}"));
                         }
                         out.push('\'');
@@ -540,13 +635,31 @@ fn excerpt(sql: &str) -> String {
 
 /// Reads the preview (blocking: call it off the async workers).
 pub fn preview_dump(path: &str, dialect: Dialect) -> Result<SqlDumpPreview, AppError> {
+    preview_dump_with_encoding(path, dialect, None)
+}
+
+/// Reads a preview using the chosen file encoding, or the automatic UTF-8 / Windows-1252 fallback.
+pub fn preview_dump_with_encoding(
+    path: &str,
+    dialect: Dialect,
+    encoding: Option<TextEncoding>,
+) -> Result<SqlDumpPreview, AppError> {
     let (read, size, compressed) = open_dump(path, Arc::new(AtomicU64::new(0)))?;
-    let mut text = DumpText::new(read);
+    let mut text = match encoding {
+        Some(encoding) => DumpText::with_encoding(read, encoding),
+        None => DumpText::new(read),
+    };
     let piece = text.next_text(PREVIEW_BYTES)?.unwrap_or_default();
     let eof = text.at_end();
-    let mut statements = split_statements(&piece, dialect);
+    let cut = piece.chars().count() > PREVIEW_CHARS || !eof;
+    let preview_end = piece
+        .char_indices()
+        .nth(PREVIEW_CHARS)
+        .map_or(piece.len(), |(at, _)| at);
+    let sql = piece[..preview_end].to_owned();
+    let preview = preview_text(&sql);
+    let mut statements = split_statements(&sql, dialect);
     // The last statement of a cut text may be partial: it is not shown.
-    let cut = !eof && statements.len() > 1;
     if cut {
         statements.pop();
     }
@@ -561,12 +674,20 @@ pub fn preview_dump(path: &str, dialect: Dialect) -> Result<SqlDumpPreview, AppE
         size,
         compressed,
         encoding: text.encoding(),
+        preview,
         statements: statements
             .iter()
             .take(PREVIEW_STATEMENTS)
-            .map(|s| excerpt(&restore_bytes(&s.sql, dialect)))
+            .map(|s| {
+                excerpt(&restore_bytes_with_encoding(
+                    &s.sql,
+                    dialect,
+                    text.literal_encoding(),
+                ))
+            })
             .collect(),
         more,
+        preview_more: cut,
         invalid_utf8,
         first_invalid_line,
     })
@@ -688,6 +809,17 @@ pub async fn run_sql_import(
     session: &dyn DbSession,
     req: &SqlImportRequest,
     slot: CancelSlot,
+    progress: impl FnMut(SqlImportProgress) + Send,
+    cancel: CancellationToken,
+) -> Result<SqlImportReport, AppError> {
+    run_sql_import_with_encoding(session, req, None, slot, progress, cancel).await
+}
+
+pub async fn run_sql_import_with_encoding(
+    session: &dyn DbSession,
+    req: &SqlImportRequest,
+    encoding: Option<TextEncoding>,
+    slot: CancelSlot,
     mut progress: impl FnMut(SqlImportProgress) + Send,
     cancel: CancellationToken,
 ) -> Result<SqlImportReport, AppError> {
@@ -695,7 +827,10 @@ pub async fn run_sql_import(
     let dialect = session.core_dialect(Feature::ImportSqlDump)?;
     let bytes = Arc::new(AtomicU64::new(0));
     let (read, total_bytes, _) = open_dump(&req.path, bytes.clone())?;
-    let mut text = Some(DumpText::new(read));
+    let mut text = Some(match encoding {
+        Some(encoding) => DumpText::with_encoding(read, encoding),
+        None => DumpText::new(read),
+    });
     let mut splitter = DumpSplitter::new(dialect);
     let mut report = SqlImportReport {
         executed: 0,
@@ -758,6 +893,7 @@ pub async fn run_sql_import(
         let piece = piece?;
         let eof = piece.is_none() || t.at_end();
         report.encoding = t.encoding();
+        let literal_encoding = t.literal_encoding();
         (report.invalid_utf8, report.first_invalid_line) = t.invalid();
         let statements = splitter.push(piece.as_deref().unwrap_or_default(), eof);
         if !eof {
@@ -768,7 +904,7 @@ pub async fn run_sql_import(
                 report.cancelled = true;
                 break 'read;
             }
-            let sql = restore_bytes(&st.sql, dialect);
+            let sql = restore_bytes_with_encoding(&st.sql, dialect, literal_encoding);
             if is_meta_command(&sql) {
                 if dialect == Dialect::Postgres
                     && let Some(target) = psql_connect_target(&sql)
@@ -1079,7 +1215,10 @@ mod tests {
             Cow::Borrowed(_)
         ));
         assert_eq!(
-            mysql_string_bytes(&"a\\%\\n\\x".chars().collect::<Vec<_>>()),
+            mysql_string_bytes(
+                &"a\\%\\n\\x".chars().collect::<Vec<_>>(),
+                TextEncoding::Utf8
+            ),
             b"a\\%\nx"
         );
     }

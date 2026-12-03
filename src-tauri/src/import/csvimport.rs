@@ -76,13 +76,12 @@ pub(crate) fn open_file(path: &str) -> Result<(File, u64), AppError> {
 }
 
 fn quote_byte(quote: &str) -> Result<u8, AppError> {
-    match quote {
-        "\"" => Ok(b'"'),
-        "'" => Ok(b'\''),
-        // The export's "Space" quote: every value between spaces (a space inside is doubled).
-        " " => Ok(b' '),
+    let mut chars = quote.chars();
+    match (chars.next(), chars.next()) {
+        // TablePlus permits a custom quote character. Space is also a built-in option.
+        (Some(c), None) if c.is_ascii_graphic() || c == ' ' => Ok(c as u8),
         _ => Err(AppError::InvalidInput(
-            "the CSV quote must be \", ' or a space".into(),
+            "the CSV quote must be one printable ASCII character".into(),
         )),
     }
 }
@@ -136,6 +135,11 @@ pub fn resolve_format(path: &str, format: &CsvFormat) -> Result<(u8, u8, TextEnc
             detect_delimiter(&text, quote, cut)
         }
     };
+    if delimiter == quote {
+        return Err(AppError::InvalidInput(
+            "the CSV delimiter and quote must be different".into(),
+        ));
+    }
     Ok((delimiter, quote, encoding))
 }
 
@@ -1084,13 +1088,22 @@ mod tests {
                 vec![Some("2".into()), Some(String::new()), Some("x,y".into())],
             ]
         );
-        // The quote cannot be the delimiter; anything but `"`, `'` and a space is refused.
+        // The quote cannot be the delimiter.
         let mut same = spaced.clone();
         same.delimiter = Some(" ".into());
         assert!(preview_csv(&path, &same).is_err());
-        let mut other = spaced;
-        other.quote = "x".into();
-        assert!(preview_csv(&path, &other).is_err());
+        let custom_path = write(dir.path(), "custom.csv", b"id,note\n1,xwith,comma x\n");
+        let custom = CsvFormat {
+            delimiter: Some(",".into()),
+            quote: "x".into(),
+            encoding: Some(TextEncoding::Utf8),
+            header: true,
+        };
+        let p = preview_csv(&custom_path, &custom).unwrap();
+        assert_eq!(
+            p.rows,
+            vec![vec![Some("1".into()), Some("with,comma ".into())]]
+        );
     }
 
     fn request(path: &str, target: ImportTarget, mapping: &[Option<&str>]) -> CsvImportRequest {

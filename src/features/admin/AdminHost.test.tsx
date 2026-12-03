@@ -19,6 +19,7 @@ import { newUserState } from "./users";
 import {
   openCreateDatabase,
   openDropDatabase,
+  openDropSchema,
   openProcessList,
   openRenameDatabase,
   openUserManagement,
@@ -179,6 +180,23 @@ describe("databases", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: /Create/ }));
     expect(await within(dialog).findByText("A database named shop already exists")).toBeVisible();
     expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("drops a schema (CASCADE) only once its name is typed", async () => {
+    const apply = vi.spyOn(ipc.admin, "applyDdl").mockResolvedValue(ok(["DROP SCHEMA x"]));
+    setup();
+    act(() => openDropSchema("c1", "sales"));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("checkbox"));
+    const drop = within(dialog).getByRole("button", { name: "Drop Cascade" });
+    expect(drop).toBeDisabled();
+    fireEvent.change(within(dialog).getByLabelText("Type sales to confirm"), {
+      target: { value: "sales" },
+    });
+    fireEvent.click(drop);
+    await waitFor(() =>
+      expect(apply).toHaveBeenCalledWith("c1", { op: "dropSchema", name: "sales", cascade: true }),
+    );
   });
 
   it("drops only once the name is typed", async () => {
@@ -447,7 +465,15 @@ describe("user management", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Drop user" }));
     const confirm = await screen.findByRole("alertdialog");
     expect(confirm).toHaveTextContent("Drop user 'app'@'%'?");
-    fireEvent.click(within(confirm).getByRole("button", { name: "Drop" }));
+    const dropBtn = within(confirm).getByRole("button", { name: "Drop" });
+    expect(dropBtn).toBeDisabled();
+    fireEvent.click(dropBtn);
+    expect(apply).not.toHaveBeenCalled();
+    fireEvent.change(within(confirm).getByLabelText("Type app to confirm"), {
+      target: { value: "app" },
+    });
+    expect(dropBtn).toBeEnabled();
+    fireEvent.click(dropBtn);
     await waitFor(() =>
       expect(apply).toHaveBeenCalledWith("c1", { original: app, edited: null, password: null }),
     );

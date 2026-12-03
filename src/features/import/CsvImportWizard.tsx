@@ -67,10 +67,15 @@ import {
   type MatchStrategy,
 } from "./mapping";
 import { fromCsvPreview, fromJsonPreview, layoutLabel, type WizardPreview } from "./jsonPreview";
+import { ImportTarget, importTargetText } from "./ImportTarget";
 import { closeImport, type ImportRequest } from "./store";
 
 /** "Do not import" in the per-column header menus (Radix Select needs a non-empty value). */
 const SKIP = "\u0000skip";
+const CUSTOM_CSV_CHARACTER = "__custom_csv_character__";
+
+const isPrintableAscii = (value: string) =>
+  value.length === 1 && value.charCodeAt(0) >= 0x20 && value.charCodeAt(0) <= 0x7e;
 
 const isTableKind = (kind: string) =>
   kind === "table" || kind === "partitioned" || kind === "foreignTable";
@@ -192,13 +197,24 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
   const [csvPrefs] = useState(() => csvDefaults());
   const [format, setFormat] = useState<CsvFormat>({
     delimiter: null,
-    quote: importQuote(prefs.quote, csvPrefs.quote),
+    // The default double quote is not a choice: only another remembered quote beats the preference.
+    quote: importQuote(prefs.quote === '"' ? "" : prefs.quote, csvPrefs.quote),
     encoding: null,
     header: prefs.header,
   });
+  const [customDelimiter, setCustomDelimiter] = useState(false);
+  const [customDelimiterText, setCustomDelimiterText] = useState("");
+  // A remembered custom quote character comes back as "Custom…" with its text.
+  const [customQuote, setCustomQuote] = useState(
+    () => !QUOTES.some((q) => q.value === format.quote),
+  );
+  const [customQuoteText, setCustomQuoteText] = useState(() =>
+    QUOTES.some((q) => q.value === format.quote) ? "" : format.quote,
+  );
   const [emptyAsNull, setEmptyAsNull] = useState(prefs.emptyAsNull);
   const [strategy, setStrategy] = useState<MatchStrategy>(prefs.strategy);
   const [creating, setCreating] = useState(false);
+  const [allText, setAllText] = useState(false);
   const [tableName, setTableName] = useState<string | null>(request.table?.name ?? null);
   const [newName, setNewName] = useState(() => tableNameFromFile(fileNameOf(path)));
   const [mode, setMode] = useState<InsertMode>("stopOnError");
@@ -255,18 +271,20 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
       setFormat((f) => ({ ...f, encoding: data.encoding }));
       return;
     }
-    if (!data || (format.delimiter !== null && format.encoding !== null)) return;
+    if (!data || (format.encoding !== null && (customDelimiter || format.delimiter !== null)))
+      return;
     const resolved: CsvFormat = {
       ...format,
-      delimiter:
-        format.delimiter ??
-        importDelimiter(data.delimiter, data.columns.length, csvPrefs.delimiter),
+      delimiter: customDelimiter
+        ? null
+        : (format.delimiter ??
+          importDelimiter(data.delimiter, data.columns.length, csvPrefs.delimiter)),
       encoding: format.encoding ?? data.encoding,
     };
     if (resolved.delimiter === data.delimiter)
       qc.setQueryData(["csvPreview", path, resolved], data);
     setFormat(resolved);
-  }, [data, format, path, qc, csvPrefs, json]);
+  }, [data, format, path, qc, csvPrefs, json, customDelimiter]);
 
   // Table list: tables only (not views); the request's table first selected.
   const tableList = useMemo(
@@ -318,6 +336,30 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
   const matchCount = matchedCount(effective);
   const modes = insertModesFor(driver, creating, upsert);
   const effectiveMode = modes.includes(mode) ? mode : "stopOnError";
+  const effectiveDelimiter = format.delimiter ?? data?.delimiter ?? ",";
+  const customDelimiterIssue = customDelimiter
+    ? !isPrintableAscii(customDelimiterText)
+      ? "Use one printable ASCII character for the delimiter."
+      : ['"', "'"].includes(customDelimiterText)
+        ? "A quote character cannot also be the delimiter."
+        : customDelimiterText === format.quote
+          ? "The delimiter and quote must be different."
+          : null
+    : null;
+  const customQuoteDelimiter =
+    customDelimiter && isPrintableAscii(customDelimiterText)
+      ? customDelimiterText
+      : effectiveDelimiter;
+  const quoteIssue = customQuote
+    ? !isPrintableAscii(customQuoteText)
+      ? "Use one printable ASCII character for the quote."
+      : customQuoteText === customQuoteDelimiter
+        ? "The delimiter and quote must be different."
+        : null
+    : format.quote === effectiveDelimiter
+      ? "The delimiter and quote must be different."
+      : null;
+  const csvIssue = customDelimiterIssue ?? quoteIssue;
 
   const running = run !== null || guarding;
   const targetLabel = creating ? newName.trim() : (tableName ?? "");
@@ -327,6 +369,7 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
     !preview.isFetching &&
     matchCount > 0 &&
     targetLabel !== "" &&
+    (json || csvIssue === null) &&
     (creating || meta.isSuccess);
 
   const close = () => {
@@ -362,7 +405,7 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
       ? { schema, name: newName.trim() }
       : (meta.data?.table ?? target!);
     const columns = createDefs
-      .map((d) => ({ ...d, name: d.name.trim() }))
+      .map((d) => ({ ...d, name: d.name.trim(), ty: allText ? ("text" as const) : d.ty }))
       .filter((_, i) => !skipped.has(i));
     setGuarding(true);
     let allowed: boolean;
@@ -446,7 +489,7 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
         closeImport();
       } else {
         toast.success(`Imported ${rows}`, {
-          description: `${data.fileName} → ${table.name}${report.createdTable ? " (new table)" : ""}`,
+          description: `${data.fileName} → ${table.name}${report.createdTable ? " (new table)" : ""} · ${importTargetText(connectionId, table.schema)}`,
         });
         closeImport();
       }
@@ -513,13 +556,20 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
               </span>
             )}
           </DialogDescription>
+          <ImportTarget
+            connectionId={connectionId}
+            schema={schema}
+            table={creating ? newName.trim() || null : tableName}
+          />
         </DialogHeader>
 
         <fieldset
           disabled={running}
-          className="border-border grid shrink-0 grid-cols-1 gap-x-6 gap-y-2 border-b px-4 py-3 md:grid-cols-2"
+          aria-label="Import options"
+          className="border-border grid shrink-0 grid-cols-1 gap-3 border-b px-4 py-3 md:grid-cols-2"
         >
-          <div className="flex min-w-0 flex-col gap-2">
+          <section aria-label="Destination" className="flex min-w-0 flex-col gap-1.5">
+            <h3 className="text-muted-foreground text-xs font-medium">Destination</h3>
             <Field label="Table">
               {creating ? (
                 <Input
@@ -564,11 +614,19 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
                 onChange={edit((on: boolean) => {
                   focusName.current = on;
                   setCreating(on);
+                  if (!on) setAllText(false);
                 })}
               >
                 Create new table
               </Toggle>
             </Field>
+            {creating && (
+              <Field label="Types">
+                <Toggle checked={allText} onChange={edit(setAllText)}>
+                  All columns as text
+                </Toggle>
+              </Field>
+            )}
             <Field label="Matching">
               <Choice
                 label="Matching strategy"
@@ -592,8 +650,9 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
                 className="w-52"
               />
             </Field>
-          </div>
-          <div className="flex min-w-0 flex-col gap-2">
+          </section>
+          <section aria-label="File format" className="flex min-w-0 flex-col gap-1.5">
+            <h3 className="text-muted-foreground text-xs font-medium">File format</h3>
             {json ? (
               <p className="text-muted-foreground flex h-7 items-center text-xs">
                 Each key is a column; null and missing keys are NULL.
@@ -612,23 +671,95 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
               </div>
             )}
             {!json && (
-              <Field label="Delimiter">
-                <Choice
-                  label="Delimiter"
-                  value={format.delimiter ?? data?.delimiter ?? ","}
-                  options={DELIMITERS}
-                  onChange={edit((delimiter: string) => setFormat((f) => ({ ...f, delimiter })))}
-                  className="w-36"
-                />
-                <span className="text-muted-foreground text-xs">Quote</span>
-                <Choice
-                  label="Quote"
-                  value={format.quote}
-                  options={QUOTES}
-                  onChange={edit((quote: string) => setFormat((f) => ({ ...f, quote })))}
-                  className="w-40"
-                />
-              </Field>
+              <>
+                <Field label="Delimiter">
+                  <Choice
+                    label="Delimiter"
+                    value={customDelimiter ? CUSTOM_CSV_CHARACTER : effectiveDelimiter}
+                    options={[...DELIMITERS, { value: CUSTOM_CSV_CHARACTER, label: "Custom…" }]}
+                    onChange={edit((delimiter: string) => {
+                      if (delimiter === CUSTOM_CSV_CHARACTER) {
+                        setCustomDelimiter(true);
+                        setCustomDelimiterText("");
+                        setFormat((f) => ({ ...f, delimiter: null }));
+                      } else {
+                        setCustomDelimiter(false);
+                        setFormat((f) => ({ ...f, delimiter }));
+                      }
+                    })}
+                    className="w-36"
+                  />
+                  {customDelimiter && (
+                    <Input
+                      aria-label="Custom delimiter"
+                      aria-invalid={customDelimiterIssue !== null}
+                      value={customDelimiterText}
+                      maxLength={1}
+                      placeholder="Character"
+                      spellCheck={false}
+                      autoComplete="off"
+                      onChange={edit((e) => {
+                        const value = e.target.value;
+                        setCustomDelimiterText(value);
+                        setFormat((f) => ({
+                          ...f,
+                          delimiter:
+                            isPrintableAscii(value) &&
+                            value !== f.quote &&
+                            !['"', "'"].includes(value)
+                              ? value
+                              : null,
+                        }));
+                      })}
+                      className="h-7 w-16 rounded-md text-center font-mono text-xs md:text-xs"
+                    />
+                  )}
+                </Field>
+                <Field label="Quote">
+                  <Choice
+                    label="Quote"
+                    value={customQuote ? CUSTOM_CSV_CHARACTER : format.quote}
+                    options={[...QUOTES, { value: CUSTOM_CSV_CHARACTER, label: "Custom…" }]}
+                    onChange={edit((quote: string) => {
+                      if (quote === CUSTOM_CSV_CHARACTER) {
+                        setCustomQuote(true);
+                        setCustomQuoteText("");
+                      } else {
+                        setCustomQuote(false);
+                        setFormat((f) => ({ ...f, quote }));
+                      }
+                    })}
+                    className="w-40"
+                  />
+                  {customQuote && (
+                    <Input
+                      aria-label="Custom quote"
+                      aria-invalid={quoteIssue !== null}
+                      value={customQuoteText}
+                      maxLength={1}
+                      placeholder="Character"
+                      spellCheck={false}
+                      autoComplete="off"
+                      onChange={edit((e) => {
+                        const value = e.target.value;
+                        setCustomQuoteText(value);
+                        const delimiter =
+                          customDelimiter && isPrintableAscii(customDelimiterText)
+                            ? customDelimiterText
+                            : effectiveDelimiter;
+                        if (isPrintableAscii(value) && value !== delimiter)
+                          setFormat((f) => ({ ...f, quote: value }));
+                      })}
+                      className="h-7 w-16 rounded-md text-center font-mono text-xs md:text-xs"
+                    />
+                  )}
+                </Field>
+                {csvIssue && (
+                  <p role="status" className="text-warning pl-[6.25rem] text-xs leading-4">
+                    {csvIssue}
+                  </p>
+                )}
+              </>
             )}
             <Field label="Encoding">
               <Choice<TextEncoding>
@@ -639,7 +770,7 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
                 className="w-48"
               />
             </Field>
-          </div>
+          </section>
         </fieldset>
 
         <div className="min-h-40 flex-1 overflow-auto" data-testid="csv-preview">
@@ -693,9 +824,11 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
                           </div>
                           <Choice<ImportType>
                             label={`Type of column ${i + 1}`}
-                            value={defs?.[i]?.ty ?? "text"}
+                            value={allText ? "text" : (defs?.[i]?.ty ?? "text")}
                             options={COLUMN_TYPES}
-                            disabled={running || skipped.has(i) || defs?.[i] === undefined}
+                            disabled={
+                              running || allText || skipped.has(i) || defs?.[i] === undefined
+                            }
                             onChange={edit((ty: ImportType) =>
                               setDefs((d) =>
                                 d ? d.map((c, j) => (j === i ? { ...c, ty } : c)) : d,

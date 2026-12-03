@@ -227,6 +227,35 @@ describe("QuickLook", () => {
     expect(screen.getByRole("button", { name: /Save/ })).toBeDisabled();
   });
 
+  it("bytes: Cancel stops the full load with no error, and closing stops it too", async () => {
+    let signal: AbortSignal | undefined;
+    const loadFull = vi.fn(
+      (s: AbortSignal) =>
+        new Promise<Value>((_, reject) => {
+          signal = s;
+          s.addEventListener("abort", () =>
+            reject(Object.assign(new Error("Load cancelled"), { code: "CANCELLED" })),
+          );
+        }),
+    );
+    mount({
+      column: col("data", "bytes"),
+      value: bytes([1, 2], true),
+      loadFull,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(signal!.aborted).toBe(true);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Load Full Value/ })).toBeEnabled(),
+    );
+    expect(screen.queryByText(/Load cancelled/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ }));
+    const second = signal!;
+    cleanup();
+    expect(second.aborted).toBe(true);
+  });
+
   it("JSON: Sort keys reorders the Tree and the Json text; nothing is staged until saved", () => {
     const raw = '{"b":1,"a":{"d":2,"c":3}}';
     const { onSave } = mount({ column: col("doc", "json"), value: { t: "json", v: raw } });

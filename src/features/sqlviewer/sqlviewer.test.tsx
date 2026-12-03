@@ -193,7 +193,7 @@ describe("the standalone viewer (no connection open)", () => {
     expect(mockFileText("/Users/me/queries/new.sql")).toBe("select 2;");
   });
 
-  it("opens File ▸ Open SQL File… in the viewer while no connection is open", async () => {
+  it("opens File ▸ Open… in the viewer while no connection is open", async () => {
     vi.spyOn(window, "prompt").mockReturnValue(SAMPLE);
     render(<SqlViewerHost />);
     expect(actions.has("query.open")).toBe(true);

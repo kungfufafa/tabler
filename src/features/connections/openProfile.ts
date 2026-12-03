@@ -1,19 +1,47 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { usePaletteStore } from "@/features/palette/store";
 import { isWelcomeWindow, routeProfileToWorkspace } from "@/features/tabs/windowHandoff";
-import { useConnectionsStore } from "@/stores/connections";
+import { connectionWorkspaceKey } from "@/features/tabs/workspaces";
+import type { ConnectionProfile } from "@/lib/ipc";
+import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
+import { workspaceKey } from "@/stores/session";
 import { useUiStore } from "@/stores/ui";
 import { dropHandedOverPassword, hasHandedOverPassword } from "./passwordPromptStore";
-import { useConnect } from "./useConnections";
+import { profileKeys, useConnect } from "./useConnections";
 
-/** The newest open connection of a profile, if any. */
-export function openConnectionOf(profileId: string): string | null {
+/**
+ * The open workspace a profile resolves to, when it has several (one per database): the active
+ * connection if it belongs to the profile, then the workspace on `database` (the profile's own
+ * database; the link's for a deep link), then the newest one. `preferDatabase` puts that
+ * database first (a link to a database opens that workspace even when another one is active).
+ * `open` lists the open connections oldest first.
+ */
+export function pickWorkspace(
+  open: readonly OpenConnection[],
+  activeId: string | null,
+  profileId: string,
+  database?: string | null,
+  preferDatabase = false,
+): string | null {
+  const mine = open.filter((c) => c.info.profileId === profileId);
+  if (mine.length === 0) return null;
+  const active = mine.find((c) => c.info.connectionId === activeId);
+  const key = database === undefined ? null : workspaceKey({ profileId, database });
+  const exact = key === null ? undefined : mine.find((c) => connectionWorkspaceKey(c) === key);
+  const first = preferDatabase ? (exact ?? active) : (active ?? exact);
+  return (first ?? mine[mine.length - 1]!).info.connectionId;
+}
+
+/** The open connection of a profile (see `pickWorkspace`), if any. */
+export function openConnectionOf(
+  profileId: string,
+  database?: string | null,
+  preferDatabase = false,
+): string | null {
   const s = useConnectionsStore.getState();
-  for (let i = s.order.length - 1; i >= 0; i--) {
-    const id = s.order[i]!;
-    if (s.byId[id]?.info.profileId === profileId) return id;
-  }
-  return null;
+  const open = s.order.flatMap((id) => s.byId[id] ?? []);
+  return pickWorkspace(open, s.activeId, profileId, database, preferDatabase);
 }
 
 /**
@@ -27,9 +55,13 @@ export function openConnectionOf(profileId: string): string | null {
  */
 export function useOpenProfile(): (profileId: string) => void {
   const { mutateAsync } = useConnect();
+  const qc = useQueryClient();
   return useCallback(
     (profileId: string) => {
-      const open = openConnectionOf(profileId);
+      const profile = qc
+        .getQueryData<ConnectionProfile[]>(profileKeys.all)
+        ?.find((p) => p.id === profileId);
+      const open = openConnectionOf(profileId, profile?.database);
       if (open) {
         // No connect: a password the connection form handed over for it must not linger.
         dropHandedOverPassword(profileId);
@@ -55,6 +87,6 @@ export function useOpenProfile(): (profileId: string) => void {
       }
       void connectHere();
     },
-    [mutateAsync],
+    [mutateAsync, qc],
   );
 }

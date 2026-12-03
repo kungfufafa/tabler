@@ -16,6 +16,7 @@ import type { SqlDumpPreview } from "../bindings/SqlDumpPreview";
 import type { SqlImportProgress } from "../bindings/SqlImportProgress";
 import type { SqlImportReport } from "../bindings/SqlImportReport";
 import type { SqlImportRequest } from "../bindings/SqlImportRequest";
+import type { TextEncoding } from "../bindings/TextEncoding";
 import { mockError, mockInvoke, mockLatency, registerMock } from "./transport";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -23,7 +24,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const running = new Set<string>();
 const cancelled = new Set<string>();
 
-const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+const baseName = (path: string) =>
+  path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
 
 interface MockCsv {
   header: string[];
@@ -274,25 +276,37 @@ function dumpStatements(path: string): string[] {
   return out;
 }
 
-registerMock("preview_sql_dump", async ({ req }) => {
+registerMock("preview_sql_dump", async ({ req, encoding }) => {
   const { path } = req as { path: string };
+  const selected = (encoding as TextEncoding | null | undefined) ?? null;
   const statements = dumpStatements(path);
+  const preview = statements.join(";\n\n");
+  const previewText = Array.from(preview).slice(0, 100_000).join("");
+  const autoEncoding: TextEncoding = latinDump(path) ? "windows1252" : "utf8";
+  const resolvedEncoding = selected ?? autoEncoding;
+  const invalidUtf8 = selected === null && latinDump(path) ? 3 : 0;
   await sleep(mockLatency === 0 ? 0 : 100);
   return {
     path,
     fileName: baseName(path),
     size: statements.join(";\n").length / (path.endsWith(".gz") ? 6 : 1),
     compressed: path.endsWith(".gz"),
-    encoding: latinDump(path) ? "windows1252" : "utf8",
+    encoding: resolvedEncoding,
+    preview: previewText,
     statements: statements.slice(0, 20),
-    more: statements.length > 20,
-    invalidUtf8: latinDump(path) ? 3 : 0,
-    firstInvalidLine: latinDump(path) ? 12 : null,
+    more: preview.length > 100_000 || statements.length > 20,
+    previewMore: Array.from(preview).length > 100_000,
+    invalidUtf8,
+    firstInvalidLine: invalidUtf8 > 0 ? 12 : null,
   } satisfies SqlDumpPreview;
 });
 
-registerMock("import_sql_dump", async ({ req, onProgress }) => {
+registerMock("import_sql_dump", async ({ req, encoding, onProgress }) => {
   const r = req as SqlImportRequest;
+  const selected = (encoding as TextEncoding | null | undefined) ?? null;
+  const autoEncoding: TextEncoding = latinDump(r.path) ? "windows1252" : "utf8";
+  const resolvedEncoding = selected ?? autoEncoding;
+  const invalidUtf8 = selected === null && latinDump(r.path) ? 3 : 0;
   const channel = onProgress as { send?: (p: SqlImportProgress) => void } | undefined;
   if (running.has(r.importId))
     mockError("INVALID_INPUT", `import "${r.importId}" is already running`);
@@ -305,13 +319,14 @@ registerMock("import_sql_dump", async ({ req, onProgress }) => {
     errors: [],
     stopped: false,
     cancelled: false,
-    encoding: latinDump(r.path) ? "windows1252" : "utf8",
-    invalidUtf8: latinDump(r.path) ? 3 : 0,
-    firstInvalidLine: latinDump(r.path) ? 12 : null,
+    encoding: resolvedEncoding,
+    invalidUtf8,
+    firstInvalidLine: invalidUtf8 > 0 ? 12 : null,
     rolledBack: null,
-    notes: latinDump(r.path)
-      ? ["3 byte sequences were not UTF-8 (the first on line 12): decoded as Windows-1252."]
-      : [],
+    notes:
+      invalidUtf8 > 0
+        ? ["3 byte sequences were not UTF-8 (the first on line 12): decoded as Windows-1252."]
+        : [],
     durationMs: 0,
   };
   const started = performance.now();

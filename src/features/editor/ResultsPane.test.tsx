@@ -295,14 +295,14 @@ describe("results pane", { timeout: 20_000 }, () => {
       await run("select id, email from users limit 5");
       const cell = await waitFor(() => cellOf(document.body, 0, 1));
       rightClick(cell);
-      fireEvent.click(await screen.findByRole("menuitem", { name: /^Export Result/ }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: /^Export result/ }));
       await waitFor(() => expect(exported()).not.toBeNull());
       expect(exported()).toMatchObject({ kind: "rows", label: "Result 1" });
       expect(exported()!.rows).toHaveLength(5);
       expect(useExportStore.getState().target?.connectionId).toBe(info.connectionId);
       // It is the result menu: no per-page export of a table's grid.
       expect(
-        screen.queryByRole("menuitem", { name: /Export Current Page/ }),
+        screen.queryByRole("menuitem", { name: /Export current page/ }),
       ).not.toBeInTheDocument();
     });
 
@@ -313,7 +313,7 @@ describe("results pane", { timeout: 20_000 }, () => {
       const second = await screen.findByRole("region", { name: "Result 2" });
       await waitFor(() => expect(cellOf(second, 0, 0)).toBeTruthy());
       rightClick(cellOf(second, 0, 0));
-      fireEvent.click(await screen.findByRole("menuitem", { name: /^Export Result/ }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: /^Export result/ }));
       await waitFor(() => expect(exported()).not.toBeNull());
       expect(exported()).toMatchObject({ label: "Result 2" });
       expect(exported()!.rows).toHaveLength(3);
@@ -330,7 +330,7 @@ describe("results pane", { timeout: 20_000 }, () => {
       fireEvent.click(screen.getByRole("tab", { name: /Pinned.*Result 1 · 2 rows/ }));
       const cell = await waitFor(() => cellOf(document.body, 0, 0));
       rightClick(cell);
-      fireEvent.click(await screen.findByRole("menuitem", { name: /^Export Result/ }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: /^Export result/ }));
       await waitFor(() => expect(exported()).not.toBeNull());
       expect(exported()!.rows).toHaveLength(2);
       expect(exported()!.label).toMatch(/Result 1/);

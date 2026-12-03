@@ -109,6 +109,15 @@ function QueryTabView({
   const currentDatabase = useConnectionsStore(
     (s) => s.byId[tab.connectionId]?.info.currentDatabase ?? null,
   );
+  const profileId = useConnectionsStore((s) => s.byId[tab.connectionId]?.info.profileId);
+  const connectionName = useConnectionsStore((s) => s.byId[tab.connectionId]?.info.name);
+  const historyScope = useMemo(
+    () =>
+      profileId && connectionName !== undefined
+        ? { profileId, connectionName, database: currentDatabase }
+        : undefined,
+    [profileId, connectionName, currentDatabase],
+  );
   const busy = useQueryTabBusy(tabId);
   const historyOpen = useQueryTabField(tabId, "historyOpen");
   const layout = useQueryTabField(tabId, "layout");
@@ -276,6 +285,7 @@ function QueryTabView({
         onOpenChange={(open) => toggleHistory(tabId, open)}
         onInsert={(sql) => void handlers.insert(sql)}
         onRun={(sql) => void handlers.runSql(sql)}
+        scope={historyScope}
       />
       <QueryParamsDialog tabId={tabId} />
     </div>

@@ -58,11 +58,11 @@ function tableHandlers(): TableMenuHandlers {
     copyName: vi.fn(),
     togglePin: vi.fn(),
     exportItems: vi.fn(),
+    exportColumns: vi.fn(),
     importCsv: vi.fn(),
     importJson: vi.fn(),
     importSql: vi.fn(),
     clone: vi.fn(),
-    rename: vi.fn(),
     truncate: vi.fn(),
     drop: vi.fn(),
     copyScript: vi.fn(),
@@ -77,56 +77,71 @@ const TABLE: TableMenuOptions = {
   truncatable: 1,
   droppable: 1,
   isTable: true,
-  renamable: true,
   allPinned: false,
 };
 
 describe("sidebar menus", () => {
-  it("lists the table menu in TablePlus's order", () => {
-    expect(labels(tableMenu(TABLE, tableHandlers()))).toEqual([
-      "Open in New Tab",
-      "Open Structure",
-      "Item Overview",
-      "Copy Name",
-      "Pin to Top",
-      "—",
-      "Export…",
-      { Import: ["From CSV…", "From JSON…", "From SQL Dump…"] },
-      "—",
+  it("matches the TablePlus Windows 27.2 table menu order and labels", () => {
+    const menu = tableMenu(TABLE, tableHandlers());
+    expect(labels(menu)).toEqual([
+      "Open in new tab",
+      "Open structure",
+      "Item overview",
+      "Show diagram",
+      "Copy name",
+      "Pin to top",
+      { Export: ["Export Tables…", "Export this Table with Column Selection…"] },
+      { Import: ["From CSV…", "From JSON…", "From SQL dump…"] },
       {
         New: ["Table…", "View…", "Materialized View…", "Function…", "Procedure…", "Schema…"],
       },
+      { "Copy Script As": ["CREATION", "DROP", "TRUNCATE", "Laravel Migration"] },
       "Clone…",
-      "Rename…",
       "Truncate…",
       "Delete…",
-      "—",
-      { "Copy Script As": ["CREATION", "DROP", "TRUNCATE", "Laravel Migration"] },
-      "Generate Diagram…",
     ]);
+    const flatten = (entries: readonly MenuEntry[]): MenuEntry[] =>
+      entries.flatMap((entry) =>
+        entry.kind === "sub" ? [entry, ...flatten(entry.items)] : [entry],
+      );
+    expect(
+      flatten(menu).some(
+        (entry) => (entry.kind === "sub" || entry.kind === "item") && entry.icon !== undefined,
+      ),
+    ).toBe(false);
   });
 
-  it("prints the keys that already work beside Copy Name, Rename… and Delete…", () => {
+  it("shows only Export Tables' shortcut, as the captured TablePlus menu does", () => {
+    const menu = tableMenu(TABLE, tableHandlers());
     const keys = Object.fromEntries(
-      tableMenu(TABLE, tableHandlers()).flatMap((e) =>
-        e.kind === "item" && e.shortcut ? [[e.id, e.shortcut]] : [],
-      ),
+      menu.flatMap((e) => {
+        if (e.kind === "item" && e.shortcut) return [[e.id, e.shortcut]];
+        if (e.kind === "sub")
+          return e.items.flatMap((item) =>
+            item.kind === "item" && item.shortcut ? [[item.id, item.shortcut]] : [],
+          );
+        return [];
+      }),
     );
     expect(keys).toEqual({
-      "copy-name": "Mod+C",
-      rename: "F2",
-      truncate: "Alt+Backspace",
-      delete: DELETE_SHORTCUT,
+      "export-tables": "Mod+Shift+E",
     });
-    // ⌫ on macOS; the Del key elsewhere (the tree takes both).
+    // Keyboard actions remain available even though this menu does not display their keys.
     expect(DELETE_SHORTCUT).toBe(isMac ? "Backspace" : "Delete");
   });
 
-  it("offers Export this Table with Column Selection… for one target only", () => {
+  it("nests export actions and only offers column selection for one target", () => {
     const on = { ...tableHandlers(), exportColumns: vi.fn() };
-    const one = labels(tableMenu(TABLE, on));
-    expect(one.slice(6, 8)).toEqual(["Export…", "Export this Table with Column Selection…"]);
-    const e = find(tableMenu(TABLE, on), "export-columns");
+    const one = tableMenu(TABLE, on);
+    const exportSubmenu = find(one, "export");
+    expect(exportSubmenu?.kind === "sub" ? labels(exportSubmenu.items) : []).toEqual([
+      "Export Tables…",
+      "Export this Table with Column Selection…",
+    ]);
+    const exportTables = find(one, "export-tables");
+    if (exportTables?.kind === "item") exportTables.onSelect();
+    expect(on.exportItems).toHaveBeenCalledOnce();
+    const e = find(one, "export-columns");
     if (e?.kind === "item") e.onSelect();
     expect(on.exportColumns).toHaveBeenCalledOnce();
     expect(find(tableMenu({ ...TABLE, count: 2 }, on), "export-columns")).toBeUndefined();
@@ -151,13 +166,16 @@ describe("sidebar menus", () => {
     const on = tableHandlers();
     const m = tableMenu({ ...TABLE, count: 3, truncatable: 2, droppable: 3, allPinned: true }, on);
     const l = labels(m);
-    expect(l).toContain("Copy 3 Names");
-    expect(l).toContain("Unpin from Top");
-    expect(l).toContain("Export 3 Items…");
+    expect(l).toContain("Copy 3 names");
+    expect(l).toContain("Unpin from top");
+    const exportSubmenu = find(m, "export");
+    expect(exportSubmenu?.kind === "sub" ? labels(exportSubmenu.items) : []).toEqual([
+      "Export Tables…",
+    ]);
     expect(l).toContain("Truncate 2 Items…");
     expect(l).toContain("Delete 3 Items…");
     expect(disabled(m, "clone")).toBe(true);
-    expect(disabled(m, "rename")).toBe(true);
+    expect(find(m, "rename")).toBeUndefined();
     const del = find(m, "delete");
     if (del?.kind === "item") del.onSelect();
     expect(on.drop).toHaveBeenCalledOnce();
@@ -174,10 +192,10 @@ describe("sidebar menus", () => {
 
   it("keeps views and read-only connections from changing data", () => {
     const view = tableMenu(
-      { ...TABLE, isTable: false, renamable: false, truncatable: 0, allPinned: null },
+      { ...TABLE, isTable: false, truncatable: 0, allPinned: null },
       tableHandlers(),
     );
-    expect(labels(view)).not.toContain("Pin to Top");
+    expect(labels(view)).not.toContain("Pin to top");
     expect(disabled(view, "clone")).toBe(true);
     expect(disabled(view, "truncate")).toBe(true);
     expect(disabled(view, "import-csv")).toBe(true);
@@ -187,7 +205,7 @@ describe("sidebar menus", () => {
     expect(disabled(view, "delete")).toBe(false);
 
     const ro = tableMenu({ ...TABLE, readOnly: true }, tableHandlers());
-    for (const id of ["clone", "rename", "truncate", "delete", "new-table", "new-schema"])
+    for (const id of ["clone", "truncate", "delete", "new-table", "new-schema"])
       expect(disabled(ro, id), id).toBe(true);
     expect(disabled(ro, "open-new-tab")).toBe(false);
   });
@@ -266,7 +284,11 @@ describe("sidebar menus", () => {
     expect(labels(none)).toEqual([{ "Add to Group": ["New Group…"] }]);
 
     const table = labels(tableMenu(TABLE, tableHandlers(), none));
-    expect(table.slice(4, 7)).toEqual(["Pin to Top", { "Add to Group": ["New Group…"] }, "—"]);
+    expect(table.slice(5, 8)).toEqual([
+      "Pin to top",
+      { "Add to Group": ["New Group…"] },
+      { Export: ["Export Tables…", "Export this Table with Column Selection…"] },
+    ]);
     const routine = labels(
       objectMenu(
         { driver: "postgres", readOnly: false, count: 1 },

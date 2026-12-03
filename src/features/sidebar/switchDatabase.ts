@@ -20,6 +20,7 @@ import { connectionWorkspaceKey, moveWorkspace, railOrder } from "@/features/tab
 import { ipc, toIpcError, type ConnectionInfo, type ConnectionProfile } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
 import { workspaceKey } from "@/stores/session";
+import { rememberClosedWorkspace } from "@/stores/sessionPersist";
 import { useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 
@@ -74,6 +75,9 @@ async function apply(qc: QueryClient, connectionId: string, database: string): P
     if (useExportStore.getState().target?.connectionId === connectionId) closeExport();
     const before = useConnectionsStore.getState().byId[connectionId];
     const info = await ipc.connections.switchDatabase(connectionId, database);
+    // The backend switched: only now do the old database's tabs go. Save its workspace first
+    // (tabs still open, still keyed by the old database) for "Reopen last closed workspace".
+    rememberClosedWorkspace(connectionId);
     const conns = useConnectionsStore.getState();
     conns.setInfo(info);
     const after = useConnectionsStore.getState().byId[connectionId];
@@ -95,8 +99,9 @@ async function apply(qc: QueryClient, connectionId: string, database: string): P
 
 /**
  * Points `connectionId` at another database of the same server (PostgreSQL, MySQL). Switching
- * drops every tab of the connection, so tabs holding unsaved work get the "Discard changes?" prompt
- * first; cancelling keeps everything as it is. Failures are reported as a toast. Resolves true
+ * drops every tab of the connection once it succeeded, so tabs holding unsaved work get the
+ * "Discard changes?" prompt first; cancelling keeps everything as it is, and so does a failed
+ * switch (a toast says why). Resolves true
  * once the connection is on `database` (right away when it already is).
  */
 export async function switchDatabase(
@@ -115,9 +120,14 @@ export async function switchDatabase(
   }
   try {
     let applied: Promise<boolean> = Promise.resolve(false);
-    const proceeded = await closeConnectionTabs(connectionId, () => {
-      applied = apply(qc, connectionId, database);
-    });
+    // A check only: the tabs stay until the backend switched, so a failure loses nothing.
+    const proceeded = await closeConnectionTabs(
+      connectionId,
+      () => {
+        applied = apply(qc, connectionId, database);
+      },
+      { keepTabs: true },
+    );
     return proceeded && (await applied);
   } finally {
     endSwitch();

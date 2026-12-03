@@ -51,7 +51,7 @@ export function StartupConnectionRow() {
       description={
         action === "connection" && profileId !== "" && !chosen && loaded
           ? "The chosen connection was deleted. Tabler opens the welcome screen."
-          : "Show your saved connections or open a workspace automatically."
+          : "Reopen previous workspaces, show saved connections, or open a chosen connection."
       }
     >
       <div className="flex flex-col items-end gap-1.5">

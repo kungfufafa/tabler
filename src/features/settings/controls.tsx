@@ -95,6 +95,7 @@ export function Segmented<T extends string | number>({
   options,
   onChange,
   className,
+  variant = "segment",
 }: {
   /** Control id; the group is labelled by `${id}-label` (see SettingRow). */
   id: string;
@@ -102,6 +103,8 @@ export function Segmented<T extends string | number>({
   options: readonly SegmentOption<T>[];
   onChange: (value: T) => void;
   className?: string;
+  /** Underlined tabs for format panels; the default is the compact segmented control. */
+  variant?: "segment" | "tabs";
 }) {
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   const selected = options.findIndex((o) => o.value === value);
@@ -131,7 +134,9 @@ export function Segmented<T extends string | number>({
       role="radiogroup"
       aria-labelledby={`${id}-label`}
       className={cn(
-        "border-border bg-surface-2 inline-flex h-7 items-center gap-0.5 rounded-md border p-0.5",
+        variant === "tabs"
+          ? "border-border inline-flex h-8 w-full items-center justify-start gap-0 rounded-none border-x-0 border-t-0 border-b bg-transparent p-0"
+          : "border-border bg-surface-2 inline-flex h-7 items-center gap-0.5 rounded-md border p-0.5",
         className,
       )}
     >
@@ -151,12 +156,15 @@ export function Segmented<T extends string | number>({
             onClick={() => onChange(o.value)}
             onKeyDown={(e) => onKeyDown(e, i)}
             className={cn(
-              "text-muted-foreground hover:text-foreground flex h-full min-w-11 items-center justify-center gap-1.5 rounded-sm px-2.5 text-xs font-medium tabular-nums transition-colors outline-none [&_svg]:size-3.5",
+              variant === "tabs"
+                ? "text-muted-foreground hover:text-foreground aria-checked:border-foreground aria-checked:text-foreground flex h-full min-w-11 flex-none items-center justify-center gap-1.5 rounded-none border-x-0 border-t-0 border-b-2 border-transparent px-3 text-xs font-medium tabular-nums transition-colors outline-none [&_svg]:size-3.5"
+                : "text-muted-foreground hover:text-foreground flex h-full min-w-11 items-center justify-center gap-1.5 rounded-sm px-2.5 text-xs font-medium tabular-nums transition-colors outline-none [&_svg]:size-3.5",
               // Tailwind v4: `outline-none` sets --tw-outline-style:none, which `outline-2` reads back,
               // so the focus ring needs an explicit style to draw at all.
               "focus-visible:outline-ring/70 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-solid",
-              "aria-checked:bg-surface aria-checked:text-foreground aria-checked:ring-border-strong/70 aria-checked:shadow-xs aria-checked:ring-1",
-              "dark:aria-checked:bg-accent",
+              variant === "segment" &&
+                "aria-checked:bg-surface aria-checked:text-foreground aria-checked:ring-border-strong/70 aria-checked:shadow-xs aria-checked:ring-1",
+              variant === "segment" && "dark:aria-checked:bg-accent",
             )}
           >
             {o.icon}

@@ -1933,7 +1933,77 @@ fn tables_request(
         encoding: Default::default(),
         database: None,
         create_folder: false,
+        file_names: None,
+        table_scripts: None,
     }
+}
+
+/// The table tree's Structure / Drop / Data columns: each table of a script has its own.
+#[tokio::test]
+async fn sql_script_follows_per_table_choices() {
+    use crate::export::tables::run_export_tables;
+    use crate::types::export::TableScriptFlags;
+    let dir = tempfile::tempdir().unwrap();
+    let metas = vec![
+        Arc::new(lite_meta("child", Some("parent"))),
+        Arc::new(lite_meta("parent", None)),
+    ];
+    let file = dir.path().join("mixed.sql");
+    let fake = FakeSession::new(Dialect::Sqlite, vec![lite_set(2)]);
+    let mut req = tables_request(
+        &["child", "parent"],
+        script(true, true, true, false),
+        ExportLayout::SingleFile,
+        &file,
+    );
+    req.table_scripts = Some(vec![
+        // child: structure only
+        TableScriptFlags {
+            drop_table: false,
+            structure: true,
+            content: false,
+        },
+        // parent: drop and rows, no CREATE
+        TableScriptFlags {
+            drop_table: true,
+            structure: false,
+            content: true,
+        },
+    ]);
+    run_export_tables(&fake, &req, &metas, |_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("CREATE TABLE child"), "{text}");
+    assert!(!text.contains("CREATE TABLE parent"), "{text}");
+    assert!(text.contains("DROP TABLE IF EXISTS \"parent\""), "{text}");
+    assert!(!text.contains("DROP TABLE IF EXISTS \"child\""), "{text}");
+    assert!(text.contains("INSERT INTO \"parent\""), "{text}");
+    assert!(!text.contains("INSERT INTO \"child\""), "{text}");
+
+    // The counts must match, and a script of nothing is refused.
+    req.table_scripts = Some(vec![TableScriptFlags {
+        drop_table: false,
+        structure: true,
+        content: true,
+    }]);
+    let err = run_export_tables(&fake, &req, &metas, |_| {}, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("count"), "{err}");
+    req.table_scripts = Some(vec![
+        TableScriptFlags {
+            drop_table: false,
+            structure: false,
+            content: false,
+        };
+        2
+    ]);
+    assert!(
+        run_export_tables(&fake, &req, &metas, |_| {}, CancellationToken::new())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -2235,14 +2305,17 @@ fn script_layout_orders_like_pg_dump_and_loads_partitions_once() {
     // requested: the partition, the referencing table, then the partitioned one
     let tables = [
         ScriptTable {
+            flags: None,
             meta: &events_2024,
             context: child_context,
         },
         ScriptTable {
+            flags: None,
             meta: &audit,
             context: PgTableContext::default(),
         },
         ScriptTable {
+            flags: None,
             meta: &events,
             context: events_context,
         },
@@ -2427,10 +2500,12 @@ fn script_layout_recreates_the_own_indexes_and_triggers_of_partitions() {
     };
     let tables = [
         ScriptTable {
+            flags: None,
             meta: &events,
             context: events_context,
         },
         ScriptTable {
+            flags: None,
             meta: &events_2024,
             context: child_context,
         },
@@ -2509,6 +2584,7 @@ fn script_layout_creates_and_resets_a_shared_sequence_once() {
     let notes = table_meta("public", "notes", vec![serial("id", "notes_id_seq")]);
     let tables = [
         ScriptTable {
+            flags: None,
             meta: &invoices,
             context: PgTableContext {
                 sequences: vec![sequence("id", "doc_seq", false)],
@@ -2516,6 +2592,7 @@ fn script_layout_creates_and_resets_a_shared_sequence_once() {
             },
         },
         ScriptTable {
+            flags: None,
             meta: &orders,
             context: PgTableContext {
                 sequences: vec![sequence("id", "doc_seq", true)],
@@ -2523,6 +2600,7 @@ fn script_layout_creates_and_resets_a_shared_sequence_once() {
             },
         },
         ScriptTable {
+            flags: None,
             meta: &notes,
             context: PgTableContext {
                 sequences: vec![sequence("id", "notes_id_seq", true)],

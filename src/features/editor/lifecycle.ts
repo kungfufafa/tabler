@@ -1,7 +1,7 @@
 import { ipc } from "@/lib/ipc";
-import { getQueryTab, updateQueryTab, useQueryTabsStore } from "@/stores/queryTabs";
+import { getQueryTab, isBusy, updateQueryTab, useQueryTabsStore } from "@/stores/queryTabs";
 import { dropResults } from "@/stores/resultData";
-import { useTabsStore } from "@/stores/tabs";
+import { registerRunningSource, useTabsStore } from "@/stores/tabs";
 import { useConnectionsStore } from "@/stores/connections";
 import { dropEditor, editorTabIds, getEditorState } from "./editorStates";
 import { rememberLastScript } from "./newTab";
@@ -35,6 +35,8 @@ let installed = false;
 export function installQueryTabLifecycle(): void {
   if (installed) return;
   installed = true;
+  // A running query (or plan) is work the close / disconnect / quit guards ask about.
+  registerRunningSource((tab) => tab.kind === "query" && isBusy(getQueryTab(tab.id)));
   useTabsStore.subscribe((s, prev) => {
     if (s.tabs === prev.tabs && s.closed === prev.closed) return;
     const open = new Set(s.tabs.map((t) => t.id));

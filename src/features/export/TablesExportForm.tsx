@@ -7,8 +7,16 @@ import { KbdHint } from "@/components/KbdHint";
 import { QuietStatus } from "@/components/QuietLoading";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useProfiles } from "@/features/connections/useConnections";
 import { useCurrentSchema, useDatabases } from "@/features/sidebar/useSchemaTree";
 import { Segmented } from "@/features/settings/controls";
 import { connectionCaps, useCaps } from "@/lib/caps";
@@ -17,6 +25,7 @@ import {
   toIpcError,
   type ExportTablesRequest,
   type TableRef,
+  type TableScriptFlags,
   type TableSummary,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -26,11 +35,13 @@ import { pickExportFolder, pickExportPath } from "./destination";
 import { FormatOptions, Row } from "./formParts";
 import {
   BATCH_SIZE_RANGE,
+  EXPORT_NAME_PATTERN_TOKENS,
   buildExportTablesRequest,
   clampBatchSize,
   csvProblem,
   dirname,
   encodingForCharset,
+  expandExportNamePattern,
   fileExtension,
   fileFilter,
   formatCount,
@@ -100,6 +111,7 @@ export interface TablesExportDraft {
   opened: Db[];
   checked: string[];
   pending: [Db, Pending][];
+  namePattern: string;
 }
 
 /** The part of each database's query the dialog uses (stable while nothing changes). */
@@ -162,6 +174,11 @@ export function TablesExportForm({
   const session = useExportStore((s) => s.session);
   const [draft] = useState(() => useExportStore.getState().tablesDraft);
   const driver = useConnectionsStore((s) => s.byId[connectionId]?.info.driver ?? null);
+  const connectionName = useConnectionsStore((s) => s.byId[connectionId]?.info.name ?? "");
+  const profileId = useConnectionsStore((s) => s.byId[connectionId]?.info.profileId ?? null);
+  const profiles = useProfiles();
+  const connectionTag =
+    profiles.data?.find((profile) => profile.id === profileId)?.options.tag ?? "";
   const sessionDb = useConnectionsStore(
     (s) => s.byId[connectionId]?.info.currentDatabase ?? s.byId[connectionId]?.info.name ?? null,
   );
@@ -193,6 +210,22 @@ export function TablesExportForm({
   const caps = useCaps(connectionId);
   const formats = useMemo(() => formatsFor(caps), [caps]);
   useEffect(() => setOptions((o) => withOfferedFormat(o, formats)), [formats]);
+  // SQL scripts: a table's own Structure / Drop / Data choices; the options below set every table.
+  const [scriptOverrides, setScriptOverrides] = useState<Map<string, TableScriptFlags>>(
+    () => new Map(),
+  );
+  useEffect(
+    () => setScriptOverrides(new Map()),
+    [options.sql.dropTable, options.sql.structure, options.sql.content],
+  );
+  const flagsOf = (key: string): TableScriptFlags =>
+    scriptOverrides.get(key) ?? {
+      dropTable: options.sql.dropTable,
+      structure: options.sql.structure,
+      content: options.sql.content,
+    };
+  const setFlag = (key: string, patch: Partial<TableScriptFlags>) =>
+    setScriptOverrides((m) => new Map(m).set(key, { ...flagsOf(key), ...patch }));
   // Connection ▸ View Using Encoding: the files follow it until the encoding is chosen here (and
   // the remembered choice is not overwritten by it).
   const rememberedEncoding = useRef(draft?.rememberedEncoding ?? options.encoding);
@@ -225,6 +258,9 @@ export function TablesExportForm({
         ],
       ),
   );
+  const [namePattern, setNamePattern] = useState(draft?.namePattern ?? "{table}");
+  const [patternOpen, setPatternOpen] = useState(false);
+  const [editingPattern, setEditingPattern] = useState(namePattern);
   const [picking, setPicking] = useState(false);
 
   useLayoutEffect(() => {
@@ -238,6 +274,7 @@ export function TablesExportForm({
       opened,
       checked: [...checked],
       pending: [...pending],
+      namePattern,
     });
   }, [
     onDraftChange,
@@ -250,6 +287,7 @@ export function TablesExportForm({
     opened,
     checked,
     pending,
+    namePattern,
   ]);
 
   const queries = useQueries({
@@ -370,9 +408,12 @@ export function TablesExportForm({
   const layout = multiLayout(options);
   const nothing =
     options.format === "sqlInsert" &&
-    !options.sql.content &&
-    !options.sql.structure &&
-    !options.sql.dropTable;
+    (scriptOverrides.size > 0
+      ? ![...chosenKeys].some((k) => {
+          const f = flagsOf(k);
+          return f.content || f.structure || f.dropTable;
+        })
+      : !options.sql.content && !options.sql.structure && !options.sql.dropTable);
   const csvIssue = options.format === "csv" ? csvProblem(options.csv) : null;
   const canSubmit =
     !running &&
@@ -380,12 +421,37 @@ export function TablesExportForm({
     !incompleteSelection &&
     chosen.length > 0 &&
     !nothing &&
-    csvIssue === null;
+    csvIssue === null &&
+    (layout !== "filePerTable" || namePattern.trim().length > 0);
   // Another PostgreSQL database than the session's: read through a session of its own.
   const dbParam = (db: Db) => (db === currentDb ? null : db);
   const single = groups.length === 1 && groups[0]!.tables.length === 1 ? groups[0]! : null;
   const singleTable =
     !incompleteSelection && single && single.database === currentDb ? single.tables[0]! : null;
+
+  const nameContext = (
+    table: TableRef,
+    database: Db,
+  ): Parameters<typeof expandExportNamePattern>[1] => ({
+    connection: connectionName,
+    database: database ?? "",
+    schema: table.schema ?? "",
+    table: table.name,
+    tag: connectionTag,
+  });
+  const sampleTable = chosen[0] ?? source.tables[0] ?? { schema, name: "table" };
+  const sampleDatabase = groups[0]?.database ?? currentDb;
+  const patternPreview = expandExportNamePattern(
+    namePattern,
+    nameContext(sampleTable, sampleDatabase),
+    new Date(),
+  );
+  const editingPreview = expandExportNamePattern(
+    editingPattern,
+    nameContext(sampleTable, sampleDatabase),
+    new Date(),
+  );
+  const patternProblem = namePattern.trim() ? null : "Enter a file name pattern.";
 
   const fileBase = (db: Db) =>
     db !== null && db !== currentDb
@@ -426,7 +492,8 @@ export function TablesExportForm({
     );
     const dir = oneFile && !severalDbs ? dirname(destination) : destination;
     if (dir) saveLastDir(dir);
-    const stamp = timestamp(new Date());
+    const exportedAt = new Date();
+    const stamp = timestamp(exportedAt);
     // One distinct name per database: names that reduce to the same file name (`my db` / `my_db`,
     // `Sales` / `sales`) must not write over each other.
     const bases = uniqueDatabaseBases(groups.map((g) => g.database ?? "export"));
@@ -445,6 +512,19 @@ export function TablesExportForm({
               : `${destination}/${bases[i]}`,
           database: dbParam(g.database),
           createFolder: severalDbs && !oneFile,
+          tableScripts:
+            finalOptions.format === "sqlInsert" && scriptOverrides.size > 0
+              ? g.tables.map((table) => flagsOf(tableKey(g.database, table)))
+              : undefined,
+          fileNames: oneFile
+            ? undefined
+            : g.tables.map((table) =>
+                expandExportNamePattern(
+                  namePattern,
+                  nameContext(table, g.database ?? currentDb),
+                  exportedAt,
+                ),
+              ),
         }),
       );
     } catch (e) {
@@ -503,10 +583,10 @@ export function TablesExportForm({
     const Icon = isView(t.summary) ? Eye : Table2;
     const label = tableLabel(t, multiSchema);
     return (
-      <li key={t.key}>
+      <li key={t.key} className="flex items-center">
         <label
           className={cn(
-            "hover:bg-row-hover flex h-7 cursor-default items-center gap-2 pr-2 text-xs",
+            "hover:bg-row-hover flex h-7 min-w-0 flex-1 cursor-default items-center gap-2 pr-2 text-xs",
             leveled ? "pl-8" : "pl-2",
           )}
         >
@@ -518,15 +598,38 @@ export function TablesExportForm({
           <span className="truncate font-mono" title={label}>
             {label}
           </span>
-          {t.summary.rowEstimate !== null && (
+          {t.summary.rowEstimate !== null && options.format !== "sqlInsert" && (
             <span className="text-muted-foreground ml-auto shrink-0 tabular-nums">
               ~{formatCount(t.summary.rowEstimate)}
             </span>
           )}
         </label>
+        {options.format === "sqlInsert" && (
+          <div role="group" aria-label={`Script parts of ${label}`} className="flex shrink-0 pr-1">
+            {SCRIPT_PARTS.map(([field, name]) => (
+              <span key={field} className="flex w-9 justify-center">
+                {checked.has(t.key) && !isView(t.summary) && (
+                  <Checkbox
+                    aria-label={`${name} of ${label}`}
+                    title={name}
+                    checked={flagsOf(t.key)[field]}
+                    onCheckedChange={(v) => setFlag(t.key, { [field]: v === true })}
+                  />
+                )}
+              </span>
+            ))}
+          </div>
+        )}
       </li>
     );
   };
+
+  /** The table tree's columns of a SQL script. */
+  const SCRIPT_PARTS = [
+    ["structure", "Structure"],
+    ["dropTable", "Drop"],
+    ["content", "Data"],
+  ] as const;
 
   const tablesOf = (db: Db) => {
     const i = opened.indexOf(db);
@@ -534,11 +637,24 @@ export function TablesExportForm({
     const all = loaded.get(db) ?? NO_TABLES;
     const shown = matchTables(all, search);
     const multiSchema = hasSeveralSchemas(all);
+    const shownCount = (list: readonly TreeTable[], q: string) => matchTables(list, q).length;
     return (
       <ul
         className={leveled ? undefined : "py-0.5"}
         aria-label={leveled ? `Tables of ${db}` : "Tables"}
       >
+        {options.format === "sqlInsert" && shownCount(all, search) > 0 && (
+          <li
+            aria-hidden
+            className="text-muted-foreground flex justify-end pr-3 pb-0.5 text-[10px] leading-none"
+          >
+            {SCRIPT_PARTS.map(([field, name]) => (
+              <span key={field} className="w-9 text-center">
+                {name}
+              </span>
+            ))}
+          </li>
+        )}
         {q?.isPending && (
           <li>
             <QuietStatus delay={400} className={cn("block", leveled ? "pl-8" : "pl-3")}>
@@ -703,14 +819,45 @@ export function TablesExportForm({
           </div>
 
           <div className="flex min-w-0 flex-col gap-3 sm:min-h-0 sm:overflow-y-auto sm:pr-1">
-            <Row id="export-format" label="Format">
-              <Segmented<FormatKind>
-                id="export-format"
-                value={options.format}
-                onChange={(format) => setOptions((o) => ({ ...o, format }))}
-                options={formats}
-              />
-            </Row>
+            {layout === "filePerTable" && (
+              <Row
+                id="export-file-name-preview"
+                label="File name"
+                hint={patternProblem ?? `One file per table · .${fileExtension(options)} is added`}
+              >
+                <div className="flex w-full min-w-0 gap-2">
+                  <Input
+                    id="export-file-name-preview"
+                    aria-label="File name preview"
+                    readOnly
+                    value={patternPreview ? `${patternPreview}.${fileExtension(options)}` : ""}
+                    placeholder="Preview"
+                    className="h-7 min-w-0 flex-1 rounded-md font-mono text-xs md:text-xs"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setEditingPattern(namePattern);
+                      setPatternOpen(true);
+                    }}
+                  >
+                    Customize
+                  </Button>
+                </div>
+              </Row>
+            )}
+            <span id="export-format-label" className="sr-only">
+              Format
+            </span>
+            <Segmented<FormatKind>
+              id="export-format"
+              value={options.format}
+              onChange={(format) => setOptions((o) => ({ ...o, format }))}
+              options={formats}
+              variant="tabs"
+            />
             {layoutRow}
             <FormatOptions
               options={options}
@@ -840,6 +987,64 @@ export function TablesExportForm({
           </>
         )}
       </DialogFooter>
+      <Dialog modal={false} open={patternOpen} onOpenChange={setPatternOpen}>
+        <DialogContent className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Customize file name</DialogTitle>
+          </DialogHeader>
+          <div className="flex min-w-0 items-center gap-3 text-xs">
+            <span className="text-muted-foreground shrink-0">File name:</span>
+            <code
+              aria-label="File name preview"
+              className="bg-muted min-w-0 flex-1 truncate rounded px-2 py-1 font-mono"
+            >
+              {editingPreview || "—"}
+            </code>
+          </div>
+          <div className="flex min-h-0 flex-col gap-2">
+            <label htmlFor="export-file-name-pattern" className="text-xs font-medium">
+              Patterns
+            </label>
+            <textarea
+              id="export-file-name-pattern"
+              aria-label="Patterns"
+              value={editingPattern}
+              onChange={(event) => setEditingPattern(event.target.value)}
+              spellCheck={false}
+              rows={5}
+              className="border-input bg-background placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 min-h-28 w-full resize-none rounded-md border px-3 py-2 font-mono text-xs shadow-xs outline-none focus-visible:ring-3"
+            />
+          </div>
+          <div className="flex flex-col gap-2">
+            <h3 className="text-xs font-medium">Available patterns</h3>
+            <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+              {EXPORT_NAME_PATTERN_TOKENS.map((token) => (
+                <Button
+                  key={token.key}
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setEditingPattern((pattern) => `${pattern}{${token.key}}`)}
+                >
+                  {token.label}
+                </Button>
+              ))}
+            </div>
+          </div>
+          <DialogFooter className="justify-center">
+            <Button
+              type="button"
+              disabled={!editingPattern.trim()}
+              onClick={() => {
+                setNamePattern(editingPattern);
+                setPatternOpen(false);
+              }}
+            >
+              OK
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </form>
   );
 }

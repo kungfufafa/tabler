@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import { openCreateDatabase, openCreateSchema } from "@/features/admin/store";
 import { useThemes } from "@/features/appearance/themesStore";
 import { connectionSummary } from "@/features/connections/schema";
+import { pickWorkspace } from "@/features/connections/openProfile";
 import { useProfiles } from "@/features/connections/useConnections";
 import { openRoutine } from "@/features/objects/actions";
 import { objectKeys, useRoutines } from "@/features/objects/queries";
@@ -47,6 +48,7 @@ import {
   savedQueryItems,
   schemaItems,
   showSchemaInObjects,
+  tabConnectionLabels,
   tabItems,
   tableItems,
   type PaletteGroupId,
@@ -125,7 +127,6 @@ export function usePaletteItems(
   const profiles = useProfiles();
   const tabs = useTabsStore((s) => s.tabs);
   const activeTabId = useTabsStore((s) => s.activeId);
-  const closedCount = useTabsStore((s) => s.closed.length);
   const slices = useTableTabsStore((s) => s.slices);
   const structure = useStructureStore((s) => s.byTab);
   const openConnections = useConnectionsStore(
@@ -243,7 +244,7 @@ export function usePaletteItems(
   );
 
   const tabGroup = useMemo(() => {
-    const names = new Map(openConnections.map((c) => [c.info.connectionId, c.info.name]));
+    const names = tabConnectionLabels(openConnections.map((c) => c.info));
     // Same rule as the tab strip (`unsavedCount`), read from the subscribed slices: a table tab
     // keeps its staged rows and its staged DDL whichever view it shows.
     const isDirty = (tab: Tab) => {
@@ -255,7 +256,7 @@ export function usePaletteItems(
     return tabItems(tabs, {
       activeId: activeTabId,
       isDirty,
-      connectionName: names.size > 1 ? (id) => names.get(id) ?? null : undefined,
+      connectionName: names.size > 0 ? (id) => names.get(id) ?? null : undefined,
       activate: commands.activateTab,
     });
   }, [tabs, activeTabId, slices, structure, openConnections, commands]);
@@ -319,9 +320,13 @@ export function usePaletteItems(
   }, [connectionId, driver, profileId, databases.data, schemas.data, features]);
 
   const connectionGroup = useMemo(() => {
-    const openByProfile = new Map(
-      openConnections.map((c) => [c.info.profileId, c.info.connectionId]),
-    );
+    // A profile with several workspaces (one per database) resolves to the active one, else the
+    // one on its own database, else the newest.
+    const openByProfile = new Map<string, string>();
+    for (const p of profiles.data ?? []) {
+      const id = pickWorkspace(openConnections, connectionId, p.id, p.database);
+      if (id) openByProfile.set(p.id, id);
+    }
     return connectionItems(profiles.data ?? [], {
       openByProfile,
       connecting: new Set(connecting),
@@ -335,7 +340,7 @@ export function usePaletteItems(
 
   const activeName = active?.info.name ?? null;
   const actionGroup = useMemo(() => {
-    const ctx = { hasConnection: connectionId !== null, tabCount: tabs.length, closedCount };
+    const ctx = { hasConnection: connectionId !== null, tabCount: tabs.length };
     return [
       ...keymapActionItems(
         KEYMAP,
@@ -353,17 +358,7 @@ export function usePaletteItems(
       // Other features' commands (Plugins: ">Plugin: <name>: <command>").
       ...extraPaletteItems(),
     ];
-  }, [
-    available,
-    tabs.length,
-    closedCount,
-    themePref,
-    customThemes,
-    connectionId,
-    activeName,
-    schema,
-    commands,
-  ]);
+  }, [available, tabs.length, themePref, customThemes, connectionId, activeName, schema, commands]);
 
   const tablesLoading =
     connectionId !== null &&

@@ -347,6 +347,23 @@ registerMock("export_tables", async ({ connectionId, req, onProgress }) => {
   const delay = mockLatency === 0 ? 2 : 60;
   const started = performance.now();
   let rows = 0;
+  const scripts = r.tableScripts ?? null;
+  if (scripts && scripts.length !== r.tables.length)
+    mockError("INVALID_INPUT", "script option count does not match the table count");
+  if (scripts && !scripts.some((f) => f.content || f.structure || f.dropTable))
+    mockError("INVALID_INPUT", "nothing to export: include the table structure or its content");
+  const names = r.fileNames ?? null;
+  if (names && names.length !== r.tables.length)
+    mockError("INVALID_INPUT", "file name count does not match the table count");
+  if (names && r.layout === "singleFile")
+    mockError("INVALID_INPUT", "file names only apply to file-per-table exports");
+  // Each path segment loses what a file name cannot hold (the writer sanitizes the same way).
+  const stemOf = (name: string) =>
+    name
+      .split(/[/\\]/)
+      .map((part) => part.replace(/[<>:"|?*]/g, "_").trim())
+      .filter((part) => part !== "" && part !== "." && part !== "..")
+      .join("/");
   running.add(r.exportId);
   try {
     const tables = [];
@@ -367,7 +384,9 @@ registerMock("export_tables", async ({ connectionId, req, onProgress }) => {
       }
       rows += total;
       const path =
-        r.layout === "singleFile" ? r.target : `${r.target}/${table.name}.${fileExt(r.format)}`;
+        r.layout === "singleFile"
+          ? r.target
+          : `${r.target}/${names ? stemOf(names[i] ?? table.name) || table.name : table.name}.${fileExt(r.format)}`;
       tables.push({ table, path, rows: total });
     }
     return {

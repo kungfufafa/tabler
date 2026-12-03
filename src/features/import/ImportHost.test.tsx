@@ -64,6 +64,9 @@ describe("CSV import wizard", { timeout: 20_000 }, () => {
     );
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("users.csv")).toBeInTheDocument();
+    const target = dialog.querySelector('[data-slot="import-target"]');
+    expect(target).toHaveTextContent(`Into${info.name}`);
+    expect(target).toHaveTextContent("public.users");
     const status = await within(dialog).findByTestId("csv-status");
     await waitFor(() =>
       expect(status).toHaveTextContent("CSV 7 columns, table 16 columns, matched 7 columns"),
@@ -93,6 +96,7 @@ describe("CSV import wizard", { timeout: 20_000 }, () => {
     expect(req.format).toEqual({ delimiter: ",", quote: '"', encoding: "utf8", header: true });
     expect(req).toMatchObject({ emptyAsNull: true, mode: "stopOnError" });
     expect(toast.success.mock.calls[0]![0]).toBe("Imported 240 rows");
+    expect(toast.success.mock.calls[0]![1].description).toContain(`Into ${info.name}`);
     await waitFor(() => expect(useImportStore.getState().request).toBeNull());
   });
 
@@ -251,7 +255,7 @@ describe("File ▸ Import", () => {
     });
     const prompt = vi.spyOn(window, "prompt").mockReturnValue("/Users/me/Downloads/users.csv");
     await act(() => actions.run("import.csv"));
-    expect(prompt).toHaveBeenCalledWith("Import CSV file", expect.any(String));
+    expect(prompt).toHaveBeenCalledWith("Import from CSV", expect.any(String));
     const dialog = await screen.findByRole("dialog");
     expect(useImportStore.getState().request).toMatchObject({ kind: "csv", table: users });
     await waitFor(() =>
@@ -291,13 +295,12 @@ describe("SQL dump import", () => {
     expect(await within(dialog).findByTestId("sql-preview")).toHaveTextContent(
       "CREATE TABLE `demo_items`",
     );
-    expect(within(dialog).getByText(/The first 20 statements of many/)).toBeInTheDocument();
-    expect(within(dialog).getByRole("checkbox", { name: "Stop on error" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
+    expect(within(dialog).getByText("Preview")).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("checkbox", { name: "Ignore errors and continue" }),
+    ).toHaveAttribute("aria-checked", "false");
     const run = vi.spyOn(ipc.imports, "sql");
-    await user.click(within(dialog).getByRole("button", { name: /^Continue/ }));
+    await user.click(within(dialog).getByRole("button", { name: /^Import/ }));
     await waitFor(() => expect(toast.success).toHaveBeenCalledOnce());
     expect(guard).toHaveBeenCalledWith(info.connectionId, {
       kind: "operation",
@@ -328,7 +331,7 @@ describe("SQL dump import", () => {
     expect(within(dialog).getByRole("note")).toHaveTextContent(
       "3 byte sequences are not UTF-8 (the first on line 12): they will be read as Windows-1252.",
     );
-    await user.click(within(dialog).getByRole("button", { name: /^Continue/ }));
+    await user.click(within(dialog).getByRole("button", { name: /^Import/ }));
     const notes = await within(dialog).findByRole("list", { name: "Notes" });
     expect(notes).toHaveTextContent("decoded as Windows-1252");
     expect(within(dialog).getByText(/63 statements ran\./)).toBeInTheDocument();
@@ -349,7 +352,7 @@ describe("SQL dump import", () => {
     const dialog = await screen.findByRole("dialog");
     await within(dialog).findByTestId("sql-preview");
     const run = vi.spyOn(ipc.imports, "sql");
-    await user.click(within(dialog).getByRole("button", { name: /^Continue/ }));
+    await user.click(within(dialog).getByRole("button", { name: /^Import/ }));
     await user.keyboard("{Meta>}{Enter}{/Meta}");
     expect(guard).toHaveBeenCalledOnce();
     act(() => answer(true));
@@ -368,8 +371,8 @@ describe("SQL dump import", () => {
     );
     const dialog = await screen.findByRole("dialog");
     await within(dialog).findByTestId("sql-preview");
-    await user.click(within(dialog).getByRole("checkbox", { name: "Stop on error" }));
-    await user.click(within(dialog).getByRole("button", { name: /^Continue/ }));
+    await user.click(within(dialog).getByRole("checkbox", { name: "Ignore errors and continue" }));
+    await user.click(within(dialog).getByRole("button", { name: /^Import/ }));
     const errors = await within(dialog).findByRole("list", { name: "Errors" });
     expect(errors).toHaveTextContent("doesn't exist");
     expect(within(dialog).getByText(/63 statements ran/)).toBeInTheDocument();
@@ -395,7 +398,7 @@ describe("JSON import", () => {
       await act(() => actions.run("import.json"));
       const dialog = await screen.findByRole("dialog");
       expect(within(dialog).getByText("Import JSON")).toBeInTheDocument();
-      expect(window.prompt).toHaveBeenCalledWith("Import JSON file", expect.any(String));
+      expect(window.prompt).toHaveBeenCalledWith("Import from JSON", expect.any(String));
       const status = await within(dialog).findByTestId("csv-status");
       await waitFor(() =>
         expect(status).toHaveTextContent("JSON 7 keys, table 16 columns, matched 7 columns"),

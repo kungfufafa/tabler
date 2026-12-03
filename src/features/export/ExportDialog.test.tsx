@@ -205,7 +205,7 @@ describe("ExportDialog", () => {
     await waitFor(() => expect(toast.success).toHaveBeenCalledOnce());
     expect(window.prompt).toHaveBeenCalledWith(
       "Save export as",
-      expect.stringMatching(/^\/Users\/me\/Downloads\/users_\d{8}-\d{4}\.ndjson$/),
+      "/Users/me/Downloads/users.ndjson",
     );
     const req = requestOf(run);
     expect(req.path).toBe("/Users/me/Downloads/users.ndjson");
@@ -252,10 +252,7 @@ describe("ExportDialog", () => {
       count: { count: 50, exact: true },
     });
     const dialog = await openFromShortcut();
-    expect(within(dialog).getByRole("radio", { name: "Tab" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
+    expect(within(dialog).getByRole("combobox", { name: "Delimiter" })).toHaveTextContent("Tab");
     await user.click(within(dialog).getByRole("radio", { name: "Current page" }));
     expect(within(dialog).getByText("Rows 1–20")).toBeInTheDocument();
     const run = spyRun();
@@ -391,10 +388,9 @@ describe("ExportDialog", () => {
       count: { count: 40, exact: true },
     });
     const dialog = await openFromShortcut();
-    const visibleOnly = await within(dialog).findByRole("checkbox", {
-      name: /Only visible columns \(14 of 16\)/,
-    });
-    expect(visibleOnly).toBeChecked();
+    // The grid's visible columns are always the ones written; there is no choice to make.
+    await within(dialog).findByRole("radio", { name: "Current page" });
+    expect(within(dialog).queryByText(/Only visible columns/)).toBeNull();
     await user.click(within(dialog).getByRole("radio", { name: "Current page" }));
     // Nothing blocks it: the page is a table query that starts at the offset.
     expect(within(dialog).queryByText(/Pages after the first/)).not.toBeInTheDocument();
@@ -574,9 +570,9 @@ describe("ExportDialog", () => {
       await setup();
       act(() => openExport({ connectionId: info.connectionId, source: held() }));
       const dialog = await screen.findByRole("dialog");
-      expect(within(dialog).getByText("Result 2")).toBeInTheDocument();
-      expect(within(dialog).getByText("· 2 rows")).toBeInTheDocument();
-      expect(within(dialog).getByText("select id, email from users")).toBeInTheDocument();
+      expect(within(dialog).getByRole("heading", { name: "Export result" })).toBeVisible();
+      expect(within(dialog).queryByText("· 2 rows")).toBeNull();
+      expect(within(dialog).queryByText("select id, email from users")).toBeNull();
       expect(within(dialog).queryByRole("radio", { name: "Current page" })).toBeNull();
       expect(within(dialog).queryByRole("radio", { name: "All rows" })).toBeNull();
       expect(within(dialog).queryByText(/Only visible columns/)).toBeNull();
@@ -590,7 +586,7 @@ describe("ExportDialog", () => {
       await waitFor(() => expect(toast.success).toHaveBeenCalledOnce());
       expect(window.prompt).toHaveBeenCalledWith(
         "Save export as",
-        expect.stringMatching(/\/users_\d{8}-\d{4}\.sql$/),
+        "/Users/me/Downloads/result_2.sql",
       );
       const req = requestOf(run);
       expect(req.source).toEqual({ kind: "rows", columns, rows, table: "users" });
@@ -604,8 +600,10 @@ describe("ExportDialog", () => {
       await setup();
       act(() => openExport({ connectionId: info.connectionId, source: held() }));
       const dialog = await screen.findByRole("dialog");
-      const fields = within(dialog).getByLabelText("Fields");
-      expect(fields).toHaveAttribute("placeholder", "All fields");
+      const fields = within(dialog).getByRole("textbox", {
+        name: "Select fields to export (separate by , and without space)",
+      });
+      expect(fields).toHaveAttribute("placeholder", "Export all fields...");
       await user.type(fields, "email, nope");
       expect(within(dialog).getByText(/No field named "nope"/)).toBeInTheDocument();
       expect(exportButton(dialog)).toBeDisabled();
@@ -689,8 +687,6 @@ describe("ExportDialog", () => {
       const source = held({ stopped: "cancelled", sql: "select * from events_big" });
       act(() => openExport({ connectionId: info.connectionId, source }));
       const dialog = await screen.findByRole("dialog");
-      expect(within(dialog).getByText("· 2 rows shown")).toBeInTheDocument();
-      expect(within(dialog).getByText("· canceled")).toBeInTheDocument();
       expect(within(dialog).getByText(/statement was canceled/)).toBeInTheDocument();
       // Default: the rows that arrived, as shown; "All rows" runs the statement again.
       expect(within(dialog).getByRole("radio", { name: "The 2 rows shown" })).toHaveAttribute(
@@ -710,7 +706,6 @@ describe("ExportDialog", () => {
         openExport({ connectionId: info.connectionId, source: held({ stopped: "error" }) }),
       );
       const dialog = await screen.findByRole("dialog");
-      expect(within(dialog).getByText("· failed partway")).toBeInTheDocument();
       expect(within(dialog).getByText(/failed partway: only the rows/)).toBeInTheDocument();
       expect(within(dialog).getByRole("radio", { name: "All rows" })).toBeInTheDocument();
     });
@@ -723,7 +718,6 @@ describe("ExportDialog", () => {
         openExport({ connectionId: info.connectionId, source: held({ truncated: true, sql }) }),
       );
       const dialog = await screen.findByRole("dialog");
-      expect(within(dialog).getByText(sql)).toBeInTheDocument();
       expect(within(dialog).queryByRole("radio", { name: "All rows" })).toBeNull();
       expect(within(dialog).getByText(/only the rows shown are written/)).toBeInTheDocument();
       const run = spyRun("/Users/me/Downloads/deleted.csv");
@@ -990,7 +984,7 @@ describe("ExportDialog", () => {
     expect(toast.success.mock.calls[0]![0]).toBe("Exported 5 tables from 2 databases");
   });
 
-  it("Export Single Table… switches to the export of the one table checked", async () => {
+  it("Export Single Table… switches to a single-table form with TablePlus formats", async () => {
     const user = userEvent.setup();
     await setup();
     act(() => openExportTables(info.connectionId, [{ schema: "public", name: "users" }]));
@@ -1003,19 +997,12 @@ describe("ExportDialog", () => {
     );
     const single = screen.getByRole("dialog");
     expect(within(single).getAllByText(/users/).length).toBeGreaterThan(0);
-    // HTML with an encoding.
-    await user.click(within(single).getByRole("radio", { name: "HTML" }));
-    await user.click(within(single).getByRole("combobox", { name: "Encoding" }));
-    await user.click(await screen.findByRole("option", { name: "Windows-1252" }));
-    const spy = spyRun("/Users/me/Downloads/users.html");
-    await user.click(exportButton(single));
-    await waitFor(() => expect(toast.success).toHaveBeenCalledOnce());
-    expect(requestOf(spy)).toMatchObject({
-      source: { kind: "table", table: { schema: "public", name: "users" } },
-      format: { format: "html" },
-      encoding: "windows1252",
-      path: "/Users/me/Downloads/users.html",
-    });
+    const formats = within(single).getByRole("radiogroup", { name: "Format" });
+    expect(
+      within(formats)
+        .getAllByRole("radio")
+        .map((radio) => radio.textContent),
+    ).toEqual(["CSV", "JSON", "SQL", "Excel"]);
   });
 
   it("shows the open containing folder popup after an export when the preference is on", async () => {
@@ -1049,9 +1036,8 @@ describe("ExportDialog", () => {
       const user = userEvent.setup();
       await setup();
       const dialog = await openFromShortcut();
-      const quotes = within(dialog).getByRole("radiogroup", { name: "Quote" });
-      expect(within(quotes).getAllByRole("radio")).toHaveLength(4);
-      await user.click(within(quotes).getByRole("radio", { name: "Space" }));
+      await user.click(within(dialog).getByRole("combobox", { name: "Quote" }));
+      await user.click(screen.getByRole("option", { name: "Space" }));
       const run = spyRun("/Users/me/Downloads/space.csv");
       await user.click(exportButton(dialog));
       await waitFor(() => expect(toast.success).toHaveBeenCalledOnce());
@@ -1062,8 +1048,8 @@ describe("ExportDialog", () => {
       const user = userEvent.setup();
       await setup();
       const dialog = await openFromShortcut();
-      const decimal = within(dialog).getByRole("radiogroup", { name: "Decimal" });
-      await user.click(within(decimal).getByRole("radio", { name: "Other…" }));
+      await user.click(within(dialog).getByRole("combobox", { name: "Decimal" }));
+      await user.click(screen.getByRole("option", { name: "Other…" }));
       // Nothing typed yet: not a separator.
       expect(within(dialog).getByText(/Type the decimal separator/)).toBeVisible();
       expect(exportButton(dialog)).toBeDisabled();
@@ -1092,28 +1078,15 @@ describe("ExportDialog", () => {
         columnState: { widths: {}, order: ["email"], hidden: [] },
       });
       const dialog = await openFromShortcut();
-      const box = await within(dialog).findByRole("checkbox", { name: "Columns in grid order" });
-      expect(box).toBeChecked();
+      await within(dialog).findByRole("radio", { name: "Current page" });
       const run = spyRun("/Users/me/Downloads/ordered.csv");
       await user.click(exportButton(dialog));
       await waitFor(() => expect(toast.success).toHaveBeenCalledOnce());
-      let source = requestOf(run).source;
+      const source = requestOf(run).source;
       expect(source.kind === "table" ? source.columns : null).toEqual(
         expect.arrayContaining(["email", "id"]),
       );
       expect(source.kind === "table" ? source.columns?.[0] : null).toBe("email");
-      vi.restoreAllMocks();
-
-      // Unchecked: the table's own order (every column, null).
-      const again = await openFromShortcut();
-      await user.click(
-        await within(again).findByRole("checkbox", { name: "Columns in grid order" }),
-      );
-      const second = spyRun("/Users/me/Downloads/table-order.csv");
-      await user.click(exportButton(again));
-      await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(2));
-      source = requestOf(second).source;
-      expect(source.kind === "table" ? source.columns : "x").toBeNull();
     });
 
     it("has no column choice while the grid is as the table is", async () => {
@@ -1182,10 +1155,8 @@ describe("ExportDialog", () => {
         openExportCurrentPage(info.connectionId, { schema: "public", name: "users" }, tabId),
       );
       const dialog = await screen.findByRole("dialog");
-      expect(within(dialog).getByRole("radio", { name: "Current page" })).toHaveAttribute(
-        "aria-checked",
-        "true",
-      );
+      expect(within(dialog).getByRole("heading", { name: "Export result" })).toBeVisible();
+      expect(within(dialog).queryByRole("radio", { name: "Current page" })).toBeNull();
       await waitFor(() => expect(encodingSelect(dialog)).toHaveTextContent("Latin-1"));
       expect(within(dialog).getByText("Follows View Using Encoding (latin1)")).toBeVisible();
       const run = spyRun("/Users/me/Downloads/page.csv");

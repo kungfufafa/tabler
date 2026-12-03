@@ -1,7 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { FormField } from "@/components/FormField";
+import { TypedConfirmField } from "@/components/TypedConfirmField";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -165,9 +166,12 @@ export function DropSchemaDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<AdminErrorInfo | null>(null);
   const target = schema ?? picked;
+  const [typed, setTyped] = useState("");
+  const confirmRef = useRef<HTMLInputElement>(null);
+  const confirmed = target !== "" && typed === target;
 
   const run = async () => {
-    if (target === "" || busy) return;
+    if (!confirmed || busy) return;
     setBusy(true);
     setError(null);
     const outcome = await runAdminDdl(qc, connectionId, {
@@ -184,54 +188,79 @@ export function DropSchemaDialog({
 
   return (
     <AlertDialog open onOpenChange={(open) => !open && !busy && onClose()}>
-      <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-        <AlertDialogHeader>
-          <AlertDialogTitle className="text-sm">
-            {target ? `Drop schema “${target}”?` : "Drop schema?"}
-          </AlertDialogTitle>
-          <AlertDialogDescription className="text-xs">
-            {cascade
-              ? "The schema and every object in it (tables, views, functions…) are permanently deleted."
-              : "Only an empty schema can be dropped without CASCADE."}{" "}
-            This cannot be undone.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        {schema === null && (
-          <FormField label="Schema" htmlFor={`${id}-schema`}>
-            <NativeSelect
-              id={`${id}-schema`}
-              value={picked}
-              onChange={(e) => setPicked(e.target.value)}
-            >
-              <option value="" disabled>
-                Choose a schema
-              </option>
-              {(schemas.data ?? []).map((s) => (
-                <option key={s.name} value={s.name}>
-                  {s.name}
+      <AlertDialogContent
+        className="data-[size=default]:sm:max-w-md"
+        onOpenAutoFocus={(e) => {
+          e.preventDefault();
+          if (schema !== null) confirmRef.current?.focus();
+        }}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run();
+          }}
+          className="grid gap-4"
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-sm">
+              {target ? `Drop schema “${target}”?` : "Drop schema?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription className="text-xs">
+              {cascade
+                ? "CASCADE: the schema and every object in it (tables, views, functions…) are permanently deleted."
+                : "Only an empty schema can be dropped without CASCADE."}{" "}
+              This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {schema === null && (
+            <FormField label="Schema" htmlFor={`${id}-schema`}>
+              <NativeSelect
+                id={`${id}-schema`}
+                value={picked}
+                onChange={(e) => {
+                  setPicked(e.target.value);
+                  setTyped("");
+                }}
+              >
+                <option value="" disabled>
+                  Choose a schema
                 </option>
-              ))}
-            </NativeSelect>
-          </FormField>
-        )}
-        <label className="flex h-7 items-center gap-2 text-xs">
-          <Checkbox checked={cascade} onCheckedChange={(v) => setCascade(v === true)} />
-          CASCADE (also drop every object in the schema)
-        </label>
-        <ErrorLine error={error} />
-        <AlertDialogFooter>
-          <AlertDialogCancel size="sm" disabled={busy}>
-            Cancel
-          </AlertDialogCancel>
-          <Button
-            variant="destructive"
-            size="sm"
-            onClick={() => void run()}
-            disabled={busy || target === ""}
-          >
-            Drop
-          </Button>
-        </AlertDialogFooter>
+                {(schemas.data ?? []).map((s) => (
+                  <option key={s.name} value={s.name}>
+                    {s.name}
+                  </option>
+                ))}
+              </NativeSelect>
+            </FormField>
+          )}
+          <label className="flex h-7 items-center gap-2 text-xs">
+            <Checkbox checked={cascade} onCheckedChange={(v) => setCascade(v === true)} />
+            CASCADE (also drop every object in the schema)
+          </label>
+          <TypedConfirmField
+            id={`${id}-confirm`}
+            ref={confirmRef}
+            expected={target || "the schema name"}
+            value={typed}
+            onChange={setTyped}
+          />
+          <ErrorLine error={error} />
+          <AlertDialogFooter>
+            <AlertDialogCancel type="button" size="sm" disabled={busy}>
+              Cancel
+            </AlertDialogCancel>
+            <Button
+              type="submit"
+              variant="destructive"
+              size="sm"
+              className={cascade ? "ring-destructive/40 ring-2" : undefined}
+              disabled={busy || !confirmed}
+            >
+              {cascade ? "Drop Cascade" : "Drop"}
+            </Button>
+          </AlertDialogFooter>
+        </form>
       </AlertDialogContent>
     </AlertDialog>
   );

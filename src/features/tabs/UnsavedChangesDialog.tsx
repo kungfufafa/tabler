@@ -1,5 +1,6 @@
 import { FileCode2, LayoutGrid, Table2, TableProperties } from "lucide-react";
-import { useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { KbdHint } from "@/components/KbdHint";
 import {
   AlertDialog,
@@ -12,12 +13,15 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { TagPill } from "@/features/connections/badges";
+import { profileKeys } from "@/features/connections/useConnections";
 import { openPendingSheet } from "@/features/objects/pendingActions";
 import { actions } from "@/features/palette/actions";
 import { pendingCount } from "@/features/staging/model";
 import { structurePendingCount } from "@/features/structure/store";
 import { closeWindowNow, forgetQuitRequest } from "@/hooks/useUnsavedGuard";
-import { ipc } from "@/lib/ipc";
+import { ipc, type ConnectionProfile } from "@/lib/ipc";
+import { useConnectionsStore } from "@/stores/connections";
 import { comboFromEvent } from "@/lib/keys/combo";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore, type CloseRequest } from "@/stores/tabs";
@@ -44,20 +48,68 @@ function keepWork(): void {
   void ipc.windows.cancelQuit().catch(() => undefined);
 }
 
-function plural(n: number, word: string): string {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
+function plural(n: number, word: string, many = `${word}s`): string {
+  return `${n} ${n === 1 ? word : many}`;
 }
 
 function describe(req: CloseRequest): string {
   const only = req.dirty.length === 1 ? req.dirty[0] : undefined;
+  if (only?.running && only.count === 1)
+    return req.kind === "window"
+      ? `“${only.title}” is still running; closing the window stops it.`
+      : `“${only.title}” is still running; this stops it.`;
   const subject = !only
     ? `${plural(req.dirty.length, "tab")} have unsaved work`
     : only.kind === "query"
       ? `“${only.title}” has unsaved changes`
       : `“${only.title}” has ${plural(only.count, "uncommitted edit")}`;
+  // Unsaved text AND a running query: discarding stops the run as well.
+  if (only?.running === true)
+    return req.kind === "window"
+      ? `${subject} and is still running; closing the window stops it and loses the changes.`
+      : `${subject} and is still running; this stops it and loses the changes.`;
   return req.kind === "window"
     ? `${subject} that will be lost if the window closes.`
     : `${subject} that will be lost.`;
+}
+
+/** Every entry is only a running query: nothing to discard but the run itself. */
+const onlyRunning = (req: CloseRequest | null) =>
+  req !== null && req.dirty.length > 0 && req.dirty.every((d) => d.running && d.count === 1);
+
+/**
+ * Which connection a dirty tab belongs to (name, environment tag, database) as a muted second
+ * line, so equal titles on different connections can be told apart.
+ */
+function DirtyOwner({ workspaceId }: { workspaceId?: string }) {
+  const conn = useConnectionsStore((s) => (workspaceId ? s.byId[workspaceId] : undefined));
+  // The dialog also mounts where no query client does: read the profile list when there is one,
+  // follow it when it changes, and ask for it when it was never loaded.
+  const qc = useContext(QueryClientContext);
+  const profiles = useSyncExternalStore(
+    (notify) => (qc ? qc.getQueryCache().subscribe(notify) : () => undefined),
+    () => qc?.getQueryData<ConnectionProfile[]>(profileKeys.all),
+  );
+  useEffect(() => {
+    if (!qc || qc.getQueryData(profileKeys.all)) return;
+    void qc
+      .ensureQueryData({ queryKey: profileKeys.all, queryFn: ipc.profiles.list })
+      .catch(() => undefined);
+  }, [qc]);
+  if (!conn) return null;
+  const tag = profiles?.find((p) => p.id === conn.info.profileId)?.options.tag ?? null;
+  return (
+    <span
+      data-slot="dirty-owner"
+      className="text-muted-foreground flex min-w-0 items-center gap-1.5 text-[11px]"
+    >
+      <span className="truncate">
+        {conn.info.name}
+        {conn.info.currentDatabase ? ` · ${conn.info.currentDatabase}` : ""}
+      </span>
+      {tag && <TagPill tag={tag} />}
+    </span>
+  );
 }
 
 /** Runs `fn` once the newly activated tab has rendered and registered its actions. */
@@ -127,7 +179,9 @@ export function UnsavedChangesDialog() {
       >
         <AlertDialogHeader>
           <AlertDialogTitle className="text-sm">
-            Discard {plural(n, "pending change")}?
+            {onlyRunning(request)
+              ? `Stop ${plural(n, "running query", "running queries")}?`
+              : `Discard ${plural(n, "pending change")}?`}
           </AlertDialogTitle>
           <AlertDialogDescription className="text-xs">
             {request ? describe(request) : null}
@@ -138,11 +192,20 @@ export function UnsavedChangesDialog() {
             {request.dirty.map((d) => {
               const Icon = KIND_ICONS[d.kind];
               return (
-                <li key={d.id} className="flex h-7 items-center gap-2 px-2">
+                <li key={d.id} className="flex min-h-7 items-center gap-2 px-2 py-0.5">
                   <Icon aria-hidden className="text-muted-foreground size-3.5 shrink-0" />
-                  <span className="min-w-0 truncate">{d.title}</span>
+                  <span className="flex min-w-0 flex-col">
+                    <span className="truncate">{d.title}</span>
+                    <DirtyOwner workspaceId={d.workspaceId} />
+                  </span>
                   <span className="text-muted-foreground ml-auto shrink-0 tabular-nums">
-                    {d.kind === "query" ? "unsaved" : plural(d.count, "change")}
+                    {d.running
+                      ? d.count > 1
+                        ? "unsaved · still running"
+                        : "still running"
+                      : d.kind === "query"
+                        ? "unsaved"
+                        : plural(d.count, "change")}
                   </span>
                 </li>
               );

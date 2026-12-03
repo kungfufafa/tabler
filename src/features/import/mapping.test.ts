@@ -101,9 +101,9 @@ describe("insert options and names", () => {
     expect(fileNameOf("users.csv")).toBe("users.csv");
   });
 
-  it("offers the double quote, the single quote and Space", () => {
+  it("offers the built-in quotes and remembers a custom printable quote", () => {
     expect(QUOTES.map((q) => q.value)).toEqual(['"', "'", " "]);
-    // A Space quote is remembered like the others; unknown quotes fall back to the default.
+    // Space and custom printable quotes are remembered; invalid multi-character values fall back.
     const data = new Map<string, string>();
     const s = {
       getItem: (k: string) => data.get(k) ?? null,
@@ -112,7 +112,7 @@ describe("insert options and names", () => {
     saveCsvPrefs({ ...DEFAULT_CSV_PREFS, quote: " " }, s);
     expect(loadCsvPrefs(s).quote).toBe(" ");
     data.set("tabler.import.csv", '{"quote":"x"}');
-    expect(loadCsvPrefs(s).quote).toBe('"');
+    expect(loadCsvPrefs(s).quote).toBe("x");
   });
 
   it("remembers the wizard's options", () => {
@@ -129,7 +129,7 @@ describe("insert options and names", () => {
       emptyAsNull: false,
       strategy: "order",
     });
-    data.set("tabler.import.csv", '{"strategy":"bogus","quote":"x"}');
+    data.set("tabler.import.csv", '{"strategy":"bogus","quote":"xy"}');
     expect(loadCsvPrefs(s)).toEqual(DEFAULT_CSV_PREFS);
   });
 });

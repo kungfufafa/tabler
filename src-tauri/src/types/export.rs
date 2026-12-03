@@ -165,6 +165,19 @@ pub enum ExportLayout {
     SingleFile,
 }
 
+/// What a SQL script holds for one table (the table tree's Structure / Drop / Data columns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TableScriptFlags {
+    /// "Drop table if exists" before the table's structure.
+    pub drop_table: bool,
+    /// The table's `CREATE TABLE` (and its keys, triggers, sequences).
+    pub structure: bool,
+    /// The table's `INSERT` statements.
+    pub content: bool,
+}
+
 /// Several tables at once (File ▸ Export… on a table selection).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -188,6 +201,16 @@ pub struct ExportTablesRequest {
     /// (a multi-database export writes a folder per database).
     #[serde(default)]
     pub create_folder: bool,
+    /// `FilePerTable`: optional filename stems from the user's name pattern, in table order.
+    /// Path separators create subfolders under `target`; every segment is sanitized by the writer.
+    #[serde(default)]
+    #[ts(optional)]
+    pub file_names: Option<Vec<String>>,
+    /// SQL scripts: what each table contributes, in table order. `None` = every table gets the
+    /// format's own Drop / Structure / Content choices.
+    #[serde(default)]
+    #[ts(optional)]
+    pub table_scripts: Option<Vec<TableScriptFlags>>,
 }
 
 /// Sent through the progress channel while a multi-table (or multi-result) export runs.
@@ -488,6 +511,7 @@ mod tests {
         assert_eq!(tables.encoding, ExportEncoding::Utf8);
         assert_eq!(tables.database, None);
         assert!(!tables.create_folder);
+        assert_eq!(tables.file_names, None);
         let html: ExportFormat =
             serde_json::from_value(serde_json::json!({"format": "html"})).unwrap();
         assert_eq!(html, ExportFormat::Html);
@@ -503,12 +527,17 @@ mod tests {
             "target": "/tmp/x",
             "encoding": "windows1252",
             "database": "other",
-            "createFolder": true
+            "createFolder": true,
+            "fileNames": ["users_20261201"]
         }))
         .unwrap();
         assert_eq!(req.encoding, ExportEncoding::Windows1252);
         assert_eq!(req.database.as_deref(), Some("other"));
         assert!(req.create_folder);
+        assert_eq!(
+            req.file_names.as_deref(),
+            Some(&["users_20261201".into()][..])
+        );
     }
 
     #[test]

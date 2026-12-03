@@ -107,10 +107,11 @@ export function importDelimiter(
 }
 
 /**
- * The CSV import's starting quote: the one the last import used when it was not the double quote,
- * else the CSV default options' (single quotes, spaces), else double quotes.
+ * The CSV import's starting quote: the last import's printable character, else the CSV default
+ * options' (single quotes, spaces), else double quotes.
  */
-export function importQuote(remembered: string, preferred: CsvQuote): '"' | "'" | " " {
-  if (remembered === "'" || remembered === " ") return remembered;
+export function importQuote(remembered: string, preferred: CsvQuote): string {
+  if (remembered.length === 1 && remembered.charCodeAt(0) >= 0x20 && remembered.charCodeAt(0) <= 0x7e)
+    return remembered;
   return preferred === "single" ? "'" : preferred === "space" ? " " : '"';
 }

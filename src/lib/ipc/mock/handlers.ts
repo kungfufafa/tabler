@@ -43,6 +43,7 @@ import {
 } from "./drivers";
 import { mockCheckHostKey } from "./export";
 import { SEED_PROFILES, tableMetaFor, tablesFor } from "./fixtures";
+import { cancellableLoad } from "./loads";
 import { matchesGroup, rowsFor, sortRows } from "./rows";
 import { mockEmit, mockError, registerMock } from "./transport";
 import { MOCK_APP_VERSION } from "./updater";
@@ -566,81 +567,94 @@ registerMock("get_completion_metadata", ({ connectionId }) => {
 registerMock("invalidate_schema_cache", () => undefined);
 
 // --- browse ---
-registerMock("browse_table", async ({ connectionId, req }) => {
-  const c = conn(connectionId as string);
-  const lane = mockLaneSession(c.connectionId);
-  if (lane) return lane.browse(req as BrowseRequest);
-  const { table, columns: selected, filter, sort, limit, offset } = req as BrowseRequest;
-  const schema = table.schema ?? "public";
-  const meta =
-    tableMetaFor(c.driver, schema, table.name) ?? mockError("NOT_FOUND", `table ${table.name}`);
-  const total = meta.rowEstimate ?? 25;
-  const all = rowsFor(`${c.driver}:${schema}.${table.name}`, meta.columns, total);
-  let rows = filter ? all.filter((r) => matchesGroup(filter, r, meta.columns)) : all;
-  rows = sortRows(rows, sort ?? [], meta.columns);
-  const page = rows.slice(offset, offset + limit);
-  const cols = selected ? meta.columns.filter((col) => selected.includes(col.name)) : meta.columns;
-  const idx = cols.map((col) => meta.columns.indexOf(col));
-  const identity: RowIdentity =
-    meta.primaryKey.length > 0 ? "pk" : c.driver === "sqlite" ? "rowid" : "none";
-  // The generator is O(rows); simulate the backend's latency for big tables so loading states show.
-  if (total > 50_000) await new Promise((r) => setTimeout(r, 120));
-  return {
-    columns: cols,
-    rows: page.map((r) => idx.map((i) => r[i]!)),
-    pkColumns: meta.primaryKey,
-    identity,
-    rowIds: identity === "rowid" ? page.map((_, i) => offset + i + 1) : null,
-    offset,
-    limit,
-    sql: `SELECT ${cols.map((col) => `"${col.name}"`).join(", ")} FROM "${schema}"."${table.name}"${sort?.length ? ` ORDER BY ${sort.map((s) => `"${s.column}" ${s.dir.toUpperCase()}`).join(", ")}` : ""} LIMIT ${limit} OFFSET ${offset}`,
-    durationMs: total > 50_000 ? 118 : 4,
-  } satisfies BrowsePage;
-});
-registerMock("count_table_rows", ({ connectionId, table, filter, exact, estimateAbove }) => {
-  const c = conn(connectionId as string);
-  const t = table as TableRef;
-  const lane = mockLaneSession(c.connectionId);
-  if (lane) {
-    if (!lane.count) unsupported("counting rows");
-    return lane.count(t, (filter as FilterGroup | null) ?? null, exact === true);
-  }
-  const schema = t.schema ?? "public";
-  const meta = tableMetaFor(c.driver, schema, t.name) ?? mockError("NOT_FOUND", `table ${t.name}`);
-  const total = meta.rowEstimate ?? 25;
-  const above = typeof estimateAbove === "number" ? estimateAbove : 500_000;
-  if (!filter && !exact && total > above) return { count: total, exact: false };
-  const all = rowsFor(`${c.driver}:${schema}.${t.name}`, meta.columns, total);
-  const rows = filter
-    ? all.filter((r) => matchesGroup(filter as FilterGroup, r, meta.columns))
-    : all;
-  return { count: rows.length, exact: true } satisfies RowCount;
-});
-registerMock("fetch_cell", ({ connectionId, table, key, column }) => {
-  const c = conn(connectionId as string);
-  const t = table as TableRef;
-  const lane = mockLaneSession(c.connectionId);
-  if (lane) {
-    if (!lane.fetchCell) unsupported("fetching a cell");
-    return lane.fetchCell(t, key as RowKey, String(column));
-  }
-  const schema = t.schema ?? "public";
-  const meta = tableMetaFor(c.driver, schema, t.name) ?? mockError("NOT_FOUND", `table ${t.name}`);
-  const all = rowsFor(`${c.driver}:${schema}.${t.name}`, meta.columns, meta.rowEstimate ?? 25);
-  const colIdx = meta.columns.findIndex((col) => col.name === column);
-  const k = key as RowKey;
-  const row =
-    k.kind === "rowid"
-      ? all[k.value - 1]
-      : all.find((r) =>
-          Object.entries(k.value).every(
-            ([name, v]) =>
-              JSON.stringify(r[meta.columns.findIndex((col) => col.name === name)]) ===
-              JSON.stringify(v),
-          ),
-        );
-  return row?.[colIdx] ?? { t: "null" };
-});
+registerMock(
+  "browse_table",
+  cancellableLoad(async ({ connectionId, req }) => {
+    const c = conn(connectionId as string);
+    const lane = mockLaneSession(c.connectionId);
+    if (lane) return lane.browse(req as BrowseRequest);
+    const { table, columns: selected, filter, sort, limit, offset } = req as BrowseRequest;
+    const schema = table.schema ?? "public";
+    const meta =
+      tableMetaFor(c.driver, schema, table.name) ?? mockError("NOT_FOUND", `table ${table.name}`);
+    const total = meta.rowEstimate ?? 25;
+    const all = rowsFor(`${c.driver}:${schema}.${table.name}`, meta.columns, total);
+    let rows = filter ? all.filter((r) => matchesGroup(filter, r, meta.columns)) : all;
+    rows = sortRows(rows, sort ?? [], meta.columns);
+    const page = rows.slice(offset, offset + limit);
+    const cols = selected
+      ? meta.columns.filter((col) => selected.includes(col.name))
+      : meta.columns;
+    const idx = cols.map((col) => meta.columns.indexOf(col));
+    const identity: RowIdentity =
+      meta.primaryKey.length > 0 ? "pk" : c.driver === "sqlite" ? "rowid" : "none";
+    // The generator is O(rows); simulate the backend's latency for big tables so loading states show.
+    if (total > 50_000) await new Promise((r) => setTimeout(r, 120));
+    return {
+      columns: cols,
+      rows: page.map((r) => idx.map((i) => r[i]!)),
+      pkColumns: meta.primaryKey,
+      identity,
+      rowIds: identity === "rowid" ? page.map((_, i) => offset + i + 1) : null,
+      offset,
+      limit,
+      sql: `SELECT ${cols.map((col) => `"${col.name}"`).join(", ")} FROM "${schema}"."${table.name}"${sort?.length ? ` ORDER BY ${sort.map((s) => `"${s.column}" ${s.dir.toUpperCase()}`).join(", ")}` : ""} LIMIT ${limit} OFFSET ${offset}`,
+      durationMs: total > 50_000 ? 118 : 4,
+    } satisfies BrowsePage;
+  }),
+);
+registerMock(
+  "count_table_rows",
+  cancellableLoad(({ connectionId, table, filter, exact, estimateAbove }) => {
+    const c = conn(connectionId as string);
+    const t = table as TableRef;
+    const lane = mockLaneSession(c.connectionId);
+    if (lane) {
+      if (!lane.count) unsupported("counting rows");
+      return lane.count(t, (filter as FilterGroup | null) ?? null, exact === true);
+    }
+    const schema = t.schema ?? "public";
+    const meta =
+      tableMetaFor(c.driver, schema, t.name) ?? mockError("NOT_FOUND", `table ${t.name}`);
+    const total = meta.rowEstimate ?? 25;
+    const above = typeof estimateAbove === "number" ? estimateAbove : 500_000;
+    if (!filter && !exact && total > above) return { count: total, exact: false };
+    const all = rowsFor(`${c.driver}:${schema}.${t.name}`, meta.columns, total);
+    const rows = filter
+      ? all.filter((r) => matchesGroup(filter as FilterGroup, r, meta.columns))
+      : all;
+    return { count: rows.length, exact: true } satisfies RowCount;
+  }),
+);
+registerMock(
+  "fetch_cell",
+  cancellableLoad(({ connectionId, table, key, column }) => {
+    const c = conn(connectionId as string);
+    const t = table as TableRef;
+    const lane = mockLaneSession(c.connectionId);
+    if (lane) {
+      if (!lane.fetchCell) unsupported("fetching a cell");
+      return lane.fetchCell(t, key as RowKey, String(column));
+    }
+    const schema = t.schema ?? "public";
+    const meta =
+      tableMetaFor(c.driver, schema, t.name) ?? mockError("NOT_FOUND", `table ${t.name}`);
+    const all = rowsFor(`${c.driver}:${schema}.${t.name}`, meta.columns, meta.rowEstimate ?? 25);
+    const colIdx = meta.columns.findIndex((col) => col.name === column);
+    const k = key as RowKey;
+    const row =
+      k.kind === "rowid"
+        ? all[k.value - 1]
+        : all.find((r) =>
+            Object.entries(k.value).every(
+              ([name, v]) =>
+                JSON.stringify(r[meta.columns.findIndex((col) => col.name === name)]) ===
+                JSON.stringify(v),
+            ),
+          );
+    return row?.[colIdx] ?? { t: "null" };
+  }),
+);
 
 // --- mutate ---
 function literalOf(v: Value): string {

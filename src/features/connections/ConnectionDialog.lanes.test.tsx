@@ -84,23 +84,23 @@ afterEach(() => {
 const tiles = async () =>
   within(await screen.findByRole("radiogroup", { name: "Database" }))
     .getAllByRole("radio")
-    .map((t) => t.textContent);
+    .map((t) => t.lastElementChild?.textContent);
 
 describe("the picker", () => {
   it("shows a lane's tile only when this build has its database", async () => {
     renderDialog();
-    expect(await tiles()).toEqual(["PostgreSQL", "MySQL", "MariaDB", "SQLite"]);
+    expect(await tiles()).toEqual(["MySQL", "MariaDB", "SQLite", "PostgreSQL"]);
   });
 
   it("lists every database of a fuller build, in the picker's order", async () => {
     built("mongodb", "cockroachdb");
     renderDialog();
     expect(await tiles()).toEqual([
-      "PostgreSQL",
-      "CockroachDB",
       "MySQL",
       "MariaDB",
       "SQLite",
+      "Cockroach",
+      "PostgreSQL",
       "MongoDB",
     ]);
   });
@@ -253,9 +253,9 @@ describe("a lane's form", () => {
     registerLaneOverride("elasticsearch", {});
     registerLaneOverride("redis", {});
     const user = userEvent.setup();
-    const sslOf = async (label: string) => {
+    const sslOf = async (label: string, tile = label) => {
       renderDialog();
-      await user.dblClick(await screen.findByRole("radio", { name: label }));
+      await user.dblClick(await screen.findByRole("radio", { name: tile }));
       const form = await screen.findByRole("dialog", { name: `New ${label} Connection` });
       const ssl = within(form).getByLabelText("SSL mode").textContent;
       cleanup();
@@ -263,7 +263,7 @@ describe("a lane's form", () => {
     };
     // The new form's "prefer" is on neither menu.
     expect(await sslOf("Elasticsearch")).toBe("HTTPS");
-    expect(await sslOf("Redis")).toBe("Off");
+    expect(await sslOf("Redis", "Redis (Beta)")).toBe("Off");
     registerLaneOverride("elasticsearch", null);
     registerLaneOverride("redis", null);
   });

@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { useTabsStore } from "@/stores/tabs";
 import type { FindOptions } from "./model";
 
-/** The find bar of a query tab's results (⌘F in the results, or the header's search icon). */
+/** A tab's grid find bar (query results, or Table ▸ Columns ▸ Search and Replace). */
 export interface FindState extends FindOptions {
   open: boolean;
   text: string;
@@ -69,7 +69,7 @@ export function dropFind(keep: (tabId: string) => boolean): void {
 
 let installed = false;
 
-/** Drops the find bar state of query tabs once they close (once, app-wide). */
+/** Drops the find bar state of tabs once they close (once, app-wide). */
 export function installFindLifecycle(): void {
   if (installed) return;
   installed = true;

@@ -20,12 +20,12 @@ export async function pickBinaryFile(): Promise<string | null> {
 }
 
 /**
- * Cell menu ▸ Export Current Page…: the export dialog on the tab's table, preset to "Only current
- * page" (unless an export is already running: the dialog then shows its progress).
+ * Cell menu ▸ Export Current Page…: a fixed-page dialog on the tab's table (unless an export is
+ * already running: the dialog then shows its progress).
  */
 export function openExportCurrentPage(connectionId: string, table: TableRef, tabId: string): void {
   const running = useExportStore.getState().run !== null;
-  openExport({ connectionId, source: { kind: "table", table, tabId } });
+  openExport({ connectionId, source: { kind: "table", table, tabId }, intent: "currentPage" });
   if (running) return;
   const options = loadExportOptions();
   setExportDraft({

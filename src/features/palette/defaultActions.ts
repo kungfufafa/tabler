@@ -2,13 +2,16 @@ import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { useContext, useEffect } from "react";
 import { toast } from "sonner";
 import { openConnectionDialog } from "@/features/connections/store";
+import { profileKeys } from "@/features/connections/useConnections";
 import { openNewQueryTab } from "@/features/editor/newTab";
 import { cyclePane } from "@/features/navigate/panes";
 import { openSqlViewer } from "@/features/sqlviewer/open";
+import { reopenLastClosedWorkspace } from "@/stores/sessionRestore";
 import { pendingCount } from "@/features/staging/model";
 import { cycleWorkspace } from "@/features/tabs/workspaces";
 import { requestWindowClose } from "@/hooks/useUnsavedGuard";
 import { resolveScope } from "@/lib/keys/useShortcuts";
+import { ipc } from "@/lib/ipc";
 import { windowsChrome } from "@/lib/platform";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
@@ -19,7 +22,7 @@ import { reloadSchema } from "./commands";
 import { usePaletteStore } from "./store";
 
 /**
- * File ▸ Reload Workspace (⌘R, TablePlus): the active tab reloads as with ⌥⌘R (asking first when
+ * Connection ▸ Reload Workspace (⌘R, TablePlus): the active tab reloads as with ⌥⌘R (asking first when
  * it holds staged edits), and the sidebar with it (`view.refresh` observers); the workspace's other
  * table tabs refetch their rows when they show next (one holding staged edits keeps them, and its
  * rows); and the connection's schema caches are dropped: sidebar lists, table structures, enums
@@ -94,9 +97,6 @@ export function useDefaultActions(): void {
         if (shown) tabs().close(shown.id);
         else if (!windowsChrome) void requestWindowClose();
       }),
-      // Tabs belong to the active connection's workspace (TablePlus): these stay inside it.
-      actions.register("tab.close-all", () => tabs().closeAll(workspace())),
-      actions.register("tab.reopen", () => tabs().reopenClosed()),
       actions.register("tab.next", () => tabs().next(workspace())),
       actions.register("tab.prev", () => tabs().prev(workspace())),
       actions.register("tab.back", () => tabs().back()),
@@ -125,10 +125,35 @@ export function useDefaultActions(): void {
         const connected = useConnectionsStore.getState().activeId !== null;
         usePaletteStore.getState().toggle(connected ? "databases" : "connections");
       }),
+      actions.register("palette.search-database", () => {
+        // Objects belong to a connection: without one there is nothing to search.
+        if (useConnectionsStore.getState().activeId === null) return;
+        usePaletteStore.getState().openPalette("objects");
+      }),
       actions.register("palette.connections", () =>
         usePaletteStore.getState().toggle("connections"),
       ),
       actions.register("connection.new", () => openConnectionDialog()),
+      actions.register("connection.edit", async () => {
+        const connectionId = workspace();
+        const profileId = connectionId
+          ? useConnectionsStore.getState().byId[connectionId]?.info.profileId
+          : null;
+        if (!profileId || !qc) return;
+        try {
+          const profiles = await qc.fetchQuery({
+            queryKey: profileKeys.all,
+            queryFn: ipc.profiles.list,
+            staleTime: 60_000,
+          });
+          const profile = profiles.find((p) => p.id === profileId);
+          if (profile) openConnectionDialog(profile);
+        } catch (error) {
+          toast.error("Could not open connection settings", {
+            description: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }),
       actions.register("ui.launcher", () =>
         ui().setView(
           ui().view === "launcher" && useConnectionsStore.getState().activeId
@@ -137,8 +162,9 @@ export function useDefaultActions(): void {
         ),
       ),
       actions.register("workspace.reload", () => reloadWorkspace(qc)),
-      // File ▸ New Workspace: pick a connection (⇧⌘K); it opens in a workspace of its own, or its
-      // open workspace comes to the front.
+      actions.register("workspace.reopen-last-closed", () => reopenLastClosedWorkspace(qc)),
+      // Pick a saved connection (⇧⌘K); it opens in a workspace of its own, or its open workspace
+      // comes to the front.
       actions.register("workspace.new", () =>
         usePaletteStore.getState().openPalette("connections"),
       ),

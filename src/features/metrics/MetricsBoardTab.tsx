@@ -103,7 +103,7 @@ function BoardView({
     objects.some((o) => s.runs[`${board.id}:${o.id}`]?.status === "running"),
   );
 
-  // ⌘R / View ▸ Refresh: every object of the board.
+  // ⌘R / Connection ▸ Reload Current Tab: every object of the board.
   useAction("view.refresh", runtime.refreshAll);
 
   const add = (kind: ObjectKind) => {

@@ -12,6 +12,7 @@ import {
   DEFAULT_EXPORT_OPTIONS,
   decimalProblem,
   defaultFileName,
+  expandExportNamePattern,
   ENCODINGS,
   encodingApplies,
   encodingForCharset,
@@ -149,7 +150,7 @@ describe("formatsFor", () => {
       features: core.features.filter((f) => f !== "exportSql"),
     };
     const offered = formatsFor(redshift);
-    expect(offered.map((f) => f.value)).toEqual(["csv", "json", "xlsx", "html"]);
+    expect(offered.map((f) => f.value)).toEqual(["csv", "json", "xlsx"]);
     const script = opts({ format: "sqlInsert" });
     expect(withOfferedFormat(script, offered).format).toBe("csv");
     expect(withOfferedFormat(script, FORMATS)).toBe(script);
@@ -734,6 +735,35 @@ describe("file names", () => {
     expect(safeFileBase("cafe\u0301")).toBe("caf\u00e9");
     expect(defaultFileName("顧客", opts(), at)).toBe("顧客_20261011-0905.csv");
   });
+
+  it("expands filename tokens with zero-padded local date parts and safe value separators", () => {
+    expect(
+      expandExportNamePattern(
+        "{connection}{slash}{database}{slash}{schema}{underscore}{table}_{year}{month}{day}{hyphen}{hour}{minute}{second}{space}done",
+        {
+          connection: "Tabler/Dev",
+          database: "tabler_dev",
+          schema: "public",
+          table: "users",
+          tag: "local",
+        },
+        new Date(2026, 9, 11, 9, 5, 7),
+      ),
+    ).toBe("Tabler_Dev/tabler_dev/public_users_20261011-090507 done");
+    expect(
+      expandExportNamePattern(
+        "{table}-{unknown}",
+        {
+          connection: "",
+          database: "",
+          schema: "",
+          table: "users",
+          tag: "",
+        },
+        at,
+      ),
+    ).toBe("users-{unknown}");
+  });
 });
 
 describe("persistence", () => {
@@ -770,7 +800,7 @@ describe("persistence", () => {
     });
     expect(old.csv).toMatchObject({ delimiter: ";", quote: "double", nullToEmpty: false });
     expect(old.sql).toEqual({ ...DEFAULT_EXPORT_OPTIONS.sql, batchSize: 50 });
-    expect(parseExportOptions({ csv: { delimiter: "|" } }).csv.delimiter).toBe(",");
+    expect(parseExportOptions({ csv: { delimiter: "|" } }).csv.delimiter).toBe("|");
   });
 
   it("starts CSV from Settings ▸ CSV default options; remembered choices win until they change", () => {
@@ -851,6 +881,69 @@ describe("several tables", () => {
     expect(() =>
       buildExportTablesRequest({ exportId: "m", tables: [], options: opts(), target: "/tmp" }),
     ).toThrow();
+  });
+
+  it("sends each table's own Structure / Drop / Data choices of a SQL script", () => {
+    const flags = [
+      { dropTable: false, structure: true, content: false },
+      { dropTable: true, structure: false, content: true },
+    ];
+    const req = buildExportTablesRequest({
+      exportId: "per-table",
+      tables,
+      options: opts({ format: "sqlInsert" }),
+      target: "/tmp/all.sql",
+      tableScripts: flags,
+    });
+    expect(req.tableScripts).toEqual(flags);
+    // Not for other formats, and never one entry short or a script of nothing.
+    expect(
+      buildExportTablesRequest({
+        exportId: "csv",
+        tables,
+        options: opts({ format: "csv" }),
+        target: "/tmp/export",
+        tableScripts: flags,
+      }).tableScripts,
+    ).toBeUndefined();
+    expect(() =>
+      buildExportTablesRequest({
+        exportId: "short",
+        tables,
+        options: opts({ format: "sqlInsert" }),
+        target: "/tmp/all.sql",
+        tableScripts: [flags[0]!],
+      }),
+    ).toThrow(/every table/);
+    expect(() =>
+      buildExportTablesRequest({
+        exportId: "empty",
+        tables,
+        options: opts({ format: "sqlInsert" }),
+        target: "/tmp/all.sql",
+        tableScripts: flags.map(() => ({ dropTable: false, structure: false, content: false })),
+      }),
+    ).toThrow(/Nothing to export/);
+  });
+
+  it("sends one custom filename stem per file-per-table export", () => {
+    const req = buildExportTablesRequest({
+      exportId: "pattern",
+      tables,
+      options: opts({ format: "csv" }),
+      target: "/tmp/export",
+      fileNames: ["db/users", "db/posts"],
+    });
+    expect(req.fileNames).toEqual(["db/users", "db/posts"]);
+    expect(() =>
+      buildExportTablesRequest({
+        exportId: "pattern",
+        tables,
+        options: opts({ format: "csv" }),
+        target: "/tmp/export",
+        fileNames: ["only-one"],
+      }),
+    ).toThrow(/one name per table/);
   });
 
   it("filters the table list case-insensitively", () => {

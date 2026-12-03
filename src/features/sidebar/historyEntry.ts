@@ -36,7 +36,7 @@ export const NO_SEARCH_OPTIONS: HistorySearchOptions = {
   regex: false,
 };
 
-/** localStorage: the search options, shared by the History pane and the ⌘H sheet. */
+/** localStorage: the search options, shared by the History pane and the History sheet. */
 export const HISTORY_SEARCH_OPTIONS_KEY = "tabler.history.searchOptions";
 
 export function readHistorySearchOptions(): HistorySearchOptions {
