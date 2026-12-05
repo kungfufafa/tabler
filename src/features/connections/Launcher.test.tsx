@@ -5,10 +5,12 @@ import { toast } from "sonner";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { usePaletteStore } from "@/features/palette/store";
+import { checkAtLaunch, resetUpdaterStore, useUpdaterStore } from "@/features/updater/store";
 import { ipc, type ConnectionInfo } from "@/lib/ipc";
 import { DEMO_IMPORT_PATH, resetMockConnectionFiles } from "@/lib/ipc/mock/connections_io";
 import { SEED_PROFILES } from "@/lib/ipc/mock/fixtures";
 import { resetMockSettings } from "@/lib/ipc/mock/settings";
+import { resetMockUpdater, setMockUpdate } from "@/lib/ipc/mock/updater";
 import { isMac } from "@/lib/keys/combo";
 import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { WindowHost } from "@/features/tabs/WindowHost";
@@ -16,6 +18,7 @@ import { useConnectionsStore } from "@/stores/connections";
 import { useBackupStore } from "@/features/backup/store";
 import { useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
+import { useWindowShape } from "@/stores/windowShape";
 import { Launcher } from "./Launcher";
 import { ConnectionDialogHost } from "./ConnectionDialogHost";
 import { useConnectionsIo } from "./ioStore";
@@ -23,6 +26,10 @@ import { useConnectionDialog, useLauncherPrefs } from "./store";
 
 vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn(), message: vi.fn() }),
+}));
+vi.mock("@/app/titleBar", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/app/titleBar")>()),
+  ownTitleBar: true,
 }));
 
 function renderLauncher() {
@@ -87,6 +94,8 @@ beforeAll(async () => {
 describe("Launcher", () => {
   beforeEach(() => {
     resetMockSettings();
+    resetMockUpdater();
+    resetUpdaterStore();
     resetMockConnectionFiles();
     useConnectionsIo.setState({ exportScope: null, importPath: null, groupDialog: null });
     useLauncherPrefs.setState({ sortBy: "manual" });
@@ -94,6 +103,7 @@ describe("Launcher", () => {
     useTabsStore.setState({ tabs: [], activeId: null, closed: [], closeRequest: null });
     usePaletteStore.setState({ connecting: [] });
     useUiStore.setState({ view: "launcher" });
+    useWindowShape.setState({ shape: null });
     useConnectionDialog.setState({ open: false, profile: null, prefill: null, urlOpen: false });
     useLauncherPrefs.setState({ collapsedGroups: [] });
   });
@@ -113,6 +123,26 @@ describe("Launcher", () => {
       const bottom = screen.getByRole("navigation", { name: "Backup and restore" });
       expect(within(bottom).getByRole("button", { name: /Backup…/ })).toBeEnabled();
       expect(within(bottom).getByRole("button", { name: /Restore…/ })).toBeEnabled();
+    });
+
+    it("shows a sync icon and only shows the updater download button when a release is available", async () => {
+      useWindowShape.setState({ shape: "welcome" });
+      renderLauncher();
+
+      const sync = screen.getByRole("button", { name: "Sync Database" });
+      expect(sync.querySelector("svg")).toHaveClass("lucide-refresh-cw");
+      expect(screen.queryByRole("button", { name: /Download update/ })).toBeNull();
+
+      setMockUpdate({ version: "0.1.3" });
+      await act(async () => checkAtLaunch());
+
+      const update = await screen.findByRole("button", { name: "Download update 0.1.3" });
+      expect(update.querySelector("svg")).toHaveClass("lucide-download");
+      fireEvent.click(update);
+      expect(useUpdaterStore.getState().phase).toMatchObject({
+        kind: "available",
+        update: { version: "0.1.3" },
+      });
     });
 
     it("Backup… / Restore… open the backup window for the selected connection", async () => {

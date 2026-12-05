@@ -24,12 +24,24 @@ export type UpdatePhase =
   | { kind: "installing"; update: AvailableUpdate }
   | { kind: "error"; message: string; update: AvailableUpdate | null };
 
-export const useUpdaterStore = create<{ phase: UpdatePhase }>()(() => ({
+interface UpdaterState {
+  phase: UpdatePhase;
+  /** A discovered update stays available from the Welcome window after its notice or dialog closes. */
+  availableUpdate: AvailableUpdate | null;
+}
+
+export const useUpdaterStore = create<UpdaterState>()(() => ({
   phase: { kind: "closed" },
+  availableUpdate: null,
 }));
 
 const setPhase = (phase: UpdatePhase) => useUpdaterStore.setState({ phase });
 const phase = () => useUpdaterStore.getState().phase;
+
+function rememberAvailability(result: UpdateCheck): void {
+  if (result.state === "skipped") return;
+  useUpdaterStore.setState({ availableUpdate: result.state === "available" ? result : null });
+}
 
 /** The dialog phase a check's answer opens on (`skipped` never reaches the dialog). */
 function phaseOf(result: UpdateCheck): UpdatePhase {
@@ -57,7 +69,9 @@ export async function checkForUpdates(): Promise<void> {
   if (isBusy(phase())) return;
   setPhase({ kind: "checking" });
   try {
-    setPhase(phaseOf(await ipc.updater.check(false)));
+    const result = await ipc.updater.check(false);
+    rememberAvailability(result);
+    setPhase(phaseOf(result));
   } catch (e) {
     setPhase({ kind: "error", message: toIpcError(e).message, update: null });
   }
@@ -79,6 +93,7 @@ export async function checkAtLaunch(): Promise<void> {
     console.warn("[updater] the check at launch failed", toIpcError(e).message);
     return;
   }
+  rememberAvailability(result);
   if (result.state !== "available") return;
   toast.message(`Tabler ${result.version} is available`, {
     id: UPDATE_TOAST_ID,
@@ -86,11 +101,16 @@ export async function checkAtLaunch(): Promise<void> {
     duration: 20_000,
     action: {
       label: "Update…",
-      onClick: () => {
-        if (!isBusy(phase())) setPhase(phaseOf(result));
-      },
+      onClick: openAvailableUpdate,
     },
   });
+}
+
+/** Opens the offer or restart prompt for the release currently shown in the Welcome toolbar. */
+export function openAvailableUpdate(): void {
+  const update = useUpdaterStore.getState().availableUpdate;
+  if (!update || isBusy(phase())) return;
+  setPhase(phaseOf(update));
 }
 
 /** Downloads the update on screen; the dialog follows the progress, then offers the restart. */
@@ -104,7 +124,9 @@ export async function downloadUpdate(): Promise<void> {
       // A message that arrives after a cancel must not bring the bar back.
       if (phase().kind === "downloading") setPhase({ kind: "downloading", update, progress });
     });
-    setPhase({ kind: "ready", update: { ...update, downloaded: true } });
+    const ready = { ...update, downloaded: true };
+    useUpdaterStore.setState({ availableUpdate: ready });
+    setPhase({ kind: "ready", update: ready });
   } catch (e) {
     const error = toIpcError(e);
     if (error.code === "CANCELLED") setPhase({ kind: "available", update });
@@ -155,5 +177,5 @@ export function closeUpdateDialog(): void {
 
 /** Test-only: back to a closed dialog. */
 export function resetUpdaterStore(): void {
-  setPhase({ kind: "closed" });
+  useUpdaterStore.setState({ phase: { kind: "closed" }, availableUpdate: null });
 }

@@ -23,6 +23,7 @@ import {
   closeUpdateDialog,
   downloadUpdate,
   installUpdate,
+  openAvailableUpdate,
   resetUpdaterStore,
   useUpdaterStore,
 } from "./store";
@@ -210,6 +211,7 @@ describe("the check at launch", () => {
     setMockUpdate(NEXT);
     await checkAtLaunch();
     expect(phase().kind).toBe("closed");
+    expect(useUpdaterStore.getState().availableUpdate?.version).toBe(NEXT.version);
     expect(toast.message).toHaveBeenCalledTimes(1);
     const [title, options] = vi.mocked(toast.message).mock.calls[0]!;
     expect(title).toBe(`Tabler ${NEXT.version} is available`);
@@ -217,6 +219,13 @@ describe("the check at launch", () => {
     expect(action.label).toBe("Update…");
     act(() => action.onClick());
     expect(phase().kind).toBe("available");
+  });
+
+  it("opens the discovered update from the Welcome toolbar", async () => {
+    setMockUpdate(NEXT);
+    await checkAtLaunch();
+    openAvailableUpdate();
+    expect(phase()).toMatchObject({ kind: "available", update: { version: NEXT.version } });
   });
 
   it("is made once per run, whichever window asks", async () => {

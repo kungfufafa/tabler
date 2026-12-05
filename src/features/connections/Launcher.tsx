@@ -16,12 +16,12 @@ import { AppMenuButton, WindowControls } from "@/app/WindowControls";
 import {
   AppWindow,
   ArchiveRestore,
-  ArrowDown,
   ArrowRight,
   ArrowUpDown,
   ChevronRight,
   Copy,
   DatabaseBackup,
+  Download,
   Folder,
   FolderInput,
   FolderPlus,
@@ -33,6 +33,7 @@ import {
   Pencil,
   Plug,
   Plus,
+  RefreshCw,
   Search,
   Shapes,
   Share,
@@ -70,6 +71,7 @@ import { openBackupWindow } from "@/features/backup/open";
 import { actions } from "@/features/palette/actions";
 import { kindOf } from "@/features/drivers/catalog";
 import { usePaletteStore } from "@/features/palette/store";
+import { openAvailableUpdate, useUpdaterStore } from "@/features/updater/store";
 import { copyConnectionUrl } from "@/features/safety/copyUrl";
 import { openProfileInNewWindow } from "@/features/tabs/windowHandoff";
 import { ipc, type ConnectionProfile } from "@/lib/ipc";
@@ -299,6 +301,7 @@ const fileNameOf = (s: string) => s.replace(/[/\\:*?"<>|]+/g, "-").trim() || "Co
  */
 export function Launcher() {
   const t = useUiText();
+  const availableUpdate = useUpdaterStore((s) => s.availableUpdate);
   const profiles = useProfiles();
   const storedGroups = useStoredGroups();
   const groupActions = useGroupActions();
@@ -989,8 +992,21 @@ export function Launcher() {
               className="rounded-full bg-emerald-600 text-white transition-colors hover:bg-emerald-700 hover:text-white"
               onClick={() => void actions.run("sync.open")}
             >
-              <ArrowDown />
+              <RefreshCw />
             </Button>
+            {availableUpdate && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`${t("Download update")} ${availableUpdate.version}`}
+                title={`${t("Download update")} ${availableUpdate.version}`}
+                className="rounded-full bg-emerald-600 text-white transition-colors hover:bg-emerald-700 hover:text-white"
+                onClick={openAvailableUpdate}
+              >
+                <Download />
+              </Button>
+            )}
           </div>
           <div data-tauri-drag-region className="h-full min-w-4 flex-1" />
           <WindowControls maximizable={false} />
