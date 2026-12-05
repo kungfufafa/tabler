@@ -30,6 +30,12 @@ type EventMap = {
   "sqlite-ssh:status": SqliteSshEvent;
   /** The window that kept the session saved closed: this one does from now on. */
   "window:session-owner": null;
+  /** Another workspace window asked the session owner to run a saved Sync schedule now. */
+  "sync:run-scheduled": string;
+  /** Another workspace changed the saved Sync schedules or their run history. */
+  "sync:schedules-changed": { from: string };
+  /** A native Backup / Restore window asked its workspace host to open Sync Database. */
+  "backup:open-sync": null;
   /** A connection was picked in the Welcome window: this (workspace) window opens the profile. */
   "window:open-profile": string;
   /** Another window saved the preferences (`changed`: the keys it changed, with their values). */
@@ -39,6 +45,8 @@ type EventMap = {
   /** The Settings window is asked to show this section (Settings… from another window). */
   "settings:section": string | null;
   "export:message": { child: string; message: unknown };
+  "export:pattern-result": { child: string; pattern: string | null };
+  "quick-look:message": { child: string; message: unknown };
   /** The Welcome window's native connection picker selected a database. */
   "connection:picker-selected":
     | { child: string; action: "select"; kind: DatabaseKind }

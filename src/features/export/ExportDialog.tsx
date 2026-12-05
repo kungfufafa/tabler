@@ -45,6 +45,7 @@ import {
   formatElapsed,
   formatsFor,
   hasCappedBytes,
+  loadExportNamePattern,
   loadExportOptions,
   loadLastDir,
   parseFieldList,
@@ -52,6 +53,7 @@ import {
   resultsProblem,
   safeExportName,
   safeFileBase,
+  saveExportNamePattern,
   saveExportOptions,
   saveLastDir,
   sqlWritesStructure,
@@ -77,6 +79,7 @@ import {
   type OpenExportArgs,
 } from "./store";
 import { TablesExportForm } from "./TablesExportForm";
+import { editExportNamePattern } from "./patternWindow";
 import { useConnectionCharset } from "./useConnectionCharset";
 import { useExportSource, type ResolvedExportSource } from "./useExportSource";
 
@@ -294,9 +297,10 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
   const suggestedStem = safeFileBase(allResults ? "results" : src.fileBase);
   const [fileNameText, setFileNameText] = useState(draft?.fileNameText ?? suggestedStem);
   const [fileNameTouched, setFileNameTouched] = useState(draft?.fileNameTouched ?? false);
-  const [namePattern, setNamePattern] = useState(draft?.namePattern ?? "{table}");
+  const [namePattern, setNamePattern] = useState(draft?.namePattern ?? loadExportNamePattern());
   const [patternOpen, setPatternOpen] = useState(false);
   const [editingPattern, setEditingPattern] = useState(namePattern);
+  const [patternOpening, setPatternOpening] = useState(false);
   useEffect(() => {
     if (!fileNameTouched) setFileNameText(suggestedStem);
   }, [suggestedStem, fileNameTouched]);
@@ -314,6 +318,25 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
   };
   const patternPreview = expandExportNamePattern(namePattern, nameContext, new Date());
   const editingPreview = expandExportNamePattern(editingPattern, nameContext, new Date());
+  const applyNamePattern = (pattern: string) => {
+    const preview = expandExportNamePattern(pattern, nameContext, new Date());
+    setNamePattern(pattern);
+    saveExportNamePattern(pattern);
+    setFileNameText(safeExportName(preview || patternPreview));
+    setFileNameTouched(true);
+  };
+  const openNamePattern = async () => {
+    if (patternOpening) return;
+    setEditingPattern(namePattern);
+    setPatternOpening(true);
+    try {
+      const result = await editExportNamePattern(namePattern, nameContext);
+      if (result.kind === "applied") applyNamePattern(result.pattern);
+      else if (result.kind === "unavailable") setPatternOpen(true);
+    } finally {
+      setPatternOpening(false);
+    }
+  };
   const rerun = rerunSql !== null && allRows;
   // "Fields" narrows a table or a shown result; running a statement again writes what it returns.
   const offersFields = src.fieldNames !== null && !rerun && allResults === null;
@@ -556,10 +579,8 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={() => {
-                  setEditingPattern(namePattern);
-                  setPatternOpen(true);
-                }}
+                disabled={patternOpening}
+                onClick={() => void openNamePattern()}
               >
                 Customize
               </Button>
@@ -840,9 +861,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
               type="button"
               disabled={!editingPattern.trim()}
               onClick={() => {
-                setNamePattern(editingPattern);
-                setFileNameText(safeExportName(editingPreview || patternPreview));
-                setFileNameTouched(true);
+                applyNamePattern(editingPattern);
                 setPatternOpen(false);
               }}
             >

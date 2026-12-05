@@ -18,12 +18,30 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import type {
+  NativePromptField,
+  NativePromptFieldValue,
+  NativePromptSpec,
+} from "@/features/dialogs/nativePrompt";
 import { schemaKeys } from "@/features/sidebar/useSchemaTree";
 import { ipc, type FkDef, type TableRef } from "@/lib/ipc";
 import { Field, OrderedPicker } from "./parts";
 import { FK_ACTIONS, isAlterable, validateForeignKey } from "./tableActions";
 
 const DEFAULT = "__default";
+
+function parseOrdered(value: NativePromptFieldValue | undefined, fallback: string[]): string[] {
+  if (typeof value !== "string") return fallback;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) && parsed.every((item) => typeof item === "string")
+      ? parsed
+      : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 function Errors({ errors }: { errors: string[] }) {
   if (errors.length === 0) return null;
@@ -46,6 +64,8 @@ export function ForeignKeyForm({
   onDelete,
   submitLabel = "Add Foreign Key",
   showName = true,
+  nativeDialog,
+  returnFocus,
 }: {
   connectionId: string;
   table: TableRef;
@@ -59,6 +79,8 @@ export function ForeignKeyForm({
   submitLabel?: string;
   /** The constraint name field (TablePlus keeps the default name: the popover hides it). */
   showName?: boolean;
+  nativeDialog?: { open: boolean; title: string; message: string };
+  returnFocus?: () => void;
 }) {
   const id = useId();
   const schema = table.schema ?? "";
@@ -71,6 +93,7 @@ export function ForeignKeyForm({
   const [submitted, setSubmitted] = useState(false);
   // Table whose primary key was pre-selected as the referenced columns ("" = none yet).
   const [prefilledFor, setPrefilledFor] = useState(initial?.refTable?.name ?? "");
+  const [nativeAttempt, setNativeAttempt] = useState(0);
 
   const tables = useQuery({
     queryKey: schemaKeys.tables(connectionId, schema),
@@ -134,7 +157,138 @@ export function ForeignKeyForm({
     </Field>
   );
 
-  return (
+  const fields: NativePromptField[] = [
+    ...(showName
+      ? [
+          {
+            id: "name",
+            label: "Constraint name",
+            type: "text" as const,
+            value: name,
+            placeholder: "Optional",
+          },
+        ]
+      : []),
+    {
+      id: "columns",
+      label: "Columns (in key order)",
+      type: "ordered",
+      value: JSON.stringify(selected),
+      options: columns.map((column) => ({ value: column, label: column })),
+    },
+    {
+      id: "refTable",
+      label: "Referenced table",
+      type: "select",
+      value: refName,
+      options: [
+        { value: "", label: "Choose a table" },
+        ...tableOptions.map((item) => ({ value: item, label: item })),
+      ],
+    },
+    ...(refTable
+      ? [
+          {
+            id: "refColumns",
+            label: "Referenced columns (same order)",
+            type: "ordered" as const,
+            value: JSON.stringify(refColumns),
+            options: refOptions.map((column) => ({ value: column, label: column })),
+          },
+        ]
+      : []),
+    {
+      id: "onUpdate",
+      label: "On update",
+      type: "select",
+      value: onUpdate,
+      options: [
+        { value: DEFAULT, label: "Default (NO ACTION)" },
+        ...FK_ACTIONS.map((action) => ({ value: action, label: action })),
+      ],
+    },
+    {
+      id: "onDelete",
+      label: "On delete",
+      type: "select",
+      value: onDelete_,
+      options: [
+        { value: DEFAULT, label: "Default (NO ACTION)" },
+        ...FK_ACTIONS.map((action) => ({ value: action, label: action })),
+      ],
+    },
+  ];
+  const nativeSpec: NativePromptSpec = {
+    title: nativeDialog?.title ?? "Foreign key",
+    message: [
+      nativeDialog?.message,
+      refMeta.isPending && refTable ? "Loading referenced columns…" : null,
+      refMeta.isError ? refMeta.error.message : null,
+      submitted && !result.ok ? result.errors[0] : null,
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
+    fields,
+    defaultButtonId: "save",
+    buttons: [
+      { id: "cancel", label: "Cancel", variant: "outline" },
+      ...(onDelete ? [{ id: "delete", label: "Delete", variant: "destructive" as const }] : []),
+      {
+        id: "save",
+        label: submitLabel,
+        disabled: submitted && !result.ok,
+      },
+    ],
+    width: 680,
+    height: 720,
+    minWidth: 560,
+    minHeight: 460,
+    resizable: true,
+  };
+  const valuesToDraft = (values: Record<string, NativePromptFieldValue>) => {
+    const nextName = typeof values.name === "string" ? values.name : name;
+    const nextSelected = parseOrdered(values.columns, selected);
+    const nextRefName = typeof values.refTable === "string" ? values.refTable : refName;
+    const nextRefColumns = parseOrdered(values.refColumns, refColumns);
+    const nextOnUpdate = typeof values.onUpdate === "string" ? values.onUpdate : onUpdate;
+    const nextOnDelete = typeof values.onDelete === "string" ? values.onDelete : onDelete_;
+    const nextRefTable: TableRef | null = nextRefName
+      ? { schema: table.schema, name: nextRefName }
+      : null;
+    const nextResult = validateForeignKey({
+      name: nextName,
+      columns: nextSelected,
+      refTable: nextRefTable,
+      refColumns: nextRefColumns,
+      onUpdate: nextOnUpdate === DEFAULT ? "" : nextOnUpdate,
+      onDelete: nextOnDelete === DEFAULT ? "" : nextOnDelete,
+    });
+    return {
+      name: nextName,
+      selected: nextSelected,
+      refName: nextRefName,
+      refColumns: nextRefColumns,
+      onUpdate: nextOnUpdate,
+      onDelete: nextOnDelete,
+      result: nextResult,
+    };
+  };
+  const applyNativeValues = (values: Record<string, NativePromptFieldValue>) => {
+    const next = valuesToDraft(values);
+    setName(next.name);
+    setSelected(next.selected);
+    if (next.refName !== refName) {
+      setRefName(next.refName);
+      setRefColumns([]);
+      setPrefilledFor("");
+    } else {
+      setRefColumns(next.refColumns);
+    }
+    setOnUpdate(next.onUpdate);
+    setOnDelete(next.onDelete);
+  };
+
+  const form = (
     <form onSubmit={submit} className="flex flex-col gap-3" aria-label="Foreign key">
       <Field label="Table">
         <p className="font-mono text-xs">{table.name}</p>
@@ -225,6 +379,49 @@ export function ForeignKeyForm({
       </div>
     </form>
   );
+  if (!nativeDialog) return form;
+  return (
+    <NativePromptGate
+      requestId={nativeDialog.open ? `foreign-key:${id}:${nativeAttempt}` : null}
+      spec={nativeSpec}
+      onValuesChange={applyNativeValues}
+      onResult={(promptResult) => {
+        if (promptResult?.buttonId === "delete" && onDelete) {
+          onDelete();
+          return;
+        }
+        if (promptResult?.buttonId !== "save") {
+          onCancel();
+          return;
+        }
+        const next = valuesToDraft(promptResult.values);
+        applyNativeValues(promptResult.values);
+        if (!next.result.ok) {
+          setSubmitted(true);
+          setNativeAttempt((attempt) => attempt + 1);
+          return;
+        }
+        onSubmit(next.result.fk);
+      }}
+    >
+      <Dialog open={nativeDialog.open} onOpenChange={(open) => !open && onCancel()}>
+        <DialogContent
+          className="sm:max-w-[34rem]"
+          onCloseAutoFocus={(event) => {
+            if (!returnFocus) return;
+            event.preventDefault();
+            returnFocus();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle className="text-sm">{nativeDialog.title}</DialogTitle>
+            <DialogDescription className="text-xs">{nativeDialog.message}</DialogDescription>
+          </DialogHeader>
+          {form}
+        </DialogContent>
+      </Dialog>
+    </NativePromptGate>
+  );
 }
 
 export function AddForeignKeyDialog({
@@ -250,42 +447,25 @@ export function AddForeignKeyDialog({
 }) {
   const editing = initial !== undefined;
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="sm:max-w-[34rem]"
-        onCloseAutoFocus={(e) => {
-          if (!returnFocus) return;
-          e.preventDefault();
-          returnFocus();
-        }}
-      >
-        <DialogHeader>
-          <DialogTitle className="text-sm">
-            {editing ? "Edit Foreign Key" : "Add Foreign Key"}
-          </DialogTitle>
-          <DialogDescription className="text-xs">
-            {editing ? (
-              "Staged until you apply: the key is dropped and created again."
-            ) : (
-              <>
-                From <span className="font-mono">{table.name}</span> to a table of the same schema.
-              </>
-            )}
-          </DialogDescription>
-        </DialogHeader>
-        <ForeignKeyForm
-          connectionId={connectionId}
-          table={table}
-          columns={columns}
-          initial={initial}
-          submitLabel={editing ? "Save" : undefined}
-          onSubmit={(fk) => {
-            onAdd(fk);
-            onOpenChange(false);
-          }}
-          onCancel={() => onOpenChange(false)}
-        />
-      </DialogContent>
-    </Dialog>
+    <ForeignKeyForm
+      connectionId={connectionId}
+      table={table}
+      columns={columns}
+      initial={initial}
+      submitLabel={editing ? "Save" : undefined}
+      nativeDialog={{
+        open,
+        title: editing ? "Edit Foreign Key" : "Add Foreign Key",
+        message: editing
+          ? "Staged until you apply: the key is dropped and created again."
+          : `From ${table.name} to a table of the same schema.`,
+      }}
+      returnFocus={returnFocus}
+      onSubmit={(fk) => {
+        onAdd(fk);
+        onOpenChange(false);
+      }}
+      onCancel={() => onOpenChange(false)}
+    />
   );
 }

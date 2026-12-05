@@ -241,18 +241,27 @@ async function copyPlan(ctx: ObjectContext, op: ObjectOp, what: string): Promise
 }
 
 export type ScriptKind = "creation" | "drop" | "truncate";
+export type TableScriptKind = ScriptKind | "selectTop100";
 
 /** Copy Script As ▸ CREATION / DROP / TRUNCATE of the clicked table or view. */
 export async function copyTableScript(
   ctx: ObjectContext,
   table: TableSummary,
-  kind: ScriptKind,
+  kind: TableScriptKind,
 ): Promise<void> {
   if (kind === "creation") {
     try {
       copyText(await ipc.ddl.tableDdl(ctx.connectionId, refOf(table)), "Copied CREATE script");
     } catch (e) {
       failed("Could not load the CREATE script", e);
+    }
+    return;
+  }
+  if (kind === "selectTop100") {
+    try {
+      copyText(await ipc.ddl.selectTop100(ctx.connectionId, refOf(table)), "Copied SELECT TOP 100");
+    } catch (e) {
+      failed("Could not build the SELECT TOP 100 query", e);
     }
     return;
   }

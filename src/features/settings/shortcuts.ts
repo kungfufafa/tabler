@@ -23,10 +23,12 @@ export interface ShortcutGroup {
 export interface ReferenceShortcut {
   scope: Scope;
   keys: string;
+  /** Platform-specific key when a built-in binding differs outside macOS. */
+  nonMacKeys?: string;
   label: string;
 }
 
-/** Rows with the same label merge, so alternatives (Enter / F2) share one line. */
+/** Rows with the same label merge, so alternate keys share one line. */
 export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   // Table grid (DataGrid's keydown handler and clicks). The grid selects rows (TablePlus).
   { scope: "grid", keys: "Up", label: "Select the Row Above / Below" },
@@ -37,7 +39,6 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "grid", keys: "Mod+Click", label: "Add / Remove a Row" },
   { scope: "grid", keys: "Left", label: "Previous / Next Cell in the Row" },
   { scope: "grid", keys: "Right", label: "Previous / Next Cell in the Row" },
-  { scope: "grid", keys: "Tab", label: "Previous / Next Cell in the Row" },
   { scope: "grid", keys: "Shift+Tab", label: "Previous / Next Cell in the Row" },
   { scope: "grid", keys: "Mod+Up", label: "First / Last Row" },
   { scope: "grid", keys: "Mod+Down", label: "First / Last Row" },
@@ -48,7 +49,7 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "grid", keys: "PageUp", label: "Page Up / Down" },
   { scope: "grid", keys: "PageDown", label: "Page Up / Down" },
   { scope: "grid", keys: "Enter", label: "Edit Cell (typing does not edit)" },
-  { scope: "grid", keys: "F2", label: "Edit Cell (typing does not edit)" },
+  { scope: "grid", keys: "Tab", label: "Edit Cell (typing does not edit)" },
   { scope: "grid", keys: "Escape", label: "Select Only the Focused Row" },
   { scope: "grid", keys: "Mod+A", label: "Select All Rows" },
   { scope: "grid", keys: "Alt+Click", label: "Select a Column (on its header)" },
@@ -68,7 +69,12 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "editor", keys: "Shift+F3", label: "Find Previous" },
   { scope: "editor", keys: "Mod+Shift+G", label: "Find Previous" },
   { scope: "editor", keys: "Mod+D", label: "Select Next Occurrence" },
-  { scope: "editor", keys: "Mod+Alt+G", label: "Go to Line" },
+  {
+    scope: "editor",
+    keys: "Mod+Alt+G",
+    nonMacKeys: "Ctrl+Alt+Shift+G",
+    label: "Go to Line",
+  },
   { scope: "editor", keys: "Alt+Up", label: "Move Line Up / Down" },
   { scope: "editor", keys: "Alt+Down", label: "Move Line Up / Down" },
   { scope: "editor", keys: "Ctrl+Space", label: "Show Completions" },
@@ -77,7 +83,12 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "editor", keys: "Mod+Click", label: "Add a Caret" },
   { scope: "editor", keys: "Ctrl+Shift+Up", label: "Add a Caret Above / Below" },
   { scope: "editor", keys: "Ctrl+Shift+Down", label: "Add a Caret Above / Below" },
-  { scope: "editor", keys: "Mod+Ctrl+G", label: "Select All Occurrences" },
+  {
+    scope: "editor",
+    keys: "Mod+Ctrl+G",
+    nonMacKeys: "Ctrl+Alt+G",
+    label: "Select All Occurrences",
+  },
   { scope: "editor", keys: "Escape", label: "Back to a Single Caret" },
   // Sidebar items tree (SchemaTree's keydown handler and clicks).
   { scope: "sidebar", keys: "Mod+Click", label: "Add / Remove an Item" },
@@ -86,7 +97,12 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "sidebar", keys: "Shift+Down", label: "Select a Range of Items" },
   { scope: "sidebar", keys: "Mod+A", label: "Select All Items" },
   { scope: "sidebar", keys: "Mod+C", label: "Copy the Selected Names" },
-  { scope: "sidebar", keys: "Backspace", label: "Delete the Selected Items" },
+  {
+    scope: "sidebar",
+    keys: "Backspace",
+    nonMacKeys: "Delete",
+    label: "Delete the Selected Items",
+  },
   { scope: "sidebar", keys: "Alt+Backspace", label: "Truncate the Selected Tables" },
   { scope: "sidebar", keys: "Shift+Backspace", label: "Delete with CASCADE (PostgreSQL)" },
   {
@@ -172,6 +188,7 @@ export function groupShortcuts(
       rowKey: `${d.id}\u0000${d.label}`,
     })),
     ...reference
+      .map((r) => ({ ...r, keys: mac || !r.nonMacKeys ? r.keys : r.nonMacKeys }))
       .filter((r) => findShortcut(r.keys, r.scope, defList) === undefined)
       .map((r) => ({
         scope: r.scope,

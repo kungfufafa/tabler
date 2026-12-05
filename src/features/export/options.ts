@@ -883,6 +883,8 @@ const csvPrefs = (): CsvDefaults => csvDefaultsOfPrefs();
 
 export const EXPORT_OPTIONS_KEY = "tabler.export.options";
 export const EXPORT_DIR_KEY = "tabler.export.lastDir";
+export const EXPORT_NAME_PATTERN_KEY = "tabler.export.namePattern";
+export const DEFAULT_EXPORT_NAME_PATTERN = "{table}";
 
 type StorageLike = Pick<Storage, "getItem" | "setItem">;
 
@@ -1016,6 +1018,32 @@ export function saveExportOptions(
     storage?.setItem(EXPORT_OPTIONS_KEY, JSON.stringify({ ...options, csvDefaults }));
   } catch {
     // Quota exceeded / storage disabled: the next export starts from the defaults.
+  }
+}
+
+/** The last file-name pattern chosen in Customize, shared by table and result exports. */
+export function loadExportNamePattern(
+  storage: StorageLike | null = defaultStorage(),
+): string {
+  try {
+    const pattern = storage?.getItem(EXPORT_NAME_PATTERN_KEY)?.trim();
+    return pattern || DEFAULT_EXPORT_NAME_PATTERN;
+  } catch {
+    return DEFAULT_EXPORT_NAME_PATTERN;
+  }
+}
+
+/** Remembers a non-empty pattern so repeated exports keep the user's naming convention. */
+export function saveExportNamePattern(
+  pattern: string,
+  storage: StorageLike | null = defaultStorage(),
+): void {
+  const value = pattern.trim();
+  if (!value) return;
+  try {
+    storage?.setItem(EXPORT_NAME_PATTERN_KEY, value);
+  } catch {
+    // Quota exceeded / storage disabled: the next export starts from the default pattern.
   }
 }
 

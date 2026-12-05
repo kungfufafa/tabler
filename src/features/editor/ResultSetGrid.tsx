@@ -77,6 +77,7 @@ import {
 } from "@/lib/ipc";
 import { has, useCaps } from "@/lib/caps";
 import { cn } from "@/lib/utils";
+import { useUiText } from "@/lib/i18n/messages";
 import { useConnectionsStore } from "@/stores/connections";
 import { useInspectorStore, type CellFetch } from "@/stores/inspector";
 import { setPref, usePrefs } from "@/stores/prefs";
@@ -146,9 +147,12 @@ function useResultEditability(
 }
 
 /** The subtle notice of an edit attempt on a read-only result. */
-function notifyReadOnly(editability: ResultEditability): void {
+function notifyReadOnly(editability: ResultEditability, t: (message: string) => string): void {
   if (editability.kind !== "readOnly") return;
-  toast.message(READ_ONLY_RESULT, { id: "read-only-result", description: editability.reason });
+  toast.message(t(READ_ONLY_RESULT), {
+    id: "read-only-result",
+    description: t(editability.reason),
+  });
 }
 
 export interface ResultGridProps {
@@ -190,6 +194,7 @@ export function ResultGrid({
   footer,
   onExport,
 }: ResultGridProps) {
+  const t = useUiText();
   const rowCount = useResultRowCount(info.id);
   // Streamed rows are appended to this array in place (`rowCount` re-renders); a commit replaces
   // it, so its identity changes then.
@@ -237,26 +242,26 @@ export function ResultGrid({
   const stage = useCallback(
     (fn: (s: StagingState) => StagingState): boolean => {
       if (!editable || !target) {
-        notifyReadOnly(editability);
+        notifyReadOnly(editability, t);
         return false;
       }
       const st = useResultsStore.getState();
       const other = dirtyResultOf(st, tabId);
       if (other && other !== info.id) {
-        toast.message("Commit or discard the other result's changes first", {
+        toast.message(t("Commit or discard the other result's changes first"), {
           id: "result-edits-elsewhere",
-          description: "Only one result at a time can hold uncommitted changes.",
+          description: t("Only one result at a time can hold uncommitted changes."),
         });
         return false;
       }
       if (!canStageAgainst(st, info.id, target)) {
-        toast.error(TARGET_CHANGED, { id: "result-target-changed" });
+        toast.error(t(TARGET_CHANGED), { id: "result-target-changed" });
         return false;
       }
       setResultStaging(tabId, info.id, fn, target);
       return true;
     },
-    [editable, editability, target, tabId, info.id],
+    [editable, editability, target, tabId, info.id, t],
   );
 
   const onEditCommit = (r: number, c: number, value: Value) => {
@@ -274,19 +279,19 @@ export function ResultGrid({
       if (value.t === "default") {
         if (!column.hasDefault) return;
         if (driver === "sqlite" && !key.startsWith("new:")) {
-          toast.message("SQLite cannot set an existing value to DEFAULT", {
-            description: "DEFAULT works on new rows only.",
+          toast.message(t("SQLite cannot set an existing value to DEFAULT"), {
+            description: t("DEFAULT works on new rows only."),
           });
           return;
         }
       }
       if (value.t === "text" && value.v === "" && !acceptsEmpty(column)) {
-        toast.message("EMPTY applies to text columns only");
+        toast.message(t("EMPTY applies to text columns only"));
         return;
       }
       stage((s) => setCell(s, key, col, value, originalOf(key)));
     },
-    [columns, driver, stage, originalOf],
+    [columns, driver, stage, originalOf, t],
   );
 
   /** Stages cell values (Set Value, Find's Replace) as one undo step; false when none was. */
@@ -301,7 +306,7 @@ export function ResultGrid({
   };
 
   const onAction = (a: GridAction) => {
-    if (!target) return notifyReadOnly(editability);
+    if (!target) return notifyReadOnly(editability, t);
     switch (a.type) {
       case "setNull":
       case "setEmpty":
@@ -333,10 +338,11 @@ export function ResultGrid({
           edits.push({ rowKey: row.key, col: c, value, original: originalOf(row.key) });
         }
         if (sqliteDefaults > 0)
-          toast.message("SQLite cannot set an existing value to DEFAULT", {
-            description: "DEFAULT works on new rows only.",
+          toast.message(t("SQLite cannot set an existing value to DEFAULT"), {
+            description: t("DEFAULT works on new rows only."),
           });
-        if (notText > 0 && edits.length === 0) toast.message("EMPTY applies to text columns only");
+        if (notText > 0 && edits.length === 0)
+          toast.message(t("EMPTY applies to text columns only"));
         if (edits.length > 0) stage((s) => setCells(s, edits));
         return;
       }
@@ -472,10 +478,10 @@ export function ResultGrid({
   const readOnlyReason = editable
     ? null
     : !info.done
-      ? "The query is still running."
+      ? t("The query is still running.")
       : editability.kind === "readOnly"
-        ? editability.reason || READ_ONLY_RESULT
-        : READ_ONLY_RESULT;
+        ? t(editability.reason || READ_ONLY_RESULT)
+        : t(READ_ONLY_RESULT);
   // The columns the grid shows (Hide Column), in display order: Find searches those only.
   const visibleColumns = useMemo(
     () => layoutColumns(columns, columnState).src,
@@ -490,12 +496,11 @@ export function ResultGrid({
   const onDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
     if (editable || editability.kind !== "readOnly") return;
     const hit = document.elementFromPoint(e.clientX, e.clientY);
-    if (hit?.closest("[data-cell]")) notifyReadOnly(editability);
+    if (hit?.closest("[data-cell]")) notifyReadOnly(editability, t);
   };
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (editable || editability.kind !== "readOnly" || e.defaultPrevented) return;
-    if ((e.key === "Enter" || e.key === "F2") && !e.metaKey && !e.ctrlKey && !e.altKey)
-      notifyReadOnly(editability);
+    if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) notifyReadOnly(editability, t);
   };
 
   return (
@@ -569,7 +574,7 @@ export function ResultGrid({
               : undefined
           }
           editable={editable}
-          readOnlyNotice={editability.kind === "readOnly" ? READ_ONLY_RESULT : undefined}
+          readOnlyNotice={editability.kind === "readOnly" ? t(READ_ONLY_RESULT) : undefined}
           active={active}
           rowNumbers={rowNumbers}
           onEditCommit={onEditCommit}
@@ -605,17 +610,18 @@ export function ResultFooter({
   onTogglePin: () => void;
   onExport: () => void;
 }) {
+  const t = useUiText();
   const rowNumbers = usePrefs((p) => p.resultRowNumbers);
   const duration = durationLabel(info.durationMs);
   return (
-    <BottomBarFrame aria-label="Result" className="h-7 px-3 text-[12px]">
+    <BottomBarFrame aria-label={t("Result")} className="h-7 px-3 text-[12px]">
       <span className="truncate tabular-nums" data-slot="result-rows">
         {info.truncated ? (
-          <BarTooltip label="The row limit stopped reading more rows (the editor bar's limit).">
-            <span className="text-warning">{autoLimitLabel(rows)}</span>
+          <BarTooltip label={t("The result was truncated by the row limit set in the editor bar.")}>
+            <span className="text-warning">{autoLimitLabel(rows, t)}</span>
           </BarTooltip>
         ) : (
-          rowsLabel(rows)
+          rowsLabel(rows, t)
         )}
       </span>
       {duration && (
@@ -631,7 +637,7 @@ export function ResultFooter({
         <Button
           variant="ghost"
           size="xs"
-          aria-label="Show Message"
+          aria-label={t("Show Message")}
           className={cn(
             "text-muted-foreground hover:text-foreground gap-1 px-2 text-[12px]",
             BAR_HOVER,
@@ -639,12 +645,12 @@ export function ResultFooter({
           onClick={onShowMessage}
         >
           <MessageSquareText />
-          <span className="@max-[420px]:hidden">Show Message</span>
+          <span className="@max-[420px]:hidden">{t("Show Message")}</span>
         </Button>
       )}
       <BarIconButton
-        label={pinned ? "Unpin Result" : "Pin Result"}
-        tooltip={pinned ? "Unpin Result" : "Pin Result: keep it when the query runs again"}
+        label={t(pinned ? "Unpin Result" : "Pin Result")}
+        tooltip={t(pinned ? "Unpin Result" : "Pin Result: keep it when the query runs again")}
         aria-pressed={pinned}
         className={cn(pinned && PRESSED)}
         onClick={onTogglePin}
@@ -652,7 +658,7 @@ export function ResultFooter({
         {pinned ? <PinOff /> : <Pin />}
       </BarIconButton>
       <BarIconButton
-        label={rowNumbers ? "Hide Row Numbers" : "Show Row Numbers"}
+        label={t(rowNumbers ? "Hide Row Numbers" : "Show Row Numbers")}
         aria-pressed={rowNumbers}
         className={cn(rowNumbers && PRESSED)}
         onClick={() => setPref("resultRowNumbers", !rowNumbers)}
@@ -668,7 +674,7 @@ export function ResultFooter({
         // A running result has nothing to export yet; Export… would read the editor instead.
         disabled={!info.done}
       >
-        Export…
+        {t("Export")}…
       </Button>
     </BottomBarFrame>
   );

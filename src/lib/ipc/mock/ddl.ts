@@ -1895,6 +1895,15 @@ registerMock("get_table_ddl", async ({ connectionId, table }) => {
   return createTableText(c.driver, meta);
 });
 
+registerMock("get_table_select_top_100", async ({ connectionId, table }) => {
+  const c = await connectionOf(connectionId);
+  const t = table as TableRef;
+  if (mockLaneSession(c.connectionId))
+    return mockError("UNSUPPORTED", "unsupported: Select Top 100");
+  const meta = metaOf(c.driver, t) ?? mockError("NOT_FOUND", `table ${t.name}`);
+  return `SELECT *\nFROM ${qt(c.driver, meta.table)}\nLIMIT 100;`;
+});
+
 // --- get_structure_choices -----------------------------------------------------------------------
 
 const MYSQL_CHARSETS: StructureChoices["charsets"] = [

@@ -90,6 +90,7 @@ import {
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { SECRET_STORE } from "@/lib/platform";
+import { useUiText } from "@/lib/i18n/messages";
 import { ACCENT_PRESETS } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useAppInfo } from "@/stores/appInfo";
@@ -142,7 +143,9 @@ import {
   MYSQL_REMOTE_SOCKET_PLACEHOLDER,
   MYSQL_SOCKET_PLACEHOLDER,
   MYSQL_VERSION_LABEL,
+  MYSQL_TLS_VERSIONS,
   MYSQL_VERSIONS,
+  OLD_MYSQL_TLS_VERSIONS,
   newProfileForm,
   PASSWORD_MODE_LABEL,
   passwordModesFor,
@@ -332,6 +335,18 @@ const SSH_PASSWORD_MODE_LABEL: Record<SshPasswordMode, string> = {
   none: "No password",
 };
 
+function passwordModeLabel(mode: PasswordMode, text: (message: string) => string): string {
+  return mode === "keychain"
+    ? `${text("Store in")} ${SECRET_STORE}`
+    : text(PASSWORD_MODE_LABEL[mode]);
+}
+
+function sshPasswordModeLabel(mode: SshPasswordMode, text: (message: string) => string): string {
+  return mode === "keychain"
+    ? `${text("Store in")} ${SECRET_STORE}`
+    : text(SSH_PASSWORD_MODE_LABEL[mode]);
+}
+
 /** "Edit Tags…" at the end of the Tag menu (not a tag). */
 const EDIT_TAGS = "__tabler.edit-tags__";
 
@@ -382,19 +397,23 @@ function Row({
   children: React.ReactNode;
   fullWidth?: boolean;
 }) {
+  const text = useUiText();
+  const shownLabel = text(label);
+  const shownError = error ? text(error) : undefined;
+  const shownHint = typeof hint === "string" ? text(hint) : hint;
   if (fullWidth) {
     return (
       <div className="col-span-2 flex min-w-0 flex-col gap-1">
-        {label !== "" && (
+        {shownLabel !== "" && (
           <Label htmlFor={htmlFor} className="text-muted-foreground text-xs font-normal">
-            {label}
+            {shownLabel}
           </Label>
         )}
         {children}
-        {error ? (
-          <p className="text-error text-xs leading-4">{error}</p>
-        ) : hint ? (
-          <p className="text-muted-foreground text-xs leading-4">{hint}</p>
+        {shownError ? (
+          <p className="text-error text-xs leading-4">{shownError}</p>
+        ) : shownHint ? (
+          <p className="text-muted-foreground text-xs leading-4">{shownHint}</p>
         ) : null}
       </div>
     );
@@ -405,14 +424,14 @@ function Row({
         htmlFor={htmlFor}
         className="text-muted-foreground h-8 justify-end text-right text-xs font-normal"
       >
-        {label}
+        {shownLabel}
       </Label>
       <div className="flex min-w-0 flex-col gap-1">
         {children}
-        {error ? (
-          <p className="text-error text-xs leading-4">{error}</p>
-        ) : hint ? (
-          <p className="text-muted-foreground text-xs leading-4">{hint}</p>
+        {shownError ? (
+          <p className="text-error text-xs leading-4">{shownError}</p>
+        ) : shownHint ? (
+          <p className="text-muted-foreground text-xs leading-4">{shownHint}</p>
         ) : null}
       </div>
     </>
@@ -429,10 +448,11 @@ function Section({
   children: React.ReactNode;
   sectionRef?: React.Ref<HTMLElement>;
 }) {
+  const text = useUiText();
   return (
-    <section ref={sectionRef} aria-label={title} className="flex flex-col gap-3">
+    <section ref={sectionRef} aria-label={text(title)} className="flex flex-col gap-3">
       <div className="flex items-center gap-2">
-        <SectionLabel>{title}</SectionLabel>
+        <SectionLabel>{text(title)}</SectionLabel>
         <div className="bg-border h-px flex-1" />
       </div>
       <div className={GRID}>{children}</div>
@@ -685,6 +705,7 @@ export function DriverPicker({
 
 /** "Bootstrap commands…" and a one-line preview of what is set. */
 function BootstrapRow({ form, onOpen }: { form: Form; onOpen: () => void }) {
+  const text = useUiText();
   const sql = form.watch("startupSql").trim();
   const script = form.watch("bootstrapScript").trim();
   const lines = sql === "" ? [] : sql.split("\n").filter((l) => l.trim() !== "");
@@ -692,7 +713,7 @@ function BootstrapRow({ form, onOpen }: { form: Form; onOpen: () => void }) {
     <Row label="">
       <div className="flex h-8 min-w-0 items-center gap-2">
         <Button type="button" variant="outline" size="sm" onClick={onOpen}>
-          <ScrollText aria-hidden /> Bootstrap commands…
+          <ScrollText aria-hidden /> {text("Bootstrap commands…")}
         </Button>
         {lines.length > 0 && (
           <span
@@ -738,6 +759,7 @@ function ConnectionMetaFields({
   onSwitchKind: (kind: DatabaseKind) => void;
 }) {
   const { control, formState, getValues, setValue, watch } = form;
+  const text = useUiText();
   const errors = formState.errors;
   const uid = useId();
   const chosen = watch("driver");
@@ -816,10 +838,24 @@ function ConnectionMetaFields({
                     value={field.value}
                     onValueChange={(v) => {
                       const version = v as MysqlVersion;
+                      const savedTlsVersions = getValues("driverParams").mysqlTlsVersions;
+                      const hasClientCertificate =
+                        getValues("sslKeyPath").trim() !== "" ||
+                        getValues("sslCertPath").trim() !== "";
                       field.onChange(version);
                       setValue("ssl", sslForVersion(getValues("ssl"), version), {
                         shouldDirty: true,
                       });
+                      if (
+                        version === "old" &&
+                        field.value !== "old" &&
+                        !formState.dirtyFields.mysqlTlsVersions &&
+                        !Array.isArray(savedTlsVersions) &&
+                        !hasClientCertificate
+                      )
+                        setValue("mysqlTlsVersions", OLD_MYSQL_TLS_VERSIONS, {
+                          shouldDirty: true,
+                        });
                     }}
                   >
                     <SelectTrigger id={`${uid}-version`} className="w-40">
@@ -828,7 +864,7 @@ function ConnectionMetaFields({
                     <SelectContent>
                       {MYSQL_VERSIONS.map((m) => (
                         <SelectItem key={m} value={m}>
-                          {MYSQL_VERSION_LABEL[m]}
+                          {text(MYSQL_VERSION_LABEL[m])}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -869,6 +905,7 @@ function GeneralFields({
   windowMode: boolean;
 }) {
   const { register, control, formState, watch, setValue } = form;
+  const text = useUiText();
   const customTags = useCustomTags();
   const mysqlVersion = watch("mysqlVersion");
   const errors = formState.errors;
@@ -897,11 +934,11 @@ function GeneralFields({
           <Checkbox
             checked={field.value}
             onCheckedChange={(v) => field.onChange(v === true)}
-            aria-label="Use socket"
+            aria-label={text("Use socket")}
           />
         )}
       />
-      Use socket
+      {text("Use socket")}
     </label>
   );
   const sslKeys =
@@ -920,7 +957,7 @@ function GeneralFields({
           }}
         >
           <SelectTrigger id={`${uid}-tag`} className={windowMode ? "w-32" : "w-36"}>
-            <SelectValue placeholder="None" />
+            <SelectValue placeholder={text("None")} />
           </SelectTrigger>
           <SelectContent>
             {tagOptions(field.value, customTags).map((t) => (
@@ -936,7 +973,7 @@ function GeneralFields({
             <SelectSeparator />
             <SelectItem value={EDIT_TAGS}>
               <Tags aria-hidden className="size-3.5" />
-              Edit Tags…
+              {text("Edit Tags…")}
             </SelectItem>
           </SelectContent>
         </Select>
@@ -948,7 +985,11 @@ function GeneralFields({
       control={control}
       name="color"
       render={({ field }) => (
-        <div role="radiogroup" aria-label="Status color" className="flex items-center gap-1.5">
+        <div
+          role="radiogroup"
+          aria-label={text("Status color")}
+          className="flex items-center gap-1.5"
+        >
           {ACCENT_PRESETS.map((c) => (
             <button
               key={c}
@@ -1170,6 +1211,24 @@ function GeneralFields({
                   </div>
                 </Row>
               )}
+              {driver === "mysql" && (
+                <Row
+                  label="SNI Routing"
+                  htmlFor={`${uid}-mysql-sni`}
+                  error={errors.mysqlSniRouting?.message}
+                  hint="Sent in the TLS handshake. VERIFY-FULL still checks the certificate against Host/IP."
+                >
+                  <Input
+                    id={`${uid}-mysql-sni`}
+                    {...register("mysqlSniRouting")}
+                    placeholder="Optional TLS server name"
+                    className="font-mono text-sm"
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-invalid={errors.mysqlSniRouting ? true : undefined}
+                  />
+                </Row>
+              )}
               <Row label="User" htmlFor={`${uid}-user`} error={errors.user?.message}>
                 <div
                   className={cn(
@@ -1195,12 +1254,12 @@ function GeneralFields({
                   windowMode
                     ? undefined
                     : !keychain
-                      ? PASSWORD_HINT[passwordMode]
+                      ? text(PASSWORD_HINT[passwordMode])
                       : hasStoredPassword && !clearPassword
-                        ? `Stored in the ${SECRET_STORE} — leave empty to keep`
+                        ? `${text("Stored in the secret store")} ${SECRET_STORE} — ${text("leave empty to keep")}`
                         : clearPassword
                           ? "The stored password is removed on save"
-                          : `Stored in the ${SECRET_STORE}`
+                          : `${text("Stored in the secret store")} ${SECRET_STORE}`
                 }
               >
                 <div className="flex items-center gap-2">
@@ -1210,7 +1269,7 @@ function GeneralFields({
                     type="password"
                     placeholder={
                       !keychain
-                        ? PASSWORD_PLACEHOLDER[passwordMode]
+                        ? text(PASSWORD_PLACEHOLDER[passwordMode])
                         : hasStoredPassword && !clearPassword
                           ? "••••••••"
                           : ""
@@ -1232,7 +1291,7 @@ function GeneralFields({
                         }}
                       >
                         <SelectTrigger
-                          aria-label="Password storage"
+                          aria-label={text("Password storage")}
                           className={cn("shrink-0", windowMode ? "w-40" : "w-52")}
                         >
                           <SelectValue />
@@ -1240,7 +1299,7 @@ function GeneralFields({
                         <SelectContent>
                           {passwordModesFor("postgres").map((m) => (
                             <SelectItem key={m} value={m}>
-                              {PASSWORD_MODE_LABEL[m]}
+                              {passwordModeLabel(m, text)}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -1250,7 +1309,7 @@ function GeneralFields({
                   {hasStoredPassword && keychain && (
                     <label
                       className="text-muted-foreground flex shrink-0 items-center gap-1.5 text-xs whitespace-nowrap"
-                      title={`Remove the password stored in the ${SECRET_STORE}`}
+                      title={text("Remove the password stored in the secret store")}
                     >
                       <Controller
                         control={control}
@@ -1262,7 +1321,7 @@ function GeneralFields({
                           />
                         )}
                       />
-                      Clear
+                      {text("Clear")}
                     </label>
                   )}
                 </div>
@@ -1272,12 +1331,9 @@ function GeneralFields({
                   label="Command"
                   htmlFor={`${uid}-command`}
                   error={errors.passwordCommand?.message}
-                  hint={
-                    <>
-                      Runs in your login shell (<span className="font-mono">$SHELL -lc</span>, 30 s
-                      limit); its output is the password
-                    </>
-                  }
+                  hint={text(
+                    "Runs in your login shell ($SHELL -lc, 30 s limit); its output is the password",
+                  )}
                 >
                   <Textarea
                     id={`${uid}-command`}
@@ -1316,7 +1372,7 @@ function GeneralFields({
                       className="min-w-[8.75rem]"
                       onClick={onBootstrap}
                     >
-                      Bootstrap commands
+                      {text("Bootstrap commands")}
                     </Button>
                   )}
                 </div>
@@ -1328,11 +1384,15 @@ function GeneralFields({
                 error={errors.pgSslNegotiation?.message}
                 hint={
                   driver === "mysql" && ssl === "verify-ca"
-                    ? "Checks the certificate chain (the CA file, else the system's roots) but not the host name; VERIFY-IDENTITY checks the name too"
+                    ? text(
+                        "Checks the certificate chain (the CA file, else the system's roots) but not the host name; VERIFY-IDENTITY checks the name too",
+                      )
                     : driver === "mysql" && mysqlVersion === "old"
                       ? OLD_MYSQL_TLS_NOTE
                       : driver === "postgres" && watch("pgSslNegotiation") === "direct"
-                        ? "Direct: TLS right away, without asking the server first (PostgreSQL 17+)"
+                        ? text(
+                            "Direct: TLS right away, without asking the server first (PostgreSQL 17+)",
+                          )
                         : undefined
                 }
               >
@@ -1348,7 +1408,7 @@ function GeneralFields({
                         <SelectContent>
                           {sslModesOf(driver, mysqlVersion).map(([m, label]) => (
                             <SelectItem key={m} value={m}>
-                              {label}
+                              {text(label)}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -1373,7 +1433,7 @@ function GeneralFields({
                           >
                             <SelectTrigger
                               id={`${uid}-negotiation`}
-                              aria-label="SSL negotiation"
+                              aria-label={text("SSL negotiation")}
                               className="w-28"
                               aria-invalid={errors.pgSslNegotiation ? true : undefined}
                             >
@@ -1382,7 +1442,7 @@ function GeneralFields({
                             <SelectContent>
                               {(["postgres", "direct"] as const).map((m) => (
                                 <SelectItem key={m} value={m}>
-                                  {SSL_NEGOTIATION_LABEL[m]}
+                                  {text(SSL_NEGOTIATION_LABEL[m])}
                                 </SelectItem>
                               ))}
                             </SelectContent>
@@ -1393,6 +1453,46 @@ function GeneralFields({
                   )}
                 </div>
               </Row>
+              {driver === "mysql" && ssl !== "disable" && (
+                <Row
+                  label="TLS versions"
+                  error={errors.mysqlTlsVersions?.message}
+                  hint="Choose a continuous range. TLS 1.0/1.1 use the platform TLS connector and cannot use PEM client certificates."
+                >
+                  <Controller
+                    control={control}
+                    name="mysqlTlsVersions"
+                    render={({ field }) => (
+                      <div
+                        role="group"
+                        aria-label={text("MySQL TLS versions")}
+                        className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-1"
+                      >
+                        {MYSQL_TLS_VERSIONS.map((version) => (
+                          <label
+                            key={version}
+                            className="flex cursor-pointer items-center gap-1.5 text-sm"
+                          >
+                            <Checkbox
+                              checked={field.value.includes(version)}
+                              onCheckedChange={(checked) => {
+                                if (checked === false && field.value.length === 1) return;
+                                const selected = checked
+                                  ? [...field.value, version]
+                                  : field.value.filter((value) => value !== version);
+                                field.onChange(
+                                  MYSQL_TLS_VERSIONS.filter((value) => selected.includes(value)),
+                                );
+                              }}
+                            />
+                            TLS {version}
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                  />
+                </Row>
+              )}
               {sslKeys && (
                 <Row
                   label="SSL keys"
@@ -1405,26 +1505,26 @@ function GeneralFields({
                 >
                   <div
                     role="group"
-                    aria-label="SSL keys"
+                    aria-label={text("SSL keys")}
                     className="flex min-h-8 flex-wrap items-center gap-1.5"
                   >
                     <SslFileButton
                       form={form}
                       field="sslKeyPath"
-                      label="Key…"
-                      title="Choose the client private key (PEM)"
+                      label={text("Key…")}
+                      title={text("Choose the client private key (PEM)")}
                     />
                     <SslFileButton
                       form={form}
                       field="sslCertPath"
-                      label="Cert…"
-                      title="Choose the client certificate (PEM)"
+                      label={text("Cert…")}
+                      title={text("Choose the client certificate (PEM)")}
                     />
                     <SslFileButton
                       form={form}
                       field="sslCaPath"
-                      label="CA Cert…"
-                      title="Choose the CA certificate (PEM)"
+                      label={text("CA Cert…")}
+                      title={text("Choose the CA certificate (PEM)")}
                     />
                   </div>
                 </Row>
@@ -1612,6 +1712,7 @@ const OTHER_OPTIONS: Record<
 
 /** "Other options": the driver's toggles, beside User in the compact native form. */
 function OtherOptionsMenu({ form, compact = false }: { form: Form; compact?: boolean }) {
+  const text = useUiText();
   const driver = form.watch("driver");
   const flags = {
     mysqlCleartextPlugin: form.watch("mysqlCleartextPlugin"),
@@ -1627,10 +1728,10 @@ function OtherOptionsMenu({ form, compact = false }: { form: Form; compact?: boo
           type="button"
           variant="outline"
           size={compact ? "xs" : "sm"}
-          aria-label={compact ? "Other options" : undefined}
+          aria-label={compact ? text("Other options") : undefined}
           className={compact ? "min-w-[6.5rem] justify-between" : undefined}
         >
-          {compact ? "Other options" : "Other Options"}
+          {compact ? text("Other options") : text("Other Options")}
           <ChevronDown aria-hidden />
         </Button>
       </DropdownMenuTrigger>
@@ -1641,7 +1742,7 @@ function OtherOptionsMenu({ form, compact = false }: { form: Form; compact?: boo
             checked={flags[field]}
             onCheckedChange={(v) => form.setValue(field, v === true, { shouldDirty: true })}
           >
-            {label}
+            {text(label)}
           </DropdownMenuCheckboxItem>
         ))}
       </DropdownMenuContent>
@@ -1651,6 +1752,7 @@ function OtherOptionsMenu({ form, compact = false }: { form: Form; compact?: boo
 
 /** "Other options": a menu and a summary of the toggles that are on. */
 function OtherOptionsRow({ form }: { form: Form }) {
+  const text = useUiText();
   const driver = form.watch("driver");
   const flags = {
     mysqlCleartextPlugin: form.watch("mysqlCleartextPlugin"),
@@ -1672,7 +1774,7 @@ function OtherOptionsRow({ form }: { form: Form }) {
             className="text-muted-foreground min-w-0 truncate text-xs"
             data-testid="other-options-summary"
           >
-            {on.map(([, label]) => label).join(", ")}
+            {on.map(([, label]) => text(label)).join(", ")}
           </span>
         )}
       </div>
@@ -1687,6 +1789,7 @@ function OtherOptionsRow({ form }: { form: Form }) {
  */
 function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPassword: boolean }) {
   const { register, control, formState, watch, setValue } = form;
+  const text = useUiText();
   const errors = formState.errors;
   const uid = useId();
   const remote = watch("sshEnabled");
@@ -1724,21 +1827,23 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
             <Button
               type="button"
               variant="outline"
-              title="Open an existing database file"
+              title={text("Open an existing database file")}
               onClick={async () => {
                 const p = await pickSqliteFile();
                 if (p) setValue("sqlitePath", p, { shouldValidate: true, shouldDirty: true });
               }}
             >
-              <FolderOpen /> Choose…
+              <FolderOpen /> {text("Choose…")}
             </Button>
             <Button
               type="button"
               variant="outline"
-              title="Create a new, empty database file (encrypted with the key below, if any)"
+              title={text(
+                "Create a new, empty database file (encrypted with the key below, if any)",
+              )}
               onClick={() => void createSqliteFile(form)}
             >
-              <FilePlus2 /> New…
+              <FilePlus2 /> {text("New…")}
             </Button>
           </div>
         </Row>
@@ -1753,11 +1858,11 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
                 <Checkbox
                   checked={field.value}
                   onCheckedChange={(v) => field.onChange(v === true)}
-                  aria-label="Upload changes back on Commit / Disconnect"
+                  aria-label={text("Upload changes back on Commit / Disconnect")}
                 />
               )}
             />
-            Upload changes back on Commit / Disconnect
+            {text("Upload changes back on Commit / Disconnect")}
           </label>
         </Row>
       )}
@@ -1766,11 +1871,11 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
         htmlFor={`${uid}-key`}
         hint={
           mode === "ask"
-            ? "Asked on every connect; kept in memory while connected"
+            ? PASSWORD_HINT.ask
             : mode === "none"
               ? "A plain, unencrypted database"
               : hasStoredPassword && !clearPassword
-                ? `Stored in the ${SECRET_STORE} — leave empty to keep`
+                ? `${text("Stored in the secret store")} ${SECRET_STORE} — ${text("leave empty to keep")}`
                 : clearPassword
                   ? "The stored key is removed on save"
                   : "SQLCipher; leave empty for a plain database"
@@ -1784,8 +1889,8 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
             placeholder={
               !keychain
                 ? mode === "ask"
-                  ? "Asked when connecting"
-                  : "No key"
+                  ? text("Asked when connecting")
+                  : text("No key")
                 : hasStoredPassword && !clearPassword
                   ? "••••••••"
                   : ""
@@ -1805,13 +1910,16 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
                   if (v !== "keychain") setValue("password", "");
                 }}
               >
-                <SelectTrigger aria-label="Encryption key storage" className="w-40 shrink-0">
+                <SelectTrigger
+                  aria-label={text("Encryption key storage")}
+                  className="w-40 shrink-0"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   {passwordModesFor("sqlite").map((m) => (
                     <SelectItem key={m} value={m}>
-                      {m === "none" ? "No key" : PASSWORD_MODE_LABEL[m]}
+                      {m === "none" ? text("No key") : passwordModeLabel(m, text)}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -1821,7 +1929,7 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
           {hasStoredPassword && keychain && (
             <label
               className="text-muted-foreground flex shrink-0 items-center gap-1.5 text-xs whitespace-nowrap"
-              title={`Remove the key stored in the ${SECRET_STORE}`}
+              title={`${text("Remove the key stored in")} ${SECRET_STORE}`}
             >
               <Controller
                 control={control}
@@ -1833,7 +1941,7 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
                   />
                 )}
               />
-              Clear
+              {text("Clear")}
             </label>
           )}
         </div>
@@ -1854,7 +1962,7 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
               >
                 <SelectTrigger
                   id={`${uid}-cipher`}
-                  aria-label="SQLCipher compatibility"
+                  aria-label={text("SQLCipher compatibility")}
                   className="w-48"
                 >
                   <SelectValue />
@@ -1862,7 +1970,7 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
                 <SelectContent>
                   {SQLCIPHER_COMPATIBILITY.map((v) => (
                     <SelectItem key={v || "4"} value={v || "4"}>
-                      {SQLCIPHER_LABEL[v]}
+                      {text(SQLCIPHER_LABEL[v])}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -1886,21 +1994,21 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
           <Button
             type="button"
             variant="outline"
-            aria-label="Choose the resource file"
-            title="Choose the resource file"
+            aria-label={text("Choose the resource file")}
+            title={text("Choose the resource file")}
             onClick={async () => {
-              const p = await pickFile("Choose the resource file (.sqliterc)");
+              const p = await pickFile(text("Choose the resource file (.sqliterc)"));
               if (p) setValue("sqliteResourceFile", p, { shouldDirty: true });
             }}
           >
-            <FolderOpen /> Choose…
+            <FolderOpen /> {text("Choose…")}
           </Button>
           {resourceFile !== "" && (
             <Button
               type="button"
               variant="outline"
-              aria-label="Clear the resource file"
-              title="Remove"
+              aria-label={text("Clear the resource file")}
+              title={text("Remove")}
               className="px-2"
               onClick={() => setValue("sqliteResourceFile", "", { shouldDirty: true })}
             >
@@ -1915,6 +2023,7 @@ function SqliteFields({ form, hasStoredPassword }: { form: Form; hasStoredPasswo
 
 function SshFields({ form }: { form: Form }) {
   const { register, control, formState, watch, setValue } = form;
+  const text = useUiText();
   const errors = formState.errors;
   const uid = useId();
   const auth = watch("sshAuth");
@@ -1956,7 +2065,7 @@ function SshFields({ form }: { form: Form }) {
         <Input
           id={`${uid}-user`}
           {...register("sshUser")}
-          placeholder="Leave empty to use ~/.ssh/config"
+          placeholder={text("Leave empty to use ~/.ssh/config")}
           className="font-mono text-sm"
           autoComplete="off"
           aria-invalid={errors.sshUser ? true : undefined}
@@ -1972,9 +2081,9 @@ function SshFields({ form }: { form: Form }) {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="key">Private key</SelectItem>
-                <SelectItem value="password">Password</SelectItem>
-                <SelectItem value="agent">SSH agent</SelectItem>
+                <SelectItem value="key">{text("Private key")}</SelectItem>
+                <SelectItem value="password">{text("Password")}</SelectItem>
+                <SelectItem value="agent">{text("SSH agent")}</SelectItem>
               </SelectContent>
             </Select>
           )}
@@ -1987,7 +2096,7 @@ function SshFields({ form }: { form: Form }) {
               <Input
                 id={`${uid}-key`}
                 {...register("sshKeyPath")}
-                placeholder="Leave empty to use ~/.ssh/config"
+                placeholder={text("Leave empty to use ~/.ssh/config")}
                 className="font-mono text-sm"
                 aria-invalid={errors.sshKeyPath ? true : undefined}
               />
@@ -1995,11 +2104,11 @@ function SshFields({ form }: { form: Form }) {
                 type="button"
                 variant="outline"
                 onClick={async () => {
-                  const p = await pickFile("Choose private key");
+                  const p = await pickFile(text("Choose private key"));
                   if (p) setValue("sshKeyPath", p, { shouldValidate: true, shouldDirty: true });
                 }}
               >
-                <FolderOpen /> Browse…
+                <FolderOpen /> {text("Browse…")}
               </Button>
             </div>
           </Row>
@@ -2037,7 +2146,9 @@ function SshFields({ form }: { form: Form }) {
               type="password"
               className="font-mono text-sm"
               autoComplete="new-password"
-              placeholder={passwordMode === "keychain" ? "" : SSH_PASSWORD_MODE_LABEL[passwordMode]}
+              placeholder={
+                passwordMode === "keychain" ? "" : sshPasswordModeLabel(passwordMode, text)
+              }
               disabled={passwordMode !== "keychain"}
             />
             <Controller
@@ -2051,13 +2162,16 @@ function SshFields({ form }: { form: Form }) {
                     if (v !== "keychain") setValue("sshPassword", "");
                   }}
                 >
-                  <SelectTrigger aria-label="SSH password storage" className="w-40 shrink-0">
+                  <SelectTrigger
+                    aria-label={text("SSH password storage")}
+                    className="w-40 shrink-0"
+                  >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     {SSH_PASSWORD_MODES.map((m) => (
                       <SelectItem key={m} value={m}>
-                        {SSH_PASSWORD_MODE_LABEL[m]}
+                        {sshPasswordModeLabel(m, text)}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -2071,8 +2185,7 @@ function SshFields({ form }: { form: Form }) {
         <>
           <span />
           <p className="text-muted-foreground text-xs leading-4">
-            Uses the identities loaded in your SSH agent (<span className="font-mono">ssh-add</span>
-            ).
+            {text("Uses the identities loaded in your SSH agent (ssh-add).")}
           </p>
         </>
       )}
@@ -2096,7 +2209,7 @@ function SshFields({ form }: { form: Form }) {
             htmlFor={`${uid}-keepalive`}
             className="text-muted-foreground shrink-0 text-xs font-normal"
           >
-            Keep-alive interval (s)
+            {text("Keep-alive interval (s)")}
           </Label>
           <Input
             id={`${uid}-keepalive`}
@@ -2112,8 +2225,7 @@ function SshFields({ form }: { form: Form }) {
       <p className="text-muted-foreground flex items-start gap-1.5 text-xs leading-4">
         <Info aria-hidden className="mt-px size-3.5 shrink-0" />
         <span className="min-w-0">
-          Empty fields use <span className="font-mono">~/.ssh/config</span> · the host key is
-          confirmed on first connect
+          {text("Empty fields use ~/.ssh/config · the host key is confirmed on first connect")}
         </span>
       </p>
     </>
@@ -2122,6 +2234,7 @@ function SshFields({ form }: { form: Form }) {
 
 function AdvancedFields({ form }: { form: Form }) {
   const { register, control, formState, watch } = form;
+  const text = useUiText();
   const uid = useId();
   const chosen = watch("driver");
   // The core rows below read a core driver; a lane's database has what its descriptor offers.
@@ -2141,9 +2254,9 @@ function AdvancedFields({ form }: { form: Form }) {
               </SelectTrigger>
               <SelectContent>
                 {SAFE_MODES.map((m) => (
-                  <SelectItem key={m} value={m} textValue={SAFE_MODE_LABEL[m]}>
-                    {SAFE_MODE_LABEL[m]}{" "}
-                    <span className="text-muted-foreground">· {SAFE_MODE_SUMMARY[m]}</span>
+                  <SelectItem key={m} value={m} textValue={text(SAFE_MODE_LABEL[m])}>
+                    {text(SAFE_MODE_LABEL[m])}{" "}
+                    <span className="text-muted-foreground">· {text(SAFE_MODE_SUMMARY[m])}</span>
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -2161,7 +2274,7 @@ function AdvancedFields({ form }: { form: Form }) {
             )}
           />
           <span className="text-muted-foreground text-xs">
-            Open the session read-only (no edits, no DDL)
+            {text("Open the session read-only (no edits, no DDL)")}
           </span>
         </div>
       </Row>
@@ -2176,8 +2289,7 @@ function AdvancedFields({ form }: { form: Form }) {
               )}
             />
             <span className="text-muted-foreground text-xs">
-              Enforce them <span className="font-mono">(PRAGMA foreign_keys)</span>; SQLite leaves
-              this off unless asked
+              {text("Enforce them (PRAGMA foreign_keys); SQLite leaves this off unless asked")}
             </span>
           </div>
         </Row>
@@ -2244,7 +2356,7 @@ function AdvancedFields({ form }: { form: Form }) {
         label="Connect timeout"
         htmlFor={`${uid}-timeout`}
         error={formState.errors.connectTimeoutSecs?.message}
-        hint={`Seconds; empty means ${DEFAULT_CONNECT_TIMEOUT_SECS}`}
+        hint={`${text("Seconds; empty means")} ${DEFAULT_CONNECT_TIMEOUT_SECS}`}
       >
         <Input
           id={`${uid}-timeout`}

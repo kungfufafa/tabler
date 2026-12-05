@@ -43,6 +43,30 @@ export async function pickRestoreFile(lastDir: string | null): Promise<string | 
   return typeof picked === "string" ? picked : null;
 }
 
+/** Asks for one or more dump files to restore from a folder. Null = cancelled. */
+export async function pickRestoreFiles(lastDir: string | null): Promise<string[] | null> {
+  if (isMock) {
+    const answer = window.prompt(
+      "Restore dump files (separate paths with commas)",
+      `${lastDir ?? MOCK_BACKUP_DIR}/`,
+    );
+    const paths = answer
+      ?.split(",")
+      .map((path) => path.trim())
+      .filter((path) => path !== "" && !path.endsWith("/"));
+    return paths?.length ? paths : null;
+  }
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({
+    title: "Choose dump files to restore",
+    multiple: true,
+    directory: false,
+    defaultPath: lastDir ?? undefined,
+  });
+  if (Array.isArray(picked)) return picked;
+  return typeof picked === "string" ? [picked] : null;
+}
+
 /** Asks where to save the copy of a SQLite database file. Null = cancelled. */
 export async function pickSqliteCopyPath(fileName: string): Promise<string | null> {
   if (isMock) {

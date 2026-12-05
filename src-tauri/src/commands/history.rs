@@ -16,6 +16,21 @@ pub async fn list_history(
     state.appdb.list_history(&filter.unwrap_or_default())
 }
 
+/// MCP-issued SQL statements, newest first (default 200 per page; page with `beforeId`).
+#[tauri::command]
+pub async fn list_mcp_history(
+    state: State<'_, AppState>,
+    filter: Option<HistoryFilter>,
+) -> Result<Vec<HistoryEntry>, AppError> {
+    state.appdb.list_mcp_history(&filter.unwrap_or_default())
+}
+
+/// Clears only SQL statements recorded from MCP clients.
+#[tauri::command]
+pub async fn clear_mcp_history(state: State<'_, AppState>) -> Result<u64, AppError> {
+    state.appdb.clear_mcp_history()
+}
+
 #[tauri::command]
 pub async fn delete_history(state: State<'_, AppState>, ids: Vec<i64>) -> Result<(), AppError> {
     state.appdb.delete_history(&ids)?;

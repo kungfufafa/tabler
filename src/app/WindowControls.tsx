@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useAction } from "@/features/palette/actions";
 import { ipc, isTauri } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { cn } from "@/lib/utils";
 import { ToolbarTip } from "./ToolbarButton";
 import { TOOLBAR_BUTTON, TOOLBAR_ICON } from "./toolbarStyles";
@@ -24,18 +25,19 @@ function popupUnder(el: HTMLElement) {
  * menu is reachable from the keyboard as in any Windows app.
  */
 export function AppMenuButton() {
+  const t = useUiText();
   const ref = useRef<HTMLButtonElement>(null);
   const popup = useCallback(() => {
     if (ref.current) popupUnder(ref.current);
   }, []);
   useAction("ui.app-menu", popup);
   return (
-    <ToolbarTip label="Menu" action="ui.app-menu">
+    <ToolbarTip label={t("Menu")} action="ui.app-menu">
       <Button
         ref={ref}
         variant="ghost"
         size="icon-sm"
-        aria-label="Menu"
+        aria-label={t("Menu")}
         data-slot="app-menu"
         onClick={(e) => popupUnder(e.currentTarget)}
         className={TOOLBAR_BUTTON}
@@ -89,21 +91,22 @@ export function WindowControls({
   className?: string;
   maximizable?: boolean;
 }) {
+  const t = useUiText();
   const maximized = useMaximized();
   const run = (f: (w: Awaited<ReturnType<typeof currentWindow>>) => Promise<void>) => {
     if (isTauri()) void currentWindow().then(f);
   };
   // Named like the system's own caption buttons, in their tooltips too ("Restore Down").
-  const resize = maximized ? "Restore Down" : "Maximize";
+  const resize = t(maximized ? "Restore Down" : "Maximize");
   return (
     <div
       data-slot="window-controls"
       className={cn("flex h-full shrink-0 items-start self-stretch", className)}
     >
-      <ToolbarTip label="Minimize">
+      <ToolbarTip label={t("Minimize")}>
         <button
           type="button"
-          aria-label="Minimize"
+          aria-label={t("Minimize")}
           className={CAPTION}
           onClick={() => run((w) => w.minimize())}
         >
@@ -129,10 +132,10 @@ export function WindowControls({
           )}
         </button>
       </ToolbarTip>
-      <ToolbarTip label="Close">
+      <ToolbarTip label={t("Close")}>
         <button
           type="button"
-          aria-label="Close"
+          aria-label={t("Close")}
           className={cn(CAPTION, "hover:bg-[#c42b1c] hover:text-white")}
           onClick={() => run((w) => w.close())}
         >

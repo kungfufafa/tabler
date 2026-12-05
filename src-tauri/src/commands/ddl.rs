@@ -20,6 +20,7 @@ use crate::sqlgen::ddl::{
     plan_ddl_with, session_toggle,
 };
 use crate::sqlgen::dialect::{DialectRef, DialectSpec, ensure_built};
+use crate::sqlgen::sql;
 use crate::state::{AppState, Connection};
 use crate::types::caps::Feature;
 use crate::types::ddl::{DdlOp, DdlPlan, DdlResult};
@@ -288,6 +289,20 @@ pub async fn get_table_ddl(
 ) -> Result<String, AppError> {
     let conn = state.connection(connection_id).await?;
     table_ddl_on(&conn, &table).await
+}
+
+/// Builds the table's first 100 rows as a query without running it.
+#[tauri::command]
+pub async fn get_table_select_top_100(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    table: TableRef,
+) -> Result<String, AppError> {
+    let conn = state.connection(connection_id).await?;
+    let session = conn.session_for(Feature::StructureView).await?;
+    let dialect = session.core_dialect(Feature::StructureView)?;
+    cached_meta(&conn, &table).await?;
+    Ok(format!("{};", sql::select_top_100(dialect, &table)))
 }
 
 /// The body of [`get_table_ddl`] on an open connection.

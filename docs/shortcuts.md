@@ -2,8 +2,10 @@
 
 Every key Tabler binds, where it works, and where it differs from TablePlus. The macOS references
 follow `docs/research/tableplus-functional-spec.md` §10.2 (public docs, blog, changelog and issue
-tracker); Windows defaults follow the local TablePlus 27.2 Keymap capture in
-`docs/research/tableplus-windows-2026-11-03/screenshots/24-settings-keymap.jpg`.
+tracker); Windows Keymap defaults follow the local TablePlus 27.2 capture in
+`docs/research/tableplus-windows-2026-11-03/screenshots/24-settings-keymap.jpg`. TablePlus's public
+shortcut list documents macOS defaults, so Windows chords for built-in editor keys are marked where
+the local capture does not show them.
 
 - **Source of truth**: `src/lib/keys/keymap.ts` (`KEYMAP`). Settings ▸ Shortcuts lists it and remaps
   any binding except ⌘R and ⌘0, which are fixed as in TablePlus (#3802). The native menu shows
@@ -86,34 +88,35 @@ when they have a keymap entry (Connection Manager does not).
 | Window ▸ Move Tab to New Window                                                     |                                                                                       |                                                                                              |
 
 On Windows and Linux, **Settings…** is a root item and the **Window** menu is omitted. TablePlus's
-Windows menu also has **Language**; Tabler does not yet offer application language selection.
+Windows menu also has **Language**; Tabler offers the same menu and saves the selected language in
+General settings.
 
 ## SQL editor
 
-| Key                            | Action                                                         | TablePlus                                                                      |
-| ------------------------------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| ⌘↩                             | Run the current statement (or the selection)                   | Same (remappable, b336)                                                        |
-| ⇧⌘↩                            | Run all                                                        | Same                                                                           |
-| ⌘.                             | Cancel the running query (nothing running: process list)       | Same                                                                           |
-| ⌥⌘E                            | Explain                                                        | Tabler addition (TablePlus has no key for it; ⌘E opens a SQL editor, here too) |
-| ⌘I / ⌥⇧F                       | Beautify                                                       | Same (⌥⇧F is a Tabler alternative)                                             |
-| ⇧⌘I                            | Uglify                                                         | Same                                                                           |
-| ⌃I (Mac); Ctrl+Alt+I (Windows) | SQL Format (plugin)                                            | Same (SQL Formatter plugin)                                                    |
-| ⌘S                             | Save the file (commits staged result edits first)              | Same (#1438)                                                                   |
-| ⌘O                             | Open a `.sql` file                                             | Same                                                                           |
-| ⇧⌘S                            | Save the selected statements as…                               | Same                                                                           |
-| ⌥⌘S                            | Add to Queries…                                                | Tabler addition                                                                |
-| ⌘/                             | Toggle line comment (remappable)                               | Same                                                                           |
-| ⌥⌘/                            | Toggle block comment (remappable)                              | Same (b210, no documented key)                                                 |
-| ⌘= (⇧⌘=) / ⌘-                  | Font size up / down                                            | Same (⌘+ / ⌘−)                                                                 |
-| ⇧⌘D                            | Split the editor (or close the split)                          | Same                                                                           |
-| ⌘D                             | Select the next occurrence (built-in)                          | Same                                                                           |
-| ⌃⌘G                            | Select every occurrence (built-in)                             | Same                                                                           |
-| ⌘-click, ⌃⇧↑ / ⌃⇧↓             | Add a caret / a caret above or below (built-in)                | Same                                                                           |
-| ⎋                              | Back to a single caret (built-in)                              | Same                                                                           |
-| ⌘F, ⌘G / ⇧⌘G, F3 / ⇧F3, ⌥⌘G    | Find and replace, next / previous match, go to line (built-in) | ⌘F same; the rest are CodeMirror's                                             |
-| ⌥↑ / ⌥↓, ⌃Space                | Move line, show completions (built-in)                         | CodeMirror's                                                                   |
-| ⌘Z / ⇧⌘Z                       | Undo / redo (built-in)                                         | Same                                                                           |
+| Key                                                            | Action                                                         | TablePlus                                                                      |
+| -------------------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| ⌘↩                                                             | Run the current statement (or the selection)                   | Same (remappable, b336)                                                        |
+| ⇧⌘↩                                                            | Run all                                                        | Same                                                                           |
+| ⌘.                                                             | Cancel the running query (nothing running: process list)       | Same                                                                           |
+| ⌥⌘E                                                            | Explain                                                        | Tabler addition (TablePlus has no key for it; ⌘E opens a SQL editor, here too) |
+| ⌘I / ⌥⇧F                                                       | Beautify                                                       | Same (⌥⇧F is a Tabler alternative)                                             |
+| ⇧⌘I                                                            | Uglify                                                         | Same                                                                           |
+| ⌃I (Mac); Ctrl+Alt+I (Windows)                                 | SQL Format (plugin)                                            | Same (SQL Formatter plugin)                                                    |
+| ⌘S                                                             | Save the file (commits staged result edits first)              | Same (#1438)                                                                   |
+| ⌘O                                                             | Open a `.sql` file                                             | Same                                                                           |
+| ⇧⌘S                                                            | Save the selected statements as…                               | Same                                                                           |
+| ⌥⌘S                                                            | Add to Queries…                                                | Tabler addition                                                                |
+| ⌘/                                                             | Toggle line comment (remappable)                               | Same                                                                           |
+| ⌥⌘/                                                            | Toggle block comment (remappable)                              | Same (b210, no documented key)                                                 |
+| ⌘= (⇧⌘=) / ⌘-                                                  | Font size up / down                                            | Same (⌘+ / ⌘−)                                                                 |
+| ⇧⌘D                                                            | Split the editor (or close the split)                          | Same                                                                           |
+| ⌘D                                                             | Select the next occurrence (built-in)                          | Same                                                                           |
+| ⌃⌘G (Mac); Ctrl+Alt+G (Windows)                                | Select every occurrence (built-in)                             | Same function; Windows chord follows the local reference, not the public list  |
+| ⌘-click, ⌃⇧↑ / ⌃⇧↓                                             | Add a caret / a caret above or below (built-in)                | Same                                                                           |
+| ⎋                                                              | Back to a single caret (built-in)                              | Same                                                                           |
+| ⌘F, ⌘G / ⇧⌘G, F3 / ⇧F3, ⌥⌘G (Mac) / Ctrl+Alt+Shift+G (Windows) | Find and replace, next / previous match, go to line (built-in) | ⌘F same; Go to Line is CodeMirror-only and moved to free Ctrl+Alt+G            |
+| ⌥↑ / ⌥↓, ⌃Space                                                | Move line, show completions (built-in)                         | CodeMirror's                                                                   |
+| ⌘Z / ⇧⌘Z                                                       | Undo / redo (built-in)                                         | Same                                                                           |
 
 The SQL Viewer (⇧⌘O) uses the same editor keys except the run, explain and history keys: it has no
 connection and runs nothing. ⌘S / ⌘O / File ▸ Save SQL As… act on the viewer while it shows.
@@ -215,7 +218,7 @@ ORDER BY, LIMIT / OFFSET, highlighted) with a Copy button; "WHERE only" narrows 
 | ⇧⌘F                           | Focus the item search                      | Same                                                                               |
 | ⌘-click, ⇧-click, ⇧↑ / ⇧↓, ⌘A | Select items                               | Same                                                                               |
 | ⌘C                            | Copy the selected names                    | Tabler addition                                                                    |
-| ⌫                             | Delete the selected items (staged)         | Same                                                                               |
+| ⌫ (Windows: Delete)           | Delete the selected items (staged)         | Same                                                                               |
 | ⌥⌫                            | Truncate the selected tables               | Same (b233)                                                                        |
 | ⇧⌫                            | Delete with CASCADE (PostgreSQL)           | Same                                                                               |
 | ⌘⌫                            | Delete ignoring foreign key checks (MySQL) | Same (b270)                                                                        |

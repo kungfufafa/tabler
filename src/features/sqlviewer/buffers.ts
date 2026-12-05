@@ -79,6 +79,24 @@ export function viewerText(key: string): string {
   return (views.get(key)?.state ?? states.get(key))?.doc.toString() ?? "";
 }
 
+/** The file-backed text used to decide whether the current buffer has unsaved changes. */
+export function viewerSavedText(key: string): string {
+  return savedTexts.get(key)?.toString() ?? "";
+}
+
+/** Reconstructs a standalone viewer buffer in a native child window. */
+export function hydrateViewerBuffer(
+  key: string,
+  text: string,
+  savedText: string,
+  dialect: SqlDialect,
+): void {
+  const state = createViewerState(key, text, dialect);
+  states.set(key, state);
+  savedTexts.set(key, toText(savedText));
+  syncDirty(key, state.doc);
+}
+
 /**
  * Replaces the buffer with a file's `text` (a fresh undo history) and records it as saved. A
  * mounted view takes the new state at once.

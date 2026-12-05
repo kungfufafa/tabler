@@ -24,6 +24,7 @@ import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEven
 import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { QuietStatus } from "@/components/QuietLoading";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -748,28 +749,64 @@ export function QueriesPane({ connection }: { connection: OpenConnection }) {
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
-      <AlertDialog open={pendingDelete !== null} onOpenChange={(o) => !o && setPendingDelete(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">
-              {pendingDelete?.kind === "folder"
-                ? `Delete the folder “${pendingDelete.folder.name}”?`
-                : `Delete “${pendingDelete?.query.name ?? ""}”?`}
-            </AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {pendingDelete?.kind === "folder" && pendingDelete.count > 0
-                ? `The ${pendingDelete.count === 1 ? "query" : `${pendingDelete.count} queries`} inside it will be deleted too. This cannot be undone.`
-                : "This cannot be undone."}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction size="sm" variant="destructive" onClick={confirmDelete}>
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={
+          pendingDelete
+            ? pendingDelete.kind === "folder"
+              ? `folder:${pendingDelete.folder.id}`
+              : `query:${pendingDelete.query.id}`
+            : null
+        }
+        spec={
+          pendingDelete
+            ? {
+                title:
+                  pendingDelete.kind === "folder"
+                    ? `Delete the folder “${pendingDelete.folder.name}”?`
+                    : `Delete “${pendingDelete.query.name}”?`,
+                message:
+                  pendingDelete.kind === "folder" && pendingDelete.count > 0
+                    ? `The ${pendingDelete.count === 1 ? "query" : `${pendingDelete.count} queries`} inside it will be deleted too. This cannot be undone.`
+                    : "This cannot be undone.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "delete", label: "Delete", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          if (result?.buttonId === "delete") confirmDelete();
+          else setPendingDelete(null);
+        }}
+      >
+        <AlertDialog
+          open={pendingDelete !== null}
+          onOpenChange={(o) => !o && setPendingDelete(null)}
+        >
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">
+                {pendingDelete?.kind === "folder"
+                  ? `Delete the folder “${pendingDelete.folder.name}”?`
+                  : `Delete “${pendingDelete?.query.name ?? ""}”?`}
+              </AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                {pendingDelete?.kind === "folder" && pendingDelete.count > 0
+                  ? `The ${pendingDelete.count === 1 ? "query" : `${pendingDelete.count} queries`} inside it will be deleted too. This cannot be undone.`
+                  : "This cannot be undone."}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction size="sm" variant="destructive" onClick={confirmDelete}>
+                Delete
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </div>
   );
 }

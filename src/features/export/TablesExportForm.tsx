@@ -46,10 +46,12 @@ import {
   fileFilter,
   formatCount,
   formatsFor,
+  loadExportNamePattern,
   loadExportOptions,
   loadLastDir,
   multiLayout,
   safeFileBase,
+  saveExportNamePattern,
   saveExportOptions,
   saveLastDir,
   timestamp,
@@ -70,6 +72,7 @@ import {
   type TablesGroupLabel,
 } from "./store";
 import { useConnectionCharset } from "./useConnectionCharset";
+import { editExportNamePattern } from "./patternWindow";
 import {
   databaseFileBase,
   databaseState,
@@ -258,9 +261,10 @@ export function TablesExportForm({
         ],
       ),
   );
-  const [namePattern, setNamePattern] = useState(draft?.namePattern ?? "{table}");
+  const [namePattern, setNamePattern] = useState(draft?.namePattern ?? loadExportNamePattern());
   const [patternOpen, setPatternOpen] = useState(false);
   const [editingPattern, setEditingPattern] = useState(namePattern);
+  const [patternOpening, setPatternOpening] = useState(false);
   const [picking, setPicking] = useState(false);
 
   useLayoutEffect(() => {
@@ -452,6 +456,25 @@ export function TablesExportForm({
     new Date(),
   );
   const patternProblem = namePattern.trim() ? null : "Enter a file name pattern.";
+  const applyNamePattern = (pattern: string) => {
+    setNamePattern(pattern);
+    saveExportNamePattern(pattern);
+  };
+  const openNamePattern = async () => {
+    if (patternOpening) return;
+    setEditingPattern(namePattern);
+    setPatternOpening(true);
+    try {
+      const result = await editExportNamePattern(
+        namePattern,
+        nameContext(sampleTable, sampleDatabase),
+      );
+      if (result.kind === "applied") applyNamePattern(result.pattern);
+      else if (result.kind === "unavailable") setPatternOpen(true);
+    } finally {
+      setPatternOpening(false);
+    }
+  };
 
   const fileBase = (db: Db) =>
     db !== null && db !== currentDb
@@ -838,10 +861,8 @@ export function TablesExportForm({
                     type="button"
                     variant="outline"
                     size="sm"
-                    onClick={() => {
-                      setEditingPattern(namePattern);
-                      setPatternOpen(true);
-                    }}
+                    disabled={patternOpening}
+                    onClick={() => void openNamePattern()}
                   >
                     Customize
                   </Button>
@@ -1036,7 +1057,7 @@ export function TablesExportForm({
               type="button"
               disabled={!editingPattern.trim()}
               onClick={() => {
-                setNamePattern(editingPattern);
+                applyNamePattern(editingPattern);
                 setPatternOpen(false);
               }}
             >

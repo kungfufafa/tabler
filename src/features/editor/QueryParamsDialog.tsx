@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import { useParamsPromptStore, type ParamsRequest } from "./paramsPrompt";
 
 function ParamsForm({ request }: { request: ParamsRequest }) {
@@ -98,9 +99,51 @@ function ParamsForm({ request }: { request: ParamsRequest }) {
 export function QueryParamsDialog({ tabId }: { tabId: string }) {
   const request = useParamsPromptStore((s) => (s.request?.tabId === tabId ? s.request : null));
   return (
-    <Dialog open={request !== null} onOpenChange={(open) => !open && request?.resolve(null)}>
-      {/* A new request (another run) starts from its own values. */}
-      {request && <ParamsForm key={request.id} request={request} />}
-    </Dialog>
+    <NativePromptGate
+      requestId={request ? `query-params:${request.tabId}:${request.id}` : null}
+      spec={
+        request
+          ? {
+              title: "Query Parameters",
+              message: "Values go into the SQL exactly as typed: quote text yourself ('abc').",
+              fields: request.fields.map((field, index) => ({
+                id: `param-${index}`,
+                label: field.label,
+                type: "text" as const,
+                value: request.initial[field.key] ?? "",
+              })),
+              defaultButtonId: "run",
+              enterAdvances: true,
+              shortcuts: [{ combo: "Mod+Enter", buttonId: "run" }],
+              buttons: [
+                { id: "cancel", label: "Cancel", variant: "outline" },
+                { id: "run", label: "Run" },
+              ],
+              width: 580,
+              height: Math.min(720, Math.max(280, 240 + request.fields.length * 62)),
+            }
+          : null
+      }
+      onResult={(result) => {
+        if (!request) return;
+        if (result?.buttonId !== "run") {
+          request.resolve(null);
+          return;
+        }
+        request.resolve(
+          Object.fromEntries(
+            request.fields.map((field, index) => {
+              const value = result.values[`param-${index}`];
+              return [field.key, typeof value === "string" ? value : ""];
+            }),
+          ),
+        );
+      }}
+    >
+      <Dialog open={request !== null} onOpenChange={(open) => !open && request?.resolve(null)}>
+        {/* A new request (another run) starts from its own values. */}
+        {request && <ParamsForm key={request.id} request={request} />}
+      </Dialog>
+    </NativePromptGate>
   );
 }

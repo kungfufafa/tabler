@@ -832,9 +832,32 @@ export const ipc = {
     connectionFormDirty: (dirty: boolean, title: string) =>
       invoke<void>("window_connection_form_dirty", { dirty, title }),
     openExport: () => invoke<string>("window_open_export"),
+    openExportPattern: (pattern: string, context: unknown) =>
+      invoke<string>("window_open_export_pattern", { pattern, context }),
+    takeExportPattern: () => invoke<unknown | null>("window_take_export_pattern"),
+    finishExportPattern: (pattern: string | null) =>
+      invoke<void>("window_finish_export_pattern", { pattern }),
     exportMessage: (child: string, message: unknown) =>
       invoke<void>("window_export_message", { child, message }),
     closeExport: (child: string) => invoke<void>("window_close_export", { child }),
+    openBackup: (request: {
+      mode: "backup" | "restore";
+      profileId: string | null;
+      database: string | null;
+    }) => invoke<string>("window_open_backup", request),
+    takeBackupRequest: () =>
+      invoke<{
+        mode: "backup" | "restore";
+        profileId: string | null;
+        database: string | null;
+      } | null>("window_take_backup_request"),
+    requestBackupSync: () => invoke<void>("window_request_backup_sync"),
+    openQuickLook: (context: unknown) =>
+      invoke<{ child: string; reused: boolean }>("window_open_quick_look", { context }),
+    takeQuickLook: () => invoke<unknown | null>("window_take_quick_look"),
+    quickLookMessage: (child: string, message: unknown) =>
+      invoke<void>("window_quick_look_message", { child, message }),
+    closeQuickLook: (child: string) => invoke<void>("window_close_quick_look", { child }),
     /** The section the Settings window was opened on (once; null in any other window). */
     takeSettingsSection: () => invoke<string | null>("window_take_settings_section"),
   },
@@ -866,6 +889,8 @@ export const ipc = {
   settings: {
     get: () => invoke<Record<string, unknown>>("get_settings"),
     set: (key: string, value: unknown) => invoke<void>("set_setting", { key, value }),
+    compareAndSet: (expected: Record<string, unknown>, values: Record<string, unknown>) =>
+      invoke<boolean>("compare_and_set_settings", { expected, values }),
   },
 
   decoder: {
@@ -1118,8 +1143,23 @@ export const ipc = {
           ...filter,
         },
       }),
+    /** SQL statements issued by MCP clients (not metadata-only tool calls). */
+    listMcp: (filter: Partial<HistoryFilter> = {}) =>
+      invoke<HistoryEntry[]>("list_mcp_history", {
+        filter: {
+          profileId: null,
+          search: null,
+          limit: null,
+          beforeId: null,
+          matchCase: false,
+          wholeWord: false,
+          regex: false,
+          ...filter,
+        },
+      }),
     delete: (ids: number[]) => invoke<void>("delete_history", { ids }),
     clear: (profileId: string | null = null) => invoke<void>("clear_history", { profileId }),
+    clearMcp: () => invoke<number>("clear_mcp_history"),
     /** Deletes the history older than `before` (ISO date); returns how many entries went. */
     clearBefore: (before: string, profileId: string | null = null) =>
       invoke<number>("clear_history_before", { before, profileId }),
@@ -1249,6 +1289,13 @@ export const ipc = {
         "structure",
         () => described(`load the DDL of ${tableName(table)}`),
         () => invoke<string>("get_table_ddl", { connectionId, table }),
+      ),
+    selectTop100: (connectionId: string, table: TableRef) =>
+      logged(
+        connectionId,
+        "structure",
+        () => described(`build a SELECT for ${tableName(table)}`),
+        () => invoke<string>("get_table_select_top_100", { connectionId, table }),
       ),
   },
 
@@ -1404,6 +1451,19 @@ export const ipc = {
     /** Server version and databases, through an open connection or a temporary one. */
     inspectTarget: (profileId: string) =>
       invoke<BackupTarget>("backup_inspect_target", { profileId }),
+    /** Tables and views in one selected database, inspected through a temporary profile session. */
+    inspectDatabaseTables: (profileId: string, database: string) =>
+      invoke<TableSummary[]>("backup_inspect_database_tables", { profileId, database }),
+    /** Table requirements and partition-family pairs inspected for Sync Database. */
+    inspectDatabaseDependencies: (profileId: string, database: string) =>
+      invoke<[string, string, string, string, "requires" | "partition" | "viewUnsupported"][]>(
+        "backup_inspect_database_dependencies",
+        { profileId, database },
+      ),
+    /** Private temporary path used to stage a Sync Database dump. */
+    syncTempPath: (driver: Driver) => invoke<string>("backup_sync_temp_path", { driver }),
+    /** Removes only a dump created in Tabler's private Sync temp folder. */
+    cleanupSyncDump: (path: string) => invoke<void>("backup_cleanup_sync_dump", { path }),
     /** What a restore file holds (by its first bytes). */
     inspectFile: (path: string) => invoke<RestoreFileInfo>("backup_inspect_file", { path }),
     run: async (req: BackupJobRequest, onEvent: (e: BackupEvent) => void) =>

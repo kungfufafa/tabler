@@ -22,6 +22,7 @@ import {
 import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { Kbd } from "@/components/Kbd";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -546,22 +547,44 @@ export function HistorySheet({
         </SheetFooter>
       </SheetContent>
 
-      <AlertDialog open={confirmClear} onOpenChange={setConfirmClear}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Clear query history?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              Every recorded statement, for all connections, is deleted. This cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction size="sm" variant="destructive" onClick={() => clear.mutate()}>
-              Clear History
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={confirmClear ? "clear-query-history" : null}
+        spec={
+          confirmClear
+            ? {
+                title: "Clear query history?",
+                message:
+                  "Every recorded statement, for all connections, is deleted. This cannot be undone.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "clear", label: "Clear History", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          setConfirmClear(false);
+          if (result?.buttonId === "clear") clear.mutate();
+        }}
+      >
+        <AlertDialog open={confirmClear} onOpenChange={setConfirmClear}>
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">Clear query history?</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                Every recorded statement, for all connections, is deleted. This cannot be undone.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction size="sm" variant="destructive" onClick={() => clear.mutate()}>
+                Clear History
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </Sheet>
   );
 }

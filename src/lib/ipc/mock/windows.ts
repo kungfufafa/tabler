@@ -106,6 +106,18 @@ registerMock("window_open_settings", ({ section }) => {
 registerMock("window_open_export", () => {
   throw new Error("Native export window unavailable");
 });
+registerMock("window_open_backup", () => {
+  throw new Error("Native Backup or Restore window unavailable");
+});
+registerMock("window_take_backup_request", () => null);
+registerMock("window_request_backup_sync", () => {
+  throw new Error("Native Backup or Restore window unavailable");
+});
+registerMock("window_open_export_pattern", () => {
+  throw new Error("Native filename editor unavailable");
+});
+registerMock("window_take_export_pattern", () => null);
+registerMock("window_finish_export_pattern", () => null);
 registerMock("window_open_connection_picker", () => {
   throw new Error("Native connection picker unavailable");
 });
@@ -129,6 +141,14 @@ registerMock("window_export_message", () => {
   throw new Error("Native export window unavailable");
 });
 registerMock("window_close_export", () => null);
+registerMock("window_open_quick_look", () => {
+  throw new Error("Native Quick Look window unavailable");
+});
+registerMock("window_take_quick_look", () => null);
+registerMock("window_quick_look_message", () => {
+  throw new Error("Native Quick Look window unavailable");
+});
+registerMock("window_close_quick_look", () => null);
 
 let settingsSectionTaken = false;
 

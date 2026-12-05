@@ -4,6 +4,7 @@ import { useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { QuietStatus } from "@/components/QuietLoading";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -502,38 +503,63 @@ function KillConfirm({
       ? `Kill the ${what} of process ${targets[0]?.id}?`
       : `Kill the ${what === "query" ? "queries" : "connections"} of ${targets.length} processes?`;
   return (
-    <AlertDialog open onOpenChange={(open) => !open && onCancel()}>
-      <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-        <AlertDialogHeader>
-          <AlertDialogTitle className="text-sm">{title}</AlertDialogTitle>
-          <AlertDialogDescription className="text-xs">
-            {KILL_TEXT[driver]?.[scope]}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        {own.length > 0 && (
-          <p
-            role="alert"
-            className="border-warning/40 bg-warning/10 flex gap-2 rounded-md border px-2.5 py-2 text-xs"
-          >
-            <TriangleAlert aria-hidden className="text-warning mt-0.5 size-3.5 shrink-0" />
-            <span>
-              {own.length === targets.length && own.length === 1
-                ? "This is "
-                : `${own.length} of them ${own.length === 1 ? "is" : "are"} `}
-              {driver === "mysql" ? "probably " : ""}
-              Tabler&apos;s own {own.length === 1 ? "session" : "sessions"} (browsing, the SQL
-              editor or this list). Killing {own.length === 1 ? "it" : "them"} interrupts Tabler,
-              which reconnects on its next query.
-            </span>
-          </p>
-        )}
-        <AlertDialogFooter>
-          <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-          <Button variant="destructive" size="sm" autoFocus onClick={onConfirm}>
-            {scope === "query" ? "Kill Query" : "Kill Connection"}
-          </Button>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <NativePromptGate
+      requestId={`${scope}:${targets.map((target) => target.id).join(":")}`}
+      spec={{
+        title,
+        message: [
+          KILL_TEXT[driver]?.[scope],
+          own.length > 0
+            ? `${own.length === targets.length && own.length === 1 ? "This is " : `${own.length} of them ${own.length === 1 ? "is" : "are"} `}${driver === "mysql" ? "probably " : ""}Tabler's own ${own.length === 1 ? "session" : "sessions"} (browsing, the SQL editor or this list). Killing ${own.length === 1 ? "it" : "them"} interrupts Tabler, which reconnects on its next query.`
+            : null,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        defaultButtonId: "confirm",
+        buttons: [
+          { id: "cancel", label: "Cancel", variant: "outline" },
+          {
+            id: "confirm",
+            label: scope === "query" ? "Kill Query" : "Kill Connection",
+            variant: "destructive",
+          },
+        ],
+      }}
+      onResult={(result) => (result?.buttonId === "confirm" ? onConfirm() : onCancel())}
+    >
+      <AlertDialog open onOpenChange={(open) => !open && onCancel()}>
+        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-sm">{title}</AlertDialogTitle>
+            <AlertDialogDescription className="text-xs">
+              {KILL_TEXT[driver]?.[scope]}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {own.length > 0 && (
+            <p
+              role="alert"
+              className="border-warning/40 bg-warning/10 flex gap-2 rounded-md border px-2.5 py-2 text-xs"
+            >
+              <TriangleAlert aria-hidden className="text-warning mt-0.5 size-3.5 shrink-0" />
+              <span>
+                {own.length === targets.length && own.length === 1
+                  ? "This is "
+                  : `${own.length} of them ${own.length === 1 ? "is" : "are"} `}
+                {driver === "mysql" ? "probably " : ""}
+                Tabler&apos;s own {own.length === 1 ? "session" : "sessions"} (browsing, the SQL
+                editor or this list). Killing {own.length === 1 ? "it" : "them"} interrupts Tabler,
+                which reconnects on its next query.
+              </span>
+            </p>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+            <Button variant="destructive" size="sm" autoFocus onClick={onConfirm}>
+              {scope === "query" ? "Kill Query" : "Kill Connection"}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </NativePromptGate>
   );
 }

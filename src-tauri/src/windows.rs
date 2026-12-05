@@ -50,6 +50,15 @@ pub const SETTINGS_WINDOW: &str = "settings";
 /// workspace window, owned by it. The workspace keeps the connection and runs the export; its
 /// renderer and the child's talk through [`send_export_message`].
 pub const EXPORT_WINDOW_PREFIX: &str = "export-";
+/// Native Backup and Restore tool windows (`backup-<id>`), owned by the workspace that opened them.
+pub const BACKUP_WINDOW_PREFIX: &str = "backup-";
+/// Filename-pattern editors owned by a workspace or its Export window.
+pub const EXPORT_PATTERN_WINDOW_PREFIX: &str = "export-pattern-";
+/// Quick Look value windows (`quick-look-<owner>-<id>`), owned by the workspace showing the source
+/// cell.
+pub const QUICK_LOOK_WINDOW_PREFIX: &str = "quick-look-";
+/// Small native prompt windows (confirmation / choice dialogs) owned by the window that opened them.
+pub const NATIVE_PROMPT_WINDOW_PREFIX: &str = "dialog-";
 /// Native database picker opened from the Welcome window.
 pub const CONNECTION_PICKER_PREFIX: &str = "connection-picker-";
 /// Native child connection forms (`connection-form-<id>`), owned by the Welcome window.
@@ -57,6 +66,13 @@ pub const CONNECTION_FORM_PREFIX: &str = "connection-form-";
 /// Its client area in logical pixels (TablePlus's Export window is about this wide).
 #[cfg(desktop)]
 const EXPORT_SIZE: (f64, f64) = (768.0, 544.0);
+#[cfg(desktop)]
+const EXPORT_PATTERN_SIZE: (f64, f64) = (610.0, 434.0);
+#[cfg(desktop)]
+const QUICK_LOOK_SIZE: (f64, f64) = (760.0, 560.0);
+/// Windows menu bar height in logical pixels; hidden-menu windows include it in their seed size.
+#[cfg(target_os = "windows")]
+const WINDOWS_MENU_BAR_HEIGHT: f64 = 20.0;
 
 /// What a native menu item does while an Export window has the focus.
 #[derive(Debug, PartialEq, Eq)]
@@ -76,8 +92,15 @@ pub fn export_menu(action: &str) -> ExportMenu {
         _ => ExportMenu::Ignored,
     }
 }
-/// Its client area in logical pixels: TablePlus for Windows's Settings window is 888×654.
+/// TablePlus's Settings content is 888×654 logical pixels.
 const SETTINGS_SIZE: (f64, f64) = (888.0, 654.0);
+/// The Windows outer frame measured 16×9 px larger than the configured client at 96 DPI; set the
+/// client to 884×651 so the complete frame matches TablePlus's 900×660 window.
+const SETTINGS_CONFIG_SIZE: (f64, f64) = if cfg!(target_os = "windows") {
+    (884.0, 651.0)
+} else {
+    SETTINGS_SIZE
+};
 /// Its smallest size: the section list and a section's rows still fit side by side.
 const SETTINGS_MIN_SIZE: (f64, f64) = (720.0, 480.0);
 /// Sent to the Settings window: show this section (a `SettingsSection` id of the renderer).
@@ -110,7 +133,21 @@ pub fn window_state_plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
         // The Welcome and Settings windows always open at the same size, centred (Settings on the
         // window it was opened from), like TablePlus's.
         .with_denylist(&[WELCOME_WINDOW, SETTINGS_WINDOW])
-        .with_filter(|label| !label.starts_with(EXPORT_WINDOW_PREFIX));
+        .with_filter(|label| {
+            !label.starts_with(EXPORT_WINDOW_PREFIX)
+                && !label.starts_with(NATIVE_PROMPT_WINDOW_PREFIX)
+        })
+        // Quick Look windows have per-instance Tauri labels, but their size and position should
+        // survive close/reopen and app restarts. Map each instance to a stable key per owner.
+        .map_label(|label| {
+            let Some(rest) = label.strip_prefix(QUICK_LOOK_WINDOW_PREFIX) else {
+                return label;
+            };
+            let Some((owner, _instance)) = rest.rsplit_once('-') else {
+                return label;
+            };
+            &label[..QUICK_LOOK_WINDOW_PREFIX.len() + owner.len()]
+        });
     #[cfg(not(target_os = "macos"))]
     let builder = builder.skip_initial_state(MAIN_WINDOW);
     builder.build()
@@ -150,13 +187,23 @@ pub fn reveal_if_still_hidden<R: Runtime>(window: tauri::WebviewWindow<R>) {
 
 /// Sent to a workspace window: open this profile here (picked in the Welcome window).
 pub const EVENT_OPEN_PROFILE: &str = "window:open-profile";
+/// A native filename editor was accepted, canceled, or closed by its title-bar button.
+pub const EVENT_EXPORT_PATTERN_RESULT: &str = "export:pattern-result";
+/// Messages between a workspace's grid and its native Quick Look window.
+pub const EVENT_QUICK_LOOK_MESSAGE: &str = "quick-look:message";
+/// A Backup / Restore window asked its owning workspace to open Sync Database.
+pub const EVENT_BACKUP_OPEN_SYNC: &str = "backup:open-sync";
 
-/// Whether `label` is an auxiliary window beside the app's workspaces (Settings, Export, or a
-/// connection picker/form): it runs no workspace, owns no connection or session, does not keep the app
-/// open, and is not waited for by a quit.
+/// Whether `label` is an auxiliary window beside the app's workspaces (Settings, Export, filename
+/// editor, or a connection picker/form): it runs no workspace, owns no connection or session, does
+/// not keep the app open, and is not waited for by a quit.
 pub fn is_aux_window(label: &str) -> bool {
     label == SETTINGS_WINDOW
         || label.starts_with(EXPORT_WINDOW_PREFIX)
+        || label.starts_with(BACKUP_WINDOW_PREFIX)
+        || label.starts_with(EXPORT_PATTERN_WINDOW_PREFIX)
+        || label.starts_with(QUICK_LOOK_WINDOW_PREFIX)
+        || label.starts_with(NATIVE_PROMPT_WINDOW_PREFIX)
         || label.starts_with(CONNECTION_PICKER_PREFIX)
         || label.starts_with(CONNECTION_FORM_PREFIX)
 }
@@ -277,6 +324,12 @@ struct Inner {
     settings_building: bool,
     /// Export child label → owner; kept before building to route the startup handshake.
     exports: HashMap<String, String>,
+    /// Backup / Restore child label → owner and one-shot request.
+    backup_windows: HashMap<String, BackupWindow>,
+    /// Filename editor child → owner and one-shot initial value.
+    export_patterns: HashMap<String, ExportPatternWindow>,
+    /// Quick Look child → owner and one-shot cell snapshot.
+    quick_looks: HashMap<String, QuickLookWindow>,
     /// Connection picker child label → owner; kept before building so selection returns safely.
     connection_pickers: HashMap<String, String>,
     /// Connection form child label → owner, selected database kind, and optional starting data.
@@ -289,6 +342,24 @@ struct ConnectionFormWindow {
     kind: KindId,
     profile_id: Option<Uuid>,
     prefill: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+struct ExportPatternWindow {
+    owner: String,
+    initial: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+struct BackupWindow {
+    owner: String,
+    request: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+struct QuickLookWindow {
+    owner: String,
+    initial: Option<serde_json::Value>,
 }
 
 impl Inner {
@@ -516,6 +587,193 @@ impl WindowRegistry {
             .collect();
         for child in &children {
             inner.exports.remove(child);
+        }
+        children
+    }
+
+    /// Reserves a native Backup / Restore window and parks its initial form request.
+    pub fn reserve_backup(&self, owner: &str, request: serde_json::Value) -> Option<String> {
+        if is_aux_window(owner) {
+            return None;
+        }
+        let mut inner = self.lock();
+        let label = format!("{BACKUP_WINDOW_PREFIX}{}", Uuid::new_v4().simple());
+        inner.backup_windows.insert(
+            label.clone(),
+            BackupWindow {
+                owner: owner.to_string(),
+                request: Some(request),
+            },
+        );
+        Some(label)
+    }
+
+    /// The initial request is consumed once by its native window's renderer.
+    pub fn take_backup_request(&self, label: &str) -> Option<serde_json::Value> {
+        self.lock()
+            .backup_windows
+            .get_mut(label)
+            .and_then(|window| window.request.take())
+    }
+
+    /// The workspace that owns a Backup / Restore window.
+    pub fn backup_owner(&self, label: &str) -> Option<String> {
+        self.lock()
+            .backup_windows
+            .get(label)
+            .map(|window| window.owner.clone())
+    }
+
+    /// Removes a window mapping and returns any Backup / Restore children it owned.
+    pub fn forget_backup(&self, label: &str) -> Vec<String> {
+        let mut inner = self.lock();
+        inner.backup_windows.remove(label);
+        let children: Vec<_> = inner
+            .backup_windows
+            .iter()
+            .filter_map(|(child, window)| (window.owner == label).then_some(child.clone()))
+            .collect();
+        for child in &children {
+            inner.backup_windows.remove(child);
+        }
+        children
+    }
+
+    /// Reserves one filename editor for an app window or its registered Export child.
+    pub fn reserve_export_pattern(
+        &self,
+        owner: &str,
+        initial: serde_json::Value,
+    ) -> Option<String> {
+        let mut inner = self.lock();
+        if is_aux_window(owner) && !inner.exports.contains_key(owner) {
+            return None;
+        }
+        if inner
+            .export_patterns
+            .values()
+            .any(|entry| entry.owner == owner)
+        {
+            return None;
+        }
+        let label = format!("{EXPORT_PATTERN_WINDOW_PREFIX}{}", Uuid::new_v4().simple());
+        inner.export_patterns.insert(
+            label.clone(),
+            ExportPatternWindow {
+                owner: owner.to_string(),
+                initial: Some(initial),
+            },
+        );
+        Some(label)
+    }
+
+    /// Existing filename editor for an owner, including one still being built.
+    pub fn export_pattern_for(&self, owner: &str) -> Option<String> {
+        self.lock()
+            .export_patterns
+            .iter()
+            .find_map(|(child, entry)| (entry.owner == owner).then(|| child.clone()))
+    }
+
+    /// The other end of a filename editor pair (`child`, its owner).
+    pub fn export_pattern_peer(&self, from: &str, child: &str) -> Option<String> {
+        let inner = self.lock();
+        let owner = &inner.export_patterns.get(child)?.owner;
+        if from == child {
+            Some(owner.clone())
+        } else if from == owner {
+            Some(child.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Initial pattern and preview context, taken once by the child renderer.
+    pub fn take_export_pattern(&self, child: &str) -> Option<serde_json::Value> {
+        self.lock()
+            .export_patterns
+            .get_mut(child)
+            .and_then(|entry| entry.initial.take())
+    }
+
+    /// Removes mappings on either endpoint's destruction and returns editor windows to destroy.
+    pub fn forget_export_pattern(&self, label: &str) -> Vec<String> {
+        let mut inner = self.lock();
+        inner.export_patterns.remove(label);
+        let children: Vec<_> = inner
+            .export_patterns
+            .iter()
+            .filter_map(|(child, entry)| (entry.owner == label).then_some(child.clone()))
+            .collect();
+        for child in &children {
+            inner.export_patterns.remove(child);
+        }
+        children
+    }
+
+    /// Reserves one Quick Look window per workspace. A later open reuses the same child.
+    pub fn reserve_quick_look(
+        &self,
+        owner: &str,
+        initial: serde_json::Value,
+    ) -> Option<(String, bool)> {
+        if is_aux_window(owner) {
+            return None;
+        }
+        let mut inner = self.lock();
+        if let Some((label, _)) = inner
+            .quick_looks
+            .iter()
+            .find(|(_, entry)| entry.owner == owner)
+        {
+            return Some((label.clone(), true));
+        }
+        let label = format!(
+            "{QUICK_LOOK_WINDOW_PREFIX}{owner}-{}",
+            Uuid::new_v4().simple()
+        );
+        inner.quick_looks.insert(
+            label.clone(),
+            QuickLookWindow {
+                owner: owner.to_string(),
+                initial: Some(initial),
+            },
+        );
+        Some((label, false))
+    }
+
+    /// Reads the initial cell snapshot idempotently (React StrictMode can probe-mount twice).
+    pub fn take_quick_look(&self, child: &str) -> Option<serde_json::Value> {
+        self.lock()
+            .quick_looks
+            .get(child)
+            .and_then(|entry| entry.initial.clone())
+    }
+
+    /// The other end of a Quick Look pair (`child`, its workspace owner).
+    pub fn quick_look_peer(&self, from: &str, child: &str) -> Option<String> {
+        let inner = self.lock();
+        let owner = &inner.quick_looks.get(child)?.owner;
+        if from == child {
+            Some(owner.clone())
+        } else if from == owner {
+            Some(child.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Removes mappings on either endpoint's destruction and returns child windows to destroy.
+    pub fn forget_quick_look(&self, label: &str) -> Vec<String> {
+        let mut inner = self.lock();
+        inner.quick_looks.remove(label);
+        let children: Vec<_> = inner
+            .quick_looks
+            .iter()
+            .filter_map(|(child, entry)| (entry.owner == label).then_some(child.clone()))
+            .collect();
+        for child in &children {
+            inner.quick_looks.remove(child);
         }
         children
     }
@@ -842,6 +1100,25 @@ fn focused_label<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
 /// the front when Settings had the focus.
 pub fn emit_menu_action<R: Runtime>(app: &AppHandle<R>, event: &str, action: &str) {
     let focused = focused_label(app);
+    if let Some(child) = focused
+        .as_deref()
+        .filter(|label| label.starts_with(EXPORT_PATTERN_WINDOW_PREFIX))
+    {
+        let owner = app
+            .try_state::<WindowRegistry>()
+            .and_then(|registry| registry.export_pattern_peer(child, child));
+        let target = match action {
+            "tab.close" => Some(child.to_string()),
+            "settings.open" | "app.lock" | "app.check-updates" => owner,
+            _ => None,
+        };
+        if let Some(target) = target
+            && let Err(e) = app.emit_to(EventTarget::webview_window(target), event, action)
+        {
+            log::warn!("could not emit {event}: {e}");
+        }
+        return;
+    }
     // An Export window has the focus (macOS: the menu bar and its shortcuts stay live; Windows and
     // Linux give that window no menu). Only the app-wide items reach its workspace window.
     let owner = focused.as_deref().and_then(|label| {
@@ -1135,6 +1412,345 @@ pub fn open_export_window<R: Runtime>(app: &AppHandle<R>, owner: &str) -> tauri:
         registry.forget_export(&label);
     }
     result
+}
+
+/// Opens a native Backup or Restore window owned by the calling workspace.
+#[cfg(desktop)]
+pub fn open_backup_window<R: Runtime>(
+    app: &AppHandle<R>,
+    owner: &str,
+    mode: &str,
+    request: serde_json::Value,
+) -> tauri::Result<String> {
+    let registry = app.state::<WindowRegistry>();
+    let label = registry.reserve_backup(owner, request).ok_or_else(|| {
+        tauri::Error::Io(std::io::Error::other(
+            "a Backup or Restore window needs a workspace",
+        ))
+    })?;
+    let result = (|| {
+        let parent = app.get_webview_window(owner).ok_or_else(|| {
+            tauri::Error::Io(std::io::Error::other("Backup window owner has closed"))
+        })?;
+        let mut config = main_window_config(app);
+        config.label = label.clone();
+        config.title = if mode == "restore" {
+            "Restore"
+        } else {
+            "Backup"
+        }
+        .to_string();
+        (config.width, config.height) = (880.0, 540.0);
+        (config.min_width, config.min_height) = (Some(700.0), Some(420.0));
+        (config.max_width, config.max_height) = (None, None);
+        config.resizable = true;
+        config.maximizable = true;
+        config.minimizable = true;
+        config.maximized = false;
+        config.fullscreen = false;
+        config.decorations = true;
+        config.visible = false;
+        config.center = true;
+        (config.x, config.y) = (None, None);
+        #[cfg(target_os = "macos")]
+        {
+            config.title_bar_style = tauri::TitleBarStyle::Visible;
+            config.hidden_title = false;
+            config.traffic_light_position = None;
+        }
+        let child = WebviewWindowBuilder::from_config(app, &config)?
+            .parent(&parent)?
+            .build()?;
+        if app.get_webview_window(owner).is_none() {
+            let _ = child.destroy();
+            return Err(tauri::Error::Io(std::io::Error::other(
+                "Backup window owner has closed",
+            )));
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Err(error) = hide_menu_bar(&child) {
+            log::warn!("could not hide the Backup window menu bar: {error}");
+        }
+        let _ = fit_to_work_area(&child, false);
+        reveal_if_still_hidden(child);
+        Ok(label.clone())
+    })();
+    if result.is_err() {
+        registry.forget_backup(&label);
+    }
+    result
+}
+
+/// Sends a Sync Database request from a Backup / Restore child to its workspace host.
+pub fn request_backup_sync<R: Runtime>(app: &AppHandle<R>, child: &str) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    let owner = registry.backup_owner(child).ok_or_else(|| {
+        tauri::Error::Io(std::io::Error::other("Backup window has no open workspace"))
+    })?;
+    app.emit_to(
+        EventTarget::webview_window(owner),
+        EVENT_BACKUP_OPEN_SYNC,
+        (),
+    )
+}
+
+/// Builds TablePlus's nested "Customize file name" window, owned by the active export surface.
+#[cfg(desktop)]
+pub fn open_export_pattern_window<R: Runtime>(
+    app: &AppHandle<R>,
+    owner: &str,
+    pattern: String,
+    context: serde_json::Value,
+) -> tauri::Result<String> {
+    let registry = app.state::<WindowRegistry>();
+    if let Some(label) = registry.export_pattern_for(owner) {
+        if let Some(window) = app.get_webview_window(&label)
+            && window.is_visible().unwrap_or(false)
+            && let Err(error) = raise(&window)
+        {
+            log::warn!("could not raise the filename editor: {error}");
+        }
+        // A mapped label with no window yet is still being built; callers reuse it instead of
+        // replacing its one-shot initial value or opening a duplicate editor.
+        return Ok(label);
+    }
+    let initial = serde_json::json!({ "pattern": pattern, "context": context });
+    let label = registry
+        .reserve_export_pattern(owner, initial)
+        .ok_or_else(|| {
+            tauri::Error::Io(std::io::Error::other(
+                "an export filename editor is already opening",
+            ))
+        })?;
+    let result = (|| {
+        let parent = app
+            .get_webview_window(owner)
+            .ok_or_else(|| tauri::Error::Io(std::io::Error::other("export window has closed")))?;
+        let mut config = main_window_config(app);
+        config.label = label.clone();
+        config.title = "Customize file name".to_string();
+        (config.width, config.height) = EXPORT_PATTERN_SIZE;
+        (config.min_width, config.min_height) = (Some(500.0), Some(380.0));
+        (config.max_width, config.max_height) = (None, None);
+        config.resizable = false;
+        config.minimizable = false;
+        config.maximizable = false;
+        config.maximized = false;
+        config.fullscreen = false;
+        config.decorations = true;
+        config.visible = false;
+        config.center = false;
+        (config.x, config.y) = (None, None);
+        #[cfg(target_os = "macos")]
+        {
+            config.title_bar_style = tauri::TitleBarStyle::Visible;
+            config.hidden_title = false;
+            config.traffic_light_position = None;
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            parent.outer_position(),
+            parent.outer_size(),
+            parent.scale_factor(),
+        ) && scale > 0.0
+        {
+            let (x, y) = centered_on(
+                (
+                    f64::from(pos.x) / scale,
+                    f64::from(pos.y) / scale,
+                    f64::from(size.width) / scale,
+                    f64::from(size.height) / scale,
+                ),
+                EXPORT_PATTERN_SIZE,
+            );
+            (config.x, config.y) = (Some(x), Some(y));
+        }
+        let child = WebviewWindowBuilder::from_config(app, &config)?
+            .parent(&parent)?
+            .build()?;
+        if app.get_webview_window(owner).is_none() {
+            let _ = child.destroy();
+            return Err(tauri::Error::Io(std::io::Error::other(
+                "export window has closed",
+            )));
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Err(e) = hide_menu_bar(&child) {
+            log::warn!("could not hide the filename editor menu bar: {e}");
+        }
+        #[cfg(target_os = "windows")]
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            parent.outer_position(),
+            parent.outer_size(),
+            parent.scale_factor(),
+        ) && let Some((x, y)) = centered_physical_on(
+            (pos.x, pos.y, size.width, size.height),
+            EXPORT_PATTERN_SIZE,
+            scale,
+        ) {
+            let _ = child.set_position(tauri::PhysicalPosition { x, y });
+            if let Ok(outer) = child.outer_size()
+                && outer.width > 0
+                && outer.height > 0
+            {
+                let centre = |at: i32, of: u32, own: u32| {
+                    let gap = (i64::from(of) - i64::from(own)) / 2;
+                    i32::try_from(i64::from(at) + gap).unwrap_or(at)
+                };
+                let _ = child.set_position(tauri::PhysicalPosition {
+                    x: centre(pos.x, size.width, outer.width),
+                    y: centre(pos.y, size.height, outer.height),
+                });
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = fit_to_work_area(&child, false);
+        Ok(label.clone())
+    })();
+    if result.is_err() {
+        registry.forget_export_pattern(&label);
+        let _ = app.emit_to(
+            EventTarget::webview_window(owner),
+            EVENT_EXPORT_PATTERN_RESULT,
+            serde_json::json!({ "child": label, "pattern": null }),
+        );
+    }
+    result
+}
+
+/// Opens or reuses the workspace's resizable Quick Look window (TablePlus: Open in Window).
+#[cfg(desktop)]
+pub fn open_quick_look_window<R: Runtime>(
+    app: &AppHandle<R>,
+    owner: &str,
+    initial: serde_json::Value,
+) -> tauri::Result<QuickLookOpenResult> {
+    let registry = app.state::<WindowRegistry>();
+    let (label, reused) = registry
+        .reserve_quick_look(owner, initial.clone())
+        .ok_or_else(|| {
+            tauri::Error::Io(std::io::Error::other(
+                "Quick Look can only be opened from a workspace window",
+            ))
+        })?;
+    if reused {
+        if let Some(window) = app.get_webview_window(&label) {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        return Ok(QuickLookOpenResult {
+            child: label,
+            reused,
+        });
+    }
+    let result = (|| {
+        let parent = app.get_webview_window(owner).ok_or_else(|| {
+            tauri::Error::Io(std::io::Error::other("Quick Look owner has closed"))
+        })?;
+        let mut config = main_window_config(app);
+        config.label = label.clone();
+        config.title = "Quick Look".to_string();
+        (config.width, config.height) = QUICK_LOOK_SIZE;
+        #[cfg(target_os = "windows")]
+        {
+            // The app menu is attached during build and removed below. Reserve its height so the
+            // first Quick Look has the same content size as a later restored one.
+            config.height += WINDOWS_MENU_BAR_HEIGHT;
+        }
+        (config.min_width, config.min_height) = (Some(480.0), Some(320.0));
+        (config.max_width, config.max_height) = (None, None);
+        config.resizable = true;
+        config.minimizable = true;
+        config.maximizable = true;
+        config.maximized = false;
+        config.fullscreen = false;
+        config.decorations = true;
+        config.visible = false;
+        config.center = false;
+        (config.x, config.y) = (None, None);
+        #[cfg(target_os = "macos")]
+        {
+            config.title_bar_style = tauri::TitleBarStyle::Visible;
+            config.hidden_title = false;
+            config.traffic_light_position = None;
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            parent.outer_position(),
+            parent.outer_size(),
+            parent.scale_factor(),
+        ) && scale > 0.0
+        {
+            let (x, y) = centered_on(
+                (
+                    f64::from(pos.x) / scale,
+                    f64::from(pos.y) / scale,
+                    f64::from(size.width) / scale,
+                    f64::from(size.height) / scale,
+                ),
+                QUICK_LOOK_SIZE,
+            );
+            (config.x, config.y) = (Some(x), Some(y));
+        }
+        let child = WebviewWindowBuilder::from_config(app, &config)?
+            .parent(&parent)?
+            .build()?;
+        if app.get_webview_window(owner).is_none() {
+            let _ = child.destroy();
+            return Err(tauri::Error::Io(std::io::Error::other(
+                "Quick Look owner has closed",
+            )));
+        }
+        #[cfg(target_os = "windows")]
+        if let Err(error) = hide_menu_bar_preserving_inner_size(&child) {
+            log::warn!("could not hide the Quick Look menu bar: {error}");
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = hide_menu_bar(&child) {
+            log::warn!("could not hide the Quick Look menu bar: {error}");
+        }
+        #[cfg(target_os = "windows")]
+        if let (Ok(pos), Ok(size), Ok(scale)) = (
+            parent.outer_position(),
+            parent.outer_size(),
+            parent.scale_factor(),
+        ) && let Some((x, y)) = centered_physical_on(
+            (pos.x, pos.y, size.width, size.height),
+            QUICK_LOOK_SIZE,
+            scale,
+        ) {
+            let _ = child.set_position(tauri::PhysicalPosition { x, y });
+            if let Ok(outer) = child.outer_size()
+                && outer.width > 0
+                && outer.height > 0
+            {
+                let centre = |at: i32, of: u32, own: u32| {
+                    let gap = (i64::from(of) - i64::from(own)) / 2;
+                    i32::try_from(i64::from(at) + gap).unwrap_or(at)
+                };
+                let _ = child.set_position(tauri::PhysicalPosition {
+                    x: centre(pos.x, size.width, outer.width),
+                    y: centre(pos.y, size.height, outer.height),
+                });
+            }
+        }
+        let _ = fit_to_work_area(&child, false);
+        Ok(QuickLookOpenResult {
+            child: label.clone(),
+            reused,
+        })
+    })();
+    if result.is_err() {
+        registry.forget_quick_look(&label);
+    }
+    result
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickLookOpenResult {
+    pub child: String,
+    pub reused: bool,
 }
 
 /// Builds the Welcome screen's native provider picker as an owned child window.
@@ -1552,6 +2168,32 @@ pub fn on_page_load<R: Runtime>(
         }
         return;
     }
+    if payload.event() == tauri::webview::PageLoadEvent::Finished
+        && webview.label().starts_with(QUICK_LOOK_WINDOW_PREFIX)
+    {
+        if let Some(window) = app.get_webview_window(webview.label()) {
+            if let Err(error) = window.show() {
+                log::warn!("could not show Quick Look after loading: {error}");
+            }
+            if let Err(error) = window.set_focus() {
+                log::warn!("could not focus Quick Look after loading: {error}");
+            }
+        }
+        return;
+    }
+    if payload.event() == tauri::webview::PageLoadEvent::Started
+        && webview.label().starts_with(EXPORT_WINDOW_PREFIX)
+        && !webview.label().starts_with(EXPORT_PATTERN_WINDOW_PREFIX)
+    {
+        if let Some(registry) = app.try_state::<WindowRegistry>() {
+            for child in registry.forget_export_pattern(webview.label()) {
+                if let Some(window) = app.get_webview_window(&child) {
+                    let _ = window.destroy();
+                }
+            }
+        }
+        return;
+    }
     if payload.event() != tauri::webview::PageLoadEvent::Started || is_aux_window(webview.label()) {
         return;
     }
@@ -1569,6 +2211,16 @@ pub fn on_page_load<R: Runtime>(
         }
     }
     for child in registry.forget_export(webview.label()) {
+        if let Some(window) = app.get_webview_window(&child) {
+            let _ = window.destroy();
+        }
+    }
+    for child in registry.forget_export_pattern(webview.label()) {
+        if let Some(window) = app.get_webview_window(&child) {
+            let _ = window.destroy();
+        }
+    }
+    for child in registry.forget_quick_look(webview.label()) {
         if let Some(window) = app.get_webview_window(&child) {
             let _ = window.destroy();
         }
@@ -1593,6 +2245,75 @@ pub fn send_export_message<R: Runtime>(
     )
 }
 
+/// Sends a Quick Look message only between a workspace and its registered Quick Look child.
+pub fn send_quick_look_message<R: Runtime>(
+    app: &AppHandle<R>,
+    from: &str,
+    child: &str,
+    message: serde_json::Value,
+) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    let peer = registry
+        .quick_look_peer(from, child)
+        .ok_or_else(|| tauri::Error::Io(std::io::Error::other("invalid Quick Look window peer")))?;
+    app.emit_to(
+        EventTarget::webview_window(peer),
+        EVENT_QUICK_LOOK_MESSAGE,
+        serde_json::json!({ "child": child, "message": message }),
+    )
+}
+
+/// Closes a Quick Look window from its owning workspace after an explicit close request.
+pub fn close_quick_look_window<R: Runtime>(
+    app: &AppHandle<R>,
+    owner: &str,
+    child: &str,
+) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    if registry.quick_look_peer(owner, child).as_deref() != Some(child) {
+        return Err(tauri::Error::Io(std::io::Error::other(
+            "invalid Quick Look window owner",
+        )));
+    }
+    // Notify the owner before removing the peer mapping; the native destroy event can then be
+    // handled without leaving its draft-guard registration behind.
+    let _ = app.emit_to(
+        EventTarget::webview_window(owner),
+        EVENT_QUICK_LOOK_MESSAGE,
+        serde_json::json!({ "child": child, "message": { "type": "destroyed" } }),
+    );
+    registry.forget_quick_look(child);
+    match app.get_webview_window(child) {
+        Some(window) => window.destroy(),
+        None => Ok(()),
+    }
+}
+
+/// Completes the native filename editor and returns its accepted pattern to its registered owner.
+pub fn finish_export_pattern_window<R: Runtime>(
+    app: &AppHandle<R>,
+    child: &str,
+    pattern: Option<String>,
+) -> tauri::Result<()> {
+    let registry = app.state::<WindowRegistry>();
+    let owner = registry
+        .export_pattern_peer(child, child)
+        .ok_or_else(|| tauri::Error::Io(std::io::Error::other("invalid filename editor window")))?;
+    let emitted = app.emit_to(
+        EventTarget::webview_window(owner),
+        EVENT_EXPORT_PATTERN_RESULT,
+        serde_json::json!({ "child": child, "pattern": pattern }),
+    );
+    registry.forget_export_pattern(child);
+    let destroyed = match app.get_webview_window(child) {
+        Some(window) => window.destroy(),
+        None => Ok(()),
+    };
+    emitted?;
+    destroyed?;
+    Ok(())
+}
+
 /// Asks the Settings window, open or being built, to show `section` (none: nothing to ask).
 fn ask_settings_section<R: Runtime>(
     app: &AppHandle<R>,
@@ -1615,7 +2336,7 @@ fn build_settings_window<R: Runtime>(app: &AppHandle<R>, _from: Option<&str>) ->
     let mut config = main_window_config(app);
     config.label = SETTINGS_WINDOW.to_string();
     config.title = "Settings".to_string();
-    (config.width, config.height) = SETTINGS_SIZE;
+    (config.width, config.height) = SETTINGS_CONFIG_SIZE;
     (config.min_width, config.min_height) = (Some(SETTINGS_MIN_SIZE.0), Some(SETTINGS_MIN_SIZE.1));
     (config.max_width, config.max_height) = (None, None);
     config.resizable = true;
@@ -1663,7 +2384,10 @@ fn build_settings_window<R: Runtime>(app: &AppHandle<R>, _from: Option<&str>) ->
     config.visible = false;
     let window = WebviewWindowBuilder::from_config(app, &config)?.build()?;
     #[cfg(all(desktop, not(target_os = "macos")))]
-    if let Err(e) = own_title_bar(&window).and_then(|()| fit_to_work_area(&window, false)) {
+    if let Err(e) = own_title_bar(&window)
+        .and_then(|()| center_outer_frame_on_work_area(&window))
+        .and_then(|()| fit_to_work_area(&window, false))
+    {
         log::warn!("could not set up the Settings window: {e}");
     }
     log::info!("opened the Settings window");
@@ -1713,6 +2437,11 @@ pub fn open_window<R: Runtime>(
     let label = registry.reserve(&open_labels(app), handoff);
     let mut config = main_window_config(app);
     config.label = label.clone();
+    #[cfg(target_os = "windows")]
+    {
+        // These windows restore their size before the attached app menu is removed.
+        config.height += WINDOWS_MENU_BAR_HEIGHT;
+    }
     // Cascaded from the window it was opened from (the window-state plugin moves it to where
     // this window number was last, if it was open before).
     let from = target_label(app).and_then(|l| app.get_webview_window(&l));
@@ -1732,7 +2461,13 @@ pub fn open_window<R: Runtime>(
             return Err(e);
         }
     };
-    #[cfg(all(desktop, not(target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    if let Err(e) = own_title_bar_preserving_inner_size(&window)
+        .and_then(|()| fit_to_work_area(&window, true))
+    {
+        log::warn!("could not set up window {label}: {e}");
+    }
+    #[cfg(target_os = "linux")]
     if let Err(e) = own_title_bar(&window).and_then(|()| fit_to_work_area(&window, true)) {
         log::warn!("could not set up window {label}: {e}");
     }
@@ -1796,6 +2531,16 @@ pub fn own_title_bar<R: Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Res
     hide_menu_bar(window)
 }
 
+/// Windows workspace windows restore their saved geometry before the menu is removed.
+#[cfg(target_os = "windows")]
+fn own_title_bar_preserving_inner_size<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> tauri::Result<()> {
+    window.set_decorations(false)?;
+    window.set_shadow(true)?;
+    hide_menu_bar_preserving_inner_size(window)
+}
+
 /// Windows and Linux: hides the app menu bar Tauri gives every window. The hidden menu keeps its
 /// accelerators.
 #[cfg(all(desktop, not(target_os = "macos")))]
@@ -1815,6 +2560,24 @@ fn hide_menu_bar<R: Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<
                 }
             }
         })?;
+    }
+    Ok(())
+}
+
+/// Windows: window-state restores geometry before the native app menu is removed. Keep that
+/// restored inner size after `SetMenu(NULL)` so the next close does not save another menu-height.
+#[cfg(target_os = "windows")]
+fn hide_menu_bar_preserving_inner_size<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> tauri::Result<()> {
+    let inner_size = if window.is_maximized()? || window.is_fullscreen()? || window.is_minimized()? {
+        None
+    } else {
+        Some(window.inner_size()?)
+    };
+    window.hide_menu()?;
+    if let Some(size) = inner_size {
+        window.set_size(size)?;
     }
     Ok(())
 }
@@ -1874,6 +2637,36 @@ pub fn fit_to_work_area<R: Runtime>(
     Ok(())
 }
 
+/// Windows' `center` option centres the client area. Settings follows TablePlus by centring the
+/// complete frame inside the monitor's work area instead.
+#[cfg(all(desktop, not(target_os = "macos")))]
+fn center_outer_frame_on_work_area<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> tauri::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(monitor) = window.current_monitor()?.or(window.primary_monitor()?) else {
+            return Ok(());
+        };
+        let area = monitor.work_area();
+        let outer = window.outer_size()?;
+        let centered = |origin: i32, available: u32, requested: u32| {
+            let offset = (i64::from(available) - i64::from(requested)) / 2;
+            i32::try_from(i64::from(origin) + offset).unwrap_or(origin)
+        };
+        window.set_position(tauri::PhysicalPosition {
+            x: centered(area.position.x, area.size.width, outer.width),
+            y: centered(area.position.y, area.size.height, outer.height),
+        })?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        Ok(())
+    }
+}
+
 /// Window events the registry follows: focus (menu items act on the focused window) and a window
 /// going away (its connections are closed; a quit waiting on it may go on).
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
@@ -1887,7 +2680,10 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
         // window has the focus, and an Export window has no taskbar button to come back from. It
         // stays up unless its workspace was minimized (it goes along with that one).
         #[cfg(all(desktop, not(target_os = "macos")))]
-        WindowEvent::Resized(_) if window.label().starts_with(EXPORT_WINDOW_PREFIX) => {
+        WindowEvent::Resized(_)
+            if window.label().starts_with(EXPORT_WINDOW_PREFIX)
+                && !window.label().starts_with(EXPORT_PATTERN_WINDOW_PREFIX) =>
+        {
             let owner_minimized = registry
                 .export_owner(window.label())
                 .and_then(|owner| app.get_webview_window(&owner))
@@ -1901,6 +2697,13 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
         }
         WindowEvent::Destroyed => {
             let label = window.label().to_string();
+            if let Some(owner) = registry.export_pattern_peer(&label, &label) {
+                let _ = app.emit_to(
+                    EventTarget::webview_window(owner),
+                    EVENT_EXPORT_PATTERN_RESULT,
+                    serde_json::json!({ "child": label, "pattern": null }),
+                );
+            }
             if let Some(owner) = registry.connection_picker_owner(&label) {
                 let _ = app.emit_to(
                     EventTarget::webview_window(owner),
@@ -1926,7 +2729,32 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
                     serde_json::json!({ "child": label, "message": { "type": "destroyed" } }),
                 );
             }
+            if let Some(owner) = registry.quick_look_peer(&label, &label) {
+                let _ = app.emit_to(
+                    EventTarget::webview_window(owner),
+                    EVENT_QUICK_LOOK_MESSAGE,
+                    serde_json::json!({
+                        "child": label,
+                        "message": { "type": "destroyed" },
+                    }),
+                );
+            }
             for child in registry.forget_export(&label) {
+                if let Some(window) = app.get_webview_window(&child) {
+                    let _ = window.destroy();
+                }
+            }
+            for child in registry.forget_backup(&label) {
+                if let Some(window) = app.get_webview_window(&child) {
+                    let _ = window.destroy();
+                }
+            }
+            for child in registry.forget_export_pattern(&label) {
+                if let Some(window) = app.get_webview_window(&child) {
+                    let _ = window.destroy();
+                }
+            }
+            for child in registry.forget_quick_look(&label) {
                 if let Some(window) = app.get_webview_window(&child) {
                     let _ = window.destroy();
                 }

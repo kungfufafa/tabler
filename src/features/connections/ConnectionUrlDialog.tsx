@@ -9,6 +9,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import { SECRET_STORE } from "@/lib/platform";
 import { loadUrlSchemes, parseConnectionUrl, type ParsedConnectionUrl } from "./url";
 
@@ -29,6 +30,7 @@ export function ConnectionUrlDialog({
 }) {
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [promptRetry, setPromptRetry] = useState(0);
   // Set when the form takes over: closing must not move focus back to the launcher.
   const handedOver = useRef(false);
   const id = useId();
@@ -42,13 +44,14 @@ export function ConnectionUrlDialog({
     void loadUrlSchemes();
   }, [open]);
 
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const parse = (nextText: string) => {
     let parsed: ParsedConnectionUrl;
     try {
-      parsed = parseConnectionUrl(text);
+      parsed = parseConnectionUrl(nextText);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      setText(nextText);
+      setPromptRetry((value) => value + 1);
       return;
     }
     handedOver.current = true;
@@ -56,61 +59,110 @@ export function ConnectionUrlDialog({
     onParsed(parsed);
   };
 
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    parse(text);
+  };
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="sm:max-w-md"
-        onCloseAutoFocus={(e) => {
-          if (handedOver.current) e.preventDefault();
-        }}
-      >
-        <form onSubmit={submit} className="flex flex-col gap-4">
-          <DialogHeader>
-            <DialogTitle className="text-sm">New Connection from URL</DialogTitle>
-            <DialogDescription className="text-xs">
-              Paste a postgres://, mysql://, mariadb:// or sqlite:// URL. You can review it before
-              saving; passwords are stored in the {SECRET_STORE}.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex flex-col gap-1">
-            <Input
-              aria-label="Connection URL"
-              aria-invalid={error !== null}
-              aria-describedby={error ? `${id}-error` : undefined}
-              value={text}
-              onChange={(e) => {
-                setText(e.target.value);
-                setError(null);
-              }}
-              placeholder="postgresql://user:password@127.0.0.1:5432/database"
-              className="font-mono text-sm"
-              autoComplete="off"
-              spellCheck={false}
-              autoFocus
-            />
-            {error && (
-              <p id={`${id}-error`} role="alert" className="text-error text-xs leading-4">
-                {error}
-              </p>
-            )}
-            {/* The +ssh syntax is for the few who need it: an example on demand, not prose. */}
-            <details className="text-muted-foreground text-xs">
-              <summary className="w-fit cursor-default select-none">Over SSH</summary>
-              <p className="mt-1 font-mono break-all select-text">
-                postgresql+ssh://sshuser@sshhost/user@host/db
-              </p>
-            </details>
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" size="sm" disabled={text.trim() === ""}>
-              Continue
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <NativePromptGate
+      requestId={open ? `connection-url:${promptRetry}` : null}
+      spec={
+        open
+          ? {
+              title: "New Connection from URL",
+              message: `Paste a postgres://, mysql://, mariadb:// or sqlite:// URL. You can review it before saving; passwords are stored in the ${SECRET_STORE}.${error ? `\n\n${error}` : ""}`,
+              details: [
+                {
+                  label: "SSH URL example",
+                  text: "postgresql+ssh://sshuser@sshhost/user@host/db",
+                },
+              ],
+              fields: [
+                {
+                  id: "url",
+                  label: "Connection URL",
+                  type: "text",
+                  value: text,
+                  placeholder: "postgresql://user:password@127.0.0.1:5432/database",
+                  required: true,
+                },
+              ],
+              defaultButtonId: "continue",
+              buttons: [
+                { id: "cancel", label: "Cancel", variant: "outline" },
+                { id: "continue", label: "Continue" },
+              ],
+              width: 580,
+              height: 310,
+            }
+          : null
+      }
+      onResult={(result) => {
+        if (result?.buttonId !== "continue") {
+          onOpenChange(false);
+          return;
+        }
+        const nextText = typeof result.values.url === "string" ? result.values.url : "";
+        setText(nextText);
+        setError(null);
+        parse(nextText);
+      }}
+    >
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent
+          className="sm:max-w-md"
+          onCloseAutoFocus={(e) => {
+            if (handedOver.current) e.preventDefault();
+          }}
+        >
+          <form onSubmit={submit} className="flex flex-col gap-4">
+            <DialogHeader>
+              <DialogTitle className="text-sm">New Connection from URL</DialogTitle>
+              <DialogDescription className="text-xs">
+                Paste a postgres://, mysql://, mariadb:// or sqlite:// URL. You can review it before
+                saving; passwords are stored in the {SECRET_STORE}.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex flex-col gap-1">
+              <Input
+                aria-label="Connection URL"
+                aria-invalid={error !== null}
+                aria-describedby={error ? `${id}-error` : undefined}
+                value={text}
+                onChange={(e) => {
+                  setText(e.target.value);
+                  setError(null);
+                }}
+                placeholder="postgresql://user:password@127.0.0.1:5432/database"
+                className="font-mono text-sm"
+                autoComplete="off"
+                spellCheck={false}
+                autoFocus
+              />
+              {error && (
+                <p id={`${id}-error`} role="alert" className="text-error text-xs leading-4">
+                  {error}
+                </p>
+              )}
+              <details className="text-muted-foreground text-xs">
+                <summary className="w-fit cursor-default select-none">Over SSH</summary>
+                <p className="mt-1 font-mono break-all select-text">
+                  postgresql+ssh://sshuser@sshhost/user@host/db
+                </p>
+              </details>
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={text.trim() === ""}>
+                Continue
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </NativePromptGate>
   );
 }

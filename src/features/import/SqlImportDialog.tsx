@@ -37,6 +37,8 @@ import { cn } from "@/lib/utils";
 import { ENCODINGS, fileNameOf } from "./mapping";
 import { ImportTarget, importTargetText } from "./ImportTarget";
 import { closeImport, type ImportRequest } from "./store";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import type { NativePromptField, NativePromptSpec } from "@/features/dialogs/nativePrompt";
 
 const statements = (n: number) => `${formatCount(n)} statement${n === 1 ? "" : "s"}`;
 
@@ -189,212 +191,343 @@ export function SqlImportDialog({ request, path }: { request: ImportRequest; pat
   const encodingWarning = data
     ? invalidUtf8Warning(data.invalidUtf8, data.firstInvalidLine, selectedEncoding)
     : null;
+  const nativeFields: NativePromptField[] = running
+    ? []
+    : [
+        {
+          id: "encoding",
+          label: "Encoding",
+          type: "select",
+          value: selectedEncoding,
+          options: [
+            { value: "auto", label: `Auto Detect (${resolvedEncoding ?? "…"})` },
+            ...ENCODINGS.map((encoding) => ({ value: encoding.value, label: encoding.label })),
+          ],
+        },
+        {
+          id: "ignoreErrors",
+          label: "Ignore errors and continue",
+          type: "checkbox",
+          value: !stopOnError,
+        },
+      ];
+  const nativeDetails = [
+    {
+      label: "File",
+      text: `${fileName}\n${path}${data ? `\n${formatBytes(data.size)}${data.compressed ? " · gzip" : ""}` : ""}`,
+    },
+    ...(encodingWarning ? [{ label: "Encoding warning", text: encodingWarning }] : []),
+    ...(data
+      ? [
+          {
+            label: `SQL preview${data.previewMore ? " (first 100,000 characters)" : ""}`,
+            text: `${data.preview}${data.previewMore ? "\n\n…" : ""}`,
+            copy: true,
+          },
+        ]
+      : []),
+    ...(run
+      ? [
+          {
+            label: "Import progress",
+            text: run.progress
+              ? `${statements(run.progress.statements)} ran${run.progress.failed > 0 ? ` · ${formatCount(run.progress.failed)} failed` : ""}\n${formatBytes(run.progress.bytes)} of ${formatBytes(run.progress.totalBytes)}${run.cancelling ? "\nCanceling…" : ""}`
+              : run.cancelling
+                ? "Canceling the import…"
+                : "Starting the import…",
+          },
+        ]
+      : []),
+    ...(report
+      ? [
+          {
+            label: "Import report",
+            text: `${statements(report.executed)} ran${report.failed > 0 ? ` · ${formatCount(report.failed)} failed` : ""}${report.skipped > 0 ? ` · ${formatCount(report.skipped)} psql commands skipped` : ""}${report.stopped ? "\nStopped at the first error." : ""}${report.cancelled ? "\nCanceled." : ""}${report.notes.length > 0 ? `\n\nNotes\n${report.notes.join("\n")}` : ""}`,
+          },
+          ...report.errors.map((item) => ({
+            label: `Line ${formatCount(item.line)} · ${item.message}`,
+            text: item.sql,
+            copy: true,
+          })),
+        ]
+      : []),
+  ];
+  const nativeSpec: NativePromptSpec = {
+    title: report ? "SQL Import Report" : "Import SQL Dump",
+    message: [
+      `${data ? `Preview includes ${formatCount(data.statements.length)} statement snippets${data.more ? " or more" : ""}` : "Reading SQL dump"} · ${fileName}. Target: ${importTargetText(connectionId)}.`,
+      "Statements run one by one on this connection. For large or complex dumps use File ▸ Restore…, which runs the database's own tools.",
+      error,
+      run?.progress
+        ? `${statements(run.progress.statements)} ran · ${formatBytes(run.progress.bytes)} of ${formatBytes(run.progress.totalBytes)}${run.cancelling ? " · canceling" : ""}`
+        : null,
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
+    details: nativeDetails,
+    searchDetailsPlaceholder: report ? "Filter import errors…" : undefined,
+    closeDisabled: run !== null,
+    resizable: true,
+    width: 900,
+    height: 720,
+    minWidth: 700,
+    minHeight: 520,
+    fields: nativeFields,
+    defaultButtonId: run ? "cancel-import" : report ? "done" : "import",
+    shortcuts: !run && !report ? [{ combo: "Mod+Enter", buttonId: "import" }] : [],
+    buttons: run
+      ? [
+          {
+            id: "cancel-import",
+            label: run.cancelling ? "Canceling…" : "Cancel Import",
+            variant: "outline",
+            disabled: run.cancelling,
+            stayOpen: true,
+          },
+        ]
+      : report
+        ? [{ id: "done", label: "Done" }]
+        : [
+            { id: "cancel", label: "Cancel", variant: "outline" },
+            {
+              id: "import",
+              label: "Import",
+              disabled: !data || data.preview.trim().length === 0,
+            },
+          ],
+  };
+  const nativeRequestId = guarding
+    ? null
+    : `sql-import:${connectionId}:${path}:${run?.importId ?? (report ? "report" : "preview")}`;
 
   return (
-    <Dialog open onOpenChange={(open) => !open && close()}>
-      <DialogContent
-        className="flex h-[min(34rem,calc(100dvh-4rem))] flex-col gap-0 p-0 sm:max-w-[min(48rem,calc(100%-2rem))]"
-        showCloseButton={!running}
-        onInteractOutside={(e) => running && e.preventDefault()}
-        onEscapeKeyDown={(e) => running && e.preventDefault()}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !report) {
-            e.preventDefault();
-            void start();
-          }
-        }}
-      >
-        <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
-          <DialogTitle className="flex items-center gap-2 text-sm">
-            <FileUp aria-hidden className="text-brand size-4 shrink-0" />
-            Import SQL Dump
-          </DialogTitle>
-          <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">
-            <span className="text-foreground truncate font-mono" title={path}>
-              {fileName}
-            </span>
-            {data && (
-              <span className="shrink-0">
-                · {formatBytes(data.size)}
-                {data.compressed ? " (gzip)" : ""}
-              </span>
-            )}
-          </DialogDescription>
-          <ImportTarget connectionId={connectionId} />
-        </DialogHeader>
-
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4">
-          {report ? (
-            <div className="flex min-h-0 flex-1 flex-col gap-2">
-              <p className="text-xs">
-                {statements(report.executed)} ran
-                {report.failed > 0 && (
-                  <>
-                    , <span className="text-error">{formatCount(report.failed)} failed</span>
-                  </>
-                )}
-                {report.stopped ? " — the import stopped at the first error." : "."}
-                {report.skipped > 0 && ` ${formatCount(report.skipped)} psql commands skipped.`}
-              </p>
-              {report.notes.length > 0 && (
-                <ul aria-label="Notes" className="flex flex-col gap-1">
-                  {report.notes.map((n) => (
-                    <li key={n} className="flex items-start gap-1.5 text-xs">
-                      <TriangleAlert aria-hidden className="text-warning mt-px size-3.5 shrink-0" />
-                      <span>{n}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              <ul
-                aria-label="Errors"
-                hidden={report.errors.length === 0}
-                className="selectable border-border min-h-0 flex-1 divide-y overflow-y-auto rounded-md border"
-              >
-                {report.errors.map((e) => (
-                  <li key={e.index} className="flex flex-col gap-1 px-2 py-1.5">
-                    <span className="text-error text-xs">
-                      Line {formatCount(e.line)}: {e.message}
-                    </span>
-                    <pre className="text-muted-foreground line-clamp-3 font-mono text-[11.5px] leading-4 whitespace-pre-wrap">
-                      {e.sql}
-                    </pre>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : preview.isError ? (
-            <FormError>{preview.error.message}</FormError>
-          ) : !data ? (
-            <QuietStatus delay={400}>Reading the file</QuietStatus>
-          ) : (
-            <>
-              <div className="flex items-center justify-between gap-3">
-                <span className="text-muted-foreground text-xs">
-                  Preview{data.previewMore ? " (first 100,000 characters)" : ""}
+    <NativePromptGate
+      requestId={nativeRequestId}
+      spec={nativeSpec}
+      onValuesChange={(values) => {
+        if (typeof values.encoding === "string")
+          setSelectedEncoding(values.encoding as TextEncoding | "auto");
+        if (typeof values.ignoreErrors === "boolean") setStopOnError(!values.ignoreErrors);
+      }}
+      onAction={(buttonId) => {
+        if (buttonId === "cancel-import") void cancel();
+      }}
+      onResult={(result) => {
+        if (result?.buttonId === "import") void start();
+        else if (result?.buttonId === "done") closeImport();
+        else close();
+      }}
+    >
+      {guarding ? null : (
+        <Dialog open onOpenChange={(open) => !open && close()}>
+          <DialogContent
+            className="flex h-[min(34rem,calc(100dvh-4rem))] flex-col gap-0 p-0 sm:max-w-[min(48rem,calc(100%-2rem))]"
+            showCloseButton={!running}
+            onInteractOutside={(e) => running && e.preventDefault()}
+            onEscapeKeyDown={(e) => running && e.preventDefault()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !report) {
+                e.preventDefault();
+                void start();
+              }
+            }}
+          >
+            <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
+              <DialogTitle className="flex items-center gap-2 text-sm">
+                <FileUp aria-hidden className="text-brand size-4 shrink-0" />
+                Import SQL Dump
+              </DialogTitle>
+              <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">
+                <span className="text-foreground truncate font-mono" title={path}>
+                  {fileName}
                 </span>
-                <div className="flex items-center gap-2">
-                  <span className="text-muted-foreground text-xs">Encoding</span>
-                  <Select
-                    value={selectedEncoding}
-                    onValueChange={(v) => setSelectedEncoding(v as TextEncoding | "auto")}
-                    disabled={running}
-                  >
-                    <SelectTrigger aria-label="Encoding" size="sm" className="h-7 w-44 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto" className="text-xs">
-                        Auto Detect ({resolvedEncoding ?? "…"})
-                      </SelectItem>
-                      {ENCODINGS.map((option) => (
-                        <SelectItem key={option.value} value={option.value} className="text-xs">
-                          {option.label}
-                        </SelectItem>
+                {data && (
+                  <span className="shrink-0">
+                    · {formatBytes(data.size)}
+                    {data.compressed ? " (gzip)" : ""}
+                  </span>
+                )}
+              </DialogDescription>
+              <ImportTarget connectionId={connectionId} />
+            </DialogHeader>
+
+            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4">
+              {report ? (
+                <div className="flex min-h-0 flex-1 flex-col gap-2">
+                  <p className="text-xs">
+                    {statements(report.executed)} ran
+                    {report.failed > 0 && (
+                      <>
+                        , <span className="text-error">{formatCount(report.failed)} failed</span>
+                      </>
+                    )}
+                    {report.stopped ? " — the import stopped at the first error." : "."}
+                    {report.skipped > 0 && ` ${formatCount(report.skipped)} psql commands skipped.`}
+                  </p>
+                  {report.notes.length > 0 && (
+                    <ul aria-label="Notes" className="flex flex-col gap-1">
+                      {report.notes.map((n) => (
+                        <li key={n} className="flex items-start gap-1.5 text-xs">
+                          <TriangleAlert
+                            aria-hidden
+                            className="text-warning mt-px size-3.5 shrink-0"
+                          />
+                          <span>{n}</span>
+                        </li>
                       ))}
-                    </SelectContent>
-                  </Select>
+                    </ul>
+                  )}
+                  <ul
+                    aria-label="Errors"
+                    hidden={report.errors.length === 0}
+                    className="selectable border-border min-h-0 flex-1 divide-y overflow-y-auto rounded-md border"
+                  >
+                    {report.errors.map((e) => (
+                      <li key={e.index} className="flex flex-col gap-1 px-2 py-1.5">
+                        <span className="text-error text-xs">
+                          Line {formatCount(e.line)}: {e.message}
+                        </span>
+                        <pre className="text-muted-foreground line-clamp-3 font-mono text-[11.5px] leading-4 whitespace-pre-wrap">
+                          {e.sql}
+                        </pre>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
-              </div>
-              {encodingWarning && (
-                <div role="note" className="flex items-start gap-1.5 text-xs">
-                  <TriangleAlert aria-hidden className="text-warning mt-px size-3.5 shrink-0" />
-                  {encodingWarning}
+              ) : preview.isError ? (
+                <FormError>{preview.error.message}</FormError>
+              ) : !data ? (
+                <QuietStatus delay={400}>Reading the file</QuietStatus>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-muted-foreground text-xs">
+                      Preview{data.previewMore ? " (first 100,000 characters)" : ""}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-muted-foreground text-xs">Encoding</span>
+                      <Select
+                        value={selectedEncoding}
+                        onValueChange={(v) => setSelectedEncoding(v as TextEncoding | "auto")}
+                        disabled={running}
+                      >
+                        <SelectTrigger aria-label="Encoding" size="sm" className="h-7 w-44 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="auto" className="text-xs">
+                            Auto Detect ({resolvedEncoding ?? "…"})
+                          </SelectItem>
+                          {ENCODINGS.map((option) => (
+                            <SelectItem key={option.value} value={option.value} className="text-xs">
+                              {option.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+                  {encodingWarning && (
+                    <div role="note" className="flex items-start gap-1.5 text-xs">
+                      <TriangleAlert aria-hidden className="text-warning mt-px size-3.5 shrink-0" />
+                      {encodingWarning}
+                    </div>
+                  )}
+                  <pre
+                    data-testid="sql-preview"
+                    className="selectable border-border bg-surface-2 min-h-24 flex-1 overflow-auto rounded-md border px-2 py-1.5 font-mono text-[11.5px] leading-4 whitespace-pre-wrap"
+                  >
+                    {data.preview}
+                    {data.previewMore ? "\n\n…" : ""}
+                  </pre>
+                </>
+              )}
+              {!report && (
+                <div className="flex flex-col gap-1">
+                  <label className="flex h-7 cursor-default items-center gap-2 text-xs">
+                    <Checkbox
+                      checked={!stopOnError}
+                      disabled={running}
+                      onCheckedChange={(v) => setStopOnError(v !== true)}
+                    />
+                    Ignore errors and continue
+                  </label>
+                  <p className="text-muted-foreground text-xs leading-4">
+                    The statements run one by one on this connection. For large or complex dumps use
+                    File ▸ Restore…, which runs the database’s own tools.
+                  </p>
                 </div>
               )}
-              <pre
-                data-testid="sql-preview"
-                className="selectable border-border bg-surface-2 min-h-24 flex-1 overflow-auto rounded-md border px-2 py-1.5 font-mono text-[11.5px] leading-4 whitespace-pre-wrap"
-              >
-                {data.preview}
-                {data.previewMore ? "\n\n…" : ""}
-              </pre>
-            </>
-          )}
-          {!report && (
-            <div className="flex flex-col gap-1">
-              <label className="flex h-7 cursor-default items-center gap-2 text-xs">
-                <Checkbox
-                  checked={!stopOnError}
-                  disabled={running}
-                  onCheckedChange={(v) => setStopOnError(v !== true)}
-                />
-                Ignore errors and continue
-              </label>
-              <p className="text-muted-foreground text-xs leading-4">
-                The statements run one by one on this connection. For large or complex dumps use
-                File ▸ Restore…, which runs the database’s own tools.
-              </p>
             </div>
-          )}
-        </div>
 
-        <DialogFooter className="m-0 shrink-0 flex-row items-center">
-          <div className="min-w-0 flex-1">
-            {run ? (
-              <div role="status" aria-live="polite" className="flex min-w-0 flex-col gap-1">
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="tabular-nums">
-                    {statements(progress?.statements ?? 0)}
-                    {progress && progress.failed > 0
-                      ? ` · ${formatCount(progress.failed)} failed`
-                      : ""}
-                    {progress
-                      ? ` · ${formatBytes(progress.bytes)} of ${formatBytes(progress.totalBytes)}`
-                      : ""}
-                    {run.cancelling ? " · canceling…" : ""}
-                  </span>
-                </div>
-                <div className="bg-surface-2 h-1 w-56 overflow-hidden rounded-full">
-                  {/* Before the first progress event the size read is not known yet: a pulsing
+            <DialogFooter className="m-0 shrink-0 flex-row items-center">
+              <div className="min-w-0 flex-1">
+                {run ? (
+                  <div role="status" aria-live="polite" className="flex min-w-0 flex-col gap-1">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="tabular-nums">
+                        {statements(progress?.statements ?? 0)}
+                        {progress && progress.failed > 0
+                          ? ` · ${formatCount(progress.failed)} failed`
+                          : ""}
+                        {progress
+                          ? ` · ${formatBytes(progress.bytes)} of ${formatBytes(progress.totalBytes)}`
+                          : ""}
+                        {run.cancelling ? " · canceling…" : ""}
+                      </span>
+                    </div>
+                    <div className="bg-surface-2 h-1 w-56 overflow-hidden rounded-full">
+                      {/* Before the first progress event the size read is not known yet: a pulsing
                       partial fill says the import is under way rather than an empty, stuck bar. */}
-                  <div
-                    className={cn(
-                      "bg-brand h-full rounded-full",
-                      pct === null && "w-1/3 animate-pulse",
-                    )}
-                    style={pct === null ? undefined : { width: `${pct}%` }}
-                  />
-                </div>
+                      <div
+                        className={cn(
+                          "bg-brand h-full rounded-full",
+                          pct === null && "w-1/3 animate-pulse",
+                        )}
+                        style={pct === null ? undefined : { width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : error ? (
+                  <FormError clamp title={error}>
+                    {error}
+                  </FormError>
+                ) : null}
               </div>
-            ) : error ? (
-              <FormError clamp title={error}>
-                {error}
-              </FormError>
-            ) : null}
-          </div>
-          {run ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => void cancel()}
-              disabled={run.cancelling}
-            >
-              Cancel Import
-            </Button>
-          ) : report ? (
-            <Button type="button" size="sm" onClick={() => closeImport()}>
-              Done
-            </Button>
-          ) : (
-            <>
-              <Button type="button" variant="outline" size="sm" onClick={close}>
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                disabled={!data || data.preview.trim().length === 0}
-                onClick={() => void start()}
-              >
-                Import
-                <KbdHint combo="Mod+Enter" />
-              </Button>
-            </>
-          )}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+              {run ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void cancel()}
+                  disabled={run.cancelling}
+                >
+                  Cancel Import
+                </Button>
+              ) : report ? (
+                <Button type="button" size="sm" onClick={() => closeImport()}>
+                  Done
+                </Button>
+              ) : (
+                <>
+                  <Button type="button" variant="outline" size="sm" onClick={close}>
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={!data || data.preview.trim().length === 0}
+                    onClick={() => void start()}
+                  >
+                    Import
+                    <KbdHint combo="Mod+Enter" />
+                  </Button>
+                </>
+              )}
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+    </NativePromptGate>
   );
 }

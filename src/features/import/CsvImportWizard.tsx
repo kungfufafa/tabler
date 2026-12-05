@@ -180,7 +180,19 @@ interface RunState {
  * an array of objects or NDJSON) goes through the same wizard: its keys are the columns, matched
  * by name; null and missing keys are NULL; only the encoding is a reading option.
  */
-export function CsvImportWizard({ request, path }: { request: ImportRequest; path: string }) {
+export function CsvImportWizard({
+  request,
+  path,
+  onClose,
+  windowed = false,
+  onNativeReady,
+}: {
+  request: ImportRequest;
+  path: string;
+  onClose?: () => void;
+  windowed?: boolean;
+  onNativeReady?: () => void;
+}) {
   const { connectionId } = request;
   const json = request.kind === "json";
   const kindLabel = json ? "JSON" : "CSV";
@@ -372,8 +384,9 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
     (json || csvIssue === null) &&
     (creating || meta.isSuccess);
 
+  const closeWizard = () => (onClose ? onClose() : closeImport());
   const close = () => {
-    if (!running) closeImport();
+    if (!running) closeWizard();
   };
   // Escape, a click outside and ✕ ask first once settings were changed; the Cancel button is an
   // explicit choice and still closes at once.
@@ -382,6 +395,35 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
     onClose: close,
     what: "the import settings",
   });
+  const windowCloseRef = useRef({ running, requestClose: guard.requestClose });
+  windowCloseRef.current = { running, requestClose: guard.requestClose };
+
+  useEffect(() => {
+    if (!windowed) return;
+    let gone = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
+      const stop = await getCurrentWindow().onCloseRequested((event) => {
+        event.preventDefault();
+        if (windowCloseRef.current.running) {
+          toast.warning("The import is still running", {
+            description: "Cancel the import or wait for it to finish before closing this window.",
+          });
+          return;
+        }
+        windowCloseRef.current.requestClose();
+      });
+      if (gone) stop();
+      else {
+        unlisten = stop;
+        onNativeReady?.();
+      }
+    });
+    return () => {
+      gone = true;
+      unlisten?.();
+    };
+  }, [windowed, onNativeReady]);
 
   const start = async () => {
     if (!canImport || !data || starting.current) return;
@@ -476,7 +518,7 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
               ? `${rows} were already imported into ${table.name}.`
               : "Nothing was imported.",
         });
-        closeImport();
+        closeWizard();
       } else if (report.rowsSkipped > 0 || report.notes.length > 0) {
         const skippedRows =
           report.rowsSkipped > 0
@@ -486,12 +528,12 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
           description: skippedText(report),
           duration: 15_000,
         });
-        closeImport();
+        closeWizard();
       } else {
         toast.success(`Imported ${rows}`, {
           description: `${data.fileName} → ${table.name}${report.createdTable ? " (new table)" : ""} · ${importTargetText(connectionId, table.schema)}`,
         });
-        closeImport();
+        closeWizard();
       }
     } catch (e) {
       const message = toIpcError(e).message;
@@ -522,8 +564,11 @@ export function CsvImportWizard({ request, path }: { request: ImportRequest; pat
   return (
     <Dialog open onOpenChange={guard.onOpenChange}>
       <DialogContent
-        className="flex max-h-[min(760px,calc(100dvh-4rem))] flex-col gap-0 p-0 sm:max-w-[min(980px,calc(100%-2rem))]"
-        showCloseButton={!running}
+        className={cn(
+          "flex max-h-[min(760px,calc(100dvh-4rem))] flex-col gap-0 p-0 sm:max-w-[min(980px,calc(100%-2rem))]",
+          windowed && "h-dvh max-h-dvh w-dvw max-w-none rounded-none border-0 sm:max-w-none",
+        )}
+        showCloseButton={!windowed && !running}
         onInteractOutside={(e) => running && e.preventDefault()}
         onEscapeKeyDown={(e) => {
           if (running) e.preventDefault();

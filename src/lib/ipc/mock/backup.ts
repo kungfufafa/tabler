@@ -11,6 +11,7 @@ import type { DumpBinary } from "../bindings/DumpBinary";
 import type { DumpTool } from "../bindings/DumpTool";
 import type { ParsedVersion } from "../bindings/ParsedVersion";
 import type { RestoreFileInfo } from "../bindings/RestoreFileInfo";
+import type { TableSummary } from "../bindings/TableSummary";
 import { mockCheckHostKey } from "./export";
 import { mockError, mockInvoke, mockLatency, registerMock } from "./transport";
 
@@ -146,6 +147,62 @@ registerMock("backup_inspect_target", async ({ profileId }) => {
     live: live !== undefined,
   } satisfies BackupTarget;
 });
+
+registerMock("backup_inspect_database_tables", async ({ profileId, database }) => {
+  const p = await profileOf(profileId);
+  if (p.driver === "sqlite")
+    mockError("UNSUPPORTED", "Sync Database supports PostgreSQL and MySQL connections");
+  const name = String(database ?? "").trim();
+  if (!name) mockError("INVALID_INPUT", "choose a database");
+  if (
+    p.driver === "mysql" &&
+    ["information_schema", "mysql", "performance_schema", "sys"].includes(name.toLowerCase())
+  )
+    mockError("UNSUPPORTED", `Sync Database does not copy the MySQL system database ${name}`);
+  if (!databasesOf(p).includes(name)) mockError("NOT_FOUND", `database ${name}`);
+  await sleep(mockLatency === 0 ? 0 : 300);
+  mockCheckHostKey(p.id, p.ssh);
+  if ((p.host ?? "").includes("bad"))
+    mockError("CONNECT_FAILED", `could not connect to ${p.host}:${p.port}: connection refused`);
+  const schema = p.driver === "postgres" ? "public" : name;
+  const tables: TableSummary[] = [
+    { name: "users", schema, kind: "table", rowEstimate: 1000, sizeBytes: 65536, comment: null },
+    { name: "orders", schema, kind: "table", rowEstimate: 3500, sizeBytes: 131072, comment: null },
+    {
+      name: "order_items",
+      schema,
+      kind: "table",
+      rowEstimate: 8200,
+      sizeBytes: 262144,
+      comment: null,
+    },
+    {
+      name: "active_users",
+      schema,
+      kind: "view",
+      rowEstimate: null,
+      sizeBytes: null,
+      comment: null,
+    },
+  ];
+  return tables;
+});
+
+registerMock("backup_inspect_database_dependencies", async ({ profileId, database }) => {
+  const p = await profileOf(profileId);
+  const schema = p.driver === "postgres" ? "public" : String(database ?? "").trim();
+  return [
+    [schema, "orders", schema, "users", "requires"],
+    [schema, "order_items", schema, "orders", "requires"],
+    [schema, "active_users", schema, "users", "requires"],
+  ] satisfies [string, string, string, string, string][];
+});
+
+registerMock(
+  "backup_sync_temp_path",
+  async ({ driver }) => `/Users/me/Tabler/Sync/sync-mock.${driver === "postgres" ? "dump" : "sql"}`,
+);
+registerMock("backup_cleanup_sync_dump", async () => undefined);
 
 /** Pretend detection: by name (the backend reads the file's first bytes). */
 export function mockFileInfo(path: string): RestoreFileInfo {

@@ -302,7 +302,7 @@ Latest observed order in TablePlus Windows 27.2 (2026-11-06; [menu screenshot](t
 - [ ] **Export ▸**: **Export Tables…** (`Ctrl+Shift+E`) and **Export this Table with Column Selection…** — [submenu screenshot](tableplus-windows-2026-11-06-transfer/screenshots/02-export-submenu.jpeg)
 - [ ] **Import ▸** with **From CSV…**, **From JSON…** and **From SQL dump…** — [docs/import-and-export](https://docs.tableplus.com/gui-tools/import-and-export)
 - [ ] **New ▸**
-- [ ] **Copy Script As ▸ CREATION / DROP / TRUNCATE / Laravel Migration**. Originally the Dump Table plugin, later "copy as creation". Only the clicked table is used — [docs/plugin](https://docs.tableplus.com/utilities/plugin), #3619, #3495, #3467
+- [ ] **Copy Script As ▸ CREATION / DROP / TRUNCATE / Select Top 100 / Laravel Migration**. Originally the Dump Table plugin, later "copy as creation". Only the clicked table is used — [left sidebar docs](https://tableplus.com/docs/gui-tools/the-interface/left-sidebar), [docs/plugin](https://docs.tableplus.com/utilities/plugin), #3619, #3495, #3467
 - [ ] **Clone…** — duplicates the table (structure + data, Sequel-Pro style). It drops FKs and cannot choose a target schema — #2388, #1680, #2519, #3573
 - [ ] **Truncate…** ⌥⌫
 - [ ] **Delete…** ⌘⌫ (the docs also allow just pressing Delete) — [docs/table](https://docs.tableplus.com/gui-tools/working-with-table/table)
@@ -932,7 +932,7 @@ Primary sources: [docs/shortcut-keys](https://docs.tableplus.com/utilities/short
 - [ ] **Tools → Manage Plugins…** (⌘L) in the newer Windows menu; older docs call it Plugin → Manage Plugins… — [docs/plugin](https://docs.tableplus.com/utilities/plugin), #44, #636, #2012, b330, org repos
   - Official plugins:
     - **SQL Formatter** (Plugin → SQL Format, ⌃I)
-    - **Dump Table** (Copy Script As: CREATION / DROP / TRUNCATE / Laravel Migration)
+    - **Dump Table** (Copy Script As: CREATION / DROP / TRUNCATE / Select Top 100 / Laravel Migration)
     - **Open URL**
     - **Diagram** (generate an ER diagram from the sidebar; export PNG/SVG)
     - dummies data, copy-as-update-statement, uuid-generator
@@ -946,6 +946,8 @@ Primary sources: [docs/shortcut-keys](https://docs.tableplus.com/utilities/short
 ### 11.6 AI / LLM, MCP
 
 - [ ] LLM chat on the right sidebar (b624). Only the table/view **structure** is sent to the LLM, never row data. Providers: OpenAI, Anthropic, GitHub Copilot, DeepSeek, local LLMs, Codex CLI. Custom agents (b742) — [docs/llm-plugin](https://docs.tableplus.com/llm-plugin), b624, b718, b742
+- Tabler implementation note: GitHub Copilot uses the locally installed Copilot CLI over ACP, which GitHub currently documents as public preview. Sign-in and model IDs follow the CLI's [ACP](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server), [authentication](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli), and [model](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference#supported-models) documentation; Windows runtime parity still needs an end-to-end check.
+- [ ] In the Assistant composer, **Return sends** and **Shift+Return inserts a line**; its menu includes New Chat, Clear Chat, and searchable, resumable History — [LLM Plugin guide](https://tableplus.com/docs/llm-plugin)
 - [ ] **TablePlus MCP server** (b718); one-click install into Claude Code / Codex / Cursor / VS Code (b818). Safe-mode exemptions were initially ignored for MCP queries — #3902, #3909
 
 ### 11.7 Misc

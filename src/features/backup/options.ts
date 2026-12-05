@@ -350,8 +350,11 @@ const strings = (v: unknown): string[] | null =>
         .filter((x) => x !== "")
         .slice(0, 64)
     : null;
+const isAbsolutePath = (value: string): boolean =>
+  value.startsWith("/") || /^[a-z]:[\\/]/i.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value);
+
 const pathOrNull = (v: unknown): string | null =>
-  typeof v === "string" && v.startsWith("/") ? v : null;
+  typeof v === "string" && isAbsolutePath(v) ? v : null;
 
 function readStored(storage: StorageLike | null): Stored {
   const empty: Stored = { backup: {}, restore: {}, lastDir: null };

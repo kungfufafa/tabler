@@ -112,7 +112,7 @@ describe("reference shortcuts", () => {
     expect(grid.find((r) => r.label.startsWith("Edit Cell"))).toEqual({
       id: "ref:Enter",
       label: "Edit Cell (typing does not edit)",
-      keys: ["Enter", "F2"],
+      keys: ["Enter", "Tab"],
     });
     expect(grid.find((r) => r.label === "Select the Row Above / Below")?.keys).toEqual([
       "Up",
@@ -126,7 +126,6 @@ describe("reference shortcuts", () => {
     expect(grid.find((r) => r.label === "Previous / Next Cell in the Row")?.keys).toEqual([
       "Left",
       "Right",
-      "Tab",
       "Shift+Tab",
     ]);
     expect(grid.find((r) => r.id === "grid.delete-rows")).toEqual({
@@ -167,7 +166,7 @@ describe("reference shortcuts", () => {
     expect(labels("comment")).toEqual(["Toggle Line Comment", "Toggle Block Comment"]);
     expect(labels("⌘/")).toEqual(["Toggle Line Comment"]);
     expect(labels("cell editor escape")).toEqual(["Cancel the Edit"]);
-    expect(labels("f2")).toEqual(["Edit Cell (typing does not edit)"]);
+    expect(labels("f2")).toEqual([]);
     expect(labels("ref:")).toEqual([]);
   });
 

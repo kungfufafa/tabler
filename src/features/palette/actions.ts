@@ -30,6 +30,13 @@ export type ActionId =
   /** The palette narrowed to the saved connections (⇧⌘K). */
   | "palette.connections"
   | "settings.open"
+  | "language.auto"
+  | "language.en-US"
+  | "language.vi"
+  | "language.zh-CN"
+  | "language.ja"
+  | "language.fr"
+  | "language.de"
   | "ui.toggle-sidebar"
   | "ui.toggle-inspector"
   | "ui.toggle-console"
@@ -44,6 +51,8 @@ export type ActionId =
   | "connection.reconnect"
   /** Connection ▸ New…: opens the saved-profile picker. */
   | "connection.new"
+  /** Connection ▸ Import Connection…: picks a Tabler or TablePlus profile export. */
+  | "connection.import"
   /** Connection ▸ Edit…: edits the active workspace's saved profile. */
   | "connection.edit"
   | "grid.commit"
@@ -128,6 +137,12 @@ export type ActionId =
   /** File ▸ Backup… / Restore…: the backup window (pg_dump / mysqldump and friends). */
   | "backup.open"
   | "restore.open"
+  | "sync.open"
+  | "sync.schedules"
+  /** Tools ▸ Schedule Task History… (recent scheduled database sync runs). */
+  | "sync.task-history"
+  /** Tools ▸ MCP Activity… (recent SQL statements issued by MCP clients). */
+  | "mcp.activity"
   | "export.open"
   /** File ▸ Import ▸ From CSV… / From SQL dump… into the active connection. */
   | "import.csv"

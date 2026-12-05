@@ -1,6 +1,7 @@
 import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { useContext, useEffect } from "react";
 import { toast } from "sonner";
+import { startImportConnections } from "@/features/connections/ioStore";
 import { openConnectionDialog } from "@/features/connections/store";
 import { profileKeys } from "@/features/connections/useConnections";
 import { openNewQueryTab } from "@/features/editor/newTab";
@@ -134,6 +135,7 @@ export function useDefaultActions(): void {
         usePaletteStore.getState().toggle("connections"),
       ),
       actions.register("connection.new", () => openConnectionDialog()),
+      actions.register("connection.import", startImportConnections),
       actions.register("connection.edit", async () => {
         const connectionId = workspace();
         const profileId = connectionId

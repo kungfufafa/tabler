@@ -556,7 +556,7 @@ export function SchemaTree({
     newItem: (what: Parameters<typeof runNew>[1]) => runNew(ctxFor(schema), what),
   });
   const newHandlers = newIn();
-  /** New ▸ offers Group… where the sidebar keeps groups. */
+  /** New ▸ offers New group where the sidebar keeps groups. */
   const hasGroups = pinScope !== null;
   const overviewOf = (schema: string | null | undefined) => {
     const s = schema ?? currentSchema;
@@ -860,7 +860,7 @@ export function SchemaTree({
         readOnly,
         count: tables.length,
         truncatable: tables.filter(canTruncate).length,
-        scriptable: tables.filter((x) => isAlterable(x.kind)).length,
+        scriptable: isAlterable(t.kind) ? 1 : 0,
         droppable: tables.filter(canDrop).length,
         isTable: isAlterable(t.kind),
         allPinned: pinScope === null ? null : tables.every((x) => pinned.has(tableKey(x))),
@@ -894,10 +894,7 @@ export function SchemaTree({
         drop: () => dropTables(tables, {}),
         copyScript: (kind) =>
           kind === "laravel"
-            ? void copyLaravelMigrations(
-                ctx,
-                tables.filter((x) => isAlterable(x.kind)),
-              )
+            ? void copyLaravelMigrations(ctx, [t])
             : void copyTableScript(ctx, t, kind),
         generateDiagram: () =>
           openDiagram({

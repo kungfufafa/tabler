@@ -88,7 +88,7 @@ function Footer({ children, left }: { children: ReactNode; left?: ReactNode }) {
 const RESTORE_TOOLS: RestoreTool[] = ["psql", "pg_restore", "mysql"];
 
 /** The window's form: connections | databases | options (backup or restore). */
-function BackupForm({ request }: { request: BackupRequest }) {
+export function BackupForm({ request }: { request: BackupRequest }) {
   const mode = request.mode;
   const qc = useQueryClient();
   const run = useBackupStore((s) => s.run);

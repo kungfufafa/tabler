@@ -90,6 +90,7 @@ const ENTRY_FEATURE: Readonly<Record<string, Feature>> = {
   truncate: "truncateTable",
   delete: "dropTable",
   "script-creation": "tableDdl",
+  "script-select-top-100": "structureView",
   "script-drop": "dropTable",
   "script-truncate": "truncateTable",
   "script-laravel": "laravelMigration",
@@ -100,6 +101,11 @@ const ENTRY_FEATURE: Readonly<Record<string, Feature>> = {
 };
 
 const NEEDED: readonly Feature[] = [...new Set(Object.values(ENTRY_FEATURE))];
+const SQLITE_DISABLED_NEW_ITEMS: ReadonlySet<string> = new Set([
+  "new-materializedView",
+  "new-function",
+  "new-procedure",
+]);
 
 /** Entries that write a core dialect's SQL in the renderer: none for another engine's session. */
 const CORE_SQL_ENTRIES: ReadonlySet<string> = new Set([
@@ -122,6 +128,7 @@ export function withFeatures(
   entries: MenuEntry[],
   features: readonly Feature[] | undefined,
   coreSql = true,
+  keepDisabledIds?: ReadonlySet<string>,
 ): MenuEntry[] {
   // A core session offers them all: its menus stay exactly as they were.
   if (coreSql && (!features || NEEDED.every((f) => features.includes(f)))) return entries;
@@ -136,9 +143,10 @@ export function withFeatures(
       if (out.length > 0 && out.at(-1)!.kind !== "separator") out.push(e);
       continue;
     }
-    if (!offered(e.id)) continue;
+    if (!(e.kind === "item" && e.disabled && keepDisabledIds?.has(e.id)) && !offered(e.id))
+      continue;
     if (e.kind === "sub") {
-      const items = withFeatures(e.items, features, coreSql);
+      const items = withFeatures(e.items, features, coreSql, keepDisabledIds);
       if (items.some((i) => i.kind !== "separator")) out.push({ ...e, items });
       continue;
     }
@@ -165,8 +173,9 @@ export interface NewMenuHandlers {
 
 /**
  * "New ▸" entries for a driver: Table / View / Materialized View (PG) / Function / Procedure
- * (PG, MySQL) / Schema (PG), and Group… when the sidebar can keep groups (`group`). The
- * templates are `dialect`'s, the session's core dialect: none without one.
+ * (PG, MySQL) / Schema (PG), and New group when the sidebar can keep groups (`group`). SQLite
+ * retains unsupported materialized-view and routine choices as disabled items to match TablePlus.
+ * The templates are `dialect`'s, the session's core dialect: none without one.
  */
 export function newEntries(
   driver: Driver,
@@ -192,16 +201,21 @@ export function newEntries(
     ["function", "Function", SquareFunction],
     ["procedure", "Procedure", Workflow],
   ];
-  // Their templates are a core dialect's: none for another session.
-  for (const [kind, label, icon] of kinds)
-    if (dialect && supportsNewObject(dialect, kind))
-      out.push({
-        kind: "item",
-        id: `new-${kind}`,
-        label: `${label}${suffix}`,
-        icon,
-        onSelect: () => on.newItem(kind),
-      });
+  // Their templates are a core dialect's: none for another session. TablePlus leaves the
+  // unsupported SQLite choices visible but disabled, so retain those rows for that dialect.
+  for (const [kind, label, icon] of kinds) {
+    if (!dialect) continue;
+    const supported = supportsNewObject(dialect, kind);
+    if (!supported && dialect !== "sqlite") continue;
+    out.push({
+      kind: "item",
+      id: `new-${kind}`,
+      label: `${label}${suffix}`,
+      icon,
+      disabled: !supported,
+      onSelect: () => on.newItem(kind),
+    });
+  }
   if (driver === "postgres")
     out.push({
       kind: "item",
@@ -215,14 +229,14 @@ export function newEntries(
     out.push({
       kind: "item",
       id: "new-group",
-      label: `Group${suffix}`,
+      label: "New group",
       icon: Folder,
       onSelect: () => on.newItem("group"),
     });
   return out;
 }
 
-/** "New ▸" (with Group… when `group`: TablePlus's New ▸ Group…, spec §2.3). */
+/** "New ▸" (with New group when `group`, matching TablePlus's Windows item menu). */
 export function newSubmenu(
   driver: Driver,
   dialect: Dialect | null,
@@ -235,7 +249,7 @@ export function newSubmenu(
     id: "new",
     label: "New",
     icon: Plus,
-    items: newEntries(driver, dialect, readOnly, on, "…", { group }),
+    items: newEntries(driver, dialect, readOnly, on, "", { group }),
   };
 }
 
@@ -256,7 +270,7 @@ export interface TableMenuOptions {
   isTable: boolean;
   /** Every target is pinned already ("Unpin from Top"); null hides the pin entry. */
   allPinned: boolean | null;
-  /** New ▸ offers Group… (the sidebar keeps groups for this connection). */
+  /** New ▸ offers New group (the sidebar keeps groups for this connection). */
   groups?: boolean;
   /** What the session offers (`withFeatures`); every feature when left out. */
   features?: readonly Feature[];
@@ -279,7 +293,7 @@ export interface TableMenuHandlers extends NewMenuHandlers {
   clone: () => void;
   truncate: () => void;
   drop: () => void;
-  copyScript: (kind: "creation" | "drop" | "truncate" | "laravel") => void;
+  copyScript: (kind: "creation" | "drop" | "truncate" | "selectTop100" | "laravel") => void;
   /** Show a diagram of the targets. */
   generateDiagram: () => void;
 }
@@ -433,6 +447,13 @@ export function tableMenu(
         },
         {
           kind: "item",
+          id: "script-select-top-100",
+          label: "Select top 100",
+          disabled: o.count !== 1,
+          onSelect: () => on.copyScript("selectTop100"),
+        },
+        {
+          kind: "item",
           id: "script-laravel",
           label: "Laravel Migration",
           disabled: (o.scriptable ?? o.truncatable) === 0,
@@ -464,7 +485,12 @@ export function tableMenu(
     },
   );
   for (const extend of tableMenuExtensions) entries.push(...extend(o));
-  return withFeatures(entries, o.features, dialect !== null).map(plainMenu);
+  return withFeatures(
+    entries,
+    o.features,
+    dialect !== null,
+    dialect === "sqlite" ? SQLITE_DISABLED_NEW_ITEMS : undefined,
+  ).map(plainMenu);
 }
 
 // --- sidebar groups ------------------------------------------------------------------------------
@@ -537,7 +563,7 @@ export interface ObjectMenuOptions {
   count: number;
   /** How many of them Delete… acts on (not already pending a drop); `count` when left out. */
   droppable?: number;
-  /** New ▸ offers Group…. */
+  /** New ▸ offers New group. */
   groups?: boolean;
   /** What the session offers (`withFeatures`); every feature when left out. */
   features?: readonly Feature[];
@@ -606,7 +632,12 @@ export function objectMenu(
       onSelect: on.drop,
     },
   ];
-  return withFeatures(entries, o.features, dialect !== null);
+  return withFeatures(
+    entries,
+    o.features,
+    dialect !== null,
+    dialect === "sqlite" ? SQLITE_DISABLED_NEW_ITEMS : undefined,
+  );
 }
 
 /**
@@ -645,7 +676,12 @@ export function headerMenu(
     });
   if (entries.length > 0) entries.push(sep("s1"));
   entries.push(newSubmenu(o.driver, dialect, o.readOnly, on, o.groups));
-  return withFeatures(entries, o.features, dialect !== null);
+  return withFeatures(
+    entries,
+    o.features,
+    dialect !== null,
+    dialect === "sqlite" ? SQLITE_DISABLED_NEW_ITEMS : undefined,
+  );
 }
 
 /**
@@ -709,7 +745,12 @@ export function schemaNodeMenu(
     sep("s2"),
     newSubmenu(o.driver, dialect, o.readOnly, on, o.groups),
   );
-  return withFeatures(entries, o.features, dialect !== null);
+  return withFeatures(
+    entries,
+    o.features,
+    dialect !== null,
+    dialect === "sqlite" ? SQLITE_DISABLED_NEW_ITEMS : undefined,
+  );
 }
 
 // --- the "+" menu and its settings ---------------------------------------------------------------
@@ -871,7 +912,12 @@ export function plusMenu(
     },
   ];
   return [
-    ...withFeatures(entries, features, dialect !== null),
+    ...withFeatures(
+      entries,
+      features,
+      dialect !== null,
+      dialect === "sqlite" ? SQLITE_DISABLED_NEW_ITEMS : undefined,
+    ),
     sep("s-settings"),
     { kind: "sub", id: "settings", label: "Settings", items: settings },
   ];

@@ -870,12 +870,12 @@ describe("SchemaTree objects", () => {
     });
   });
 
-  it("offers New ▸ Group… in the item menu", async () => {
+  it("offers New ▸ New group in the item menu", async () => {
     renderTree();
     await screen.findByRole("button", { name: /^Tables/ });
     fireEvent.contextMenu(row("users"));
     fireEvent.click(screen.getByRole("menuitem", { name: /^New/ }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Group…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "New group" }));
     expect(useGroupDialogStore.getState().request).toMatchObject({ scope: SCOPE });
   });
 

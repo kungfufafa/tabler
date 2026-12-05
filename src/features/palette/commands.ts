@@ -181,6 +181,10 @@ export const PALETTE_ONLY_ACTIONS = [
   "admin.drop-schema",
   "backup.open",
   "restore.open",
+  "sync.open",
+  "sync.schedules",
+  "sync.task-history",
+  "mcp.activity",
   "diagram.open",
   "import.csv",
   "import.json",
@@ -217,6 +221,22 @@ const ADMIN_COMMANDS: Record<
   },
   "backup.open": { label: "Backup…", keywords: "dump pg_dump mysqldump export database file" },
   "restore.open": { label: "Restore…", keywords: "load dump pg_restore psql mysql import file" },
+  "sync.open": {
+    label: "Sync Database…",
+    keywords: "compare copy replace transfer database tables connection",
+  },
+  "sync.schedules": {
+    label: "Scheduled Sync Tasks…",
+    keywords: "backups schedules scheduled jobs tasks database sync",
+  },
+  "sync.task-history": {
+    label: "Schedule Task History…",
+    keywords: "schedule task history sync database runs jobs recent",
+  },
+  "mcp.activity": {
+    label: "MCP Activity…",
+    keywords: "mcp model context protocol client agent sql queries history activity",
+  },
   "diagram.open": {
     label: "Generate Diagram…",
     keywords: "er erd diagram entity relationship foreign keys relations schema plugin",

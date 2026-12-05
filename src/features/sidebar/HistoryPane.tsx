@@ -17,6 +17,7 @@ import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { QuietStatus } from "@/components/QuietLoading";
 import { SectionLabel } from "@/components/SectionLabel";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -267,8 +268,7 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
         toast.error("Could not clear the history", { description: toIpcError(e).message }),
     );
   };
-  const clearOlder = () => {
-    const day = olderThan;
+  const clearOlder = (day = olderThan) => {
     setOlderThan(null);
     if (!day) return;
     const cutoff = new Date(`${day}T00:00:00`);
@@ -655,69 +655,143 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
       >
         {body}
       </div>
-      <AlertDialog open={pendingRemove !== null} onOpenChange={(o) => !o && setPendingRemove(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">
-              {`Delete ${pendingRemove?.ids.length.toLocaleString() ?? ""} history entries?`}
-            </AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              The selected statements are removed from the history. This cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction size="sm" variant="destructive" onClick={confirmRemove}>
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-      <AlertDialog open={confirmClear} onOpenChange={setConfirmClear}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Clear all history?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {`Every statement recorded for ${scope} is deleted. This cannot be undone.`}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction size="sm" variant="destructive" onClick={clearAll}>
-              Clear History
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-      <AlertDialog open={olderThan !== null} onOpenChange={(o) => !o && setOlderThan(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-[34rem]">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Clear older history?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {`Statements of ${scope} run before this day are deleted. This cannot be undone.`}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <input
-            type="date"
-            aria-label="Clear history before"
-            value={olderThan ?? ""}
-            max={dayKey(new Date())}
-            onChange={(ev) => setOlderThan(ev.target.value)}
-            className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-7 rounded-md border px-2 text-xs tabular-nums transition-colors outline-none focus-visible:ring-2"
-          />
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              size="sm"
-              variant="destructive"
-              disabled={!olderThan}
-              onClick={clearOlder}
-            >
-              Clear
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={pendingRemove ? `remove:${pendingRemove.ids.join(":")}` : null}
+        spec={
+          pendingRemove
+            ? {
+                title: `Delete ${pendingRemove.ids.length.toLocaleString()} history entries?`,
+                message:
+                  "The selected statements are removed from the history. This cannot be undone.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "delete", label: "Delete", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) =>
+          result?.buttonId === "delete" ? confirmRemove() : setPendingRemove(null)
+        }
+      >
+        <AlertDialog
+          open={pendingRemove !== null}
+          onOpenChange={(o) => !o && setPendingRemove(null)}
+        >
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">
+                {`Delete ${pendingRemove?.ids.length.toLocaleString() ?? ""} history entries?`}
+              </AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                The selected statements are removed from the history. This cannot be undone.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction size="sm" variant="destructive" onClick={confirmRemove}>
+                Delete
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
+      <NativePromptGate
+        requestId={confirmClear ? "clear-all" : null}
+        spec={
+          confirmClear
+            ? {
+                title: "Clear all history?",
+                message: `Every statement recorded for ${scope} is deleted. This cannot be undone.`,
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "clear", label: "Clear History", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => (result?.buttonId === "clear" ? clearAll() : setConfirmClear(false))}
+      >
+        <AlertDialog open={confirmClear} onOpenChange={setConfirmClear}>
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">Clear all history?</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                {`Every statement recorded for ${scope} is deleted. This cannot be undone.`}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction size="sm" variant="destructive" onClick={clearAll}>
+                Clear History
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
+      <NativePromptGate
+        requestId={olderThan !== null ? `clear-older:${olderThan}` : null}
+        spec={
+          olderThan !== null
+            ? {
+                title: "Clear older history?",
+                message: `Statements of ${scope} run before this day are deleted. This cannot be undone.`,
+                fields: [
+                  {
+                    id: "day",
+                    label: "Clear history before",
+                    type: "date",
+                    value: olderThan,
+                    max: dayKey(new Date()),
+                    required: true,
+                  },
+                ],
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "clear", label: "Clear", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const day = result?.values.day;
+          if (result?.buttonId === "clear" && typeof day === "string") clearOlder(day);
+          else setOlderThan(null);
+        }}
+      >
+        <AlertDialog open={olderThan !== null} onOpenChange={(o) => !o && setOlderThan(null)}>
+          <AlertDialogContent className="data-[size=default]:sm:max-w-[34rem]">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">Clear older history?</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                {`Statements of ${scope} run before this day are deleted. This cannot be undone.`}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <input
+              type="date"
+              aria-label="Clear history before"
+              value={olderThan ?? ""}
+              max={dayKey(new Date())}
+              onChange={(ev) => setOlderThan(ev.target.value)}
+              className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-7 rounded-md border px-2 text-xs tabular-nums transition-colors outline-none focus-visible:ring-2"
+            />
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                size="sm"
+                variant="destructive"
+                disabled={!olderThan}
+                onClick={() => clearOlder()}
+              >
+                Clear
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </div>
   );
 }

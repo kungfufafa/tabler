@@ -1,0 +1,260 @@
+{
+  "date": "2026-11-03",
+  "platform": "Windows",
+  "version": "27.2.0 (412)",
+  "license": "free trial",
+  "entries": [
+    {
+      "id": "01-welcome",
+      "title": "Welcome dan daftar koneksi",
+      "group": "Koneksi",
+      "layout": "Panel kiri berisi brand, versi, status free trial, Purchase, Activate, dan Sync database. Panel kanan berisi tombol tambah koneksi, grup, pencarian, dan daftar profil.",
+      "flow": "Cari profil lalu klik ganda untuk membuka; tombol + masuk ke pilihan provider.",
+      "status": "Terlihat; koneksi SQLite sampel berhasil dibuka.",
+      "image": "screenshots/01-welcome.jpg"
+    },
+    {
+      "id": "02-provider-picker",
+      "title": "Pemilih provider database",
+      "group": "Koneksi",
+      "layout": "Dialog dengan pencarian di atas, grid 7 kolom pada dua baris pertama dan 6 pada baris ketiga. Nama database selalu ditampilkan di bawah badge. Footer: Cancel, Import Connection, New group, Create.",
+      "flow": "Welcome → + → pilih database → Create.",
+      "status": "20 pilihan terlihat. Pada build Windows ini badge memakai singkatan berwarna, bukan logo vendor.",
+      "image": "screenshots/02-provider-picker.jpg"
+    },
+    {
+      "id": "03-mysql-connection",
+      "title": "Form koneksi MySQL",
+      "group": "Koneksi",
+      "layout": "Identitas di bagian atas: Name, Status color, Tag. Area utama: Host/IP, Port, SNI Routing, User, Password, Database, Bootstrap commands, SSL/TLS dan sertifikat. Footer: Over SSH, Save, Test, Connect.",
+      "flow": "Pilih MySQL → Create → lengkapi koneksi → Test atau Connect.",
+      "status": "Form kosong ditinjau; tidak membuat profil atau menguji server MySQL.",
+      "image": "screenshots/03-mysql-connection.jpg"
+    },
+    {
+      "id": "04-ssh-panel",
+      "title": "Panel koneksi melalui SSH",
+      "group": "Koneksi",
+      "layout": "Over SSH memperluas form ke bawah. Tampak Server, Port, User, Password, pilihan penyimpanan, Use SSH Key dan pemilih private key. Form menjadi lebih tinggi daripada tampilan awal.",
+      "flow": "Form koneksi → Over SSH → panel tambahan muncul.",
+      "status": "Panel ditampilkan saja; tidak mengaktifkan tunnel atau mengisi kredensial.",
+      "image": "screenshots/04-ssh-panel.jpg"
+    },
+    {
+      "id": "05-workspace",
+      "title": "Workspace setelah koneksi terbuka",
+      "group": "Workspace",
+      "layout": "Toolbar global di atas; sidebar Items/Queries/History di kiri; area kerja di tengah; Details/Assistant di kanan. Sidebar dapat ditampilkan lewat tombol kiri atas.",
+      "flow": "Welcome → klik ganda TABLER SAMPLE → tampilkan sidebar.",
+      "status": "Koneksi lokal SQLite 3.51.1 berhasil. Area tengah kosong sebelum objek dibuka.",
+      "image": "screenshots/05-workspace.jpg"
+    },
+    {
+      "id": "06-data-grid",
+      "title": "Data grid tabel users",
+      "group": "Data",
+      "layout": "Sidebar objek tetap terlihat; tab users di bagian atas area tengah. Grid memiliki header kolom, nomor baris, nilai NULL yang dibedakan, scroll horizontal, dan footer Data/Structure/Index, + Row, jumlah baris, Filters, Columns.",
+      "flow": "Items → klik ganda users → Data.",
+      "status": "61 baris terbaca. Tidak melakukan edit, insert, atau delete.",
+      "image": "screenshots/06-data-grid.jpg"
+    },
+    {
+      "id": "07-row-inspector",
+      "title": "Pemilihan sel dan inspector baris",
+      "group": "Data",
+      "layout": "Baris aktif disorot biru; sel aktif dibingkai. Panel Details kanan berubah dari No row selected menjadi daftar field, tipe, dan nilainya. Nilai panjang/JSON menggunakan area lebih tinggi.",
+      "flow": "Klik sel pada baris → periksa Details.",
+      "status": "Seleksi baris berhasil; data sampel terlihat, termasuk nilai besar dan JSON.",
+      "image": "screenshots/07-row-inspector.jpg"
+    },
+    {
+      "id": "08-filter-panel",
+      "title": "Panel filter di atas grid",
+      "group": "Data",
+      "layout": "Filters membuka strip di atas grid: toggle kondisi, mode Raw SQL, input kondisi, Apply, tambah/hapus kondisi; baris kedua menampilkan Export, SQL, Clear, Apply All.",
+      "flow": "Data → Filters → masukkan kondisi.",
+      "status": "Panel terlihat. Percobaan kondisi dicatat pada tahap berikutnya.",
+      "image": "screenshots/08-filter-panel.jpg"
+    },
+    {
+      "id": "09-filter-trial-limit",
+      "title": "Batas Advanced Filter pada free trial",
+      "group": "Data",
+      "layout": "Dialog Error menutupi grid dan menawarkan No/Yes untuk membeli lisensi. Pesan menyatakan Advanced Filter tidak dapat dipakai pada free trial.",
+      "flow": "Masukkan role = 'admin' → Enter → dialog lisensi.",
+      "status": "Filter tidak berhasil diterapkan. Pilih No; tidak membuka pembelian atau mencoba melewati batas lisensi.",
+      "image": "screenshots/09-filter-trial-limit.jpg"
+    },
+    {
+      "id": "10-structure",
+      "title": "Struktur kolom tabel",
+      "group": "Struktur",
+      "layout": "Header memuat Name, Primary dan pencarian kolom. Grid memuat column name, data type, is nullable, column default, foreign key. Footer menyediakan Data/Structure/Index, + Column, Triggers, DDL.",
+      "flow": "Tab tabel → Structure.",
+      "status": "Metadata users terbaca; perubahan skema tidak dijalankan.",
+      "image": "screenshots/10-structure.jpg"
+    },
+    {
+      "id": "11-indexes",
+      "title": "Daftar index",
+      "group": "Struktur",
+      "layout": "Header identitas tabel tetap. Grid index memuat index name, is unique dan column name. Footer + Index, Triggers, DDL.",
+      "flow": "Tab tabel → Index.",
+      "status": "Index unik email sqlite_autoindex_users_1 terlihat.",
+      "image": "screenshots/11-indexes.jpg"
+    },
+    {
+      "id": "12-ddl",
+      "title": "DDL tabel",
+      "group": "Struktur",
+      "layout": "Dialog users - Info menampilkan CREATE TABLE dengan nomor baris dan syntax highlighting; tombol tutup di kanan atas.",
+      "flow": "Structure/Index → DDL.",
+      "status": "DDL terlihat, termasuk primary key, UNIQUE, CHECK, DEFAULT dan komentar; tidak dieksekusi ulang.",
+      "image": "screenshots/12-ddl.jpg"
+    },
+    {
+      "id": "13-sql-editor",
+      "title": "SQL editor kosong",
+      "group": "SQL",
+      "layout": "SQL membuka tab kerja baru di sebelah tab tabel. Editor berada di atas panel hasil. Toolbar memuat posisi kursor, No limit, Beautify dan Run Current.",
+      "flow": "Toolbar SQL → tab SQL Query.",
+      "status": "Editor terbuka; tinggi awal editor pada sesi ini hanya sekitar satu baris. Ini kondisi layout yang diamati, bukan batas fitur.",
+      "image": "screenshots/13-sql-editor.jpg"
+    },
+    {
+      "id": "14-query-results",
+      "title": "SELECT dan hasil query",
+      "group": "SQL",
+      "layout": "Query berada di atas; hasil berbentuk grid di bawah. Footer Data, Message, Chart, waktu eksekusi, jumlah baris dan Export.",
+      "flow": "Tulis SELECT id, name, role FROM users WHERE role = 'admin' LIMIT 10; → Run Current.",
+      "status": "Berhasil: 10 baris, waktu yang ditampilkan 70 ms pada pengambilan ini. Angka ini bukan benchmark.",
+      "image": "screenshots/14-query-results.jpg"
+    },
+    {
+      "id": "15-run-options",
+      "title": "Menu eksekusi dan penyimpanan SQL",
+      "group": "SQL",
+      "layout": "Menu Run menyediakan Run All, Run Current, Add to Queries, Save SQL As dan Default. Shortcut tercetak di sisi kanan.",
+      "flow": "Panah di sebelah Run Current → lihat opsi.",
+      "status": "Terlihat: Ctrl+Shift+Enter untuk Run All; Ctrl+Enter untuk Run Current; Ctrl+Shift+S untuk Save SQL As. Hanya Run Current yang diuji.",
+      "image": "screenshots/15-run-options.jpg"
+    },
+    {
+      "id": "16-export-result",
+      "title": "Dialog ekspor hasil query",
+      "group": "Transfer",
+      "layout": "Dialog berisi nama file, Customize, daftar field, tab CSV/JSON/SQL/EXCEL dan footer Cancel/Export. CSV menyediakan konversi NULL, line break, header, delimiter, quote, line break dan decimal.",
+      "flow": "Hasil query → Export → pilih format dan opsi.",
+      "status": "Dialog diperiksa lalu dibatalkan. Belum memverifikasi file hasil ekspor atau semua format.",
+      "image": "screenshots/16-export-result.jpg"
+    },
+    {
+      "id": "17-history",
+      "title": "Riwayat SQL",
+      "group": "SQL",
+      "layout": "Tab History mengganti isi sidebar dengan pencarian, grup tanggal dan potongan query. Area editor dan hasil tetap terlihat.",
+      "flow": "Sidebar → History setelah menjalankan query.",
+      "status": "Query SELECT sesi ini tercatat dalam grup tanggal.",
+      "image": "screenshots/17-history.jpg"
+    },
+    {
+      "id": "18-saved-queries",
+      "title": "Daftar saved queries",
+      "group": "SQL",
+      "layout": "Tab Queries menggunakan sidebar yang sama. Pencarian di atas; saat kosong muncul petunjuk klik kanan untuk menambah query.",
+      "flow": "Sidebar → Queries; jalur Add to Queries juga terlihat di menu Run.",
+      "status": "Daftar kosong terlihat; tidak menyimpan query baru.",
+      "image": "screenshots/18-saved-queries.jpg"
+    },
+    {
+      "id": "19-main-menu",
+      "title": "Menu utama aplikasi",
+      "group": "Navigasi",
+      "layout": "Menu vertikal berisi File, Edit, View, Tools, Connection, Plugins, Navigate, Language, Settings, Help. Submenu ditandai panah.",
+      "flow": "Tombol titik tiga di toolbar kiri atas.",
+      "status": "Menu terlihat; Settings dibuka lewat menu ini.",
+      "image": "screenshots/19-main-menu.jpg"
+    },
+    {
+      "id": "20-settings-general",
+      "title": "Settings — General",
+      "group": "Settings",
+      "layout": "Jendela preferensi memakai navigasi kategori di kiri dan konten di kanan. General memuat Language, Tab Mode serta default CSV.",
+      "flow": "Menu utama → Settings → General.",
+      "status": "Terlihat Tab Mode Always open items in new tabs. Tidak mengganti preferensi.",
+      "image": "screenshots/20-settings-general.jpg"
+    },
+    {
+      "id": "21-settings-table",
+      "title": "Settings — Table",
+      "group": "Settings",
+      "layout": "Kelompok Data Rendering memuat auto-hide scrollers, nomor baris tabel/hasil query dan ambang estimasi count. Kelompok Export memuat opsi membuka folder hasil.",
+      "flow": "Settings → Table.",
+      "status": "Nilai ambang yang terlihat 1.000.000 baris; perilaku pada tabel besar tidak diuji.",
+      "image": "screenshots/21-settings-table.jpg"
+    },
+    {
+      "id": "22-settings-editor",
+      "title": "Settings — Editor",
+      "group": "Settings",
+      "layout": "Kelompok SQL Editor, Indentation dan Query params. Opsi mencakup autosave, uppercase keywords, suggestions, prefix schema, spaces/tabs, gaya indentasi dan format variabel.",
+      "flow": "Settings → Editor.",
+      "status": "Pengaturan terlihat; tidak mengubah nilai atau menguji parameter query.",
+      "image": "screenshots/22-settings-editor.jpg"
+    },
+    {
+      "id": "23-settings-themes",
+      "title": "Settings — Fonts & Themes",
+      "group": "Settings",
+      "layout": "Subtab SQL Editor/Data Table/Application. Bagian atas font dan preview; bagian bawah daftar tema dan warna token syntax. Ada Add theme dan Restore Defaults.",
+      "flow": "Settings → Fonts & Themes.",
+      "status": "Auto, Light, Dark dan tema bawaan terlihat. Tema aktif Dark; tidak mengganti tema.",
+      "image": "screenshots/23-settings-themes.jpg"
+    },
+    {
+      "id": "24-settings-keymap",
+      "title": "Settings — Keymap",
+      "group": "Settings",
+      "layout": "Daftar shortcut dikelompokkan menjadi Navigate, Table grid dan SQL Editor. Setiap baris memuat aksi, Reset dan shortcut; area konten dapat discroll.",
+      "flow": "Settings → Keymap.",
+      "status": "Shortcut dapat dikonfigurasi menurut petunjuk UI; tidak diremap pada sesi ini.",
+      "image": "screenshots/24-settings-keymap.jpg"
+    },
+    {
+      "id": "25-table-actions",
+      "title": "Menu konteks objek tabel",
+      "group": "Objek",
+      "layout": "Klik kanan users menampilkan Open in new tab, Open structure, Item overview, Show diagram, Copy name, Pin to top, Export, Import, New, Copy Script As, Clone, Truncate, Delete.",
+      "flow": "Items → klik kanan tabel.",
+      "status": "Menu terlihat. Aksi destruktif dan clone tidak dijalankan.",
+      "image": "screenshots/25-table-actions.jpg"
+    },
+    {
+      "id": "26-import-options",
+      "title": "Pilihan import tabel",
+      "group": "Transfer",
+      "layout": "Submenu Import tampil di sisi menu konteks dengan From CSV, From JSON dan From SQL dump.",
+      "flow": "Klik kanan tabel → Import.",
+      "status": "Hanya pilihan sumber terlihat. Pemilihan berkas, mapping dan penulisan data belum diuji.",
+      "image": "screenshots/26-import-options.jpg"
+    },
+    {
+      "id": "27-relationship-diagram",
+      "title": "Diagram tabel dan foreign key",
+      "group": "Objek",
+      "layout": "Canvas besar menampilkan kartu tabel berisi kolom dan tipe; garis panah menghubungkan relasi. Toolbar menyediakan arrange, add, refresh, zoom dan search tables. Rail workspace muncul di sisi kiri.",
+      "flow": "Klik kanan users → Show diagram.",
+      "status": "Diagram terlihat: post_tags → posts, post_tags → tags, posts → users. Tidak mengubah hubungan atau menyimpan perubahan skema.",
+      "image": "screenshots/27-relationship-diagram.jpg"
+    },
+    {
+      "id": "28-assistant",
+      "title": "Panel Assistant",
+      "group": "Workspace",
+      "layout": "Tab Assistant mengganti panel Details di sisi kanan. Composer berada di bawah dengan Auto, Ask anything, pemilih provider OpenAI dan model gpt 4o yang terlihat.",
+      "flow": "Panel kanan → Assistant.",
+      "status": "Hanya layout ditinjau; tidak mengirim prompt atau data ke layanan AI.",
+      "image": "screenshots/28-assistant.jpg"
+    }
+  ]
+}

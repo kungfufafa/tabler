@@ -43,6 +43,7 @@ import {
   type PinnedResult,
 } from "@/features/results/store";
 import { canRedo } from "@/features/staging/model";
+import { useUiText } from "@/lib/i18n/messages";
 import type { Dialect } from "@/lib/ipc";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
@@ -133,18 +134,21 @@ function ResultTab({
   counts: boolean;
   onSelect: () => void;
 }) {
+  const t = useUiText();
   const rows = useResultRowCount(info.id);
   const pending = useResultsStore((s) => stagingOf(s, info.id).changes.size);
-  const full = resultTabText(label, rows, info.durationMs);
-  const title = [pinned && "Pinned result", !counts && full].filter(Boolean).join(": ");
+  const full = resultTabText(label, rows, info.durationMs, t);
+  const title = [pinned && t("Pinned result"), !counts && full].filter(Boolean).join(": ");
   return (
     <PaneTab active={active} onSelect={onSelect} title={title || undefined}>
-      {pinned && <Pin className="size-3.5" aria-label="Pinned" />}
+      {pinned && <Pin className="size-3.5" aria-label={t("Pinned")} />}
       <span className="tabular-nums">{counts ? full : label}</span>
-      {info.truncated && <TriangleAlert className="text-warning size-3" aria-label="Truncated" />}
+      {info.truncated && (
+        <TriangleAlert className="text-warning size-3" aria-label={t("Truncated")} />
+      )}
       {pending > 0 && (
         <span
-          aria-label={`${pending} pending`}
+          aria-label={t("Pending changes")}
           className="bg-brand size-1.5 shrink-0 rounded-full"
           data-slot="result-pending"
         />
@@ -154,10 +158,11 @@ function ResultTab({
 }
 
 function ResultsEmpty() {
+  const t = useUiText();
   const shortcuts = [
-    { label: "Run Current", combo: shortcutFor("query.run-current") },
-    { label: "Run All", combo: shortcutFor("query.run") },
-    { label: "Explain", combo: shortcutFor("query.explain") },
+    { label: t("Run Current"), combo: shortcutFor("query.run-current") },
+    { label: t("Run All"), combo: shortcutFor("query.run") },
+    { label: t("Explain"), combo: shortcutFor("query.explain") },
   ].flatMap(({ label, combo }) =>
     combo
       ? [
@@ -170,8 +175,8 @@ function ResultsEmpty() {
   );
   return (
     <EmptyState
-      title="Run a query"
-      description="Results appear here after a statement runs."
+      title={t("Run a query")}
+      description={t("Results appear here after a statement runs.")}
       className="justify-center-safe overflow-y-auto p-4"
     >
       {shortcuts.length > 0 && (
@@ -188,24 +193,27 @@ function ResultsEmpty() {
  * (one place each, as in TablePlus).
  */
 function ResultsMenu({ mode }: { mode: ResultViewMode }) {
+  const t = useUiText();
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
-        aria-label="Result options"
-        title="Result options"
+        aria-label={t("Result options")}
+        title={t("Result options")}
         className="text-muted-foreground hover:text-foreground hover:bg-accent data-[state=open]:bg-accent focus-visible:ring-ring/50 flex size-7 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2"
       >
         <Settings2 className="size-3.5" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-60">
-        <DropdownMenuLabel>Result View Mode</DropdownMenuLabel>
+        <DropdownMenuLabel>{t("Result View Mode")}</DropdownMenuLabel>
         <DropdownMenuRadioGroup
           value={mode}
           onValueChange={(v) => setPref("resultViewMode", v as ResultViewMode)}
         >
-          <DropdownMenuRadioItem value="tabs">Split Results into Tabs</DropdownMenuRadioItem>
+          <DropdownMenuRadioItem value="tabs">
+            {t("Split Results into Tabs (Max 100)")}
+          </DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="append">
-            Append All Results in One Tab
+            {t("Append All Results in One Tab")}
           </DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
@@ -232,12 +240,13 @@ const CHART_ICONS: Record<ChartKind, typeof ChartColumn> = {
 
 /** The results header's Chart | Grid switch of a result with a chart directive. */
 function ViewSwitch({ resultId, kind }: { resultId: string; kind: ChartKind }) {
+  const t = useUiText();
   const view = useResultView(resultId, true);
   const ChartIcon = CHART_ICONS[kind];
   return (
     <div
       role="radiogroup"
-      aria-label="Result view"
+      aria-label={t("Result view")}
       className="border-border bg-surface-2 flex h-7 shrink-0 items-stretch rounded-md border p-0.5"
     >
       <PaneTab
@@ -246,7 +255,7 @@ function ViewSwitch({ resultId, kind }: { resultId: string; kind: ChartKind }) {
         onSelect={() => setResultView(resultId, "chart")}
       >
         <ChartIcon className="size-3.5" />
-        Chart
+        {t("Chart")}
       </PaneTab>
       <PaneTab
         role="radio"
@@ -254,7 +263,7 @@ function ViewSwitch({ resultId, kind }: { resultId: string; kind: ChartKind }) {
         onSelect={() => setResultView(resultId, "grid")}
       >
         <Table2 className="size-3.5" />
-        Grid
+        {t("Grid")}
       </PaneTab>
     </div>
   );
@@ -319,6 +328,7 @@ function statementSql(run: RunState | null, info: ResultSetInfo): string | null 
  * its primary key are editable; ⌘S commits their staged changes.
  */
 export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialect | null }) {
+  const t = useUiText();
   const qc = useQueryClient();
   const run = useQueryTabField(tabId, "run");
   const plan = useQueryTabField(tabId, "plan");
@@ -374,7 +384,7 @@ export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialec
     if (pin)
       return {
         info: pin.info,
-        label: pinnedLabel(pin.label),
+        label: pinnedLabel(pin.label, t),
         pin,
         sql: pin.sql,
         directive: directiveFor(pin.id, { pinnedFrom: pin.sourceId }),
@@ -383,7 +393,7 @@ export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialec
     return info && run
       ? {
           info,
-          label: `Result ${runIndex(info)}`,
+          label: `${t("Result")} ${runIndex(info)}`,
           pin: null,
           sql: statementSql(run, info),
           directive: directiveFor(info.id, { tabId, run, statementIndex: info.statementIndex }),
@@ -481,7 +491,7 @@ export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialec
       <div className="border-border flex h-8 shrink-0 items-center gap-2 border-b px-2">
         <div
           role="tablist"
-          aria-label="Results"
+          aria-label={t("Results")}
           className="flex h-full min-w-0 [scrollbar-width:none] items-stretch gap-1 overflow-x-auto"
           onKeyDown={onKeyDown}
         >
@@ -502,7 +512,7 @@ export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialec
               onSelect={() => select(activeResult ? activeResult.id : results[0]!.id)}
             >
               <Rows3 className="size-3.5" />
-              Results
+              {t("Results")}
               <span className="text-muted-foreground tabular-nums">{results.length}</span>
             </PaneTab>
           ) : (
@@ -510,7 +520,7 @@ export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialec
               <ResultTab
                 key={r.id}
                 info={r}
-                label={`Result ${runIndex(r)}`}
+                label={`${t("Result")} ${runIndex(r)}`}
                 counts={counts}
                 active={active === r.id}
                 onSelect={() => select(r.id)}
@@ -519,7 +529,7 @@ export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialec
           )}
           {run && (
             <PaneTab active={active === "messages"} onSelect={() => select("messages")}>
-              Messages
+              {t("Messages")}
               {errors > 0 && <span className="text-error tabular-nums">{errors}</span>}
             </PaneTab>
           )}
@@ -534,14 +544,14 @@ export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialec
               }}
             >
               <PaneTab active={active === "plan"} onSelect={() => select("plan")}>
-                Plan
+                {t("Plan")}
               </PaneTab>
               {/* The last plan stays through later runs until it is closed here. */}
               {plan.status !== "running" && (
                 <button
                   type="button"
-                  aria-label="Close Plan"
-                  title="Close Plan"
+                  aria-label={t("Close Plan")}
+                  title={t("Close Plan")}
                   tabIndex={-1}
                   onClick={() => closePlan(tabId)}
                   className="text-muted-foreground hover:text-foreground hover:bg-accent my-auto flex size-5 items-center justify-center rounded-sm transition-colors outline-none"
@@ -558,8 +568,8 @@ export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialec
           )}
           <button
             type="button"
-            aria-label="Find in Result"
-            title={`Find in Result (${formatCombo(shortcutFor("grid.filter") ?? "Mod+F")})`}
+            aria-label={t("Find in result")}
+            title={`${t("Find in result")} (${formatCombo(shortcutFor("grid.filter") ?? "Mod+F")})`}
             aria-pressed={findOpen}
             disabled={!activeShown}
             onClick={() => (findOpen ? closeFind(tabId) : openFindHere())}
@@ -617,12 +627,13 @@ function AppendedResult({
   onSelect: () => void;
   children: (height: number) => ReactNode;
 }) {
+  const t = useUiText();
   const rows = useResultRowCount(info.id);
   const pending = useResultsStore((s) => stagingOf(s, info.id).changes.size);
   const shownRows = Math.min(STACK_MAX_ROWS, Math.max(STACK_MIN_ROWS, rows + pending));
   return (
     <section
-      aria-label={`Result ${n}`}
+      aria-label={`${t("Result")} ${n}`}
       data-selected={selected || undefined}
       className="border-border border-b last:border-b-0"
       onPointerDownCapture={onSelect}
@@ -634,8 +645,10 @@ function AppendedResult({
           selected && "text-foreground font-medium",
         )}
       >
-        {appendedHeader(n, rows, info.durationMs)}
-        {info.truncated && <TriangleAlert className="text-warning size-3" aria-label="Truncated" />}
+        {appendedHeader(n, rows, info.durationMs, t)}
+        {info.truncated && (
+          <TriangleAlert className="text-warning size-3" aria-label={t("Truncated")} />
+        )}
       </header>
       {children(STACK_CHROME_H + (shownRows + 1) * ROW_H)}
     </section>

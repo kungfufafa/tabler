@@ -28,6 +28,7 @@ import { Kbd } from "@/components/Kbd";
 import { KbdHint } from "@/components/KbdHint";
 import { SectionLabel } from "@/components/SectionLabel";
 import { TypedConfirmField } from "@/components/TypedConfirmField";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -463,33 +464,55 @@ function UserManagementBody({
         )}
       </section>
 
-      {pending && (
-        <AlertDialog open onOpenChange={(open) => !open && setPending(null)}>
-          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-            <AlertDialogHeader>
-              <AlertDialogTitle className="text-sm">Discard changes?</AlertDialogTitle>
-              <AlertDialogDescription className="text-xs">
-                The changes to {current ? userLabel(current.state) || "the new account" : "it"} have
-                not been applied.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel size="sm">Keep Editing</AlertDialogCancel>
-              <AlertDialogAction
-                size="sm"
-                variant="destructive"
-                onClick={() => {
-                  const next = pending;
-                  setPending(null);
-                  proceed(next);
-                }}
-              >
-                Discard
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
-      )}
+      <NativePromptGate
+        requestId={pending ? JSON.stringify(pending) : null}
+        spec={
+          pending
+            ? {
+                title: "Discard changes?",
+                message: `The changes to ${current ? userLabel(current.state) || "the new account" : "it"} have not been applied.`,
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Keep Editing", variant: "outline" },
+                  { id: "discard", label: "Discard", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const next = pending;
+          setPending(null);
+          if (result?.buttonId === "discard" && next) proceed(next);
+        }}
+      >
+        {pending && (
+          <AlertDialog open onOpenChange={(open) => !open && setPending(null)}>
+            <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+              <AlertDialogHeader>
+                <AlertDialogTitle className="text-sm">Discard changes?</AlertDialogTitle>
+                <AlertDialogDescription className="text-xs">
+                  The changes to {current ? userLabel(current.state) || "the new account" : "it"} have
+                  not been applied.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel size="sm">Keep Editing</AlertDialogCancel>
+                <AlertDialogAction
+                  size="sm"
+                  variant="destructive"
+                  onClick={() => {
+                    const next = pending;
+                    setPending(null);
+                    proceed(next);
+                  }}
+                >
+                  Discard
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        )}
+      </NativePromptGate>
 
       {confirmDrop && (
         <DropUserDialog
@@ -521,51 +544,72 @@ function DropUserDialog({
   // The anonymous MySQL account has an empty name: it is confirmed by typing '' (never by nothing).
   const expected = state.name === "" ? "''" : state.name;
   const confirmed = typed === expected;
+  const title = `Drop ${postgres ? "role" : "user"} ${userLabel(state)}?`;
+  const message = postgres
+    ? "A role that owns objects or still holds privileges cannot be dropped until they are reassigned or revoked. This cannot be undone."
+    : "The account and all of its privileges are removed; its open sessions keep running until they disconnect. This cannot be undone.";
   return (
-    <AlertDialog open onOpenChange={(open) => !open && onCancel()}>
-      <AlertDialogContent
-        className="data-[size=default]:sm:max-w-md"
-        onOpenAutoFocus={(e) => {
-          e.preventDefault();
-          confirmRef.current?.focus();
-        }}
-      >
-        <form
-          onSubmit={(e) => {
+    <NativePromptGate
+      requestId={`${postgres ? "role" : "user"}:${state.name}`}
+      spec={{
+        title,
+        message,
+        fields: [
+          {
+            id: "confirm",
+            label: `Type ${expected} to confirm`,
+            type: "text",
+            placeholder: expected,
+            required: true,
+            confirmValue: expected,
+          },
+        ],
+        defaultButtonId: "cancel",
+        buttons: [
+          { id: "cancel", label: "Cancel", variant: "outline" },
+          { id: "drop", label: "Drop", variant: "destructive" },
+        ],
+      }}
+      onResult={(result) => (result?.buttonId === "drop" ? onConfirm() : onCancel())}
+    >
+      <AlertDialog open onOpenChange={(open) => !open && onCancel()}>
+        <AlertDialogContent
+          className="data-[size=default]:sm:max-w-md"
+          onOpenAutoFocus={(e) => {
             e.preventDefault();
-            if (confirmed) onConfirm();
+            confirmRef.current?.focus();
           }}
-          className="grid gap-4"
         >
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">
-              Drop {postgres ? "role" : "user"} {userLabel(state)}?
-            </AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {postgres
-                ? "A role that owns objects or still holds privileges cannot be dropped until they are reassigned or revoked."
-                : "The account and all of its privileges are removed; its open sessions keep running until they disconnect."}{" "}
-              This cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <TypedConfirmField
-            id={`${id}-confirm`}
-            ref={confirmRef}
-            expected={expected}
-            value={typed}
-            onChange={setTyped}
-          />
-          <AlertDialogFooter>
-            <AlertDialogCancel type="button" size="sm">
-              Cancel
-            </AlertDialogCancel>
-            <Button type="submit" variant="destructive" size="sm" disabled={!confirmed}>
-              Drop
-            </Button>
-          </AlertDialogFooter>
-        </form>
-      </AlertDialogContent>
-    </AlertDialog>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (confirmed) onConfirm();
+            }}
+            className="grid gap-4"
+          >
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">{title}</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">{message}</AlertDialogDescription>
+            </AlertDialogHeader>
+            <TypedConfirmField
+              id={`${id}-confirm`}
+              ref={confirmRef}
+              expected={expected}
+              value={typed}
+              onChange={setTyped}
+            />
+            <AlertDialogFooter>
+              <AlertDialogCancel type="button" size="sm">
+                Cancel
+              </AlertDialogCancel>
+              <Button type="submit" variant="destructive" size="sm" disabled={!confirmed}>
+                Drop
+              </Button>
+            </AlertDialogFooter>
+          </form>
+        </AlertDialogContent>
+      </AlertDialog>
+    </NativePromptGate>
   );
 }
 

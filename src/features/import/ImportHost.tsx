@@ -6,6 +6,8 @@ import { toIpcError, type TableRef } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTabsStore } from "@/stores/tabs";
 import { CsvImportWizard } from "./CsvImportWizard";
+import { NativeFeatureGate } from "@/features/dialogs/NativeFeatureGate";
+import type { NativeFeatureWindowSpec } from "@/features/dialogs/nativeFeatureWindow";
 import { pickImportFile } from "./pickFile";
 import { SqlImportDialog } from "./SqlImportDialog";
 import { closeImport, openImport, setImportPath, useImportStore, type ImportKind } from "./store";
@@ -89,10 +91,33 @@ export function ImportHost() {
   const request = useImportStore((s) => s.request);
   const path = useImportStore((s) => s.path);
   const session = useImportStore((s) => s.session);
+  const connection = useConnectionsStore((s) =>
+    request ? (s.byId[request.connectionId] ?? null) : null,
+  );
   if (!owner || !request) return null;
   if (path === null) return <FilePicker key={session} kind={request.kind} session={session} />;
   return request.kind !== "sql" ? (
-    <CsvImportWizard key={session} request={request} path={path} />
+    <NativeFeatureGate
+      requestId={connection ? `csv-import:${session}` : null}
+      spec={
+        connection
+          ? ({
+              feature: "csv-import",
+              title: `${request.kind === "json" ? "Import JSON" : "Import CSV"} · ${path.split(/[\\/]/).filter(Boolean).at(-1) ?? path}`,
+              payload: { request, path, connection },
+              width: 1080,
+              height: 840,
+              minWidth: 780,
+              minHeight: 600,
+              resizable: true,
+              maximizable: true,
+            } satisfies NativeFeatureWindowSpec)
+          : null
+      }
+      onResult={() => closeImport()}
+    >
+      <CsvImportWizard key={session} request={request} path={path} />
+    </NativeFeatureGate>
   ) : (
     <SqlImportDialog key={session} request={request} path={path} />
   );

@@ -2,10 +2,9 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { CommitHost } from "@/features/commit/CommitHost";
 import { TableDialogs, type TableDialogState } from "@/features/structure/TableDialogs";
-import { ItemOverviewDialog } from "./ItemOverview";
 import { ObjectDialogView } from "./ObjectDialogs";
 import { installPendingOps, usePendingOpActions } from "./pendingActions";
-import { closeItemOverview, closeObjectDialog, useObjectsStore } from "./store";
+import { closeObjectDialog, useObjectsStore } from "./store";
 
 /**
  * Mounts the sidebar's object dialogs (drop / truncate / clone, routines, sequences, and the
@@ -19,7 +18,6 @@ export function ObjectsHost() {
   const qc = useQueryClient();
   usePendingOpActions(qc);
   const request = useObjectsStore((s) => s.dialog);
-  const overview = useObjectsStore((s) => s.overview);
   const tableState: TableDialogState | null =
     request?.dialog.kind === "createTable"
       ? { kind: "create", schema: request.dialog.schema }
@@ -44,13 +42,6 @@ export function ObjectsHost() {
           dialect={request.dialect}
           dialog={request.dialog}
           onClose={closeObjectDialog}
-        />
-      )}
-      {overview && (
-        <ItemOverviewDialog
-          key={`${overview.connectionId}:${overview.schema}`}
-          request={overview}
-          onClose={closeItemOverview}
         />
       )}
       <CommitHost />

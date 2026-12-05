@@ -5,7 +5,6 @@ import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { toast } from "sonner";
 import { TableIcon } from "@/components/TypeIcon";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { sessionKind } from "@/features/drivers/catalog";
 import { NotAvailable } from "@/features/drivers/NotAvailable";
@@ -32,13 +31,7 @@ import {
 } from "./overview";
 import { useOverview } from "./queries";
 import { compileSearch } from "./search";
-import {
-  OVERVIEW_TOOL,
-  overviewParams,
-  overviewTitle,
-  type OverviewParams,
-  type OverviewRequest,
-} from "./store";
+import { OVERVIEW_TOOL, overviewParams, overviewTitle, type OverviewParams } from "./store";
 
 /** The sort survives closing and reopening (and refreshing) the overview. */
 let lastSort: OverviewSort = DEFAULT_OVERVIEW_SORT;
@@ -139,14 +132,12 @@ export function ItemOverviewView({
   dialect,
   schema,
   onOpened,
-  layout = "tab",
 }: {
   connectionId: string;
   dialect: Dialect;
   schema: string;
   /** After a double-click opened an item (the dialog closes). */
   onOpened?: () => void;
-  layout?: "tab" | "dialog";
 }) {
   const qc = useQueryClient();
   const overview = useOverview(connectionId, schema);
@@ -191,12 +182,6 @@ export function ItemOverviewView({
     return true;
   };
 
-  const title =
-    layout === "dialog" ? (
-      <DialogTitle className="text-sm">Item Overview</DialogTitle>
-    ) : (
-      <h2 className="text-sm font-medium">Item Overview</h2>
-    );
   const summary = (
     <>
       <span className="font-mono">{schema}</span> ·{" "}
@@ -204,18 +189,11 @@ export function ItemOverviewView({
     </>
   );
   return (
-    <div
-      data-slot="item-overview"
-      className={cn("flex min-h-0 flex-1 flex-col gap-3", layout === "tab" && "h-full p-3")}
-    >
+    <div data-slot="item-overview" className="flex h-full min-h-0 flex-1 flex-col gap-3 p-3">
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          {title}
-          {layout === "dialog" ? (
-            <DialogDescription className="text-xs">{summary}</DialogDescription>
-          ) : (
-            <p className="text-muted-foreground text-xs">{summary}</p>
-          )}
+          <h2 className="text-sm font-medium">Item Overview</h2>
+          <p className="text-muted-foreground text-xs">{summary}</p>
         </div>
         <Input
           aria-label="Filter items"
@@ -231,7 +209,6 @@ export function ItemOverviewView({
           title="Refresh"
           onClick={() => void overview.refetch()}
           disabled={overview.isFetching}
-          className={cn(layout === "dialog" && "mr-6")}
         >
           <RefreshCw />
         </Button>
@@ -337,29 +314,6 @@ export function ItemOverviewView({
         Estimates come from the server's statistics. Double-click a row to open it.
       </p>
     </div>
-  );
-}
-
-/** The overview as a dialog (kept for `ObjectsHost`; the app opens the tab). */
-export function ItemOverviewDialog({
-  request,
-  onClose,
-}: {
-  request: OverviewRequest;
-  onClose: () => void;
-}) {
-  return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="flex h-[min(80dvh,calc(100dvh-4rem))] flex-col sm:max-w-[min(72rem,calc(100%-2rem))]">
-        <ItemOverviewView
-          connectionId={request.connectionId}
-          dialect={request.dialect}
-          schema={request.schema}
-          onOpened={onClose}
-          layout="dialog"
-        />
-      </DialogContent>
-    </Dialog>
   );
 }
 

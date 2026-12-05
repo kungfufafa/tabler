@@ -1,6 +1,7 @@
 import { FolderSearch, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -255,36 +256,69 @@ export function LocationsSettings() {
           </Button>
         </SettingRow>
       </SettingGroup>
-      <AlertDialog open={pending !== null} onOpenChange={(o) => !o && !busy && setPending(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">{prompt?.title}</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {prompt?.description}
-              {pending && (
-                <span className="mt-1 block font-mono break-all">{pending.seen.path}</span>
-              )}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm" disabled={busy}>
-              Cancel
-            </AlertDialogCancel>
-            {pending &&
-              prompt?.choices.map((c) => (
-                <Button
-                  key={c.change}
-                  size="sm"
-                  disabled={busy}
-                  variant={c.destructive ? "destructive" : c.primary ? "default" : "outline"}
-                  onClick={() => void apply(pending, c.change)}
-                >
-                  {c.label}
-                </Button>
-              ))}
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={pending ? `${pending.kind}:${pending.seen.path}` : null}
+        spec={
+          pending && prompt
+            ? {
+                title: prompt.title,
+                message: `${prompt.description}\n\n${pending.seen.path}`,
+                defaultButtonId:
+                  prompt.choices.find((choice) => choice.primary)?.change ?? "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  ...prompt.choices.map((choice) => ({
+                    id: choice.change,
+                    label: choice.label,
+                    variant: choice.destructive
+                      ? ("destructive" as const)
+                      : choice.primary
+                        ? ("default" as const)
+                        : ("outline" as const),
+                  })),
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const choice = result?.buttonId;
+          if (pending && prompt?.choices.some((item) => item.change === choice)) {
+            setPending(null);
+            void apply(pending, choice as LocationChange);
+          } else setPending(null);
+        }}
+      >
+        <AlertDialog open={pending !== null} onOpenChange={(o) => !o && !busy && setPending(null)}>
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">{prompt?.title}</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                {prompt?.description}
+                {pending && (
+                  <span className="mt-1 block font-mono break-all">{pending.seen.path}</span>
+                )}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm" disabled={busy}>
+                Cancel
+              </AlertDialogCancel>
+              {pending &&
+                prompt?.choices.map((c) => (
+                  <Button
+                    key={c.change}
+                    size="sm"
+                    disabled={busy}
+                    variant={c.destructive ? "destructive" : c.primary ? "default" : "outline"}
+                    onClick={() => void apply(pending, c.change)}
+                  >
+                    {c.label}
+                  </Button>
+                ))}
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </>
   );
 }

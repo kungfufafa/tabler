@@ -96,6 +96,12 @@ export const MYSQL_VERSION_LABEL: Record<MysqlVersion, string> = {
   singlestore: "SingleStore DB",
 };
 
+/** TLS protocol versions MySQL may offer during a connection handshake. */
+export const MYSQL_TLS_VERSIONS = ["1.0", "1.1", "1.2", "1.3"] as const;
+export type MysqlTlsVersion = (typeof MYSQL_TLS_VERSIONS)[number];
+export const DEFAULT_MYSQL_TLS_VERSIONS: MysqlTlsVersion[] = ["1.2", "1.3"];
+export const OLD_MYSQL_TLS_VERSIONS: MysqlTlsVersion[] = ["1.1", "1.2"];
+
 export const SSL_NEGOTIATIONS = ["postgres", "direct"] as const satisfies readonly SslNegotiation[];
 
 /** Suggested connection encodings (any name the server knows works). */
@@ -196,10 +202,7 @@ export const connectionFormSchema = z
      * driver and `mysqlVersion` it names the form's database (`formKind`).
      */
     pgFlavor: z.enum(PG_FLAVORS).nullable(),
-    /**
-     * The settings of a driver beyond the common fields (`options.driverParams`), which its
-     * lane's form reads and writes; empty for the core databases.
-     */
+    /** Driver-specific settings, including MySQL's separate TLS SNI routing host. */
     driverParams: z.record(z.string(), z.unknown()),
     host: z.string().trim(),
     port,
@@ -265,6 +268,19 @@ export const connectionFormSchema = z
     /** SQLite over SSH: upload the downloaded copy back on Commit / Disconnect. */
     sqliteSshUpload: z.boolean(),
     mysqlVersion: z.enum(MYSQL_VERSIONS),
+    mysqlTlsVersions: z.array(z.enum(MYSQL_TLS_VERSIONS)).min(1, "Select at least one TLS version"),
+    mysqlSniRouting: z
+      .string()
+      .trim()
+      .refine(
+        (v) =>
+          v === "" ||
+          (v.length <= 253 &&
+            /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$/.test(
+              v,
+            )),
+        "Enter a DNS host name without a port",
+      ),
     mysqlCleartextPlugin: z.boolean(),
     mysqlLocalInfile: z.boolean(),
     pgSslNegotiation: z.enum(SSL_NEGOTIATIONS),
@@ -315,6 +331,31 @@ export const connectionFormSchema = z
         path: ["socketPath"],
         message: `Over SSH the socket is the one on the SSH server: enter its full path (e.g. ${MYSQL_REMOTE_SOCKET_PLACEHOLDER})`,
       });
+    if (v.driver === "mysql" && v.ssl !== "disable") {
+      const indexes = v.mysqlTlsVersions
+        .map((version) => MYSQL_TLS_VERSIONS.indexOf(version))
+        .sort((a, b) => a - b);
+      if (
+        indexes.some((index, i) => {
+          const previous = indexes[i - 1];
+          return previous !== undefined && index !== previous + 1;
+        })
+      )
+        ctx.addIssue({
+          code: "custom",
+          path: ["mysqlTlsVersions"],
+          message: "Select a continuous TLS range",
+        });
+      if (
+        indexes.some((index) => index < 2) &&
+        (v.sslKeyPath.trim() !== "" || v.sslCertPath.trim() !== "")
+      )
+        ctx.addIssue({
+          code: "custom",
+          path: ["mysqlTlsVersions"],
+          message: "TLS 1.0/1.1 cannot use PEM client certificates",
+        });
+    }
     for (const issue of secretAndKeyIssues(v)) ctx.addIssue({ code: "custom", ...issue });
   });
 
@@ -456,6 +497,8 @@ export const DEFAULT_FORM: ConnectionFormValues = {
   sqliteResourceFile: "",
   sqliteSshUpload: false,
   mysqlVersion: "default",
+  mysqlTlsVersions: DEFAULT_MYSQL_TLS_VERSIONS,
+  mysqlSniRouting: "",
   mysqlCleartextPlugin: false,
   mysqlLocalInfile: false,
   pgSslNegotiation: "postgres",
@@ -568,12 +611,32 @@ function coreProfileToForm(p: ConnectionProfile): ConnectionFormValues {
     sqliteResourceFile: p.options.sqliteResourceFile ?? "",
     sqliteSshUpload: p.options.sqliteSshUpload === true,
     mysqlVersion: p.options.mysqlVersion ?? "default",
+    mysqlTlsVersions: mysqlTlsVersionsFromProfile(p),
+    mysqlSniRouting:
+      typeof p.options.driverParams?.mysqlSniRouting === "string"
+        ? p.options.driverParams.mysqlSniRouting
+        : "",
     mysqlCleartextPlugin: p.options.mysqlCleartextPlugin === true,
     mysqlLocalInfile: p.options.mysqlLocalInfile === true,
     pgSslNegotiation: p.options.pgSslNegotiation ?? "postgres",
     pgDisableChannelBinding: p.options.pgDisableChannelBinding === true,
     pgParams: p.options.pgParams ?? "",
   };
+}
+
+function mysqlTlsVersionsFromProfile(p: ConnectionProfile): MysqlTlsVersion[] {
+  const saved = p.options.driverParams?.mysqlTlsVersions;
+  if (
+    Array.isArray(saved) &&
+    saved.length > 0 &&
+    saved.every((version) => (MYSQL_TLS_VERSIONS as readonly unknown[]).includes(version))
+  )
+    return [...saved] as MysqlTlsVersion[];
+  // Old profiles used the platform TLS backend's full supported range; keep that behavior until
+  // the user explicitly chooses a range in the form.
+  return p.options.mysqlVersion === "old" && !p.options.sslKeyPath && !p.options.sslCertPath
+    ? [...MYSQL_TLS_VERSIONS]
+    : [...DEFAULT_MYSQL_TLS_VERSIONS];
 }
 
 function compatibilityToForm(
@@ -643,6 +706,18 @@ function coreFormToProfileInput(
   const socket = desc.socket && v.useSocket;
   const sshOn = v.sshEnabled && desc.ssh !== "none";
   const flag = (on: boolean) => (on ? true : null);
+  const driverParams =
+    existing && existing.driver !== v.driver && isCoreDriver(v.driver) ? {} : { ...v.driverParams };
+  if (mysql && v.mysqlSniRouting !== "") {
+    driverParams.mysqlSniRouting = v.mysqlSniRouting;
+  } else {
+    delete driverParams.mysqlSniRouting;
+  }
+  if (mysql) {
+    driverParams.mysqlTlsVersions = [...v.mysqlTlsVersions];
+  } else {
+    delete driverParams.mysqlTlsVersions;
+  }
   const profile: ConnectionProfile = {
     id,
     name: v.name,
@@ -707,10 +782,7 @@ function coreFormToProfileInput(
       pgFlavor: postgres ? v.pgFlavor : null,
       // The params belong to the driver they were read or written for. The core Driver menu keeps
       // the old driver's params in the form; switching to a lane's driver starts them empty.
-      driverParams:
-        existing && existing.driver !== v.driver && isCoreDriver(v.driver)
-          ? null
-          : paramsOrNull(v.driverParams),
+      driverParams: paramsOrNull(driverParams),
     },
     sortOrder: existing?.sortOrder ?? 0,
     createdAt: existing?.createdAt ?? "",

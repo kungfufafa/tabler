@@ -1279,7 +1279,7 @@ export function historyMatcher(f: {
   return (sql) => re.test(sql);
 }
 
-registerMock("list_history", ({ filter }) => {
+function listMockHistory(filter: unknown, source?: string | string[]): HistoryEntry[] {
   const f = {
     profileId: null,
     search: null,
@@ -1296,11 +1296,24 @@ registerMock("list_history", ({ filter }) => {
     .filter(
       (h) =>
         (f.profileId === null || h.profileId === f.profileId) &&
+        (source === undefined ||
+          (Array.isArray(source) ? source.includes(h.source) : h.source === source)) &&
         (f.beforeId === null || h.id < f.beforeId) &&
         (!matches || matches(h.sql)),
     )
     .sort((a, b) => b.id - a.id)
     .slice(0, limit);
+}
+
+registerMock("list_history", ({ filter }) => listMockHistory(filter));
+registerMock("list_mcp_history", ({ filter }) => listMockHistory(filter, ["mcp", "mcp-activity"]));
+
+registerMock("clear_mcp_history", () => {
+  const count = history.filter(
+    (entry) => entry.source === "mcp" || entry.source === "mcp-activity",
+  ).length;
+  history = history.filter((entry) => entry.source !== "mcp" && entry.source !== "mcp-activity");
+  return count;
 });
 
 registerMock("clear_history_before", ({ before, profileId }) => {

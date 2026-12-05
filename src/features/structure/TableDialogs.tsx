@@ -13,6 +13,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { KbdHint } from "@/components/KbdHint";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -638,11 +639,15 @@ export function TruncateTableDialog({
   const ref = refOf(table);
   const confirmed = typed === table.name;
 
-  const run = async () => {
-    if (!confirmed || busy) return;
+  const run = async (confirmation = typed, nextRestartIdentity = restartIdentity) => {
+    if (confirmation !== table.name || busy) return;
     setBusy(true);
     setError(null);
-    const r = await runOne(connectionId, ref, truncateTableOp(ref, dialect, restartIdentity));
+    const r = await runOne(
+      connectionId,
+      ref,
+      truncateTableOp(ref, dialect, nextRestartIdentity),
+    );
     setBusy(false);
     if (!r.ok) {
       setError(r.error);
@@ -654,56 +659,107 @@ export function TruncateTableDialog({
   };
 
   return (
-    <AlertDialog open onOpenChange={(o) => !busy && onOpenChange(o)}>
-      <AlertDialogContent
-        className="data-[size=default]:sm:max-w-md"
-        onOpenAutoFocus={(e) => {
-          e.preventDefault();
-          confirmRef.current?.focus();
-        }}
-      >
-        <form
-          onSubmit={(e) => {
+    <NativePromptGate
+      requestId={`truncate:${connectionId}:${ref.schema ?? ""}:${ref.name}`}
+      spec={{
+        title: `Truncate “${table.name}”?`,
+        message: [
+          `Every row of ${qualified(ref)} is deleted. This cannot be undone.`,
+          dialect === "postgres"
+            ? "Restart identity resets the table's sequences."
+            : null,
+          error?.message,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        fields: [
+          {
+            id: "confirm",
+            label: `Type ${table.name} to confirm`,
+            type: "text",
+            placeholder: table.name,
+            required: true,
+            confirmValue: table.name,
+          },
+          ...(dialect === "postgres"
+            ? [
+                {
+                  id: "restart-identity",
+                  label: "Restart identity (reset the table's sequences)",
+                  type: "checkbox" as const,
+                  value: restartIdentity,
+                },
+              ]
+            : []),
+        ],
+        defaultButtonId: "truncate",
+        buttons: [
+          { id: "cancel", label: "Cancel", variant: "outline" },
+          { id: "truncate", label: "Truncate", variant: "destructive" },
+        ],
+        width: 560,
+        height: 360,
+      }}
+      onResult={(result) => {
+        if (result?.buttonId !== "truncate") {
+          onOpenChange(false);
+          return;
+        }
+        const confirmation = typeof result.values.confirm === "string" ? result.values.confirm : "";
+        void run(confirmation, result.values["restart-identity"] === true);
+      }}
+    >
+      <AlertDialog open onOpenChange={(o) => !busy && onOpenChange(o)}>
+        <AlertDialogContent
+          className="data-[size=default]:sm:max-w-md"
+          onOpenAutoFocus={(e) => {
             e.preventDefault();
-            void run();
+            confirmRef.current?.focus();
           }}
-          className="grid gap-4"
         >
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Truncate “{table.name}”?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              Every row of <span className="font-mono">{qualified(ref)}</span> is deleted. This
-              cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <TypedConfirmField
-            id={`${id}-confirm`}
-            ref={confirmRef}
-            expected={table.name}
-            value={typed}
-            onChange={setTyped}
-          />
-          {dialect === "postgres" && (
-            <label className="flex h-7 items-center gap-2 text-xs">
-              <Checkbox
-                checked={restartIdentity}
-                onCheckedChange={(v) => setRestartIdentity(v === true)}
-              />
-              Restart identity (reset the table's sequences)
-            </label>
-          )}
-          <ErrorLine error={error} />
-          <AlertDialogFooter>
-            <AlertDialogCancel type="button" size="sm" disabled={busy}>
-              Cancel
-            </AlertDialogCancel>
-            <Button type="submit" variant="destructive" size="sm" disabled={!confirmed || busy}>
-              Truncate
-            </Button>
-          </AlertDialogFooter>
-        </form>
-      </AlertDialogContent>
-    </AlertDialog>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run();
+            }}
+            className="grid gap-4"
+          >
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">Truncate “{table.name}”?</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                Every row of <span className="font-mono">{qualified(ref)}</span> is deleted. This
+                cannot be undone.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <TypedConfirmField
+              id={`${id}-confirm`}
+              ref={confirmRef}
+              expected={table.name}
+              value={typed}
+              onChange={setTyped}
+            />
+            {dialect === "postgres" && (
+              <label className="flex h-7 items-center gap-2 text-xs">
+                <Checkbox
+                  checked={restartIdentity}
+                  onCheckedChange={(v) => setRestartIdentity(v === true)}
+                />
+                Restart identity (reset the table's sequences)
+              </label>
+            )}
+            <ErrorLine error={error} />
+            <AlertDialogFooter>
+              <AlertDialogCancel type="button" size="sm" disabled={busy}>
+                Cancel
+              </AlertDialogCancel>
+              <Button type="submit" variant="destructive" size="sm" disabled={!confirmed || busy}>
+                Truncate
+              </Button>
+            </AlertDialogFooter>
+          </form>
+        </AlertDialogContent>
+      </AlertDialog>
+    </NativePromptGate>
   );
 }
 
@@ -732,13 +788,13 @@ export function DropTableDialog({
   const what = KIND_LABEL[table.kind].toLowerCase();
   const confirmed = typed === table.name;
 
-  const run = async () => {
-    if (!confirmed || busy) return;
+  const run = async (confirmation = typed, nextCascade = cascade) => {
+    if (confirmation !== table.name || busy) return;
     setBusy(true);
     setError(null);
     const op = view
-      ? dropViewOp(ref, table.kind, dialect, cascade)
-      : dropTableOp(ref, dialect, cascade);
+      ? dropViewOp(ref, table.kind, dialect, nextCascade)
+      : dropTableOp(ref, dialect, nextCascade);
     const r = await runOne(connectionId, view ? null : ref, op);
     setBusy(false);
     if (!r.ok) {
@@ -755,56 +811,105 @@ export function DropTableDialog({
   };
 
   return (
-    <AlertDialog open onOpenChange={(o) => !busy && onOpenChange(o)}>
-      <AlertDialogContent
-        className="data-[size=default]:sm:max-w-md"
-        onOpenAutoFocus={(e) => {
-          // Start in the confirmation field (AlertDialog focuses Cancel by default).
-          e.preventDefault();
-          confirmRef.current?.focus();
-        }}
-      >
-        <form
-          onSubmit={(e) => {
+    <NativePromptGate
+      requestId={`drop:${connectionId}:${ref.schema ?? ""}:${ref.name}`}
+      spec={{
+        title: `Drop ${what} “${table.name}”?`,
+        message: [
+          `${qualified(ref)}${view ? " is removed." : " and all of its rows are permanently deleted."} This cannot be undone.`,
+          dialect === "postgres" ? "CASCADE also drops objects that depend on it." : null,
+          error?.message,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        fields: [
+          {
+            id: "confirm",
+            label: `Type ${table.name} to confirm`,
+            type: "text",
+            placeholder: table.name,
+            required: true,
+            confirmValue: table.name,
+          },
+          ...(dialect === "postgres"
+            ? [
+                {
+                  id: "cascade",
+                  label: "CASCADE (also drop objects that depend on it)",
+                  type: "checkbox" as const,
+                  value: cascade,
+                },
+              ]
+            : []),
+        ],
+        defaultButtonId: "drop",
+        buttons: [
+          { id: "cancel", label: "Cancel", variant: "outline" },
+          { id: "drop", label: `Drop ${titleCase(what)}`, variant: "destructive" },
+        ],
+        width: 560,
+        height: 380,
+      }}
+      onResult={(result) => {
+        if (result?.buttonId !== "drop") {
+          onOpenChange(false);
+          return;
+        }
+        const confirmation = typeof result.values.confirm === "string" ? result.values.confirm : "";
+        void run(confirmation, result.values.cascade === true);
+      }}
+    >
+      <AlertDialog open onOpenChange={(o) => !busy && onOpenChange(o)}>
+        <AlertDialogContent
+          className="data-[size=default]:sm:max-w-md"
+          onOpenAutoFocus={(e) => {
+            // Start in the confirmation field (AlertDialog focuses Cancel by default).
             e.preventDefault();
-            void run();
+            confirmRef.current?.focus();
           }}
-          className="grid gap-4"
         >
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">
-              Drop {what} “{table.name}”?
-            </AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              <span className="font-mono">{qualified(ref)}</span>
-              {view ? " is removed." : " and all of its rows are permanently deleted."} This cannot
-              be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <TypedConfirmField
-            id={`${id}-confirm`}
-            ref={confirmRef}
-            expected={table.name}
-            value={typed}
-            onChange={setTyped}
-          />
-          {dialect === "postgres" && (
-            <label className="flex h-7 items-center gap-2 text-xs">
-              <Checkbox checked={cascade} onCheckedChange={(v) => setCascade(v === true)} />
-              CASCADE (also drop objects that depend on it)
-            </label>
-          )}
-          <ErrorLine error={error} />
-          <AlertDialogFooter>
-            <AlertDialogCancel type="button" size="sm" disabled={busy}>
-              Cancel
-            </AlertDialogCancel>
-            <Button type="submit" variant="destructive" size="sm" disabled={!confirmed || busy}>
-              Drop {titleCase(what)}
-            </Button>
-          </AlertDialogFooter>
-        </form>
-      </AlertDialogContent>
-    </AlertDialog>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run();
+            }}
+            className="grid gap-4"
+          >
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">
+                Drop {what} “{table.name}”?
+              </AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                <span className="font-mono">{qualified(ref)}</span>
+                {view ? " is removed." : " and all of its rows are permanently deleted."} This cannot
+                be undone.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <TypedConfirmField
+              id={`${id}-confirm`}
+              ref={confirmRef}
+              expected={table.name}
+              value={typed}
+              onChange={setTyped}
+            />
+            {dialect === "postgres" && (
+              <label className="flex h-7 items-center gap-2 text-xs">
+                <Checkbox checked={cascade} onCheckedChange={(v) => setCascade(v === true)} />
+                CASCADE (also drop objects that depend on it)
+              </label>
+            )}
+            <ErrorLine error={error} />
+            <AlertDialogFooter>
+              <AlertDialogCancel type="button" size="sm" disabled={busy}>
+                Cancel
+              </AlertDialogCancel>
+              <Button type="submit" variant="destructive" size="sm" disabled={!confirmed || busy}>
+                Drop {titleCase(what)}
+              </Button>
+            </AlertDialogFooter>
+          </form>
+        </AlertDialogContent>
+      </AlertDialog>
+    </NativePromptGate>
   );
 }

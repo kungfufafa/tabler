@@ -5,6 +5,8 @@ import { AlertTriangle, CheckCircle2, Eraser, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Button } from "@/components/ui/button";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import type { NativePromptFieldValue, NativePromptSpec } from "@/features/dialogs/nativePrompt";
 import {
   Sheet,
   SheetContent,
@@ -311,6 +313,7 @@ const KIND_LABEL: Record<WorkspaceSource["kind"], string> = {
 export function WorkspaceSheet() {
   const sheet = useCommitStore((s) => s.sheet);
   const failure = useCommitStore((s) => s.failure);
+  const [removeObjectIds, setRemoveObjectIds] = useState<ReadonlySet<string>>(new Set());
   const connectionId = sheet?.connectionId ?? null;
   const { dialect, name, database } = useConnectionsStore(
     useShallow((s) => {
@@ -355,100 +358,249 @@ export function WorkspaceSheet() {
     void applyWorkspace(connectionId);
   };
 
+  const nativeDetails = [
+    ...problems.map((problem) => ({
+      label: problem.title,
+      text: [problem.message, problem.detail].filter(Boolean).join("\n\n"),
+    })),
+    ...sources.map((source, index) => {
+      const groupPlan = plan?.groups[index] ?? NO_PLAN;
+      const sql = plan
+        ? sqlOf(groupPlan.statements)
+        : source.kind === "object"
+          ? sqlOf(source.op.statements)
+          : "";
+      const warnings = [
+        ...(groupPlan.warnings ?? []),
+        ...(source.kind === "rows" && source.noKey ? [NO_KEY_WARNING] : []),
+        ...(source.kind === "object" && source.op.error ? [source.op.error] : []),
+      ];
+      const sourceFailure = mine?.key === source.key ? mine : null;
+      if (sourceFailure) {
+        warnings.push(sourceFailure.message);
+        if (sourceFailure.detail) warnings.push(sourceFailure.detail);
+        if (sourceFailure.statementIndex !== null) {
+          const statement = sourceFailure.sql[sourceFailure.statementIndex];
+          if (statement) warnings.push(`Failed statement: ${statement}`);
+        }
+        warnings.push(
+          sourceFailure.atomic
+            ? "All changes were reverted."
+            : "Changes before the failure stay committed; the rest stays pending.",
+        );
+        if (sourceFailure.restore) warnings.push(restoreNote(sourceFailure.restore));
+      }
+      return {
+        label: `${KIND_LABEL[source.kind]} · ${source.title}`,
+        text: [
+          plural(source.count, "pending change"),
+          loading ? "Preparing the SQL preview…" : sql || "No SQL statement is available.",
+          ...warnings,
+          ...(sourceFailure?.restore && !sourceFailure.restore.restored
+            ? [`Previous definition:\n${sourceFailure.restore.previous}`]
+            : []),
+        ].join("\n\n"),
+        copy: Boolean(sql),
+      };
+    }),
+  ];
+  const nativeNote = atomic
+    ? "They run in one transaction: if one fails, all changes are reverted."
+    : perTab
+      ? perTabNote(txModeOf(connectionId!))
+      : nonAtomicNote(dialect, sources);
+  const nativeSpec: NativePromptSpec | null = open
+    ? {
+        title: "Preview Changes",
+        message: `${name ? `${name}${database ? ` : ${database}` : ""}: ` : ""}${plural(total, "pending change")} in ${plural(tabs, "tab")}. ${nativeNote}`,
+        details: nativeDetails,
+        searchDetailsPlaceholder: "Filter tabs, SQL, warnings, or errors",
+        fields:
+          objects.length > 0
+            ? [
+                {
+                  id: "removeObjects",
+                  label: "Item operations to remove",
+                  type: "ordered",
+                  value: JSON.stringify(
+                    [...removeObjectIds].filter((id) => objects.some(({ s }) => s.op.id === id)),
+                  ),
+                  options: objects.map(({ s }) => {
+                    const { verb, what } = describeOp(s.op.op);
+                    return { value: s.op.id, label: `${verb} ${what}` };
+                  }),
+                },
+              ]
+            : undefined,
+        buttons: [
+          {
+            id: "commit",
+            label: committing ? "Committing…" : "Commit",
+            disabled: committing || sources.length === 0 || problems.length > 0 || loading,
+            stayOpen: true,
+          },
+          ...(objects.length > 0
+            ? [
+                {
+                  id: "removeObjects",
+                  label: "Remove selected operations",
+                  variant: "outline" as const,
+                  disabled: committing || removeObjectIds.size === 0,
+                  stayOpen: true,
+                },
+              ]
+            : []),
+          { id: "cancel", label: "Cancel", variant: "outline" as const, disabled: committing },
+        ],
+        defaultButtonId: "commit",
+        shortcuts: [{ combo: "Mod+Enter", buttonId: "commit" }],
+        closeDisabled: committing,
+        width: 920,
+        height: 760,
+        minWidth: 620,
+        minHeight: 420,
+        resizable: true,
+      }
+    : null;
+
+  const handleNativeValuesChange = (values: Record<string, NativePromptFieldValue>) => {
+    if (typeof values.removeObjects !== "string") return;
+    try {
+      const parsed: unknown = JSON.parse(values.removeObjects);
+      const allowed = new Set(objects.map(({ s }) => s.op.id));
+      if (Array.isArray(parsed))
+        setRemoveObjectIds(
+          new Set(parsed.filter((id): id is string => typeof id === "string" && allowed.has(id))),
+        );
+    } catch {
+      setRemoveObjectIds(new Set());
+    }
+  };
+
+  const handleNativeAction = (buttonId: string, values: Record<string, NativePromptFieldValue>) => {
+    if (buttonId === "commit") {
+      commit();
+      return;
+    }
+    if (buttonId !== "removeObjects" || !connectionId || typeof values.removeObjects !== "string")
+      return;
+    try {
+      const parsed: unknown = JSON.parse(values.removeObjects);
+      const allowed = new Set(objects.map(({ s }) => s.op.id));
+      if (!Array.isArray(parsed)) return;
+      for (const id of parsed) {
+        if (typeof id === "string" && allowed.has(id)) unstageObjectOp(connectionId, id);
+      }
+      setRemoveObjectIds(new Set());
+    } catch {
+      setRemoveObjectIds(new Set());
+    }
+  };
+
   return (
-    <Sheet open={open} onOpenChange={(o) => !o && !committing && closeWorkspaceSheet()}>
-      <SheetContent
-        side="right"
-        className="flex w-[560px] max-w-full flex-col gap-0 p-0 sm:max-w-[560px]"
-        onOpenAutoFocus={() => {
-          const el = document.activeElement;
-          returnFocus.current = el instanceof HTMLElement && el !== document.body ? el : null;
-        }}
-        onCloseAutoFocus={(e) => {
-          const el = returnFocus.current;
-          returnFocus.current = null;
-          if (!el?.isConnected) return;
-          e.preventDefault();
-          el.focus({ preventScroll: true });
-        }}
-        onKeyDown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    <NativePromptGate
+      requestId={open ? `workspace-preview:${connectionId}` : null}
+      spec={nativeSpec}
+      onValuesChange={handleNativeValuesChange}
+      onAction={handleNativeAction}
+      onResult={(result) => {
+        if ((result === null || result.buttonId === "cancel") && !committing) closeWorkspaceSheet();
+      }}
+    >
+      <Sheet open={open} onOpenChange={(o) => !o && !committing && closeWorkspaceSheet()}>
+        <SheetContent
+          side="right"
+          className="flex w-[560px] max-w-full flex-col gap-0 p-0 sm:max-w-[560px]"
+          onOpenAutoFocus={() => {
+            const el = document.activeElement;
+            returnFocus.current = el instanceof HTMLElement && el !== document.body ? el : null;
+          }}
+          onCloseAutoFocus={(e) => {
+            const el = returnFocus.current;
+            returnFocus.current = null;
+            if (!el?.isConnected) return;
             e.preventDefault();
-            commit();
-          }
-        }}
-      >
-        <SheetHeader className="gap-1 border-b px-4 py-3 pr-12">
-          <SheetTitle className="text-sm">Preview Changes</SheetTitle>
-          <SheetDescription className="text-xs">
-            {name ? `${name}${database ? ` : ${database}` : ""}: ` : ""}
-            {plural(total, "pending change")} in {plural(tabs, "tab")}.{" "}
-            {atomic
-              ? "They run in a single transaction: if one fails, all changes are reverted."
-              : perTab
-                ? perTabNote(txModeOf(connectionId))
-                : nonAtomicNote(dialect, sources)}
-          </SheetDescription>
-        </SheetHeader>
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto px-4 py-3">
-          <Problems problems={problems} />
-          {sources.map((s, i) => {
-            if (s.kind === "object") return null;
-            const groupPlan = plan?.groups[i] ?? NO_PLAN;
-            return (
-              <Section key={s.key} title={s.title} label={KIND_LABEL[s.kind]} count={s.count}>
-                {s.kind === "rows" && s.noKey && (
-                  <p className="text-warning text-xs">{NO_KEY_WARNING}</p>
-                )}
-                <Statements plan={groupPlan} loading={loading} dialect={dialect} />
-                {mine?.key === s.key && (
+            el.focus({ preventScroll: true });
+          }}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+              e.preventDefault();
+              commit();
+            }
+          }}
+        >
+          <SheetHeader className="gap-1 border-b px-4 py-3 pr-12">
+            <SheetTitle className="text-sm">Preview Changes</SheetTitle>
+            <SheetDescription className="text-xs">
+              {name ? `${name}${database ? ` : ${database}` : ""}: ` : ""}
+              {plural(total, "pending change")} in {plural(tabs, "tab")}.{" "}
+              {atomic
+                ? "They run in a single transaction: if one fails, all changes are reverted."
+                : perTab
+                  ? perTabNote(txModeOf(connectionId))
+                  : nonAtomicNote(dialect, sources)}
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto px-4 py-3">
+            <Problems problems={problems} />
+            {sources.map((s, i) => {
+              if (s.kind === "object") return null;
+              const groupPlan = plan?.groups[i] ?? NO_PLAN;
+              return (
+                <Section key={s.key} title={s.title} label={KIND_LABEL[s.kind]} count={s.count}>
+                  {s.kind === "rows" && s.noKey && (
+                    <p className="text-warning text-xs">{NO_KEY_WARNING}</p>
+                  )}
+                  <Statements plan={groupPlan} loading={loading} dialect={dialect} />
+                  {mine?.key === s.key && (
+                    <Failure failure={mine} atomic={mine.atomic} dialect={dialect} />
+                  )}
+                </Section>
+              );
+            })}
+            {objects.length > 0 && (
+              <Section
+                title="Item operations"
+                label="Sidebar"
+                count={objects.reduce((n, { s }) => n + s.count, 0)}
+              >
+                <ol className="flex flex-col gap-3">
+                  {objects.map(({ s, i }) =>
+                    s.kind === "object" ? (
+                      <OpItem
+                        key={s.key}
+                        op={s.op}
+                        plan={plan?.groups[i]}
+                        dialect={dialect}
+                        disabled={committing}
+                        onRemove={() =>
+                          connectionId && !committing && unstageObjectOp(connectionId, s.op.id)
+                        }
+                      />
+                    ) : null,
+                  )}
+                </ol>
+                {mine && objects.some(({ s }) => s.key === mine.key) && (
                   <Failure failure={mine} atomic={mine.atomic} dialect={dialect} />
                 )}
               </Section>
-            );
-          })}
-          {objects.length > 0 && (
-            <Section
-              title="Item operations"
-              label="Sidebar"
-              count={objects.reduce((n, { s }) => n + s.count, 0)}
+            )}
+          </div>
+          <SheetFooter className="bg-muted/50 flex-row items-center justify-end border-t">
+            <Button variant="outline" size="sm" onClick={closeWorkspaceSheet} disabled={committing}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              onClick={commit}
+              disabled={committing || sources.length === 0 || problems.length > 0}
             >
-              <ol className="flex flex-col gap-3">
-                {objects.map(({ s, i }) =>
-                  s.kind === "object" ? (
-                    <OpItem
-                      key={s.key}
-                      op={s.op}
-                      plan={plan?.groups[i]}
-                      dialect={dialect}
-                      disabled={committing}
-                      onRemove={() =>
-                        connectionId && !committing && unstageObjectOp(connectionId, s.op.id)
-                      }
-                    />
-                  ) : null,
-                )}
-              </ol>
-              {mine && objects.some(({ s }) => s.key === mine.key) && (
-                <Failure failure={mine} atomic={mine.atomic} dialect={dialect} />
-              )}
-            </Section>
-          )}
-        </div>
-        <SheetFooter className="bg-muted/50 flex-row items-center justify-end border-t">
-          <Button variant="outline" size="sm" onClick={closeWorkspaceSheet} disabled={committing}>
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            onClick={commit}
-            disabled={committing || sources.length === 0 || problems.length > 0}
-          >
-            Commit
-            <KbdHint combo="Mod+Enter" />
-          </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+              Commit
+              <KbdHint combo="Mod+Enter" />
+            </Button>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
+    </NativePromptGate>
   );
 }

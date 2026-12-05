@@ -1,5 +1,5 @@
 import { CircleCheck, FolderOpen } from "lucide-react";
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -13,6 +13,7 @@ import {
 import { useSingleHost } from "@/features/export/singleHost";
 import { REVEAL_LABEL } from "@/lib/platform";
 import { closeDonePopup, revealFile, useDoneStore } from "./done";
+import { openNativePrompt, supportsNativePromptWindows } from "@/features/dialogs/nativePrompt";
 
 /** Name of the single-host slot of the popup. */
 const DONE_HOST = "done-popup";
@@ -28,8 +29,51 @@ export function DonePopup() {
   const last = useDoneStore((s) => s.last);
   const notice = shown ?? last;
   const ok = useRef<HTMLButtonElement>(null);
-  if (!owner) return null;
+  const [nativeFailedFor, setNativeFailedFor] = useState<string | null>(null);
   const path = notice?.path ?? null;
+  const native = supportsNativePromptWindows() && nativeFailedFor !== notice?.title;
+
+  useEffect(() => {
+    if (!owner || !shown || !native) return;
+    let active = true;
+    const controller = new AbortController();
+    const title = shown.popupTitle ?? "Export completed";
+    const message = `${shown.popupTitle ? `${shown.title}\n` : ""}${shown.description}`;
+    void openNativePrompt(
+      {
+        title,
+        message,
+        width: 560,
+        height: 270,
+        defaultButtonId: "ok",
+        buttons:
+          shown.path === null
+            ? [{ id: "ok", label: "OK" }]
+            : [
+                { id: "reveal", label: REVEAL_LABEL, variant: "outline" },
+                { id: "ok", label: "OK" },
+              ],
+      },
+      controller.signal,
+    )
+      .then((result) => {
+        if (!active) return;
+        const choice = result?.buttonId;
+        if (choice === "reveal" && shown.path !== null) revealFile(shown.path);
+        closeDonePopup();
+      })
+      .catch((error: unknown) => {
+        console.warn("[done-popup] native window unavailable", error);
+        if (active) setNativeFailedFor(shown.title);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [owner, shown, native]);
+
+  if (!owner) return null;
+  if (native) return null;
   return (
     <AlertDialog open={shown !== null} onOpenChange={(open) => !open && closeDonePopup()}>
       <AlertDialogContent

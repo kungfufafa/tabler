@@ -16,6 +16,7 @@ import { AppMenuButton, WindowControls } from "@/app/WindowControls";
 import {
   AppWindow,
   ArchiveRestore,
+  ArrowDown,
   ArrowRight,
   ArrowUpDown,
   ChevronRight,
@@ -25,6 +26,7 @@ import {
   FolderInput,
   FolderPlus,
   FolderUp,
+  History,
   Import,
   Link2,
   MoreHorizontal,
@@ -63,12 +65,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { QuietLoading } from "@/components/QuietLoading";
-import { openBackup } from "@/features/backup/store";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import { openBackupWindow } from "@/features/backup/open";
+import { actions } from "@/features/palette/actions";
 import { kindOf } from "@/features/drivers/catalog";
 import { usePaletteStore } from "@/features/palette/store";
 import { copyConnectionUrl } from "@/features/safety/copyUrl";
 import { openProfileInNewWindow } from "@/features/tabs/windowHandoff";
 import { ipc, type ConnectionProfile } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { comboFromEvent, isMac } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
@@ -293,6 +298,7 @@ const fileNameOf = (s: string) => s.replace(/[/\\:*?"<>|]+/g, "-").trim() || "Co
  * keyboard target (the first row) while it has the focus.
  */
 export function Launcher() {
+  const t = useUiText();
   const profiles = useProfiles();
   const storedGroups = useStoredGroups();
   const groupActions = useGroupActions();
@@ -535,7 +541,7 @@ export function Launcher() {
     run: () => void startImportConnections(),
   };
   const backup = (mode: "backup" | "restore") =>
-    openBackup({ mode, profileId: selected?.id ?? null, database: null });
+    void openBackupWindow({ mode, profileId: selected?.id ?? null, database: null });
   const backupItems: MenuEntry[] = [
     { kind: "item", label: "Backup…", icon: DatabaseBackup, run: () => backup("backup") },
     { kind: "item", label: "Restore…", icon: ArchiveRestore, run: () => backup("restore") },
@@ -873,6 +879,7 @@ export function Launcher() {
   /** The window itself is the Welcome window: nothing to centre, and the header is its toolbar. */
   const windowed = useIsWelcomeWindow();
   const flush = docked || windowed;
+  const welcomeTitleBar = windowed && ownTitleBar;
 
   const searchField = (
     <div className="relative min-w-0 flex-1">
@@ -885,8 +892,8 @@ export function Launcher() {
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         onKeyDown={onSearchKeyDown}
-        aria-label="Search connections"
-        placeholder="Search connections"
+        aria-label={t("Search connections")}
+        placeholder={t("Search connections")}
         className={cn("pr-12 pl-8 text-sm", windowed && "h-7 rounded-full")}
         spellCheck={false}
         autoComplete="off"
@@ -902,8 +909,8 @@ export function Launcher() {
       type="button"
       variant="ghost"
       size={windowed ? "icon-sm" : "icon"}
-      aria-label="New group"
-      title="New group"
+      aria-label={t("New group")}
+      title={t("New group")}
       className="transition-colors"
       onClick={() => openGroupDialog({ kind: "new", parent: "", moveIds: [] })}
     >
@@ -917,8 +924,8 @@ export function Launcher() {
           type="button"
           variant="ghost"
           size={windowed ? "icon-sm" : "icon"}
-          aria-label="More connection actions"
-          title="More connection actions"
+          aria-label={t("More connection actions")}
+          title={t("More connection actions")}
           className="transition-colors"
         >
           <MoreHorizontal />
@@ -935,17 +942,70 @@ export function Launcher() {
       ref={rootRef}
       className={cn(
         "flex h-full min-h-0 min-w-0",
+        welcomeTitleBar && "flex-col",
         flush ? "bg-background" : "bg-surface-2 dark:bg-background items-center justify-center p-4",
       )}
     >
+      {welcomeTitleBar && (
+        <header
+          data-tauri-drag-region
+          data-slot="welcome-titlebar"
+          className="border-border flex h-12 shrink-0 items-center border-b pl-3"
+        >
+          <div className="flex shrink-0 items-center gap-0.5">
+            <AppMenuButton />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={t("Connections")}
+              aria-current="page"
+              title={t("Connections")}
+              className="bg-muted transition-colors"
+              onClick={() => {
+                setQuery("");
+                searchRef.current?.focus();
+              }}
+            >
+              <Plug />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={t("Backups")}
+              title={t("Backups and scheduled tasks")}
+              className="transition-colors"
+              onClick={() => void actions.run("sync.schedules")}
+            >
+              <History />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={t("Sync Database")}
+              title={t("Sync Database")}
+              className="rounded-full bg-emerald-600 text-white transition-colors hover:bg-emerald-700 hover:text-white"
+              onClick={() => void actions.run("sync.open")}
+            >
+              <ArrowDown />
+            </Button>
+          </div>
+          <div data-tauri-drag-region className="h-full min-w-4 flex-1" />
+          <WindowControls maximizable={false} />
+        </header>
+      )}
       <div
         data-docked={docked || undefined}
         data-windowed={windowed || undefined}
         className={cn(
           "flex min-h-0 w-full overflow-hidden",
-          flush
-            ? "h-full"
-            : "border-border h-[608px] max-h-full max-w-[920px] rounded-2xl border shadow-sm dark:shadow-none",
+          welcomeTitleBar
+            ? "min-h-0 flex-1"
+            : flush
+              ? "h-full"
+              : "border-border h-[608px] max-h-full max-w-[920px] rounded-2xl border shadow-sm dark:shadow-none",
         )}
       >
         <aside
@@ -954,22 +1014,21 @@ export function Launcher() {
           data-tauri-drag-region={windowed || undefined}
           className={cn(
             "border-border bg-sidebar flex min-w-64 shrink-0 flex-col overflow-y-auto border-r px-4",
-            windowed ? (ownTitleBar ? "pt-0" : "pt-12") : "pt-4",
+            windowed ? (ownTitleBar ? "pt-4" : "pt-12") : "pt-4",
           )}
         >
-          {windowed && ownTitleBar && (
-            <div data-tauri-drag-region className="-ml-1.5 flex h-12 shrink-0 items-center">
-              <AppMenuButton />
-            </div>
-          )}
           <div className="flex items-center gap-2">
             <img src={appIcon} alt="" draggable={false} className="size-12 shrink-0" />
             <div>
               <h1 className="text-lg leading-6 font-semibold">Tabler</h1>
-              {version && <p className="text-muted-foreground text-xs">Version {version}</p>}
+              {version && (
+                <p className="text-muted-foreground text-xs">
+                  {t("Version")} {version}
+                </p>
+              )}
             </div>
           </div>
-          <nav aria-label="Connection setup" className="mt-6 flex flex-col gap-1">
+          <nav aria-label={t("Connection setup")} className="mt-6 flex flex-col gap-1">
             <WelcomeAction
               icon={Plus}
               combo={shortcutFor("connection.new")}
@@ -978,17 +1037,17 @@ export function Launcher() {
               }
               onClick={() => openConnectionPicker()}
             >
-              Create a new connection…
+              {t("Create a new connection…")}
             </WelcomeAction>
             <WelcomeAction icon={Link2} onClick={() => setUrlOpen(true)}>
-              New Connection from URL…
+              {t("New Connection from URL…")}
             </WelcomeAction>
             <WelcomeAction icon={Import} onClick={() => void startImportConnections()}>
-              Import Connections…
+              {t("Import Connections…")}
             </WelcomeAction>
           </nav>
           <nav
-            aria-label="Backup and restore"
+            aria-label={t("Backup and restore")}
             className="border-border mt-auto grid grid-cols-2 gap-1 border-t py-3"
           >
             <Button
@@ -996,18 +1055,18 @@ export function Launcher() {
               variant="ghost"
               className="justify-start gap-2 px-2 transition-colors"
               onClick={() => backup("backup")}
-              title="Back up a database with its native dump tool"
+              title={t("Back up a database with its native dump tool")}
             >
-              <DatabaseBackup /> Backup…
+              <DatabaseBackup /> {t("Backup…")}
             </Button>
             <Button
               type="button"
               variant="ghost"
               className="justify-start gap-2 px-2 transition-colors"
               onClick={() => backup("restore")}
-              title="Restore a database from a dump file"
+              title={t("Restore a database from a dump file")}
             >
-              <ArchiveRestore /> Restore…
+              <ArchiveRestore /> {t("Restore…")}
             </Button>
           </nav>
         </aside>
@@ -1027,8 +1086,8 @@ export function Launcher() {
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                aria-label="New connection"
-                title="Create a new connection"
+                aria-label={t("New connection")}
+                title={t("Create a new connection")}
                 className="transition-colors"
                 onClick={() => openConnectionPicker()}
               >
@@ -1037,13 +1096,11 @@ export function Launcher() {
               {newGroupButton}
               <div className="ml-1 flex min-w-0 flex-1">{searchField}</div>
               {moreButton}
-              {/* Windows: the window has no title bar, so its buttons are here. */}
-              {ownTitleBar && <WindowControls className="ml-2" maximizable={false} />}
             </header>
           ) : (
             <header className="border-border flex shrink-0 flex-col gap-2 border-b px-4 pt-4 pb-3">
               <div className="flex min-h-8 items-center gap-2 pl-2">
-                <h2 className="min-w-0 flex-1 text-xl leading-7 font-medium">Connections</h2>
+                <h2 className="min-w-0 flex-1 text-xl leading-7 font-medium">{t("Connections")}</h2>
                 {newGroupButton}
                 {moreButton}
               </div>
@@ -1058,20 +1115,22 @@ export function Launcher() {
                 className="min-h-0 flex-1 overflow-y-auto px-4 py-2"
               >
                 {profiles.isPending ? (
-                  <QuietLoading aria-label="Loading connections" />
+                  <QuietLoading aria-label={t("Loading connections")} />
                 ) : profiles.isError ? (
                   <EmptyState
-                    title="Could not load connections"
+                    title={t("Could not load connections")}
                     description={profiles.error.message}
                   />
                 ) : !hasList ? (
                   <EmptyState
                     icon={searching ? Search : Plug}
-                    title={searching ? "No matches" : "No connections yet"}
+                    title={t(searching ? "No matches" : "No connections yet")}
                     description={
                       searching
-                        ? "Try another search term."
-                        : "Enter your database details, paste a connection URL, or import connections saved from Tabler or TablePlus."
+                        ? t("Try another search term.")
+                        : t(
+                            "Enter your database details, paste a connection URL, or import connections saved from Tabler or TablePlus.",
+                          )
                     }
                   />
                 ) : (
@@ -1086,7 +1145,7 @@ export function Launcher() {
                     <div
                       ref={listRef}
                       role="listbox"
-                      aria-label="Connections"
+                      aria-label={t("Connections")}
                       tabIndex={0}
                       aria-activedescendant={current ? connectionRowId(current.id) : undefined}
                       onKeyDown={onListKeyDown}
@@ -1137,7 +1196,7 @@ export function Launcher() {
               className="text-muted-foreground min-w-0 flex-1 truncate pl-2 text-sm"
               title={selected?.name}
             >
-              {selected?.name ?? (current && "Select a connection")}
+              {selected?.name ?? (current && t("Select a connection"))}
             </p>
             <Button
               type="button"
@@ -1146,40 +1205,65 @@ export function Launcher() {
               aria-busy={selectedConnecting || undefined}
               onClick={() => selected && openProfile(selected.id)}
             >
-              {selectedConnecting ? "Connecting…" : selectedOpen ? "Open Workspace" : "Connect"}
+              {t(selectedConnecting ? "Connecting…" : selectedOpen ? "Open Workspace" : "Connect")}
               <ArrowRight />
             </Button>
           </footer>
         </section>
       </div>
 
-      <AlertDialog
-        open={pendingDelete !== null}
-        onOpenChange={(open) => !open && setPendingDelete(null)}
+      <NativePromptGate
+        requestId={pendingDelete?.id ?? null}
+        spec={
+          pendingDelete
+            ? {
+                title: `Delete “${pendingDelete.name}”?`,
+                message:
+                  "The saved connection and its stored password are removed. The database itself is not touched.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "delete", label: "Delete", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const profile = pendingDelete;
+          setPendingDelete(null);
+          if (result?.buttonId === "delete" && profile) remove.mutate(profile.id);
+        }}
       >
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Delete “{pendingDelete?.name}”?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              The saved connection and its stored password are removed. The database itself is not
-              touched.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              size="sm"
-              variant="destructive"
-              onClick={() => {
-                if (pendingDelete) remove.mutate(pendingDelete.id);
-                setPendingDelete(null);
-              }}
-            >
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        <AlertDialog
+          open={pendingDelete !== null}
+          onOpenChange={(open) => !open && setPendingDelete(null)}
+        >
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">
+                Delete “{pendingDelete?.name}”?
+              </AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                The saved connection and its stored password are removed. The database itself is not
+                touched.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                size="sm"
+                variant="destructive"
+                onClick={() => {
+                  if (pendingDelete) remove.mutate(pendingDelete.id);
+                  setPendingDelete(null);
+                }}
+              >
+                Delete
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </div>
   );
 }

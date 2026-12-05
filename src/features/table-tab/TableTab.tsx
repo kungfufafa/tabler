@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { Button } from "@/components/ui/button";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import { useDelayedFlag } from "@/hooks/useDelayedFlag";
 import {
   AlertDialog,
@@ -23,6 +24,7 @@ import {
   type QuickFilter,
 } from "@/features/datagrid/DataGrid";
 import type { ReferencedRows } from "@/features/datagrid/quicklook/QuickLook";
+import { openQuickLookWindow } from "@/features/datagrid/quicklook/QuickLookWindowHost";
 import { mysqlLongLat } from "@/features/datagrid/clipboard";
 import { nowValue } from "@/features/datagrid/setValue";
 import {
@@ -41,6 +43,7 @@ import { MISSING } from "@/features/documents/formats";
 import { driverLabel } from "@/features/drivers/catalog";
 import { useDriverUi } from "@/features/drivers/registry";
 import { openSqlInNewQueryTab } from "@/features/editor/openSql";
+import { useUiText } from "@/lib/i18n/messages";
 import { FindBar } from "@/features/editor/search/FindBar";
 import type { ReplaceEdit } from "@/features/editor/search/model";
 import { closeFind, openFind, useFind } from "@/features/editor/search/store";
@@ -193,6 +196,7 @@ function readOnlyWhy(p: {
 }
 
 export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
+  const t = useUiText();
   const { connectionId, table } = tab;
   const qc = useQueryClient();
   const connection = useConnectionsStore((s) => s.byId[connectionId]);
@@ -1002,14 +1006,18 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
   // is recorded whenever its page changes (it may be another tab that is shown at commit time).
   useEffect(() => {
     if (!page || columnSignature === null) return;
-    setRowContext(tab.id, {
-      table,
-      columns: page.columns,
-      signature: columnSignature,
-      identity: page.identity,
-      keys: backendKeys,
-    });
-  }, [tab.id, table, page, columnSignature, backendKeys]);
+    setRowContext(
+      tab.id,
+      {
+        table,
+        columns: page.columns,
+        signature: columnSignature,
+        identity: page.identity,
+        keys: backendKeys,
+      },
+      new Set(staging.changes.keys()),
+    );
+  }, [tab.id, table, page, columnSignature, backendKeys, staging]);
   // A commit of this tab's rows clears the selection of the edited rows (TablePlus #2979).
   const committedGeneration = useCommitGeneration(tab.id);
 
@@ -1276,10 +1284,13 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
           {meta.isPending ? (
             <QuietLoading header />
           ) : (
-            <EmptyState title="Could not load the table" description={errorWithHint(meta.error)} />
+            <EmptyState
+              title={t("Could not load the table")}
+              description={errorWithHint(meta.error)}
+            />
           )}
         </div>
-        <BottomBarFrame aria-label="Table data">
+        <BottomBarFrame aria-label={t("Table data")}>
           <ViewSwitch tabId={tab.id} view="table" />
         </BottomBarFrame>
       </div>
@@ -1295,7 +1306,7 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
   };
   const clearFiltersButton = filtered ? (
     <Button variant="outline" size="sm" onClick={clearFilters}>
-      Clear Filters
+      {t("Clear Filters")}
     </Button>
   ) : null;
 
@@ -1358,8 +1369,9 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
       )}
       {noKey && editable && (
         <div className="border-warning/40 bg-warning/10 text-warning min-h-6 shrink-0 border-b px-3 py-1 text-xs">
-          This table has no primary key: edits match every column of the original row and affect at
-          most one row.
+          {t(
+            "This table has no primary key: edits match every column of the original row and affect at most one row.",
+          )}
         </div>
       )}
       <div className="relative min-h-0 flex-1">
@@ -1368,17 +1380,17 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
             variant="outline"
             size="xs"
             className="bg-surface absolute top-8 right-3 z-10 shadow-sm"
-            aria-label="Stop loading"
+            aria-label={t("Stop loading")}
             onClick={loadStop.stop}
           >
             <Square className="fill-current" aria-hidden />
-            Stop
+            {t("Stop")}
           </Button>
         )}
         {rows.isError ? (
           <EmptyState
-            title={loadCancelled ? "Load cancelled" : "Could not load the rows"}
-            description={loadCancelled ? "The load was stopped." : errorWithHint(rows.error)}
+            title={t(loadCancelled ? "Load cancelled" : "Could not load the rows")}
+            description={loadCancelled ? t("The load was stopped.") : errorWithHint(rows.error)}
           >
             <Button
               variant="outline"
@@ -1388,7 +1400,7 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
                 if (count.isError) void count.refetch();
               }}
             >
-              Try Again
+              {t("Try Again")}
             </Button>
             {clearFiltersButton}
           </EmptyState>
@@ -1440,6 +1452,23 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
             onExportPage={() => openExportCurrentPage(connectionId, table, tab.id)}
             quickLookKey
             onLoadReferenced={loadReferenced}
+            onOpenQuickLookWindow={(row, column, value, rowIndex, columnIndex) =>
+              openQuickLookWindow({
+                tabId: tab.id,
+                connectionId,
+                table,
+                rowKey: row.key,
+                backendKey: row.status === "inserted" ? null : (backendKeys.get(row.key) ?? null),
+                columnIndex,
+                rowNumber: rowIndex + 1,
+                columns,
+                column,
+                value,
+                rowCells: row.cells,
+                original: page?.rows[rowIndex] ?? null,
+                editable: editable && column.editable && row.status !== "deleted",
+              })
+            }
             onLoadFullValue={loadFullValue}
             scrollResetKey={pageKey}
             viewport={state.viewport}
@@ -1486,45 +1515,76 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
         countable={countable}
         filterable={filterable}
       />
-      <AlertDialog open={guard !== null} onOpenChange={(open) => !open && setGuard(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">
-              {pending} pending change{pending === 1 ? "" : "s"}
-            </AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              Reloading the rows will drop your unsaved edits. Commit them first, or discard them.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Keep Editing</AlertDialogCancel>
-            <AlertDialogAction
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                const run = guard?.run;
-                setGuard(null);
-                setStaging(() => discardAll());
-                run?.();
-              }}
-            >
-              Discard and Continue
-            </AlertDialogAction>
-            <AlertDialogAction
-              size="sm"
-              onClick={() => {
-                // The Preview SQL sheet of the workspace commit; the interrupted change runs
-                // once it went through (and is dropped when the sheet is dismissed).
-                const run = guard?.run ?? null;
-                setGuard(null);
-                openWorkspaceSheet(connectionId, run);
-              }}
-            >
-              Commit…
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={guard ? `reload:${tab.id}:${pending}` : null}
+        spec={
+          guard
+            ? {
+                title: `${pending} pending change${pending === 1 ? "" : "s"}`,
+                message:
+                  "Reloading the rows will drop your unsaved edits. Commit them first, or discard them.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: t("Keep Editing"), variant: "outline" },
+                  { id: "discard", label: "Discard and Continue", variant: "outline" },
+                  { id: "commit", label: "Commit…" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          if (result?.buttonId === "discard") {
+            const run = guard?.run;
+            setGuard(null);
+            setStaging(() => discardAll());
+            run?.();
+          } else if (result?.buttonId === "commit") {
+            const run = guard?.run ?? null;
+            setGuard(null);
+            openWorkspaceSheet(connectionId, run);
+          } else setGuard(null);
+        }}
+      >
+        <AlertDialog open={guard !== null} onOpenChange={(open) => !open && setGuard(null)}>
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">
+                {pending} pending change{pending === 1 ? "" : "s"}
+              </AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                Reloading the rows will drop your unsaved edits. Commit them first, or discard them.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">{t("Keep Editing")}</AlertDialogCancel>
+              <AlertDialogAction
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const run = guard?.run;
+                  setGuard(null);
+                  setStaging(() => discardAll());
+                  run?.();
+                }}
+              >
+                Discard and Continue
+              </AlertDialogAction>
+              <AlertDialogAction
+                size="sm"
+                onClick={() => {
+                  // The Preview SQL sheet of the workspace commit; the interrupted change runs
+                  // once it went through (and is dropped when the sheet is dismissed).
+                  const run = guard?.run ?? null;
+                  setGuard(null);
+                  openWorkspaceSheet(connectionId, run);
+                }}
+              >
+                Commit…
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </div>
   );
 }

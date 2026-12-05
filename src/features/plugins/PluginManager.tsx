@@ -1,5 +1,6 @@
 import { QuietStatus } from "@/components/QuietLoading";
 import { SectionLabel } from "@/components/SectionLabel";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import { FolderOpen, Puzzle, RotateCw, Trash2, Upload } from "lucide-react";
 import { useMemo, useState } from "react";
 import {
@@ -231,31 +232,56 @@ export function PluginManager() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <AlertDialog open={removing !== null} onOpenChange={(o) => !o && setRemoving(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Remove “{removing?.name}”?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              Its folder is deleted from the Plugins folder and its commands leave the menus.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              size="sm"
-              variant="destructive"
-              onClick={() => {
-                const plugin = removing;
-                setRemoving(null);
-                setSelectedId(null);
-                if (plugin) void removePlugin(plugin);
-              }}
-            >
-              Remove
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={removing?.identifier ?? null}
+        spec={
+          removing
+            ? {
+                title: `Remove “${removing.name}”?`,
+                message:
+                  "Its folder is deleted from the Plugins folder and its commands leave the menus.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "remove", label: "Remove", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const plugin = removing;
+          setRemoving(null);
+          if (result?.buttonId !== "remove" || !plugin) return;
+          setSelectedId(null);
+          void removePlugin(plugin);
+        }}
+      >
+        <AlertDialog open={removing !== null} onOpenChange={(o) => !o && setRemoving(null)}>
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">Remove “{removing?.name}”?</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                Its folder is deleted from the Plugins folder and its commands leave the menus.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                size="sm"
+                variant="destructive"
+                onClick={() => {
+                  const plugin = removing;
+                  setRemoving(null);
+                  setSelectedId(null);
+                  if (plugin) void removePlugin(plugin);
+                }}
+              >
+                Remove
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </>
   );
 }

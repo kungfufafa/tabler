@@ -26,6 +26,8 @@ use crate::types::backup::{
 };
 use crate::types::caps::Feature;
 use crate::types::profile::{ConnStatus, ConnectionProfile, Driver, ProfileOptions, SslMode};
+use crate::types::schema::{TableKind, TableSummary};
+use crate::types::value::Value;
 
 /// Bound on closing a temporary session (MySQL waits for its pooled connections).
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -301,12 +303,367 @@ pub(crate) async fn backup_inspect_target_on(
     })
 }
 
+/// Tables and views available to a Sync Database plan for one connection and database.
+#[tauri::command]
+pub async fn backup_inspect_database_tables(
+    state: State<'_, AppState>,
+    profile_id: Uuid,
+    database: String,
+) -> Result<Vec<TableSummary>, AppError> {
+    let mut profile = load_profile(&state, profile_id)?;
+    let database = database.trim();
+    if database.is_empty() {
+        return Err(AppError::InvalidInput("choose a database".into()));
+    }
+    if profile.driver == Driver::Mysql
+        && matches!(
+            database.to_ascii_lowercase().as_str(),
+            "information_schema" | "mysql" | "performance_schema" | "sys"
+        )
+    {
+        return Err(AppError::Unsupported(format!(
+            "Sync Database does not copy the MySQL system database {database}"
+        )));
+    }
+    require_backup(&state, &profile, Feature::Backup).await?;
+    profile.database = Some(database.to_string());
+
+    if let Some(holder) = state.file_holder(&profile).await {
+        drivers::sharing::ensure_second_session(&holder.caps().await, Feature::Backup)?;
+    }
+    let password = connect_password(&state, &profile, None).await?;
+    let route = route(&state, &profile).await?;
+    let opened = tokio::time::timeout(
+        connect_timeout(&profile),
+        drivers::connect(ConnectTarget {
+            profile: &profile,
+            password: password.as_deref(),
+            host_override: route.host_override(),
+        }),
+    )
+    .await
+    .map_err(|_| AppError::Timeout)
+    .and_then(|result| result);
+    let session = match opened {
+        Ok(session) => session,
+        Err(error) => {
+            route.close().await;
+            return Err(error);
+        }
+    };
+
+    let tables = async {
+        session.require(Feature::Backup)?;
+        let databases = session.list_databases().await?;
+        if !databases.iter().any(|item| item.name == database) {
+            return Err(AppError::NotFound(format!("database {database}")));
+        }
+        if profile.driver == Driver::Mysql {
+            return session.list_tables(database).await;
+        }
+
+        let schemas = session.list_schemas().await?;
+        let mut tables = Vec::new();
+        for schema in schemas {
+            if schema.name == "information_schema"
+                || schema.name == "pg_catalog"
+                || schema.name.starts_with("pg_toast")
+            {
+                continue;
+            }
+            for table in session.list_tables(&schema.name).await? {
+                if !matches!(table.kind, TableKind::SystemView) {
+                    tables.push(table);
+                }
+            }
+        }
+        Ok(tables)
+    }
+    .await;
+    if tokio::time::timeout(CLOSE_TIMEOUT, session.close())
+        .await
+        .is_err()
+    {
+        log::warn!(
+            "backup: closing the temporary table-inspection session of {} timed out",
+            profile.name
+        );
+    }
+    route.close().await;
+    tables
+}
+
+/// Dependency edges used by Sync Database. The source object depends on the target object;
+/// partition-family edges are bidirectional so selecting either side includes the whole family.
+#[tauri::command]
+pub async fn backup_inspect_database_dependencies(
+    state: State<'_, AppState>,
+    profile_id: Uuid,
+    database: String,
+) -> Result<Vec<(String, String, String, String, String)>, AppError> {
+    let mut profile = load_profile(&state, profile_id)?;
+    let database = database.trim();
+    if database.is_empty() {
+        return Err(AppError::InvalidInput("choose a database".into()));
+    }
+    if profile.driver == Driver::Mysql
+        && matches!(
+            database.to_ascii_lowercase().as_str(),
+            "information_schema" | "mysql" | "performance_schema" | "sys"
+        )
+    {
+        return Err(AppError::Unsupported(format!(
+            "Sync Database does not copy the MySQL system database {database}"
+        )));
+    }
+    if !matches!(profile.driver, Driver::Postgres | Driver::Mysql) {
+        return Err(AppError::Unsupported(
+            "Sync Database dependency inspection supports PostgreSQL and MySQL".into(),
+        ));
+    }
+    require_backup(&state, &profile, Feature::Backup).await?;
+    profile.database = Some(database.to_string());
+
+    if let Some(holder) = state.file_holder(&profile).await {
+        drivers::sharing::ensure_second_session(&holder.caps().await, Feature::Backup)?;
+    }
+    let password = connect_password(&state, &profile, None).await?;
+    let route = route(&state, &profile).await?;
+    let opened = tokio::time::timeout(
+        connect_timeout(&profile),
+        drivers::connect(ConnectTarget {
+            profile: &profile,
+            password: password.as_deref(),
+            host_override: route.host_override(),
+        }),
+    )
+    .await
+    .map_err(|_| AppError::Timeout)
+    .and_then(|result| result);
+    let session = match opened {
+        Ok(session) => session,
+        Err(error) => {
+            route.close().await;
+            return Err(error);
+        }
+    };
+
+    let dependencies = async {
+        session.require(Feature::Backup)?;
+        let databases = session.list_databases().await?;
+        if !databases.iter().any(|item| item.name == database) {
+            return Err(AppError::NotFound(format!("database {database}")));
+        }
+        let mut rows = session
+            .query(
+                match profile.driver {
+                    Driver::Postgres => PG_SYNC_DEPENDENCIES_SQL,
+                    Driver::Mysql => MYSQL_SYNC_DEPENDENCIES_SQL,
+                    _ => unreachable!("driver was checked above"),
+                },
+                &[],
+            )
+            .await?
+            .rows;
+        if profile.driver == Driver::Mysql {
+            let server_version = session.server_info().await?.version;
+            if mysql_view_table_usage_supported(&server_version) {
+                rows.extend(
+                    session
+                        .query(MYSQL_SYNC_VIEW_DEPENDENCIES_SQL, &[])
+                        .await?
+                        .rows,
+                );
+            } else {
+                // MySQL added VIEW_TABLE_USAGE in 8.0.13; MariaDB does not expose it.
+                rows.push(vec![
+                    Value::Text(String::new()),
+                    Value::Text(String::new()),
+                    Value::Text(String::new()),
+                    Value::Text(String::new()),
+                    Value::Text("viewUnsupported".into()),
+                ]);
+            }
+        }
+        rows.iter()
+            .map(|row| {
+                let mut cells = row.iter().take(5).map(dependency_text);
+                match (
+                    cells.next(),
+                    cells.next(),
+                    cells.next(),
+                    cells.next(),
+                    cells.next(),
+                ) {
+                    (
+                        Some(Some(a)),
+                        Some(Some(b)),
+                        Some(Some(c)),
+                        Some(Some(d)),
+                        Some(Some(kind)),
+                    ) => Ok((a, b, c, d, kind)),
+                    _ => Err(AppError::internal(
+                        "the server returned an invalid table dependency row",
+                    )),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+    }
+    .await;
+
+    if tokio::time::timeout(CLOSE_TIMEOUT, session.close())
+        .await
+        .is_err()
+    {
+        log::warn!(
+            "backup: closing the temporary dependency-inspection session of {} timed out",
+            profile.name
+        );
+    }
+    route.close().await;
+    dependencies
+}
+
+fn dependency_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Text(value) | Value::Enum(value) | Value::Uuid(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+const PG_SYNC_DEPENDENCIES_SQL: &str = "SELECT DISTINCT source_schema::text, source_name::text, \
+    target_schema::text, target_name::text, kind::text FROM ( \
+  SELECT sn.nspname AS source_schema, s.relname AS source_name, \
+         tn.nspname AS target_schema, t.relname AS target_name, 'requires' AS kind \
+    FROM pg_constraint fk \
+    JOIN pg_class s ON s.oid = fk.conrelid \
+    JOIN pg_namespace sn ON sn.oid = s.relnamespace \
+    JOIN pg_class t ON t.oid = fk.confrelid \
+    JOIN pg_namespace tn ON tn.oid = t.relnamespace \
+   WHERE fk.contype = 'f' \
+  UNION ALL \
+  SELECT vns.nspname, v.relname, dns.nspname, d.relname, 'requires' \
+    FROM pg_rewrite rw \
+    JOIN pg_class v ON v.oid = rw.ev_class AND v.relkind IN ('v', 'm') \
+    JOIN pg_namespace vns ON vns.oid = v.relnamespace \
+    JOIN pg_depend pd ON pd.classid = 'pg_rewrite'::regclass AND pd.objid = rw.oid \
+                     AND pd.refclassid = 'pg_class'::regclass \
+    JOIN pg_class d ON d.oid = pd.refobjid AND d.relkind IN ('r', 'p', 'v', 'm', 'f') \
+    JOIN pg_namespace dns ON dns.oid = d.relnamespace \
+   WHERE rw.rulename = '_RETURN' AND v.oid <> d.oid \
+  UNION ALL \
+  SELECT pn.nspname, p.relname, cn.nspname, c.relname, 'partition' \
+    FROM pg_inherits i \
+    JOIN pg_class p ON p.oid = i.inhparent AND p.relkind IN ('r', 'p') \
+    JOIN pg_namespace pn ON pn.oid = p.relnamespace \
+    JOIN pg_class c ON c.oid = i.inhrelid AND c.relkind IN ('r', 'p') \
+    JOIN pg_namespace cn ON cn.oid = c.relnamespace \
+  UNION ALL \
+  SELECT cn.nspname, c.relname, pn.nspname, p.relname, 'partition' \
+    FROM pg_inherits i \
+    JOIN pg_class p ON p.oid = i.inhparent AND p.relkind IN ('r', 'p') \
+    JOIN pg_namespace pn ON pn.oid = p.relnamespace \
+    JOIN pg_class c ON c.oid = i.inhrelid AND c.relkind IN ('r', 'p') \
+    JOIN pg_namespace cn ON cn.oid = c.relnamespace \
+) edges \
+WHERE source_schema NOT IN ('information_schema', 'pg_catalog') \
+  AND target_schema NOT IN ('information_schema', 'pg_catalog') \
+  AND source_schema NOT LIKE 'pg_toast%' AND target_schema NOT LIKE 'pg_toast%' \
+ORDER BY source_schema, source_name, target_schema, target_name, kind";
+
+const MYSQL_SYNC_DEPENDENCIES_SQL: &str = "SELECT DISTINCT \
+    TABLE_SCHEMA, TABLE_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, 'requires' \
+  FROM information_schema.KEY_COLUMN_USAGE \
+ WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL \
+ ORDER BY TABLE_SCHEMA, TABLE_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME";
+
+const MYSQL_SYNC_VIEW_DEPENDENCIES_SQL: &str = "SELECT DISTINCT \
+    VIEW_SCHEMA, VIEW_NAME, TABLE_SCHEMA, TABLE_NAME, 'requires' \
+  FROM information_schema.VIEW_TABLE_USAGE \
+ WHERE VIEW_SCHEMA = DATABASE() \
+ ORDER BY VIEW_SCHEMA, VIEW_NAME, TABLE_SCHEMA, TABLE_NAME";
+
+fn mysql_view_table_usage_supported(version: &str) -> bool {
+    if version.to_ascii_lowercase().contains("mariadb") {
+        return false;
+    }
+    let parsed = version
+        .split(|character: char| !character.is_ascii_digit() && character != '.')
+        .find_map(|part| {
+            let mut numbers = part.split('.');
+            let major = numbers.next()?.parse::<u32>().ok()?;
+            let minor = numbers.next()?.parse::<u32>().ok()?;
+            let patch = numbers.next()?.parse::<u32>().ok()?;
+            Some((major, minor, patch))
+        });
+    parsed.is_some_and(|version| version >= (8, 0, 13))
+}
+
 /// What a file picked for a restore holds (by its first bytes).
 #[tauri::command]
 pub async fn backup_inspect_file(path: String) -> Result<RestoreFileInfo, AppError> {
     tokio::task::spawn_blocking(move || crate::backup::detect::inspect_file(Path::new(&path)))
         .await
         .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+/// A private temporary destination for Sync Database's source dump.
+#[tauri::command]
+pub fn backup_sync_temp_path(driver: Driver) -> Result<String, AppError> {
+    let extension = match driver {
+        Driver::Postgres => "dump",
+        Driver::Mysql => "sql",
+        other => return Err(args::no_dump_tools(other)),
+    };
+    let dir = std::env::temp_dir().join("Tabler").join("Sync");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AppError::Io(format!("cannot create {}: {e}", dir.display())))?;
+    let path = run::free_path(&dir.join(format!("sync-{}.{}", Uuid::new_v4(), extension)));
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Removes only a dump created in Tabler's dedicated Sync temp directory.
+#[tauri::command]
+pub async fn backup_cleanup_sync_dump(path: String) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || {
+        let path = PathBuf::from(path);
+        let expected = std::env::temp_dir().join("Tabler").join("Sync");
+        let parent = path.parent().ok_or_else(|| {
+            AppError::InvalidInput("the Sync dump path has no parent folder".into())
+        })?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| AppError::InvalidInput("invalid Sync dump path".into()))?;
+        if !name.starts_with("sync-") || !(name.ends_with(".dump") || name.ends_with(".sql")) {
+            return Err(AppError::InvalidInput(
+                "only a Tabler Sync temporary dump can be removed".into(),
+            ));
+        }
+        let expected = std::fs::canonicalize(expected)
+            .map_err(|e| AppError::Io(format!("cannot find the Sync temp folder: {e}")))?;
+        let parent = std::fs::canonicalize(parent)
+            .map_err(|e| AppError::Io(format!("cannot find the Sync dump folder: {e}")))?;
+        if parent != expected {
+            return Err(AppError::InvalidInput(
+                "the Sync dump is outside Tabler's temporary folder".into(),
+            ));
+        }
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(AppError::Io(format!("cannot inspect Sync dump: {e}"))),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(AppError::InvalidInput(
+                "the Sync dump is not a regular file".into(),
+            ));
+        }
+        std::fs::remove_file(&path)
+            .map_err(|e| AppError::Io(format!("cannot remove Sync dump: {e}")))
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?
 }
 
 /// Checks a backup destination: absolute, no `..`; creates its folder; picks a free name.

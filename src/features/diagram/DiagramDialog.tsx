@@ -52,6 +52,7 @@ import { cn } from "@/lib/utils";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTabsStore, type TableView } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
+import type { TableRef } from "@/lib/ipc";
 import { DiagramScene } from "./DiagramScene";
 import { copyDiagramSvg, exportDiagram, type ExportInput } from "./export";
 import type { LineStyle } from "./geometry";
@@ -121,9 +122,13 @@ const message = (e: unknown) =>
 export function DiagramDialog({
   request,
   onClose,
+  onTableOpen,
+  windowed = false,
 }: {
   request: DiagramRequest;
   onClose: () => void;
+  onTableOpen?: (table: TableRef, view: TableView) => void;
+  windowed?: boolean;
 }) {
   const { connectionId } = request;
   const conn = useConnectionsStore((s) => s.byId[connectionId]);
@@ -260,11 +265,15 @@ export function DiagramDialog({
   const openTable = useCallback(
     (name: string, kind: TableView) => {
       if (schema === null) return;
+      if (onTableOpen) {
+        onTableOpen({ schema, name }, kind);
+        return;
+      }
       useTabsStore.getState().openTable(connectionId, { schema, name }, kind);
       useUiStore.getState().setView("workspace");
       onClose();
     },
-    [connectionId, schema, onClose],
+    [connectionId, schema, onClose, onTableOpen],
   );
 
   // ⌘W closes the diagram (its handler stacks on the tab's while open).
@@ -612,7 +621,10 @@ export function DiagramDialog({
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent
         aria-label={title}
-        className="flex h-[calc(100dvh-2rem)] max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[calc(100%-2rem)]"
+        className={cn(
+          "flex h-[calc(100dvh-2rem)] max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[calc(100%-2rem)]",
+          windowed && "h-dvh max-h-dvh w-dvw max-w-none rounded-none border-0 sm:max-w-none",
+        )}
         onOpenAutoFocus={(e) => {
           e.preventDefault();
           canvasRef.current?.focus({ preventScroll: true });

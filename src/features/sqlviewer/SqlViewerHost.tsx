@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { NativeFeatureGate } from "@/features/dialogs/NativeFeatureGate";
+import type { NativeFeatureWindowSpec } from "@/features/dialogs/nativeFeatureWindow";
 import { LargeFileDialog } from "@/features/editor/LargeFileDialog";
 import { actions, useAction } from "@/features/palette/actions";
 import { useConnectionsStore } from "@/stores/connections";
 import { registerUnsavedSource, registerWindowWork, useTabsStore } from "@/stores/tabs";
-import { focusViewer } from "./buffers";
+import { focusViewer, viewerSavedText, viewerText } from "./buffers";
 import { loadViewerFile, pickViewerFile, saveViewer } from "./files";
 import { viewerTitle } from "./labels";
 import {
@@ -74,6 +76,7 @@ function StandaloneViewer() {
  */
 export function SqlViewerHost() {
   const open = useSqlViewerStore((s) => s.standaloneOpen);
+  const doc = useSqlViewerStore((s) => s.docs[STANDALONE]);
   const connected = useConnectionsStore((s) => s.activeId !== null);
 
   useEffect(() => registerUnsavedSource(viewerUnsavedCount), []);
@@ -98,11 +101,29 @@ export function SqlViewerHost() {
     });
   }, [connected]);
 
+  const requestId = open ? (doc?.loading ? "sql-viewer-pending" : "sql-viewer-standalone") : null;
+  const spec: NativeFeatureWindowSpec | null =
+    open && doc && !doc.loading
+      ? {
+          feature: "sql-viewer",
+          title: viewerTitle(doc),
+          payload: { doc, text: viewerText(STANDALONE), savedText: viewerSavedText(STANDALONE) },
+          width: 1120,
+          height: 820,
+          minWidth: 800,
+          minHeight: 560,
+          resizable: true,
+          maximizable: true,
+        }
+      : null;
+
   return (
     <>
       {/* The "this file is big" question of every way to open an .sql file (editor, viewer, links). */}
       <LargeFileDialog />
-      {open ? <StandaloneViewer /> : null}
+      <NativeFeatureGate requestId={requestId} spec={spec} onResult={() => closeStandalone()}>
+        {open ? <StandaloneViewer /> : null}
+      </NativeFeatureGate>
     </>
   );
 }

@@ -6,12 +6,14 @@ import {
   Check,
   ChevronDown,
   CircleAlert,
+  Clock3,
   Copy,
   Database,
   EllipsisVertical,
   LoaderCircle,
   ShieldAlert,
   Square,
+  Trash2,
   TriangleAlert,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -20,6 +22,15 @@ import { FormError } from "@/components/FormError";
 import { QuietStatus } from "@/components/QuietLoading";
 import { SectionLabel } from "@/components/SectionLabel";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import type { NativePromptSpec } from "@/features/dialogs/nativePrompt";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -34,6 +45,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Input } from "@/components/ui/input";
 import { sessionKind } from "@/features/drivers/catalog";
 import { HISTORY_KEY } from "@/features/editor/historyGroups";
 import { invalidateConnectionSchema, reportHeldTables } from "@/features/structure/invalidate";
@@ -68,6 +80,7 @@ import {
   CODEX_EFFORT_LABELS,
   CODEX_EFFORTS,
   CODEX_MODELS,
+  COPILOT_MODELS,
   isCliProvider,
   modelLabel,
   PROVIDER_LABELS,
@@ -78,7 +91,12 @@ import {
 import { openAssistantSettings } from "./settingsLink";
 import {
   answerTool,
+  bindConversationHistory,
   clearConversation,
+  deleteSavedConversation,
+  newConversation,
+  openSavedConversation,
+  saveCurrentConversation,
   sendMessage,
   setDraft,
   stopNote,
@@ -87,12 +105,13 @@ import {
   useAssistantStore,
   useConversation,
   type ChatMessage,
+  type SavedConversation,
   replySegments,
   type ToolCallView,
 } from "./store";
 import { useAssistantSettings } from "./useAssistantSettings";
 
-const SEND_COMBO = "Mod+Enter";
+const SEND_COMBO = "Enter";
 
 /**
  * The right sidebar's Assistant tab (TablePlus's Assistant): a chat about the active
@@ -123,7 +142,11 @@ function useContextRequest(connection: OpenConnection): AssistantContextRequest 
 
 function AssistantChat({ connection, dialect }: { connection: OpenConnection; dialect: Dialect }) {
   const connectionId = connection.info.connectionId;
+  const historyScope = JSON.stringify([connection.info.profileId, connection.info.currentDatabase]);
   const conversation = useConversation(connectionId);
+  const savedChats = useAssistantStore((s) => s.historyByConnection[historyScope] ?? []);
+  const historyReady = useAssistantStore((s) => s.historyReady);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const custom = useAgentsStore((s) => s.custom);
   const selectedId = useAgentsStore((s) => s.selectedId);
   const agent = useMemo(() => selectedAgent({ custom, selectedId }), [custom, selectedId]);
@@ -148,10 +171,28 @@ function AssistantChat({ connection, dialect }: { connection: OpenConnection; di
     void refreshKeyStatus();
   }, []);
 
+  useLayoutEffect(() => {
+    if (historyReady) bindConversationHistory(connectionId, historyScope);
+  }, [connectionId, historyReady, historyScope]);
+
+  useEffect(() => () => saveCurrentConversation(connectionId), [connectionId, historyScope]);
+
   const send = (text = conversation.draft) => {
-    if (streaming || !text.trim()) return;
+    if (!historyReady || streaming || !text.trim()) return;
     void sendMessage(connectionId, text, { agent, provider, context });
   };
+
+  const showHistory = () => {
+    saveCurrentConversation(connectionId);
+    setHistoryOpen(true);
+  };
+
+  if (!historyReady)
+    return (
+      <div className="text-muted-foreground flex min-h-0 flex-1 items-center justify-center text-xs">
+        <QuietStatus>Loading conversation history</QuietStatus>
+      </div>
+    );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-scope="sidebar">
@@ -192,10 +233,24 @@ function AssistantChat({ connection, dialect }: { connection: OpenConnection; di
         config={provider}
         agent={agent}
         canClear={conversation.messages.length > 0}
+        historyCount={savedChats.length || (conversation.messages.length > 0 ? 1 : 0)}
+        onHistory={showHistory}
+        onNewChat={() => newConversation(connectionId)}
         onClear={() => clearConversation(connectionId)}
         onDraft={(text) => setDraft(connectionId, text)}
         onSend={() => send()}
         onStop={() => void stopReply(connectionId)}
+      />
+      <HistoryDialog
+        connectionName={connection.info.name}
+        chats={savedChats}
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        onOpen={(chatId) => {
+          openSavedConversation(connectionId, chatId);
+          setHistoryOpen(false);
+        }}
+        onDelete={(chatId) => deleteSavedConversation(connectionId, chatId)}
       />
     </div>
   );
@@ -624,6 +679,8 @@ function modelChoices(provider: AssistantProvider): readonly { id: string; label
       return CLAUDE_CODE_MODELS.map((m) => ({ id: m, label: m === "default" ? "Default" : m }));
     case "codex":
       return CODEX_MODELS.map((m) => ({ id: m, label: m === "default" ? "Default" : m }));
+    case "copilot":
+      return COPILOT_MODELS.map((m) => ({ id: m, label: m === "default" ? "Default" : m }));
     default:
       return [];
   }
@@ -635,6 +692,7 @@ const MODEL_PREF = {
   ollama: "assistantOllamaModel",
   claudeCode: "assistantClaudeCodeModel",
   codex: "assistantCodexModel",
+  copilot: "assistantCopilotModel",
 } as const satisfies Record<AssistantProvider, string>;
 
 function shortModel(config: AssistantProviderConfig): string {
@@ -651,6 +709,10 @@ function shortModel(config: AssistantProviderConfig): string {
 function ModelPickers({ config, agent }: { config: AssistantProviderConfig; agent: Agent }) {
   const locked = Boolean(agent.provider || agent.model);
   const choices = modelChoices(config.provider);
+  const visibleChoices =
+    config.model && choices.length > 0 && !choices.some((choice) => choice.id === config.model)
+      ? [{ id: config.model, label: config.model }, ...choices]
+      : choices;
   return (
     <>
       <DropdownMenu>
@@ -695,12 +757,12 @@ function ModelPickers({ config, agent }: { config: AssistantProviderConfig; agen
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" side="top" className="min-w-44">
-          {choices.length > 0 ? (
+          {visibleChoices.length > 0 ? (
             <DropdownMenuRadioGroup
               value={config.model}
               onValueChange={(v) => setPref(MODEL_PREF[config.provider], v)}
             >
-              {choices.map((m) => (
+              {visibleChoices.map((m) => (
                 <DropdownMenuRadioItem key={m.id} value={m.id}>
                   {m.label}
                 </DropdownMenuRadioItem>
@@ -737,14 +799,208 @@ function ModelPickers({ config, agent }: { config: AssistantProviderConfig; agen
   );
 }
 
-/** ⋮: New Chat, the agent (instructions preset), Settings. */
+function HistoryDialog({
+  connectionName,
+  chats,
+  open,
+  onOpenChange,
+  onOpen,
+  onDelete,
+}: {
+  connectionName: string;
+  chats: SavedConversation[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onOpen: (chatId: string) => void;
+  onDelete: (chatId: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [selectedChatId, setSelectedChatId] = useState(chats[0]?.id ?? "");
+  const normalized = query.trim().toLocaleLowerCase();
+  const results = useMemo(
+    () =>
+      chats.filter(
+        (chat) =>
+          !normalized ||
+          chat.title.toLocaleLowerCase().includes(normalized) ||
+          chat.messages.some((message) => message.content.toLocaleLowerCase().includes(normalized)),
+      ),
+    [chats, normalized],
+  );
+
+  useEffect(() => {
+    if (!open) setQuery("");
+  }, [open]);
+
+  useEffect(() => {
+    if (results.some((chat) => chat.id === selectedChatId)) return;
+    setSelectedChatId(results[0]?.id ?? "");
+  }, [results, selectedChatId]);
+
+  const nativeSpec: NativePromptSpec | null = open
+    ? {
+        title: "Assistant History",
+        message: `Conversations for ${connectionName}. Messages are stored with Tabler’s app data and may contain database query results.`,
+        details: results.map((chat) => ({
+          label: chat.title,
+          text: chat.messages.map((message) => `${message.role}: ${message.content}`).join("\n\n"),
+        })),
+        fields: [
+          {
+            id: "search",
+            label: "Search conversations",
+            type: "text",
+            value: query,
+            placeholder: "Search titles and messages",
+          },
+          ...(results.length > 0
+            ? [
+                {
+                  id: "chatId",
+                  label: "Conversation",
+                  type: "select" as const,
+                  value: selectedChatId,
+                  options: results.map((chat) => ({
+                    value: chat.id,
+                    label: `${chat.title} · ${chat.messages.length} messages · ${new Intl.DateTimeFormat(
+                      undefined,
+                      {
+                        dateStyle: "medium",
+                        timeStyle: "short",
+                      },
+                    ).format(chat.updatedAt)}`,
+                  })),
+                },
+              ]
+            : []),
+        ],
+        buttons: [
+          ...(chats.length > 0
+            ? [
+                {
+                  id: "delete",
+                  label: "Delete Conversation",
+                  variant: "destructive" as const,
+                  disabled: results.length === 0,
+                  stayOpen: true,
+                },
+                { id: "open", label: "Open Conversation", disabled: results.length === 0 },
+              ]
+            : []),
+          { id: "cancel", label: "Close", variant: "outline" as const },
+        ],
+        defaultButtonId: chats.length > 0 ? "open" : "cancel",
+        width: 780,
+        height: 620,
+        minWidth: 520,
+        minHeight: 380,
+        resizable: true,
+      }
+    : null;
+
+  return (
+    <NativePromptGate
+      requestId={open ? "assistant-history" : null}
+      spec={nativeSpec}
+      onValuesChange={(values) => {
+        if (typeof values.search === "string") setQuery(values.search);
+        if (typeof values.chatId === "string") setSelectedChatId(values.chatId);
+      }}
+      onAction={(buttonId, values) => {
+        if (
+          buttonId === "delete" &&
+          typeof values.chatId === "string" &&
+          results.some((chat) => chat.id === values.chatId)
+        )
+          onDelete(values.chatId);
+      }}
+      onResult={(result) => {
+        if (
+          result?.buttonId === "open" &&
+          typeof result.values.chatId === "string" &&
+          results.some((chat) => chat.id === result.values.chatId)
+        )
+          onOpen(result.values.chatId);
+        onOpenChange(false);
+      }}
+    >
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="flex h-[min(34rem,calc(100dvh-3rem))] flex-col sm:max-w-[38rem]">
+          <DialogHeader>
+            <DialogTitle>Assistant History</DialogTitle>
+            <DialogDescription>
+              Conversations for {connectionName}. History is stored with Tabler’s app data; messages
+              can include database query results.
+            </DialogDescription>
+          </DialogHeader>
+          <Input
+            autoFocus
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search conversations…"
+            aria-label="Search assistant history"
+          />
+          <div className="min-h-0 flex-1 overflow-y-auto rounded-md border">
+            {results.length ? (
+              <div className="divide-border divide-y">
+                {results.map((chat) => (
+                  <div
+                    key={chat.id}
+                    className="hover:bg-accent/50 flex items-center gap-1 px-2 py-1"
+                  >
+                    <button
+                      type="button"
+                      className="focus-visible:ring-ring/50 flex min-w-0 flex-1 flex-col items-start gap-0.5 rounded px-1.5 py-1 text-left outline-none focus-visible:ring-2"
+                      onClick={() => onOpen(chat.id)}
+                    >
+                      <span className="w-full truncate text-sm font-medium">{chat.title}</span>
+                      <span className="text-muted-foreground w-full truncate text-xs">
+                        {chat.messages.length} messages ·{" "}
+                        {new Intl.DateTimeFormat(undefined, {
+                          dateStyle: "medium",
+                          timeStyle: "short",
+                        }).format(chat.updatedAt)}
+                      </span>
+                    </button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={`Delete conversation: ${chat.title}`}
+                      title="Delete conversation"
+                      onClick={() => onDelete(chat.id)}
+                    >
+                      <Trash2 />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-muted-foreground flex h-full items-center justify-center px-4 text-center text-sm">
+                {normalized ? "No conversations match this search." : "No saved conversations yet."}
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+    </NativePromptGate>
+  );
+}
+
+/** ⋮: New Chat, History, Clear Chat, the agent (instructions preset), and Settings. */
 function MoreMenu({
   agent,
   canClear,
+  historyCount,
+  onHistory,
+  onNewChat,
   onClear,
 }: {
   agent: Agent;
   canClear: boolean;
+  historyCount: number;
+  onHistory: () => void;
+  onNewChat: () => void;
   onClear: () => void;
 }) {
   const custom = useAgentsStore((s) => s.custom);
@@ -767,8 +1023,15 @@ function MoreMenu({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" side="top" className="min-w-48">
-          <DropdownMenuItem disabled={!canClear} onSelect={onClear}>
+          <DropdownMenuItem disabled={!canClear} onSelect={onNewChat}>
             New Chat
+          </DropdownMenuItem>
+          <DropdownMenuItem disabled={!historyCount} onSelect={onHistory}>
+            <Clock3 />
+            History…
+          </DropdownMenuItem>
+          <DropdownMenuItem variant="destructive" disabled={!canClear} onSelect={onClear}>
+            Clear Chat
           </DropdownMenuItem>
           <DropdownMenuSub>
             <DropdownMenuSubTrigger>
@@ -819,6 +1082,9 @@ function Composer({
   config,
   agent,
   canClear,
+  historyCount,
+  onHistory,
+  onNewChat,
   onClear,
   onDraft,
   onSend,
@@ -830,6 +1096,9 @@ function Composer({
   config: AssistantProviderConfig;
   agent: Agent;
   canClear: boolean;
+  historyCount: number;
+  onHistory: () => void;
+  onNewChat: () => void;
   onClear: () => void;
   onDraft: (text: string) => void;
   onSend: () => void;
@@ -854,12 +1123,13 @@ function Composer({
         <textarea
           ref={inputRef}
           aria-label="Message the assistant"
+          title={`Press ${sendKeys} to send; Shift+Enter for a new line`}
           value={draft}
           rows={2}
           placeholder="Ask anything…"
           onChange={(e) => onDraft(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               onSend();
             }
@@ -869,7 +1139,14 @@ function Composer({
         <div className="flex min-w-0 items-center gap-1">
           <ModelPickers config={config} agent={agent} />
           <span className="flex-1" />
-          <MoreMenu agent={agent} canClear={canClear} onClear={onClear} />
+          <MoreMenu
+            agent={agent}
+            canClear={canClear}
+            historyCount={historyCount}
+            onHistory={onHistory}
+            onNewChat={onNewChat}
+            onClear={onClear}
+          />
           {streaming ? (
             <Button
               size="icon-xs"

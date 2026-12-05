@@ -15,12 +15,13 @@ import { allowFeature } from "@/lib/caps";
 import { useConnectionsStore } from "@/stores/connections";
 import { useInspectorStore } from "@/stores/inspector";
 import { useUiStore } from "@/stores/ui";
+import { currentWindowLabel } from "@/lib/windowKind";
 import type { Agent } from "./agents";
 import { configError, modelLabel } from "./providers";
 
 /**
- * The assistant's conversations, one per connection, kept in memory only (Clear empties one),
- * and whether the right sidebar shows the Assistant tab.
+ * The assistant's live conversations, saved per profile/database for History, and whether the
+ * right sidebar shows the Assistant tab.
  */
 
 export type ChatStatus = "streaming" | "done" | "stopped" | "error";
@@ -65,6 +66,21 @@ export interface Conversation {
   draft: string;
 }
 
+export interface SavedConversation {
+  id: string;
+  title: string;
+  /** Window that last changed this chat; lets each window persist only its own chats. */
+  ownerWindow: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: ChatMessage[];
+}
+
+const HISTORY_SETTING_PREFIX = "assistant.history.";
+export const ASSISTANT_HISTORY_SIGNAL_KEY = "tabler.assistant.history.signal";
+const HISTORY_VERSION = 1;
+const RESTORE_INTERRUPTED = "This tool call ended when Tabler closed.";
+
 const EMPTY: Conversation = Object.freeze({
   messages: [],
   requestId: null,
@@ -73,6 +89,11 @@ const EMPTY: Conversation = Object.freeze({
 
 interface AssistantState {
   byConnection: Record<string, Conversation>;
+  historyScopeByConnection: Record<string, string>;
+  historyByConnection: Record<string, SavedConversation[]>;
+  activeChatByConnection: Record<string, string | null>;
+  deletedChatIds: string[];
+  historyReady: boolean;
   /** The right sidebar shows the Assistant tab (instead of Details / Cell). */
   active: boolean;
   /** Bumped by "Ask Assistant…": the composer takes the focus (see `takeFocusRequest`). */
@@ -81,9 +102,390 @@ interface AssistantState {
 
 export const useAssistantStore = create<AssistantState>()(() => ({
   byConnection: {},
+  historyScopeByConnection: {},
+  historyByConnection: {},
+  activeChatByConnection: {},
+  deletedChatIds: [],
+  historyReady: false,
   active: false,
   focusRequest: 0,
 }));
+
+type StoredHistory = {
+  version: typeof HISTORY_VERSION;
+  historyByConnection: Record<string, SavedConversation[]>;
+  activeChatByConnection: Record<string, string | null>;
+  deletedChatIds: string[];
+};
+
+function interruptedMessages(value: unknown): ChatMessage[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry): ChatMessage[] => {
+    if (
+      !entry ||
+      typeof entry !== "object" ||
+      typeof entry.id !== "string" ||
+      typeof entry.content !== "string" ||
+      (entry.role !== "user" && entry.role !== "assistant") ||
+      !["streaming", "done", "stopped", "error"].includes(entry.status)
+    )
+      return [];
+    const message = entry as ChatMessage;
+    return [
+      {
+        ...message,
+        status: message.status === "streaming" ? "stopped" : message.status,
+        thinking: false,
+        tools: message.tools?.map((tool) =>
+          tool.state === "running" || tool.state === "approval" || tool.answering
+            ? { ...tool, state: "error", answering: false, summary: RESTORE_INTERRUPTED }
+            : tool,
+        ),
+      },
+    ];
+  });
+}
+
+function parseStoredHistory(value: unknown, fallbackOwner: string): StoredHistory | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Partial<StoredHistory>;
+  if (raw.version !== HISTORY_VERSION || !raw.historyByConnection) return null;
+  const historyByConnection: Record<string, SavedConversation[]> = {};
+  for (const [connectionId, entries] of Object.entries(raw.historyByConnection)) {
+    if (typeof connectionId !== "string" || !Array.isArray(entries)) continue;
+    historyByConnection[connectionId] = entries
+      .flatMap((entry): SavedConversation[] => {
+        if (
+          !entry ||
+          typeof entry.id !== "string" ||
+          typeof entry.title !== "string" ||
+          !Number.isFinite(entry.createdAt) ||
+          !Number.isFinite(entry.updatedAt)
+        )
+          return [];
+        const messages = interruptedMessages(entry.messages);
+        return messages.length
+          ? [
+              {
+                ...entry,
+                ownerWindow:
+                  typeof entry.ownerWindow === "string" ? entry.ownerWindow : fallbackOwner,
+                messages,
+              },
+            ]
+          : [];
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+  const activeChatByConnection: Record<string, string | null> = {};
+  if (raw.activeChatByConnection && typeof raw.activeChatByConnection === "object") {
+    for (const [connectionId, chatId] of Object.entries(raw.activeChatByConnection)) {
+      if (chatId === null || typeof chatId === "string")
+        activeChatByConnection[connectionId] = chatId;
+    }
+  }
+  const deletedChatIds = Array.isArray(raw.deletedChatIds)
+    ? raw.deletedChatIds.filter((id): id is string => typeof id === "string")
+    : [];
+  return { version: HISTORY_VERSION, historyByConnection, activeChatByConnection, deletedChatIds };
+}
+
+let historyLoad: Promise<void> | null = null;
+let settingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+const currentSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function historySettingKey(): string {
+  const label = currentWindowLabel() ?? "renderer";
+  return `${HISTORY_SETTING_PREFIX}${label}`;
+}
+
+function persistSettings(): Promise<void> {
+  const state = useAssistantStore.getState();
+  const ownerWindow = currentWindowLabel() ?? "renderer";
+  const value: StoredHistory = {
+    version: HISTORY_VERSION,
+    historyByConnection: Object.fromEntries(
+      Object.entries(state.historyByConnection).map(([scope, chats]) => [
+        scope,
+        chats.filter((chat) => chat.ownerWindow === ownerWindow),
+      ]),
+    ),
+    activeChatByConnection: state.activeChatByConnection,
+    deletedChatIds: state.deletedChatIds,
+  };
+  return ipc.settings
+    .set(historySettingKey(), value)
+    .then(() => {
+      try {
+        globalThis.localStorage?.setItem(
+          ASSISTANT_HISTORY_SIGNAL_KEY,
+          `${currentWindowLabel() ?? "renderer"}:${Date.now()}`,
+        );
+      } catch {
+        // The app database remains authoritative when local storage is unavailable.
+      }
+    })
+    .catch(() => console.warn("[assistant] could not save conversation history"));
+}
+
+function persistSettingsNow(): void {
+  if (settingsSaveTimer) clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = null;
+  void persistSettings();
+}
+
+function scheduleSettingsSave(): void {
+  if (settingsSaveTimer) clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = setTimeout(() => {
+    settingsSaveTimer = null;
+    void persistSettings();
+  }, 300);
+}
+
+/** Loads saved chats from the app database before the Assistant becomes usable. */
+export function hydrateAssistantHistory(): Promise<void> {
+  if (historyLoad) return historyLoad;
+  historyLoad = ipc.settings
+    .get()
+    .then((settings) => {
+      const existing = useAssistantStore.getState();
+      const histories = Object.entries(settings)
+        .filter(([key]) => key.startsWith(HISTORY_SETTING_PREFIX))
+        .map(([key, value]) => parseStoredHistory(value, key.slice(HISTORY_SETTING_PREFIX.length)))
+        .filter((entry): entry is StoredHistory => entry !== null);
+      const ownHistory = parseStoredHistory(
+        settings[historySettingKey()],
+        currentWindowLabel() ?? "renderer",
+      );
+      const merged: Record<string, Map<string, SavedConversation>> = {};
+      const activeChoices: Record<string, { id: string; updatedAt: number }> = {};
+      const deletedChatIds = new Set<string>();
+      for (const history of histories) {
+        for (const id of history.deletedChatIds) deletedChatIds.add(id);
+        for (const [connectionId, entries] of Object.entries(history.historyByConnection)) {
+          const chats = (merged[connectionId] ??= new Map());
+          for (const chat of entries) {
+            const previous = chats.get(chat.id);
+            if (!previous || chat.updatedAt >= previous.updatedAt) chats.set(chat.id, chat);
+          }
+        }
+      }
+      for (const id of existing.deletedChatIds) deletedChatIds.add(id);
+      for (const [scope, entries] of Object.entries(existing.historyByConnection)) {
+        const chats = (merged[scope] ??= new Map());
+        for (const chat of entries) {
+          const previous = chats.get(chat.id);
+          if (!previous || chat.updatedAt >= previous.updatedAt) chats.set(chat.id, chat);
+        }
+      }
+      for (const history of histories) {
+        for (const [connectionId, activeId] of Object.entries(history.activeChatByConnection)) {
+          if (!activeId || deletedChatIds.has(activeId)) continue;
+          const active = merged[connectionId]?.get(activeId);
+          if (
+            active &&
+            (!activeChoices[connectionId] ||
+              active.updatedAt > activeChoices[connectionId].updatedAt)
+          ) {
+            activeChoices[connectionId] = { id: active.id, updatedAt: active.updatedAt };
+          }
+        }
+      }
+      const historyByConnection: Record<string, SavedConversation[]> = {};
+      const activeChatByConnection: Record<string, string | null> = {};
+      const scopes = new Set([
+        ...Object.keys(merged),
+        ...Object.keys(ownHistory?.activeChatByConnection ?? {}),
+        ...Object.keys(existing.activeChatByConnection),
+      ]);
+      for (const connectionId of scopes) {
+        const chats = merged[connectionId] ?? new Map<string, SavedConversation>();
+        const entries = [...chats.values()]
+          .filter((chat) => !deletedChatIds.has(chat.id))
+          .sort((a, b) => b.updatedAt - a.updatedAt);
+        historyByConnection[connectionId] = entries;
+        const hasOwnActive = ownHistory
+          ? Object.prototype.hasOwnProperty.call(ownHistory.activeChatByConnection, connectionId)
+          : false;
+        const hasCurrentActive = Object.prototype.hasOwnProperty.call(
+          existing.activeChatByConnection,
+          connectionId,
+        );
+        const preferredId = hasOwnActive
+          ? ownHistory?.activeChatByConnection[connectionId]
+          : hasCurrentActive
+            ? existing.activeChatByConnection[connectionId]
+            : undefined;
+        const hasPreferred = hasOwnActive || hasCurrentActive;
+        const active = hasPreferred
+          ? preferredId
+            ? {
+                id: preferredId,
+                updatedAt: entries.find((chat) => chat.id === preferredId)?.updatedAt ?? 0,
+              }
+            : undefined
+          : activeChoices[connectionId];
+        const current = active && entries.find((chat) => chat.id === active.id);
+        if (current) {
+          activeChatByConnection[connectionId] = current.id;
+        } else if (preferredId && deletedChatIds.has(preferredId)) {
+          activeChatByConnection[connectionId] = null;
+        }
+      }
+      const byConnection = { ...existing.byConnection };
+      for (const [connectionId, scope] of Object.entries(existing.historyScopeByConnection)) {
+        const previousActive = existing.activeChatByConnection[scope];
+        if (previousActive && deletedChatIds.has(previousActive)) {
+          byConnection[connectionId] = { messages: [], requestId: null, draft: "" };
+          activeChatByConnection[scope] = null;
+        }
+      }
+      useAssistantStore.setState({
+        historyByConnection,
+        activeChatByConnection,
+        deletedChatIds: [...deletedChatIds],
+        historyScopeByConnection: existing.historyScopeByConnection,
+        byConnection,
+        historyReady: true,
+      });
+    })
+    .catch(() => {
+      console.warn("[assistant] could not load conversation history");
+      useAssistantStore.setState({ historyReady: true });
+    });
+  return historyLoad;
+}
+
+/** Refreshes chats saved by another Tabler window. */
+export async function refreshAssistantHistory(): Promise<void> {
+  if (historyLoad) await historyLoad;
+  historyLoad = null;
+  await hydrateAssistantHistory();
+}
+
+function historyScopeFor(connectionId: string): string {
+  return useAssistantStore.getState().historyScopeByConnection[connectionId] ?? connectionId;
+}
+
+/** Associates the live session with stable per-profile/database history and restores its last chat. */
+export function bindConversationHistory(connectionId: string, historyScope: string): void {
+  const state = useAssistantStore.getState();
+  const previousScope = state.historyScopeByConnection[connectionId];
+  if (previousScope === historyScope) return;
+  if (previousScope) saveCurrentConversation(connectionId);
+  const chatId = state.activeChatByConnection[historyScope];
+  const saved =
+    chatId && state.historyByConnection[historyScope]?.find((chat) => chat.id === chatId);
+  useAssistantStore.setState((s) => ({
+    historyScopeByConnection: { ...s.historyScopeByConnection, [connectionId]: historyScope },
+    byConnection: {
+      ...s.byConnection,
+      [connectionId]: saved
+        ? { messages: saved.messages, requestId: null, draft: "" }
+        : { messages: [], requestId: null, draft: "" },
+    },
+  }));
+}
+
+export function saveCurrentConversation(connectionId: string): void {
+  const state = useAssistantStore.getState();
+  const current = state.byConnection[connectionId] ?? EMPTY;
+  if (!current.messages.length) return;
+  const historyScope = state.historyScopeByConnection[connectionId] ?? connectionId;
+  const now = Date.now();
+  const id = state.activeChatByConnection[historyScope] ?? crypto.randomUUID();
+  const existing = (state.historyByConnection[historyScope] ?? []).find((chat) => chat.id === id);
+  const firstUser = current.messages.find((message) => message.role === "user")?.content;
+  const title =
+    firstUser?.replace(/\s+/g, " ").trim().slice(0, 120) || existing?.title || "Conversation";
+  const saved: SavedConversation = {
+    id,
+    title,
+    ownerWindow: currentWindowLabel() ?? "renderer",
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+    messages: current.messages,
+  };
+  const history = [
+    saved,
+    ...(state.historyByConnection[historyScope] ?? []).filter((chat) => chat.id !== id),
+  ];
+  useAssistantStore.setState((s) => ({
+    historyByConnection: { ...s.historyByConnection, [historyScope]: history },
+    activeChatByConnection: { ...s.activeChatByConnection, [historyScope]: id },
+  }));
+  scheduleSettingsSave();
+}
+
+function scheduleCurrentSave(connectionId: string): void {
+  const pending = currentSaveTimers.get(connectionId);
+  if (pending) clearTimeout(pending);
+  currentSaveTimers.set(
+    connectionId,
+    setTimeout(() => {
+      currentSaveTimers.delete(connectionId);
+      saveCurrentConversation(connectionId);
+    }, 300),
+  );
+}
+
+export function savedConversations(connectionId: string): SavedConversation[] {
+  return useAssistantStore.getState().historyByConnection[connectionId] ?? [];
+}
+
+/** Starts a new chat while keeping the current conversation in History. */
+export function newConversation(connectionId: string): void {
+  saveCurrentConversation(connectionId);
+  void stopReply(connectionId);
+  const historyScope = historyScopeFor(connectionId);
+  useAssistantStore.setState((s) => ({
+    byConnection: {
+      ...s.byConnection,
+      [connectionId]: { messages: [], requestId: null, draft: "" },
+    },
+    activeChatByConnection: { ...s.activeChatByConnection, [historyScope]: null },
+  }));
+  scheduleSettingsSave();
+}
+
+export function openSavedConversation(connectionId: string, chatId: string): void {
+  saveCurrentConversation(connectionId);
+  void stopReply(connectionId);
+  const historyScope = historyScopeFor(connectionId);
+  const chat = savedConversations(historyScope).find((entry) => entry.id === chatId);
+  if (!chat) return;
+  useAssistantStore.setState((s) => ({
+    byConnection: {
+      ...s.byConnection,
+      [connectionId]: { messages: chat.messages, requestId: null, draft: "" },
+    },
+    activeChatByConnection: { ...s.activeChatByConnection, [historyScope]: chat.id },
+  }));
+  scheduleSettingsSave();
+}
+
+export function deleteSavedConversation(connectionId: string, chatId: string): void {
+  const state = useAssistantStore.getState();
+  const historyScope = state.historyScopeByConnection[connectionId] ?? connectionId;
+  const history = (state.historyByConnection[historyScope] ?? []).filter(
+    (chat) => chat.id !== chatId,
+  );
+  const active = state.activeChatByConnection[historyScope] === chatId;
+  if (active) void stopReply(connectionId);
+  useAssistantStore.setState((s) => ({
+    historyByConnection: { ...s.historyByConnection, [historyScope]: history },
+    deletedChatIds: s.deletedChatIds.includes(chatId)
+      ? s.deletedChatIds
+      : [...s.deletedChatIds, chatId],
+    activeChatByConnection: active
+      ? { ...s.activeChatByConnection, [historyScope]: null }
+      : s.activeChatByConnection,
+    byConnection: active
+      ? { ...s.byConnection, [connectionId]: { messages: [], requestId: null, draft: "" } }
+      : s.byConnection,
+  }));
+  persistSettingsNow();
+}
 
 export function conversationOf(connectionId: string | null | undefined): Conversation {
   return (connectionId && useAssistantStore.getState().byConnection[connectionId]) || EMPTY;
@@ -94,12 +496,15 @@ export function useConversation(connectionId: string | null | undefined): Conver
 }
 
 function update(connectionId: string, fn: (c: Conversation) => Conversation): void {
-  useAssistantStore.setState((s) => ({
-    byConnection: {
-      ...s.byConnection,
-      [connectionId]: fn(s.byConnection[connectionId] ?? EMPTY),
-    },
-  }));
+  let messagesChanged = false;
+  useAssistantStore.setState((s) => {
+    const previous = s.byConnection[connectionId] ?? EMPTY;
+    const next = fn(previous);
+    if (next === previous) return s;
+    messagesChanged = next.messages !== previous.messages;
+    return { byConnection: { ...s.byConnection, [connectionId]: next } };
+  });
+  if (messagesChanged) scheduleCurrentSave(connectionId);
 }
 
 function updateMessage(
@@ -373,15 +778,33 @@ export async function stopReply(connectionId: string): Promise<void> {
   }
 }
 
-/** Empties the connection's conversation (stopping a reply in flight). */
+/** Removes the active chat from History and empties it (stopping a reply in flight). */
 export function clearConversation(connectionId: string): void {
   void stopReply(connectionId);
+  const historyScope = historyScopeFor(connectionId);
   useAssistantStore.setState((s) => {
-    const byConnection = { ...s.byConnection };
-    const draft = byConnection[connectionId]?.draft ?? "";
-    byConnection[connectionId] = { messages: [], requestId: null, draft };
-    return { byConnection };
+    const active = s.activeChatByConnection[historyScope];
+    const history = (s.historyByConnection[historyScope] ?? []).filter(
+      (chat) => chat.id !== active,
+    );
+    return {
+      byConnection: {
+        ...s.byConnection,
+        [connectionId]: {
+          messages: [],
+          requestId: null,
+          draft: s.byConnection[connectionId]?.draft ?? "",
+        },
+      },
+      historyByConnection: { ...s.historyByConnection, [historyScope]: history },
+      deletedChatIds:
+        active && !s.deletedChatIds.includes(active)
+          ? [...s.deletedChatIds, active]
+          : s.deletedChatIds,
+      activeChatByConnection: { ...s.activeChatByConnection, [historyScope]: null },
+    };
   });
+  persistSettingsNow();
 }
 
 /** A note for the reply's stop reason when it did not end normally (e.g. the length cap). */
@@ -392,7 +815,20 @@ export function stopNote(reason: string | null | undefined): string | null {
 
 /** Test-only. */
 export function resetAssistantForTests(): void {
-  useAssistantStore.setState({ byConnection: {}, active: false });
+  historyLoad = null;
+  if (settingsSaveTimer) clearTimeout(settingsSaveTimer);
+  settingsSaveTimer = null;
+  for (const timer of currentSaveTimers.values()) clearTimeout(timer);
+  currentSaveTimers.clear();
+  useAssistantStore.setState({
+    byConnection: {},
+    historyScopeByConnection: {},
+    historyByConnection: {},
+    activeChatByConnection: {},
+    deletedChatIds: [],
+    historyReady: true,
+    active: false,
+  });
 }
 /** The reply's text cut at its tool calls: text, call, text… */
 export function replySegments(

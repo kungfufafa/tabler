@@ -18,6 +18,7 @@ import { authenticateOwner } from "@/features/lock/biometric";
 import { ipc, toIpcError } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { usePrefs } from "@/stores/prefs";
+import { openNativePrompt, supportsNativePromptWindows } from "@/features/dialogs/nativePrompt";
 import { safeModeText } from "./levels";
 import {
   abandonSafetyPrompts,
@@ -277,6 +278,130 @@ export function SafetyDialog({ prompt }: { prompt: SafetyPrompt | null }) {
   if (prompt && prompt !== last) setLast(prompt);
   const shown = prompt ?? last;
   const contentRef = useRef<HTMLDivElement>(null);
+  const touchIdPref = usePrefs((p) => p.safeModeTouchId);
+  const [nativeFailedFor, setNativeFailedFor] = useState<number | null>(null);
+  const native = supportsNativePromptWindows() && nativeFailedFor !== prompt?.id;
+
+  useEffect(() => {
+    if (!prompt || !native) return;
+    let active = true;
+    const controller = new AbortController();
+    const request = prompt;
+    const passwordPrompt = request.kind === "password";
+    const byName = passwordPrompt && request.secret === "name";
+    const noun = passwordPrompt ? (request.secret === "passcode" ? "passcode" : "password") : "";
+    const label = byName ? "Connection name" : noun === "passcode" ? "Passcode" : "Password";
+    let touchIdUnavailable = false;
+
+    const run = async () => {
+      let errorMessage: string | null = null;
+      while (active) {
+        const connection = [
+          `${request.target.name}${request.target.database ? ` : ${request.target.database}` : ""}`,
+          request.target.tag,
+          safeModeText(request.target.level),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        const listed = request.statements.slice(0, MAX_LISTED_STATEMENTS).map(shorten).join("\n\n");
+        const more =
+          request.statements.length - Math.min(request.statements.length, MAX_LISTED_STATEMENTS);
+        const message = [
+          connection,
+          request.description,
+          listed ? `Queries:\n${listed}${more > 0 ? `\n\n+${more} more` : ""}` : null,
+          errorMessage,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        const buttons = [
+          { id: "cancel", label: "Cancel", variant: "outline" as const },
+          ...(passwordPrompt && touchIdPref && !touchIdUnavailable
+            ? [{ id: "touch-id", label: "Use Touch ID", variant: "outline" as const }]
+            : []),
+          { id: "confirm", label: request.confirmLabel },
+        ];
+        const result = await openNativePrompt(
+          {
+            title: request.title,
+            message,
+            width: 700,
+            height: Math.min(
+              720,
+              390 + Math.min(request.statements.length, MAX_LISTED_STATEMENTS) * 25,
+            ),
+            defaultButtonId: "confirm",
+            fields: passwordPrompt
+              ? [
+                  {
+                    id: "secret",
+                    label,
+                    type: byName ? "text" : "password",
+                    placeholder: byName ? request.target.name : undefined,
+                    required: true,
+                  },
+                ]
+              : undefined,
+            buttons,
+          },
+          controller.signal,
+        );
+        if (!active) return;
+        if (result?.buttonId === "cancel" || !result?.buttonId) {
+          answerSafetyPrompt(request.id, false);
+          return;
+        }
+        if (!passwordPrompt) {
+          answerSafetyPrompt(request.id, result.buttonId === "confirm");
+          return;
+        }
+        if (result.buttonId === "touch-id") {
+          const auth = await authenticateOwner(touchIdReason(request));
+          if (auth === "ok") {
+            answerSafetyPrompt(request.id, true);
+            return;
+          }
+          if (auth === "unavailable") {
+            touchIdUnavailable = true;
+            errorMessage = `Touch ID is not available. Type the ${noun}.`;
+          }
+          continue;
+        }
+        if (result.buttonId !== "confirm") {
+          answerSafetyPrompt(request.id, false);
+          return;
+        }
+        const value = typeof result.values.secret === "string" ? result.values.secret : "";
+        if (byName) {
+          if (value.trim() !== "" && value.trim() === request.target.name.trim()) {
+            answerSafetyPrompt(request.id, true);
+            return;
+          }
+          errorMessage = "That is not the name of this connection.";
+          continue;
+        }
+        try {
+          const verified = await ipc.safety.verifyPassword(request.target.profileId, value);
+          if (verified) {
+            answerSafetyPrompt(request.id, true);
+            return;
+          }
+          errorMessage = `Wrong ${noun}. Try again.`;
+        } catch (error) {
+          errorMessage = `Could not check the ${noun}: ${toIpcError(error).message}`;
+        }
+      }
+    };
+
+    void run().catch((error: unknown) => {
+      console.warn("[safety] native prompt window unavailable", error);
+      if (active) setNativeFailedFor(request.id);
+    });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [prompt, native, touchIdPref]);
 
   // Only a fresh, plain ↩ confirms: not the auto-repeat of the ↩ / ⌘↩ that ran the query and
   // opened this dialog, which would otherwise "click" the focused Send button.
@@ -298,6 +423,7 @@ export function SafetyDialog({ prompt }: { prompt: SafetyPrompt | null }) {
     answerSafetyPrompt(prompt.id, true);
   };
 
+  if (native) return null;
   return (
     <AlertDialog
       open={prompt !== null}

@@ -47,6 +47,7 @@ import { useAutoExpandColumns } from "@/features/appearance/autoExpand";
 import { useRowHeightChange } from "@/features/appearance/gridMetrics";
 import { useAction, type ActionId } from "@/features/palette/actions";
 import type { FilterOp, SortSpec, Value } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { comboFromEvent, formatCombo, isMac } from "@/lib/keys/combo";
 import { findShortcut, shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
@@ -265,6 +266,14 @@ export interface DataGridProps {
   quickLookKey?: boolean;
   /** Quick Look on an FK cell: the row(s) it references. */
   onLoadReferenced?: (column: GridColumn, value: Value) => Promise<ReferencedRows>;
+  /** Moves a table cell's Quick Look editor to a resizable native window. */
+  onOpenQuickLookWindow?: (
+    row: ViewRow,
+    column: GridColumn,
+    value: Value,
+    rowIndex: number,
+    columnIndex: number,
+  ) => Promise<boolean>;
   /** Quick Look on a blob cut to its preview: the whole value (`c` is a SOURCE index). */
   onLoadFullValue?: (r: number, c: number, signal?: AbortSignal) => Promise<Value>;
   /**
@@ -497,6 +506,7 @@ export function DataGrid({
   onFocusFilters,
   quickLookKey = false,
   onLoadReferenced,
+  onOpenQuickLookWindow,
   onLoadFullValue,
   revealCell,
   jumpColumn,
@@ -505,6 +515,7 @@ export function DataGrid({
   deselectKey,
   className,
 }: DataGridProps) {
+  const t = useUiText();
   const scrollerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [localColumnState, setLocalColumnState] = useState<ColumnState>(EMPTY_COLUMN_STATE);
@@ -2082,8 +2093,8 @@ export function DataGrid({
     >
       <ExternalLink />{" "}
       {focusedFks.length > 1
-        ? "Open Referenced Row…"
-        : `Open ${focusedFks[0]!.table} · ${fkColumnsText(focusedFks[0]!)}`}
+        ? t("Open Referenced Row…")
+        : `${t("Open")} ${focusedFks[0]!.table} · ${fkColumnsText(focusedFks[0]!)}`}
       <MenuKeys id="grid.open-fk" />
     </ContextMenuItem>
   );
@@ -2096,7 +2107,7 @@ export function DataGrid({
         else if (pos) chooseFk("join", pos);
       }}
     >
-      <Link2 /> Generate JOIN
+      <Link2 /> {t("Generate JOIN")}
     </ContextMenuItem>
   );
 
@@ -2153,8 +2164,8 @@ export function DataGrid({
                 <button
                   type="button"
                   data-fit-all=""
-                  aria-label="Size all columns to fit"
-                  title="Size all columns to fit"
+                  aria-label={t("Size all columns to fit")}
+                  title={t("Size all columns to fit")}
                   onClick={fitAllColumns}
                   className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring/50 flex size-5 max-h-full items-center justify-center rounded-sm outline-none focus-visible:ring-2"
                 >
@@ -2166,7 +2177,7 @@ export function DataGrid({
                 <div
                   data-testid="grid-refreshing"
                   role="progressbar"
-                  aria-label="Loading rows"
+                  aria-label={t("Loading rows")}
                   className="bg-brand/70 pointer-events-none absolute inset-x-0 bottom-0 z-[5] h-0.5 animate-pulse motion-reduce:animate-none"
                 />
               )}
@@ -2178,7 +2189,14 @@ export function DataGrid({
                   <div
                     key={vc.key}
                     data-header={col.id}
-                    title={`${col.name} · ${col.dataType}${col.nullable ? "" : " · not null"}${col.editable ? "" : " · read-only"}`}
+                    title={[
+                      col.name,
+                      col.dataType,
+                      !col.nullable ? t("not null") : null,
+                      !col.editable ? t("read-only") : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
                     className={cn(
                       "border-border bg-surface-2 text-foreground hover:bg-accent absolute top-0 flex h-full items-center justify-between gap-2 border-r border-b px-2 text-[12px] font-medium",
                       col.align === "right" && "flex-row-reverse",
@@ -2192,7 +2210,7 @@ export function DataGrid({
                       {col.isPk && (
                         <KeyRound
                           data-pk=""
-                          aria-label="Primary key"
+                          aria-label={t("Primary key")}
                           className="text-warning size-3 shrink-0"
                         />
                       )}
@@ -2201,7 +2219,7 @@ export function DataGrid({
                         <span
                           data-sort={s.dir}
                           role="img"
-                          aria-label={s.dir === "asc" ? "Sorted ascending" : "Sorted descending"}
+                          aria-label={t(s.dir === "asc" ? "Sorted ascending" : "Sorted descending")}
                           className={cn(
                             "text-brand flex shrink-0 items-center tabular-nums",
                             col.align === "right" && "order-first",
@@ -2223,7 +2241,7 @@ export function DataGrid({
                     )}
                     <div
                       data-resize={col.id}
-                      title="Drag to resize · double-click to fit"
+                      title={t("Drag to resize · double-click to fit")}
                       className="hover:bg-brand/50 absolute top-0 right-0 h-full w-1.5 cursor-col-resize"
                     />
                   </div>
@@ -2269,9 +2287,9 @@ export function DataGrid({
                     title={
                       row?.error ??
                       (row?.status === "inserted"
-                        ? "New row"
+                        ? t("New row")
                         : row?.status === "deleted"
-                          ? "Marked for deletion"
+                          ? t("Marked for deletion")
                           : undefined)
                     }
                   >
@@ -2355,7 +2373,7 @@ export function DataGrid({
                     focusGrid();
                   }}
                 >
-                  <DropdownMenuLabel>Set Value</DropdownMenuLabel>
+                  <DropdownMenuLabel>{t("Set Value")}</DropdownMenuLabel>
                   <DropdownMenuItem disabled={!settable.empty} onSelect={setEmpty}>
                     EMPTY
                     <DropdownMenuShortcut>{keysFor("grid.set-empty")}</DropdownMenuShortcut>
@@ -2372,7 +2390,7 @@ export function DataGrid({
                     <DropdownMenuItem onSelect={setNow}>{NOW_LABEL}</DropdownMenuItem>
                   )}
                   {settable.file && (
-                    <DropdownMenuItem onSelect={setFile}>Add a File…</DropdownMenuItem>
+                    <DropdownMenuItem onSelect={setFile}>{t("Add a File…")}</DropdownMenuItem>
                   )}
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -2397,7 +2415,7 @@ export function DataGrid({
                   }}
                 >
                   <DropdownMenuLabel>
-                    {fkMenu.purpose === "join" ? "Generate JOIN with" : "Open"}
+                    {t(fkMenu.purpose === "join" ? "Generate JOIN with" : "Open")}
                   </DropdownMenuLabel>
                   {fkMenu.fks.map((fk, i) => (
                     <DropdownMenuItem
@@ -2427,6 +2445,18 @@ export function DataGrid({
               }}
               onClose={closeQuickLook}
               onDirtyChange={onQuickLookDirty}
+              onOpenWindow={
+                onOpenQuickLookWindow
+                  ? (value) =>
+                      onOpenQuickLookWindow(
+                        quickLookCell.row,
+                        quickLookCell.column,
+                        value,
+                        quickLook!.r,
+                        quickLook!.source,
+                      )
+                  : undefined
+              }
               onSave={
                 quickLookCell.editable
                   ? (v) => {
@@ -2463,7 +2493,7 @@ export function DataGrid({
               className="text-muted-foreground pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs"
               style={{ paddingTop: HEADER_H }}
             >
-              {emptyText}
+              {t(emptyText)}
               {/* The overlay lets clicks through to the grid; only the action takes them (and keeps
                   them from the grid's own press, double-click and key handling). */}
               {emptyAction && (
@@ -2531,7 +2561,7 @@ export function DataGrid({
         {headerId !== null && headerCol ? (
           <>
             <ContextMenuItem onSelect={() => copyColumnName(headerCol)}>
-              <Copy /> Copy Name
+              <Copy /> {t("Copy Name")}
             </ContextMenuItem>
             {onFilterColumn && (
               <ContextMenuItem
@@ -2539,7 +2569,7 @@ export function DataGrid({
                   afterMenuClose.current = () => onFilterColumn(headerCol);
                 }}
               >
-                <Filter /> Filter with Column
+                <Filter /> {t("Filter with Column")}
               </ContextMenuItem>
             )}
             <ContextMenuSeparator />
@@ -2547,7 +2577,7 @@ export function DataGrid({
               disabled={cols.length <= 1 || headerVi === undefined}
               onSelect={() => setColumnState(hideColumn(columnState, headerCol.id))}
             >
-              <EyeOff /> Hide Column
+              <EyeOff /> {t("Hide Column")}
             </ContextMenuItem>
             <ContextMenuItem
               inset
@@ -2556,7 +2586,7 @@ export function DataGrid({
               }
               onSelect={() => setColumnState(resetLayout(columnState))}
             >
-              Reset Column Positions and Widths
+              {t("Reset Column Positions and Widths")}
             </ContextMenuItem>
             {onSortChange && (
               <>
@@ -2564,25 +2594,25 @@ export function DataGrid({
                 <ContextMenuItem
                   onSelect={() => onSortChange([{ column: headerCol.id, dir: "asc", nulls: null }])}
                 >
-                  <ArrowUp /> Sort ASC
+                  <ArrowUp /> {t("Sort ASC")}
                 </ContextMenuItem>
                 <ContextMenuItem
                   onSelect={() =>
                     onSortChange([{ column: headerCol.id, dir: "desc", nulls: null }])
                   }
                 >
-                  <ArrowDown /> Sort DESC
+                  <ArrowDown /> {t("Sort DESC")}
                 </ContextMenuItem>
                 <ContextMenuItem
                   inset
                   disabled={!headerSorted}
                   onSelect={() => onSortChange(sort.filter((s) => s.column !== headerCol.id))}
                 >
-                  Remove Sort
+                  {t("Remove Sort")}
                 </ContextMenuItem>
                 <ContextMenuSub>
                   <ContextMenuSubTrigger>
-                    <ArrowDownUp /> Add to Sort
+                    <ArrowDownUp /> {t("Add to Sort")}
                   </ContextMenuSubTrigger>
                   <ContextMenuSubContent className="w-36">
                     <ContextMenuItem
@@ -2608,28 +2638,33 @@ export function DataGrid({
                 dispatch({ type: "selectColumn", c: headerVi, shift: false, meta: false })
               }
             >
-              Select Column
+              {t("Select Column")}
               <ContextMenuShortcut>{altClick}</ContextMenuShortcut>
             </ContextMenuItem>
             <ContextMenuItem
               disabled={hiddenN === 0}
               onSelect={() => setColumnState(showAll(columnState))}
             >
-              <Eye /> Show All Columns{hiddenN > 0 ? ` (${hiddenN} hidden)` : ""}
+              <Eye /> {t("Show All Columns")}
+              {hiddenN > 0
+                ? ` (${t("Hidden columns count").replace("{count}", String(hiddenN))})`
+                : ""}
             </ContextMenuItem>
             <ContextMenuItem onSelect={() => fitColumn(headerCol.id)}>
-              <MoveHorizontal /> Size to Fit
+              <MoveHorizontal /> {t("Size to Fit")}
             </ContextMenuItem>
           </>
         ) : (
           <>
             <ContextMenuItem disabled={!selection.focus} onSelect={() => openQuickLook()}>
-              Quick Look Editor
+              {t("Quick Look Editor")}
               {quickLookKey && <MenuKeys id="grid.quick-look" />}
             </ContextMenuItem>
             {canAct && (
               <ContextMenuSub>
-                <ContextMenuSubTrigger disabled={!selection.focus}>Set Value</ContextMenuSubTrigger>
+                <ContextMenuSubTrigger disabled={!selection.focus}>
+                  {t("Set Value")}
+                </ContextMenuSubTrigger>
                 <ContextMenuSubContent className="w-44">
                   <ContextMenuItem disabled={!settable.empty} onSelect={setEmpty}>
                     EMPTY
@@ -2647,7 +2682,7 @@ export function DataGrid({
                   {settable.file && (
                     <>
                       <ContextMenuSeparator />
-                      <ContextMenuItem onSelect={setFile}>Add a File…</ContextMenuItem>
+                      <ContextMenuItem onSelect={setFile}>{t("Add a File…")}</ContextMenuItem>
                     </>
                   )}
                 </ContextMenuSubContent>
@@ -2655,73 +2690,75 @@ export function DataGrid({
             )}
             {onRefresh && (
               <ContextMenuItem onSelect={onRefresh}>
-                Refresh
+                {t("Refresh")}
                 <MenuKeys id="view.refresh" />
               </ContextMenuItem>
             )}
             {(canPaste || canAct) && <ContextMenuSeparator />}
             {canPaste && (
               <ContextMenuItem onSelect={() => void paste()}>
-                Paste
+                {t("Paste")}
                 <MenuKeys id="grid.paste" />
               </ContextMenuItem>
             )}
             {canPaste && (
               <ContextMenuItem onSelect={() => void paste(true)}>
-                Paste to Selected Cells
+                {t("Paste to Selected Cells")}
                 <MenuKeys id="grid.paste-selected" />
               </ContextMenuItem>
             )}
             {canAct && (
               <>
                 <ContextMenuItem onSelect={newRow}>
-                  Add row
+                  {t("Add row")}
                   <MenuKeys id="grid.new-row" />
                 </ContextMenuItem>
                 <ContextMenuItem disabled={selectedCount === 0} onSelect={duplicateRows}>
-                  Duplicate
+                  {t("Duplicate")}
                   <MenuKeys id="grid.duplicate-row" />
                 </ContextMenuItem>
               </>
             )}
             {(canPaste || canAct || onRefresh) && <ContextMenuSeparator />}
             <ContextMenuItem disabled={copyRows === 0} onSelect={() => void copy()}>
-              Copy Rows
+              {t("Copy Rows")}
               <MenuKeys id="grid.copy" />
             </ContextMenuItem>
             <ContextMenuSub>
-              <ContextMenuSubTrigger disabled={copyRows === 0}>Copy Rows As</ContextMenuSubTrigger>
+              <ContextMenuSubTrigger disabled={copyRows === 0}>
+                {t("Copy Rows As")}
+              </ContextMenuSubTrigger>
               <ContextMenuSubContent className="w-48">
                 {copyChoices.map((choice) => (
                   <ContextMenuItem key={choice.label} onSelect={() => void copyAs(choice)}>
-                    {choice.label}
+                    {t(choice.label)}
                   </ContextMenuItem>
                 ))}
               </ContextMenuSubContent>
             </ContextMenuSub>
             <ContextMenuItem disabled={!selection.focus} onSelect={() => void copyCells()}>
-              Copy Selected Cells
+              {t("Copy Selected Cells")}
               <MenuKeys id="grid.copy-selected-cells" />
             </ContextMenuItem>
             <ContextMenuSub>
               <ContextMenuSubTrigger disabled={!selection.focus}>
-                Copy Selected Cells As
+                {t("Copy Selected Cells As")}
               </ContextMenuSubTrigger>
               <ContextMenuSubContent className="w-48">
                 {copyChoices.map((choice) => (
                   <ContextMenuItem key={choice.label} onSelect={() => void copyAs(choice, "cells")}>
-                    {choice.label}
+                    {t(choice.label)}
                   </ContextMenuItem>
                 ))}
               </ContextMenuSubContent>
             </ContextMenuSub>
             <ContextMenuItem disabled={!focusedCol} onSelect={copyColumnValues}>
-              Copy All Column Values
+              {t("Copy All Column Values")}
             </ContextMenuItem>
             {(canQuickFilter || openFkItem || joinItem) && <ContextMenuSeparator />}
             {canQuickFilter && (
               <ContextMenuSub>
-                <ContextMenuSubTrigger>Quick Filter</ContextMenuSubTrigger>
+                <ContextMenuSubTrigger>{t("Quick Filter")}</ContextMenuSubTrigger>
                 <ContextMenuSubContent className="max-w-80 min-w-48">
                   <QuickFilterItems
                     column={focusedCol}
@@ -2737,7 +2774,7 @@ export function DataGrid({
             {(onImport || onExportPage || onExportResult) && <ContextMenuSeparator />}
             {onImport && (
               <ContextMenuSub>
-                <ContextMenuSubTrigger>Import</ContextMenuSubTrigger>
+                <ContextMenuSubTrigger>{t("Import")}</ContextMenuSubTrigger>
                 <ContextMenuSubContent className="w-44">
                   {IMPORT_ITEMS.map(({ kind, label }) => (
                     <ContextMenuItem
@@ -2746,7 +2783,7 @@ export function DataGrid({
                         afterMenuClose.current = () => onImport(kind);
                       }}
                     >
-                      {label}
+                      {t(label)}
                     </ContextMenuItem>
                   ))}
                 </ContextMenuSubContent>
@@ -2759,7 +2796,7 @@ export function DataGrid({
                   afterMenuClose.current = onExportResult;
                 }}
               >
-                Export result…
+                {t("Export result…")}
               </ContextMenuItem>
             ) : (
               onExportPage && (
@@ -2768,7 +2805,7 @@ export function DataGrid({
                     afterMenuClose.current = onExportPage;
                   }}
                 >
-                  Export current page…
+                  {t("Export current page…")}
                 </ContextMenuItem>
               )
             )}
@@ -2780,7 +2817,7 @@ export function DataGrid({
                   disabled={selectedCount === 0}
                   onSelect={deleteRows}
                 >
-                  Delete Rows
+                  {t("Delete Rows")}
                   <MenuKeys id="grid.delete-rows" />
                 </ContextMenuItem>
               </>

@@ -13,6 +13,7 @@ import { Launcher } from "@/features/connections/Launcher";
 import { SshPromptHost } from "@/features/connections/SshPrompt";
 import { ConsolePanel } from "@/features/console/ConsolePanel";
 import { GeometryDecoderSync } from "@/features/datagrid/geometry/DecoderSync";
+import { QuickLookWindowHost } from "@/features/datagrid/quicklook/QuickLookWindowHost";
 import { DeepLinkHost } from "@/features/deeplink/DeepLinkHost";
 import { DiagramHost } from "@/features/diagram/DiagramHost";
 import { ExportHost } from "@/features/export";
@@ -20,8 +21,10 @@ import { ImportHost } from "@/features/import";
 import { InspectorPanel } from "@/features/inspector/InspectorPanel";
 import { NotifyHost } from "@/features/notify/NotifyHost";
 import { LockHost } from "@/features/lock/LockHost";
+import { LanguageHost } from "@/features/settings/LanguageHost";
 import { LocationsHost } from "@/features/locations/LocationsHost";
 import { MetricsHost } from "@/features/metrics/MetricsHost";
+import { McpActivityHost } from "@/features/mcp/McpActivityHost";
 import { ObjectsHost } from "@/features/objects/ObjectsHost";
 import { CommandPalette } from "@/features/palette/CommandPalette";
 import { PluginsHost } from "@/features/plugins/PluginsHost";
@@ -161,14 +164,17 @@ export function AppShell() {
       <UnsavedChangesDialog />
       <CommandPalette />
       <SettingsDialog />
+      <LanguageHost />
       {/* Settings ▸ Appearance: theme, fonts and colours, applied to the whole window. */}
       <AppearanceHost />
       {/* App-wide hosts: the export dialog (and its ⌘⇧E default) and the SSH host-key prompt. */}
       <ExportHost />
+      <QuickLookWindowHost />
       {/* File ▸ Import ▸ From CSV… / From SQL dump…. */}
       <ImportHost />
       {/* File ▸ Backup… / Restore… (pg_dump, mysqldump…). */}
       <BackupHost />
+      <McpActivityHost />
       <NotifyHost />
       <HostKeyPromptHost />
       {/* SSH keyboard-interactive (2FA) questions during connects and tests. */}

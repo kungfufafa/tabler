@@ -24,6 +24,7 @@ import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useLacksFields } from "@/features/datagrid/lacksFields";
 import type { CellPos, GridColumn, ViewRow } from "@/features/datagrid/types";
+import { useUiText } from "@/lib/i18n/messages";
 import { formatCombo } from "@/lib/keys/combo";
 import { cn } from "@/lib/utils";
 import {
@@ -111,6 +112,7 @@ export function FindBar({
   onReplace,
   onClose,
 }: FindBarProps) {
+  const t = useUiText();
   const find = useFind(tabId);
   const lacksFields = useLacksFields();
   const findRef = useRef<HTMLInputElement>(null);
@@ -256,15 +258,17 @@ export function FindBar({
 
   const counter =
     compiled.kind === "invalid"
-      ? "Invalid regex"
+      ? t("Invalid regex")
       : compiled.kind === "empty"
         ? ""
         : counterLabel(current, matches.length);
+  const findLabel = t(targetLabel === "result" ? "Find in result" : "Find in table");
+  const readOnlyLabel = t(targetLabel === "result" ? "Read-only result" : "Read-only table");
 
   return (
     <div
       role="search"
-      aria-label={`Find in ${targetLabel}`}
+      aria-label={findLabel}
       data-scope="find"
       className="border-border bg-surface-2 flex shrink-0 flex-col gap-1 border-b px-1.5 py-1 text-xs"
       onKeyDown={onKeyDown}
@@ -273,9 +277,9 @@ export function FindBar({
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label={find.replacing ? "Hide Replace" : "Show Replace"}
+          aria-label={t(find.replacing ? "Hide Replace" : "Show Replace")}
           aria-expanded={find.replacing}
-          title={find.replacing ? "Hide Replace" : "Show Replace"}
+          title={t(find.replacing ? "Hide Replace" : "Show Replace")}
           className="text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent aria-expanded:bg-accent"
           onClick={() => setFind(tabId, { replacing: !find.replacing })}
         >
@@ -288,8 +292,8 @@ export function FindBar({
             value={find.text}
             onChange={(e) => setFind(tabId, { text: e.target.value })}
             onKeyDown={onFindKey}
-            placeholder="Find"
-            aria-label="Find"
+            placeholder={t("Find")}
+            aria-label={t("Find")}
             aria-invalid={compiled.kind === "invalid" || undefined}
             spellCheck={false}
             autoComplete="off"
@@ -299,21 +303,21 @@ export function FindBar({
         <OptionToggle
           pressed={options.matchCase}
           onPressedChange={(on) => setFind(tabId, { matchCase: on })}
-          label="Match Case"
+          label={t("Match Case")}
         >
           <CaseSensitive />
         </OptionToggle>
         <OptionToggle
           pressed={options.wholeWord}
           onPressedChange={(on) => setFind(tabId, { wholeWord: on })}
-          label="Whole Word"
+          label={t("Whole Word")}
         >
           <WholeWord />
         </OptionToggle>
         <OptionToggle
           pressed={options.regex}
           onPressedChange={(on) => setFind(tabId, { regex: on })}
-          label="Regular Expression"
+          label={t("Regular Expression")}
         >
           <Regex />
         </OptionToggle>
@@ -331,8 +335,8 @@ export function FindBar({
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label="Previous Match"
-          title={`Previous Match (${formatCombo("Shift+Enter")})`}
+          aria-label={t("Previous Match")}
+          title={`${t("Previous Match")} (${formatCombo("Shift+Enter")})`}
           disabled={matches.length === 0}
           className="text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent aria-expanded:bg-accent"
           onClick={() => step(-1)}
@@ -342,8 +346,8 @@ export function FindBar({
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label="Next Match"
-          title={`Next Match (${formatCombo("Enter")})`}
+          aria-label={t("Next Match")}
+          title={`${t("Next Match")} (${formatCombo("Enter")})`}
           disabled={matches.length === 0}
           className="text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent aria-expanded:bg-accent"
           onClick={() => step(1)}
@@ -354,8 +358,8 @@ export function FindBar({
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label="Close Find"
-          title={`Close (${formatCombo("Escape")})`}
+          aria-label={t("Close Find")}
+          title={`${t("Close")} (${formatCombo("Escape")})`}
           className="text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent aria-expanded:bg-accent"
           onClick={close}
         >
@@ -368,8 +372,8 @@ export function FindBar({
             value={find.replacement}
             onChange={(e) => setFind(tabId, { replacement: e.target.value })}
             onKeyDown={onReplaceKey}
-            placeholder="Replace"
-            aria-label="Replace"
+            placeholder={t("Replace")}
+            aria-label={t("Replace")}
             spellCheck={false}
             autoComplete="off"
             className={cn(INPUT, "w-64 min-w-32 shrink")}
@@ -380,24 +384,24 @@ export function FindBar({
             disabled={!canReplace || current === null}
             title={
               readOnlyReason ??
-              `Replace this match and go to the next one (${formatCombo("Enter")})`
+              `${t("Replace this match and go to the next one")} (${formatCombo("Enter")})`
             }
             onClick={replaceOne}
           >
-            Replace
+            {t("Replace")}
           </Button>
           <Button
             variant="outline"
             size="xs"
             disabled={!canReplace}
-            title={readOnlyReason ?? `Replace every match (${formatCombo("Mod+Enter")})`}
+            title={readOnlyReason ?? `${t("Replace every match")} (${formatCombo("Mod+Enter")})`}
             onClick={replaceAll}
           >
-            Replace All
+            {t("Replace All")}
           </Button>
           {readOnlyReason !== null && (
             <span className="text-muted-foreground min-w-0 truncate" title={readOnlyReason}>
-              Read-only {targetLabel}
+              {readOnlyLabel}
             </span>
           )}
         </div>

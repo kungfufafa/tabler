@@ -27,6 +27,8 @@ import {
   TableDataSettings,
 } from "@/features/table-tab/TableDataSettings";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { useUiText } from "@/lib/i18n/messages";
+import { UI_LANGUAGE_OPTIONS } from "@/lib/i18n/languages";
 import { SECRET_STORE } from "@/lib/platform";
 import {
   CONNECT_TIMEOUT_RANGE,
@@ -70,9 +72,11 @@ function InlineKbd({ combo }: { combo: string }) {
 export function GeneralSection() {
   const themePref = useUiStore((s) => s.themePref);
   const customs = useThemes((s) => s.themes);
+  const language = usePrefs((p) => p.uiLanguage);
   const uiFontSize = usePrefs((p) => p.uiFontSize);
   const pageSize = usePrefs((p) => p.pageSize);
   const confirmCommit = usePrefs((p) => p.confirmCommit);
+  const t = useUiText();
   const commitCombo = shortcutFor("grid.commit") ?? "Mod+S";
   return (
     <SectionShell title="General">
@@ -107,6 +111,29 @@ export function GeneralSection() {
       </SettingGroup>
 
       <SettingGroup title="Application">
+        <SettingRow
+          id="pref-ui-language"
+          label={t("Language")}
+          description={t(
+            "Choose the UI language. Auto follows a supported Windows display language.",
+          )}
+        >
+          <Select
+            value={language}
+            onValueChange={(value) => setPref("uiLanguage", value as typeof language)}
+          >
+            <SelectTrigger id="pref-ui-language" size="sm" className="w-56 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent data-scope="dialog">
+              {UI_LANGUAGE_OPTIONS.map((option) => (
+                <SelectItem key={option.value} value={option.value} className="text-xs">
+                  {option.value === "auto" ? t(option.label) : option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </SettingRow>
         <StartupConnectionRow />
         <RestoreWorkspaceTabsRow />
         <NewTabOpensRow />

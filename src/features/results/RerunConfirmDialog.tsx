@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Kbd } from "@/components/Kbd";
 import { KbdHint } from "@/components/KbdHint";
 import {
@@ -14,6 +14,7 @@ import {
 import { comboFromEvent } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { answerRerunConfirm, useRerunConfirmStore, type RerunConfirmRequest } from "./rerunConfirm";
+import { openNativePrompt, supportsNativePromptWindows } from "@/features/dialogs/nativePrompt";
 
 const CONFIRM_COMBO = "Mod+Enter";
 
@@ -30,6 +31,48 @@ export function RerunConfirmDialog() {
   if (live && live !== last) setLast(live);
   const n = (live ?? last)?.count ?? 0;
   const changes = `${n} uncommitted result change${n === 1 ? "" : "s"}`;
+  const [failedRequest, setFailedRequest] = useState<RerunConfirmRequest | null>(null);
+  const native = supportsNativePromptWindows() && failedRequest !== live;
+
+  useEffect(() => {
+    if (!live || !native) return;
+    let active = true;
+    const controller = new AbortController();
+    const commitShortcut = shortcutFor("grid.commit") ?? "Mod+S";
+    void openNativePrompt(
+      {
+        title: `Discard ${changes} and run?`,
+        message: `Running the query again replaces the result ${n === 1 ? "it was" : "they were"} made in. Commit with ${commitShortcut} first to keep ${n === 1 ? "it" : "them"}.`,
+        width: 560,
+        height: 280,
+        defaultButtonId: "cancel",
+        shortcuts: [{ combo: CONFIRM_COMBO, buttonId: "discard" }],
+        buttons: [
+          { id: "cancel", label: "Cancel", variant: "outline" },
+          { id: "discard", label: "Discard and Run", variant: "destructive" },
+          { id: "commit", label: "Commit and Run…" },
+        ],
+      },
+      controller.signal,
+    )
+      .then((result) => {
+        if (!active) return;
+        const choice = result?.buttonId;
+        answerRerunConfirm(
+          choice === "discard" ? "discard" : choice === "commit" ? "commit" : false,
+        );
+      })
+      .catch((error: unknown) => {
+        console.warn("[rerun-confirm] native window unavailable", error);
+        if (active) setFailedRequest(live);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [live, native, changes, n]);
+
+  if (native) return null;
   return (
     <AlertDialog open={live !== null} onOpenChange={(open) => !open && answerRerunConfirm(false)}>
       <AlertDialogContent

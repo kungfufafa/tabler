@@ -387,7 +387,7 @@ describe("features ANDed into the menus", () => {
     ];
     for (const menu of menus)
       for (const t of TEMPLATES) expect(menu.filter((id) => id.endsWith(t))).toEqual([]);
-    // No CREATE TABLE or schema either (no such features): New ▸ is Group… alone, or nothing.
+    // No CREATE TABLE or schema either (no such features): New ▸ is New group alone, or nothing.
     expect(ids(headerMenu({ ...header, ...rs, groups: true }, newOn))).toEqual([
       "new",
       "new/new-group",

@@ -5,6 +5,26 @@ import { windowView } from "@/lib/windowKind";
 import { ExportWindow } from "@/features/export/ExportWindow";
 import { ConnectionPickerWindow } from "@/features/connections/ConnectionPickerWindow";
 import { ConnectionFormWindow } from "@/features/connections/ConnectionFormWindow";
+import { ExportNamePatternWindow } from "@/features/export/ExportNamePatternWindow";
+import { QuickLookWindow } from "@/features/datagrid/quicklook/QuickLookWindow";
+import { BackupWindow } from "@/features/backup/BackupWindow";
+import { NativePromptWindow } from "@/features/dialogs/NativePromptWindow";
+import { McpActivityWindow } from "@/features/mcp/McpActivityWindow";
+import { NativeFeatureWindowShell } from "@/features/dialogs/NativeFeatureWindowHost";
+import { AppearanceHost } from "@/features/appearance";
+import { LockHost } from "@/features/lock/LockHost";
+import { useUiStoreFollowsOtherWindows } from "@/features/settings/crossWindow";
+
+function NativePromptShell() {
+  useUiStoreFollowsOtherWindows();
+  return (
+    <>
+      <NativePromptWindow />
+      <AppearanceHost />
+      <LockHost />
+    </>
+  );
+}
 
 /** Decided once, before the first render: the Settings, Export, picker, or workspace surface. */
 const view = windowView();
@@ -14,6 +34,24 @@ export default function App() {
     return (
       <Providers aux>
         <ExportWindow />
+      </Providers>
+    );
+  if (view === "backup")
+    return (
+      <Providers aux>
+        <BackupWindow />
+      </Providers>
+    );
+  if (view === "export-pattern")
+    return (
+      <Providers aux>
+        <ExportNamePatternWindow />
+      </Providers>
+    );
+  if (view === "quick-look")
+    return (
+      <Providers aux>
+        <QuickLookWindow />
       </Providers>
     );
   if (view === "settings")
@@ -32,6 +70,24 @@ export default function App() {
     return (
       <Providers aux>
         <ConnectionFormWindow />
+      </Providers>
+    );
+  if (view === "native-prompt")
+    return (
+      <Providers aux>
+        <NativePromptShell />
+      </Providers>
+    );
+  if (view === "feature-window")
+    return (
+      <Providers aux>
+        <NativeFeatureWindowShell />
+      </Providers>
+    );
+  if (view === "mcp-activity")
+    return (
+      <Providers aux>
+        <McpActivityWindow />
       </Providers>
     );
   return (

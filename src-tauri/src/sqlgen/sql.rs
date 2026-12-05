@@ -88,6 +88,14 @@ pub fn select(d: impl Into<SqlDialect>, q: &SelectQuery<'_>) -> Result<BuiltSql,
     }
 }
 
+/// A plain first-page SELECT for the sidebar's "Select Top 100" copy action.
+pub fn select_top_100(dialect: Dialect, table: &TableRef) -> String {
+    format!(
+        "SELECT *\nFROM {}\nLIMIT 100",
+        dialect.qualify(table.schema.as_deref(), &table.name)
+    )
+}
+
 /// `select` within what the session's server narrows.
 pub fn select_on(
     n: &Narrowing,

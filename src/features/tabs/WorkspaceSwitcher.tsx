@@ -6,6 +6,7 @@ import { TagPill } from "@/features/connections/badges";
 import { useProfiles } from "@/features/connections/useConnections";
 import { Kbd } from "@/components/Kbd";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import { actions, useAction } from "@/features/palette/actions";
 import { focusTabSurface } from "@/features/palette/focus";
 import { DRIVER_SHORT } from "@/app/connectionLabels";
@@ -191,6 +192,20 @@ function Switcher({ onClose }: { onClose: () => void }) {
  */
 export function WorkspaceSwitcherHost() {
   const open = useWorkspaceSwitcher((s) => s.open);
+  const order = useRailOrder();
+  const byId = useConnectionsStore((s) => s.byId);
+  const activeId = useConnectionsStore((s) => s.activeId);
+  const counts = useTabsStore(useShallow((s) => s.tabs.map((t) => t.connectionId)));
+  const tabCounts = useMemo(() => {
+    const result = new Map<string, number>();
+    for (const id of counts) result.set(id, (result.get(id) ?? 0) + 1);
+    return result;
+  }, [counts]);
+  const profiles = useProfiles().data;
+  const entries = useMemo(() => {
+    const tags = new Map(profiles?.map((profile) => [profile.id, profile.options.tag ?? null]));
+    return workspaceEntries(order, byId, tabCounts, "", (id) => tags.get(id) ?? null);
+  }, [order, byId, tabCounts, profiles]);
   const previousFocus = useRef<{
     element: HTMLElement | null;
     connectionId: string | null;
@@ -213,35 +228,85 @@ export function WorkspaceSwitcherHost() {
   );
   useAction("workspace.show", toggleWorkspaceSwitcher);
   const close = () => useWorkspaceSwitcher.setState({ open: false });
+  const selectedWorkspace = entries.some((entry) => entry.connectionId === activeId)
+    ? activeId!
+    : (entries[0]?.connectionId ?? "open");
+  const nativeSpec = {
+    title: "Show Workspaces",
+    message: "Choose an open workspace or open another connection.",
+    fields: [
+      {
+        id: "workspace",
+        label: "Workspace",
+        type: "select" as const,
+        value: selectedWorkspace,
+        required: true,
+        options: [
+          ...entries.map((entry) => ({
+            value: entry.connectionId,
+            label: [
+              entry.name,
+              entry.database,
+              `${entry.tabCount} ${entry.tabCount === 1 ? "tab" : "tabs"}`,
+              entry.tag,
+              entry.readOnly ? "Read-only" : null,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          })),
+          { value: "open", label: "Open Connection…" },
+        ],
+      },
+    ],
+    defaultButtonId: "switch",
+    buttons: [
+      { id: "cancel", label: "Cancel", variant: "outline" as const },
+      { id: "switch", label: "Open" },
+    ],
+    width: 560,
+    height: 260,
+  };
   return (
-    <Dialog open={open} onOpenChange={(o) => useWorkspaceSwitcher.setState({ open: o })}>
-      <DialogContent
-        showCloseButton={false}
-        data-scope="dialog"
-        data-workspace-switcher=""
-        onCloseAutoFocus={(event) => {
-          event.preventDefault();
-          if (useWorkspaceSwitcher.getState().open) return;
-          const previous = previousFocus.current;
-          previousFocus.current = null;
-          const view = useUiStore.getState().view;
-          const sameWorkspace =
-            previous?.view === view &&
-            previous.connectionId === useConnectionsStore.getState().activeId;
-          if (sameWorkspace && previous.element?.isConnected) {
-            previous.element.focus({ preventScroll: true });
-          } else if (view === "workspace") {
-            focusTabSurface();
-          }
-        }}
-        className="bg-popover ring-foreground/10 top-[14dvh] flex max-h-[calc(86dvh-1rem)] max-w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0 shadow-2xl sm:max-w-[480px]"
-      >
-        <DialogTitle className="sr-only">Show Workspaces</DialogTitle>
-        <DialogDescription className="sr-only">
-          Switch to an open workspace or open another connection.
-        </DialogDescription>
-        {open && <Switcher onClose={close} />}
-      </DialogContent>
-    </Dialog>
+    <NativePromptGate
+      requestId={open ? "workspace-switcher" : null}
+      spec={nativeSpec}
+      onResult={(result) => {
+        close();
+        if (result?.buttonId !== "switch") return;
+        const choice = result.values.workspace;
+        if (choice === "open") void actions.run("ui.launcher");
+        else if (typeof choice === "string") showWorkspace(choice);
+      }}
+    >
+      <Dialog open={open} onOpenChange={(o) => useWorkspaceSwitcher.setState({ open: o })}>
+        <DialogContent
+          showCloseButton={false}
+          data-scope="dialog"
+          data-workspace-switcher=""
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (useWorkspaceSwitcher.getState().open) return;
+            const previous = previousFocus.current;
+            previousFocus.current = null;
+            const view = useUiStore.getState().view;
+            const sameWorkspace =
+              previous?.view === view &&
+              previous.connectionId === useConnectionsStore.getState().activeId;
+            if (sameWorkspace && previous.element?.isConnected) {
+              previous.element.focus({ preventScroll: true });
+            } else if (view === "workspace") {
+              focusTabSurface();
+            }
+          }}
+          className="bg-popover ring-foreground/10 top-[14dvh] flex max-h-[calc(86dvh-1rem)] max-w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0 shadow-2xl sm:max-w-[480px]"
+        >
+          <DialogTitle className="sr-only">Show Workspaces</DialogTitle>
+          <DialogDescription className="sr-only">
+            Switch to an open workspace or open another connection.
+          </DialogDescription>
+          {open && <Switcher onClose={close} />}
+        </DialogContent>
+      </Dialog>
+    </NativePromptGate>
   );
 }

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { useCallback, useRef, useState } from "react";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -59,33 +60,52 @@ export function useDirtyDialogGuard({
     if (isEditorPopupEscape(e)) e.preventDefault();
   }, []);
 
-  const confirm = asking ? (
-    <AlertDialog open onOpenChange={(open) => !open && setAsking(false)}>
-      <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-        <AlertDialogHeader>
-          <AlertDialogTitle className="text-sm">Discard unsaved changes?</AlertDialogTitle>
-          <AlertDialogDescription className="text-xs">
-            Closing now throws away {what}.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel size="sm" autoFocus>
-            Keep Editing
-          </AlertDialogCancel>
-          <AlertDialogAction
-            size="sm"
-            variant="destructive"
-            onClick={() => {
-              setAsking(false);
-              closeRef.current();
-            }}
-          >
-            Discard
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  ) : null;
+  const confirm = (
+    <NativePromptGate
+      requestId={asking ? "dirty-dialog-close" : null}
+      spec={{
+        title: "Discard unsaved changes?",
+        message: `Closing now throws away ${what}.`,
+        defaultButtonId: "keep",
+        buttons: [
+          { id: "keep", label: "Keep Editing", variant: "outline" },
+          { id: "discard", label: "Discard", variant: "destructive" },
+        ],
+        width: 500,
+        height: 230,
+      }}
+      onResult={(result) => {
+        setAsking(false);
+        if (result?.buttonId === "discard") closeRef.current();
+      }}
+    >
+      <AlertDialog open={asking} onOpenChange={(open) => !open && setAsking(false)}>
+        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-sm">Discard unsaved changes?</AlertDialogTitle>
+            <AlertDialogDescription className="text-xs">
+              Closing now throws away {what}.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel size="sm" autoFocus>
+              Keep Editing
+            </AlertDialogCancel>
+            <AlertDialogAction
+              size="sm"
+              variant="destructive"
+              onClick={() => {
+                setAsking(false);
+                closeRef.current();
+              }}
+            >
+              Discard
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </NativePromptGate>
+  );
 
   return { onOpenChange, requestClose, contentProps: { onEscapeKeyDown }, confirm };
 }

@@ -1,6 +1,6 @@
 import { FileCode2, LayoutGrid, Table2, TableProperties } from "lucide-react";
 import { QueryClientContext } from "@tanstack/react-query";
-import { useContext, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { KbdHint } from "@/components/KbdHint";
 import {
   AlertDialog,
@@ -26,6 +26,7 @@ import { comboFromEvent } from "@/lib/keys/combo";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore, type CloseRequest } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
+import { openNativePrompt, supportsNativePromptWindows } from "@/features/dialogs/nativePrompt";
 
 const DISCARD_COMBO = "Mod+D";
 const KIND_ICONS = {
@@ -128,6 +129,8 @@ export function UnsavedChangesDialog() {
   const [last, setLast] = useState<CloseRequest | null>(live);
   if (live && live !== last) setLast(live);
   const request = live ?? last;
+  const [failedFor, setFailedFor] = useState<CloseRequest | null>(null);
+  const native = supportsNativePromptWindows() && failedFor !== live;
   // Table and structure tabs both answer `grid.preview` with their Preview SQL sheet.
   const reviewTarget =
     request?.dirty.find(
@@ -139,12 +142,12 @@ export function UnsavedChangesDialog() {
       ? (request?.dirty.find((d) => d.connectionId !== undefined)?.connectionId ?? null)
       : null;
 
-  const discard = () => {
+  const discard = useCallback(() => {
     const req = useTabsStore.getState().confirmClose();
     if (req?.kind === "window") void closeWindowNow();
-  };
+  }, []);
 
-  const review = () => {
+  const review = useCallback(() => {
     if (reviewConnection !== null) {
       keepWork();
       useUiStore.getState().setView("workspace");
@@ -163,9 +166,70 @@ export function UnsavedChangesDialog() {
     useUiStore.getState().setView("workspace");
     // Always the Preview SQL sheet: "Review…" must not apply even when ⌘S skips the preview.
     afterTabSwitch(() => void actions.run("grid.preview"));
-  };
+  }, [reviewConnection, reviewTarget]);
 
   const n = request?.total ?? 0;
+  useEffect(() => {
+    if (!live || !native) return;
+    let active = true;
+    const controller = new AbortController();
+    const running = onlyRunning(live);
+    const title = running
+      ? `Stop ${plural(live.total, "running query", "running queries")}?`
+      : `Discard ${plural(live.total, "pending change")}?`;
+    const details =
+      live.dirty.length > 1
+        ? `\n\n${live.dirty
+            .map((item) => {
+              const status = item.running
+                ? item.count > 1
+                  ? "unsaved · still running"
+                  : "still running"
+                : item.kind === "query"
+                  ? "unsaved"
+                  : plural(item.count, "change");
+              return `• ${item.title} — ${status}`;
+            })
+            .join("\n")}`
+        : "";
+    const hasReview = reviewTarget !== null || reviewConnection !== null;
+    void openNativePrompt(
+      {
+        title,
+        message: `${describe(live)}${details}`,
+        width: 570,
+        height: Math.min(460, live.dirty.length > 1 ? 250 + live.dirty.length * 24 : 270),
+        defaultButtonId: "cancel",
+        shortcuts: [{ combo: DISCARD_COMBO, buttonId: "discard" }],
+        buttons: [
+          { id: "cancel", label: "Cancel", variant: "outline" },
+          ...(hasReview ? [{ id: "review", label: "Review…", variant: "outline" as const }] : []),
+          {
+            id: "discard",
+            label: running ? "Stop Query" : "Discard",
+            variant: "destructive" as const,
+          },
+        ],
+      },
+      controller.signal,
+    )
+      .then((result) => {
+        if (!active) return;
+        if (result?.buttonId === "review") review();
+        else if (result?.buttonId === "discard") discard();
+        else cancel();
+      })
+      .catch((error: unknown) => {
+        console.warn("[unsaved-changes] native window unavailable", error);
+        if (active) setFailedFor(live);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [live, native, reviewConnection, reviewTarget, cancel, review, discard]);
+
+  if (native) return null;
   return (
     <AlertDialog open={live !== null} onOpenChange={(open) => !open && cancel()}>
       <AlertDialogContent

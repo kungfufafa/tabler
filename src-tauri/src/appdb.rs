@@ -467,6 +467,59 @@ impl AppDb {
         Ok(())
     }
 
+    /// Atomically replaces a set of settings only when every current value matches its snapshot.
+    /// This lets independent windows safely update shared JSON settings without losing one
+    /// another's read-modify-write changes.
+    pub fn compare_and_set_settings(
+        &self,
+        expected: &serde_json::Map<String, serde_json::Value>,
+        values: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<bool, AppError> {
+        if expected.len() != values.len() || expected.keys().any(|key| !values.contains_key(key)) {
+            return Err(AppError::InvalidInput(
+                "settings compare-and-set keys must match".to_string(),
+            ));
+        }
+
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| AppError::AppDb(error.to_string()))?;
+        for (key, expected_value) in expected {
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| AppError::AppDb(error.to_string()))?;
+            let current = stored
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or(serde_json::Value::Null);
+            if &current != expected_value {
+                return Ok(false);
+            }
+        }
+
+        for (key, value) in values {
+            if value.is_null() {
+                tx.execute("DELETE FROM settings WHERE key = ?1", params![key])
+                    .map_err(|error| AppError::AppDb(error.to_string()))?;
+            } else {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, serde_json::to_string(value)?],
+                )
+                .map_err(|error| AppError::AppDb(error.to_string()))?;
+            }
+        }
+        tx.commit()
+            .map_err(|error| AppError::AppDb(error.to_string()))?;
+        Ok(true)
+    }
+
     // ----- dev-only plaintext secrets ---------------------------------------
 
     pub fn get_secret(&self, key: &str) -> Result<Option<String>, AppError> {
@@ -551,6 +604,19 @@ impl AppDb {
     /// Match Case / Whole Word / Regex refine it (checked in Rust after a LIKE pre-filter, which
     /// is exact for a plain search and a superset otherwise; a regex scans every row).
     pub fn list_history(&self, filter: &HistoryFilter) -> Result<Vec<HistoryEntry>, AppError> {
+        self.list_history_with_source(filter, None)
+    }
+
+    /// MCP tool calls and their SQL statements, newest first.
+    pub fn list_mcp_history(&self, filter: &HistoryFilter) -> Result<Vec<HistoryEntry>, AppError> {
+        self.list_history_with_source(filter, Some("mcp"))
+    }
+
+    fn list_history_with_source(
+        &self,
+        filter: &HistoryFilter,
+        source: Option<&str>,
+    ) -> Result<Vec<HistoryEntry>, AppError> {
         let limit = filter
             .limit
             .unwrap_or(HISTORY_DEFAULT_LIMIT)
@@ -579,6 +645,8 @@ impl AppDb {
                  WHERE (?1 IS NULL OR profile_id = ?1)
                    AND (?2 IS NULL OR sql LIKE ?2 ESCAPE '\\')
                    AND (?3 IS NULL OR id < ?3)
+                   AND (?4 IS NULL OR source = ?4 OR (?4 = 'mcp' AND source = 'mcp-activity'))
+                   AND (?4 IS NOT NULL OR source <> 'mcp-activity')
                  ORDER BY id DESC",
             )
             .map_err(db)?;
@@ -587,7 +655,8 @@ impl AppDb {
                 params![
                     filter.profile_id.map(|id| id.to_string()),
                     pattern,
-                    filter.before_id
+                    filter.before_id,
+                    source
                 ],
                 |r| {
                     let profile_id: Option<String> = r.get(1)?;
@@ -620,6 +689,17 @@ impl AppDb {
             }
         }
         Ok(out)
+    }
+
+    /// Clears MCP tool activity and SQL statements, without clearing editor history.
+    pub fn clear_mcp_history(&self) -> Result<u64, AppError> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM history WHERE source IN ('mcp', 'mcp-activity')",
+            [],
+        )
+        .map(|n| n as u64)
+        .map_err(|e| AppError::AppDb(e.to_string()))
     }
 
     /// Deletes the history older than `before` (RFC 3339), of one profile or of all: "Clear

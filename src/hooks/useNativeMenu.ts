@@ -10,8 +10,16 @@ import { resolveScope } from "@/lib/keys/useShortcuts";
  */
 export const MENU_ACTIONS = [
   "settings.open",
+  "language.auto",
+  "language.en-US",
+  "language.vi",
+  "language.zh-CN",
+  "language.ja",
+  "language.fr",
+  "language.de",
   "window.new",
   "connection.new",
+  "connection.import",
   "tab.new-query",
   "query.open",
   // File: New SQL Viewer (⇧⌘O); Connection: Reload Workspace (⌘R).
@@ -21,6 +29,9 @@ export const MENU_ACTIONS = [
   "tab.close",
   "backup.open",
   "restore.open",
+  "sync.open",
+  "sync.task-history",
+  "mcp.activity",
   "export.open",
   "ui.launcher",
   "palette.open",
@@ -115,6 +126,7 @@ export const MENU_ACTIONS = [
  */
 export const MENU_UNBOUND_ACTIONS: readonly MenuActionId[] = [
   "connection.new",
+  "connection.import",
   "connection.edit",
   "grid.jump-column",
   "palette.search-database",
@@ -127,6 +139,15 @@ export const MENU_UNBOUND_ACTIONS: readonly MenuActionId[] = [
   "grid.paste-selected",
   "workspace.split-right",
   "workspace.reopen-last-closed",
+  "sync.task-history",
+  "mcp.activity",
+  "language.auto",
+  "language.en-US",
+  "language.vi",
+  "language.zh-CN",
+  "language.ja",
+  "language.fr",
+  "language.de",
 ];
 
 export type MenuActionId = (typeof MENU_ACTIONS)[number];

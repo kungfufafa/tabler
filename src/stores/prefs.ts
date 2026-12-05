@@ -3,6 +3,7 @@ import { create } from "zustand";
 import { ipc, type AssistantProvider, type SafeModeLevel } from "@/lib/ipc";
 import { broadcastEvent, RENDERER_ID } from "@/lib/ipc/events";
 import { EMPTY_OVERRIDES, isKeymapOverrides, type KeymapOverrides } from "@/lib/keys/overrides";
+import { UI_LANGUAGES, type UiLanguage } from "@/lib/i18n/languages";
 import {
   DEFAULT_TOOLBAR_ITEMS,
   isToolbarItems,
@@ -162,6 +163,8 @@ export const AUTO_LOCK_MINUTES = [0, 1, 5, 15, 30, 60] as const;
 export type AutoLockMinutes = (typeof AUTO_LOCK_MINUTES)[number];
 
 export interface Prefs {
+  /** General ▸ Application: the UI language, or Auto from the Windows display language. */
+  uiLanguage: UiLanguage;
   /** Interface text size (Small 12px / Default 13px / Large 14px). */
   uiFontSize: UiFontSize;
   /** Rows per page for newly opened table tabs. */
@@ -313,6 +316,8 @@ export interface Prefs {
   assistantCodexPath: string;
   /** Codex reasoning effort. */
   assistantCodexEffort: string;
+  assistantCopilotModel: string;
+  assistantCopilotPath: string;
   /**
    * General ▸ Sidebar ▸ "Lazy load schema items": the default for connections whose form leaves it
    * unset; the sidebar then lists the schemas and loads one's items when it is expanded.
@@ -344,6 +349,7 @@ export interface Prefs {
 }
 
 export const DEFAULT_PREFS: Readonly<Prefs> = Object.freeze({
+  uiLanguage: "auto",
   uiFontSize: "default",
   pageSize: 300,
   confirmCommit: false,
@@ -425,6 +431,8 @@ export const DEFAULT_PREFS: Readonly<Prefs> = Object.freeze({
   assistantCodexModel: "default",
   assistantCodexPath: "",
   assistantCodexEffort: "medium",
+  assistantCopilotModel: "default",
+  assistantCopilotPath: "",
   sidebarLazyLoad: false,
   pluginStates: EMPTY_PLUGIN_STATES,
   editorFontFamily: "",
@@ -454,6 +462,7 @@ const intIn =
 const isBool = (v: unknown): boolean => typeof v === "boolean";
 
 const VALID: { [K in keyof Prefs]: (v: unknown) => boolean } = {
+  uiLanguage: oneOf(UI_LANGUAGES),
   uiFontSize: oneOf(Object.keys(UI_FONT_SIZES)),
   pageSize: oneOf(PAGE_SIZES),
   confirmCommit: isBool,
@@ -534,6 +543,8 @@ const VALID: { [K in keyof Prefs]: (v: unknown) => boolean } = {
   assistantCodexModel: isModelName,
   assistantCodexPath: isCliPath,
   assistantCodexEffort: oneOf(CODEX_EFFORTS),
+  assistantCopilotModel: isModelName,
+  assistantCopilotPath: isCliPath,
   sidebarLazyLoad: isBool,
   pluginStates: isPluginStates,
   editorFontFamily: isFontFamily,

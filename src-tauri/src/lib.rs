@@ -219,6 +219,7 @@ pub mod shell {
         ("query.font-bigger", "Increase Font Size"),
         ("query.font-smaller", "Decrease Font Size"),
         ("connection.new", "New…"),
+        ("connection.import", "Import Connection"),
         ("connection.edit", "Edit…"),
         // File ▸ Connection Manager.
         ("ui.launcher", "Connection Manager"),
@@ -236,6 +237,16 @@ pub mod shell {
         ("workspace.split-right", "Split Pane Right"),
         ("backup.open", "Backup…"),
         ("restore.open", "Restore…"),
+        ("sync.open", "Sync Database…"),
+        ("sync.task-history", "Schedule Task History…"),
+        ("mcp.activity", "MCP Activity…"),
+        ("language.auto", "Auto"),
+        ("language.en-US", "English (United States)"),
+        ("language.vi", "Tiếng Việt"),
+        ("language.zh-CN", "Chinese (Simplified)"),
+        ("language.ja", "Japanese"),
+        ("language.fr", "French"),
+        ("language.de", "German"),
         ("diagram.open", "Show Diagram"),
         ("admin.users", "User Management…"),
         ("metrics.open", "Metrics Board"),
@@ -359,6 +370,7 @@ pub mod shell {
             .separator()
             .item(&action_item(app, "backup.open")?)
             .item(&action_item(app, "restore.open")?)
+            .item(&action_item(app, "sync.open")?)
             .item(&action_item(app, "export.open")?)
             .item(
                 &SubmenuBuilder::new(app, "Import")
@@ -427,17 +439,22 @@ pub mod shell {
             .build()?;
         // TablePlus's Tools menu: utilities previously split between View and Connection.
         let tools = SubmenuBuilder::new(app, "Tools")
+            .item(&action_item(app, "admin.users")?)
             .item(&action_item(app, "admin.process-list")?)
             .item(&action_item(app, "palette.search-database")?)
+            .item(&action_item(app, "sync.open")?)
+            .item(&action_item(app, "backup.open")?)
+            .item(&action_item(app, "restore.open")?)
+            .item(&action_item(app, "sync.task-history")?)
+            .item(&action_item(app, "mcp.activity")?)
+            .separator()
             .item(&action_item(app, "diagram.open")?)
             .item(&action_item(app, "metrics.open")?)
-            .item(&action_item(app, "admin.users")?)
-            .separator()
-            .item(&action_item(app, "plugins.manage")?)
             .build()?;
         // TablePlus's Connection menu.
         let connection = SubmenuBuilder::new(app, "Connection")
             .item(&action_item(app, "connection.new")?)
+            .item(&action_item(app, "connection.import")?)
             .item(&action_item(app, "connection.edit")?)
             .separator()
             .item(&action_item(app, "palette.databases")?)
@@ -490,6 +507,16 @@ pub mod shell {
             .item(&action_item(app, "ui.next-pane")?)
             .item(&action_item(app, "ui.prev-pane")?)
             .build()?;
+        #[cfg(not(target_os = "macos"))]
+        let language = SubmenuBuilder::new(app, "Language")
+            .item(&action_item(app, "language.auto")?)
+            .item(&action_item(app, "language.en-US")?)
+            .item(&action_item(app, "language.vi")?)
+            .item(&action_item(app, "language.zh-CN")?)
+            .item(&action_item(app, "language.ja")?)
+            .item(&action_item(app, "language.fr")?)
+            .item(&action_item(app, "language.de")?)
+            .build()?;
         #[cfg(target_os = "macos")]
         let window = SubmenuBuilder::new(app, "Window")
             .minimize()
@@ -523,6 +550,8 @@ pub mod shell {
                 &connection,
                 &plugins,
                 &navigate,
+                #[cfg(not(target_os = "macos"))]
+                &language,
                 #[cfg(target_os = "macos")]
                 &window,
                 #[cfg(not(target_os = "macos"))]
@@ -886,6 +915,7 @@ pub mod shell {
             assert_eq!(menu_action("view.refresh"), Some("view.refresh"));
             assert_eq!(menu_action("backup.open"), Some("backup.open"));
             assert_eq!(menu_action("restore.open"), Some("restore.open"));
+            assert_eq!(menu_action("sync.open"), Some("sync.open"));
             assert_eq!(
                 menu_action("admin.process-list"),
                 Some("admin.process-list")
@@ -1236,12 +1266,12 @@ pub fn run() {
             recent::refresh_menu(app.handle());
             #[cfg(target_os = "macos")]
             shell::terminate_guard::install(app.handle());
-            // The main window (built from tauri.conf.json and restored by the window-state
-            // plugin before `setup`) back inside the screen.
+            // Normalize native chrome before restoring the main window's saved frame, then keep
+            // that frame inside the screen.
             if let Some(main) = app.get_webview_window(windows::MAIN_WINDOW) {
                 #[cfg(all(desktop, not(target_os = "macos")))]
-                if let Err(e) = windows::restore_main_frame(&main)
-                    .and_then(|()| windows::own_title_bar(&main))
+                if let Err(e) = windows::own_title_bar(&main)
+                    .and_then(|()| windows::restore_main_frame(&main))
                     .and_then(|()| windows::fit_to_work_area(&main, false))
                 {
                     log::warn!("could not set up the main window: {e}");
@@ -1266,6 +1296,14 @@ pub fn run() {
             commands::app::window_open,
             commands::app::window_open_settings,
             commands::app::window_open_export,
+            commands::app::window_open_backup,
+            commands::app::window_take_backup_request,
+            commands::app::window_request_backup_sync,
+            commands::app::window_open_quick_look,
+            commands::app::window_take_quick_look,
+            commands::app::window_quick_look_message,
+            commands::app::window_close_quick_look,
+            commands::app::window_open_export_pattern,
             commands::app::window_open_connection_picker,
             commands::app::window_select_connection_kind,
             commands::app::window_close_connection_picker,
@@ -1278,6 +1316,8 @@ pub fn run() {
             commands::app::window_connection_form_result,
             commands::app::window_connection_form_dirty,
             commands::app::window_export_message,
+            commands::app::window_take_export_pattern,
+            commands::app::window_finish_export_pattern,
             commands::app::window_close_export,
             commands::app::window_take_settings_section,
             commands::app::window_route_profile,
@@ -1325,6 +1365,7 @@ pub fn run() {
             commands::ddl::preview_ddl,
             commands::ddl::apply_ddl,
             commands::ddl::get_table_ddl,
+            commands::ddl::get_table_select_top_100,
             commands::objects::list_routines,
             commands::objects::list_sequences,
             commands::objects::list_system_schemas,
@@ -1341,6 +1382,8 @@ pub fn run() {
             commands::native::driver_util,
             commands::safety::verify_connection_password,
             commands::history::list_history,
+            commands::history::list_mcp_history,
+            commands::history::clear_mcp_history,
             commands::history::delete_history,
             commands::history::clear_history,
             commands::history::clear_history_before,
@@ -1374,6 +1417,7 @@ pub fn run() {
             commands::diagram::write_binary_file,
             commands::settings::get_settings,
             commands::settings::set_setting,
+            commands::settings::compare_and_set_settings,
             commands::decoder::set_geometry_wkt,
             commands::menu::set_menu_accelerators,
             commands::menu::popup_app_menu,
@@ -1395,7 +1439,11 @@ pub fn run() {
             commands::import::cancel_import,
             commands::backup::backup_list_binaries,
             commands::backup::backup_inspect_target,
+            commands::backup::backup_inspect_database_tables,
+            commands::backup::backup_inspect_database_dependencies,
             commands::backup::backup_inspect_file,
+            commands::backup::backup_sync_temp_path,
+            commands::backup::backup_cleanup_sync_dump,
             commands::backup::backup_run,
             commands::backup::backup_cancel,
             commands::backup::backup_copy_sqlite,

@@ -93,9 +93,9 @@ describe("sidebar menus", () => {
       { Export: ["Export Tables…", "Export this Table with Column Selection…"] },
       { Import: ["From CSV…", "From JSON…", "From SQL dump…"] },
       {
-        New: ["Table…", "View…", "Materialized View…", "Function…", "Procedure…", "Schema…"],
+        New: ["Table", "View", "Materialized View", "Function", "Procedure", "Schema"],
       },
-      { "Copy Script As": ["CREATION", "DROP", "TRUNCATE", "Laravel Migration"] },
+      { "Copy Script As": ["CREATION", "DROP", "TRUNCATE", "Select top 100", "Laravel Migration"] },
       "Clone…",
       "Truncate…",
       "Delete…",
@@ -210,13 +210,19 @@ describe("sidebar menus", () => {
     expect(disabled(ro, "open-new-tab")).toBe(false);
   });
 
-  it("offers what each driver can create", () => {
+  it("lists supported create actions and TablePlus's disabled SQLite choices", () => {
     const newOf = (driver: "mysql" | "sqlite") => {
       const sub = find(tableMenu({ ...TABLE, driver }, tableHandlers()), "new");
       return sub?.kind === "sub" ? labels(sub.items) : [];
     };
-    expect(newOf("mysql")).toEqual(["Table…", "View…", "Function…", "Procedure…"]);
-    expect(newOf("sqlite")).toEqual(["Table…", "View…"]);
+    expect(newOf("mysql")).toEqual(["Table", "View", "Function", "Procedure"]);
+    expect(newOf("sqlite")).toEqual([
+      "Table",
+      "View",
+      "Materialized View",
+      "Function",
+      "Procedure",
+    ]);
   });
 
   it("lists routine / sequence and header menus", () => {
@@ -233,14 +239,18 @@ describe("sidebar menus", () => {
       "Copy 2 Names",
       { "Copy Script As": ["CREATION", "DROP"] },
       "—",
-      { New: ["Table…", "View…", "Materialized View…", "Function…", "Procedure…", "Schema…"] },
+      { New: ["Table", "View", "Materialized View", "Function", "Procedure", "Schema"] },
       "Delete 2 Items…",
     ]);
     const h = headerMenu(
       { driver: "sqlite", readOnly: false, overview: true },
       { newItem: vi.fn(), itemOverview: vi.fn() },
     );
-    expect(labels(h)).toEqual(["Item Overview", "—", { New: ["Table…", "View…"] }]);
+    expect(labels(h)).toEqual([
+      "Item Overview",
+      "—",
+      { New: ["Table", "View", "Materialized View", "Function", "Procedure"] },
+    ]);
     const generateDiagram = vi.fn();
     const tables = headerMenu(
       { driver: "sqlite", readOnly: false, overview: true, diagram: true },
@@ -250,7 +260,7 @@ describe("sidebar menus", () => {
       "Item Overview",
       "Generate Diagram…",
       "—",
-      { New: ["Table…", "View…"] },
+      { New: ["Table", "View", "Materialized View", "Function", "Procedure"] },
     ]);
     const entry = find(tables, "generate-diagram");
     if (entry?.kind === "item") entry.onSelect();
@@ -456,10 +466,10 @@ describe("sidebar menus", () => {
     expect(disabled(offline, "search-database")).toBe(true);
   });
 
-  it("puts Group… in New ▸ where the sidebar keeps groups", () => {
+  it("puts New group in New ▸ where the sidebar keeps groups", () => {
     const on = tableHandlers();
     const sub = find(tableMenu({ ...TABLE, groups: true }, on), "new");
-    expect(sub?.kind === "sub" ? labels(sub.items).at(-1) : null).toBe("Group…");
+    expect(sub?.kind === "sub" ? labels(sub.items).at(-1) : null).toBe("New group");
     const group = find(tableMenu({ ...TABLE, groups: true }, on), "new-group");
     if (group?.kind === "item") group.onSelect();
     expect(on.newItem).toHaveBeenCalledWith("group");
@@ -469,11 +479,11 @@ describe("sidebar menus", () => {
     );
     const headerNew = find(header, "new");
     expect(headerNew?.kind === "sub" ? labels(headerNew.items) : []).toEqual([
-      "Table…",
-      "View…",
-      "Function…",
-      "Procedure…",
-      "Group…",
+      "Table",
+      "View",
+      "Function",
+      "Procedure",
+      "New group",
     ]);
     // Grouping does not change the schema, so read-only connections keep it.
     expect(disabled(header, "new-group")).toBe(false);
@@ -500,7 +510,7 @@ describe("sidebar menus", () => {
       "Reload Items",
       "Collapse All",
       "—",
-      { New: ["Table…", "View…", "Materialized View…", "Function…", "Procedure…", "Schema…"] },
+      { New: ["Table", "View", "Materialized View", "Function", "Procedure", "Schema"] },
     ]);
     expect(disabled(m, "reload")).toBe(true);
     for (const id of ["item-overview", "generate-diagram", "copy-name", "collapse-all"]) {

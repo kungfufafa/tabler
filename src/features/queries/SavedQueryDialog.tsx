@@ -21,6 +21,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import type { NativePromptField, NativePromptSpec } from "@/features/dialogs/nativePrompt";
 import { useDirtyDialogGuard } from "@/hooks/useDirtyDialogGuard";
 import { toIpcError } from "@/lib/ipc";
 import { usePrefs } from "@/stores/prefs";
@@ -50,6 +52,7 @@ function SavedQueryForm({ request }: { request: SavedQueryDialogRequest }) {
   const [draft, setDraft] = useState<SavedQueryDraft>(request.draft);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nativeAttempt, setNativeAttempt] = useState(0);
   const folders = useSavedQueriesStore((s) => s.folders);
   const queries = useSavedQueriesStore((s) => s.queries);
   const options = useMemo(() => folderOptions(folders), [folders]);
@@ -113,18 +116,19 @@ function SavedQueryForm({ request }: { request: SavedQueryDialogRequest }) {
     what: isNew ? "this query" : "your edits to this query",
   });
 
-  const save = async (e?: FormEvent) => {
-    e?.preventDefault();
-    if (!canSave) return;
+  const saveDraft = async (nextDraft: SavedQueryDraft) => {
+    if (nextDraft.name.trim() === "" || keywordProblem(nextDraft.keyword) !== null || saving)
+      return;
     setSaving(true);
+    setNativeAttempt((attempt) => attempt + 1);
     try {
       const saved = await putSavedQuery({
-        id: draft.id,
-        name: draft.name.trim(),
-        keyword: keyword || null,
-        sql: draft.sql,
-        folderId: draft.folderId,
-        profileId: draft.profileId,
+        id: nextDraft.id,
+        name: nextDraft.name.trim(),
+        keyword: nextDraft.keyword.trim() || null,
+        sql: nextDraft.sql,
+        folderId: nextDraft.folderId,
+        profileId: nextDraft.profileId,
       });
       closeSavedQueryDialog();
       toast.success(isNew ? `Added “${saved.name}” to Queries` : `Saved “${saved.name}”`);
@@ -132,7 +136,13 @@ function SavedQueryForm({ request }: { request: SavedQueryDialogRequest }) {
     } catch (err) {
       setError(toIpcError(err).message);
       setSaving(false);
+      setNativeAttempt((attempt) => attempt + 1);
     }
+  };
+
+  const save = async (e?: FormEvent) => {
+    e?.preventDefault();
+    await saveDraft(draft);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -145,132 +155,262 @@ function SavedQueryForm({ request }: { request: SavedQueryDialogRequest }) {
     }
   };
 
+  const nativeFields: NativePromptField[] = [
+    {
+      id: "name",
+      label: "Name",
+      type: "text",
+      value: draft.name,
+      placeholder: "Untitled Query",
+    },
+    {
+      id: "keyword",
+      label: "Keyword",
+      type: "text",
+      value: draft.keyword,
+      placeholder: "Optional, e.g. recent",
+    },
+    { id: "sql", label: "SQL", type: "textarea", value: draft.sql, rows: 14 },
+    {
+      id: "folder",
+      label: "Folder",
+      type: "select",
+      value: draft.folderId ?? TOP,
+      options: [
+        { value: TOP, label: "None" },
+        ...options.map(({ folder, depth }) => ({
+          value: folder.id,
+          label: `${"  ".repeat(depth)}${folder.name}`,
+        })),
+      ],
+    },
+    {
+      id: "profile",
+      label: "Connection",
+      type: "select",
+      value: draft.profileId ?? ALL,
+      options: [
+        { value: ALL, label: "All connections" },
+        ...(scopeProfile === null ? [] : [{ value: scopeProfile, label: `Only ${scopeName}` }]),
+      ],
+    },
+  ];
+  const nativeSpec: NativePromptSpec = {
+    title: isNew ? "Add to Queries" : "Edit Query",
+    message: [
+      "Saved queries appear in the sidebar. Type the keyword in the SQL editor to insert the query.",
+      keywordError,
+      sharedWith
+        ? `“${sharedWith.name}” has the same keyword; both queries will be offered.`
+        : null,
+      autoSave
+        ? autoStatus === "saving"
+          ? "Saving automatically…"
+          : autoStatus === "saved"
+            ? "Changes saved automatically."
+            : "Changes save automatically."
+        : null,
+      error,
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
+    fields: nativeFields,
+    defaultButtonId: "save",
+    shortcuts: [{ combo: "Mod+S", buttonId: "save" }],
+    buttons: [
+      {
+        id: "cancel",
+        label: autoSave && autoStatus === "saved" ? "Close" : "Cancel",
+        variant: "outline",
+        disabled: saving,
+      },
+      { id: "save", label: saving ? "Saving…" : "Save", disabled: !canSave },
+    ],
+    width: 780,
+    height: 740,
+  };
+
   return (
     <>
-      <Dialog open onOpenChange={guard.onOpenChange}>
-        <DialogContent className="sm:max-w-[34rem]" onKeyDown={onKeyDown} {...guard.contentProps}>
-          <DialogHeader>
-            <DialogTitle className="text-sm">{isNew ? "Add to Queries" : "Edit Query"}</DialogTitle>
-            <DialogDescription className="text-xs">
-              Saved queries are listed in the sidebar's Queries pane. Type the keyword in the SQL
-              editor to insert the query.
-            </DialogDescription>
-          </DialogHeader>
-          <form className="flex flex-col gap-3" onSubmit={(e) => void save(e)}>
-            <FormField orientation="inline" htmlFor="saved-query-name" label="Name">
-              <Input
-                id="saved-query-name"
-                autoFocus
-                onFocus={(e) => e.currentTarget.select()}
-                value={draft.name}
-                onChange={(e) => set({ name: e.target.value })}
-                placeholder="Untitled Query"
-                autoComplete="off"
-                className="h-7 rounded-md text-xs md:text-xs"
-              />
-            </FormField>
-            <FormField
-              orientation="inline"
-              htmlFor="saved-query-keyword"
-              label="Keyword"
-              error={keywordError}
-              hint={
-                sharedWith
-                  ? `“${sharedWith.name}” has this keyword too: both are offered.`
-                  : "Typing it in the SQL editor offers this query."
-              }
-            >
-              <Input
-                id="saved-query-keyword"
-                value={draft.keyword}
-                onChange={(e) => set({ keyword: e.target.value })}
-                placeholder="Optional, e.g. recent"
-                aria-invalid={keywordError !== null}
-                aria-describedby={
-                  keywordError !== null ? "saved-query-keyword-error" : "saved-query-keyword-hint"
+      <NativePromptGate
+        requestId={`saved-query:${request.seq}:${nativeAttempt}`}
+        spec={nativeSpec}
+        onValuesChange={(values) => {
+          setError(null);
+          setDraft((current) => ({
+            ...current,
+            name: typeof values.name === "string" ? values.name : current.name,
+            keyword: typeof values.keyword === "string" ? values.keyword : current.keyword,
+            sql: typeof values.sql === "string" ? values.sql : current.sql,
+            folderId:
+              typeof values.folder === "string"
+                ? values.folder === TOP
+                  ? null
+                  : values.folder
+                : current.folderId,
+            profileId:
+              typeof values.profile === "string"
+                ? values.profile === ALL
+                  ? null
+                  : values.profile
+                : current.profileId,
+          }));
+        }}
+        onResult={(result) => {
+          if (result?.buttonId !== "save") {
+            guard.requestClose();
+            return;
+          }
+          const values = result.values;
+          const nextDraft: SavedQueryDraft = {
+            ...draft,
+            name: typeof values.name === "string" ? values.name : draft.name,
+            keyword: typeof values.keyword === "string" ? values.keyword : draft.keyword,
+            sql: typeof values.sql === "string" ? values.sql : draft.sql,
+            folderId:
+              typeof values.folder === "string"
+                ? values.folder === TOP
+                  ? null
+                  : values.folder
+                : draft.folderId,
+            profileId:
+              typeof values.profile === "string"
+                ? values.profile === ALL
+                  ? null
+                  : values.profile
+                : draft.profileId,
+          };
+          setDraft(nextDraft);
+          void saveDraft(nextDraft);
+        }}
+      >
+        <Dialog open onOpenChange={guard.onOpenChange}>
+          <DialogContent className="sm:max-w-[34rem]" onKeyDown={onKeyDown} {...guard.contentProps}>
+            <DialogHeader>
+              <DialogTitle className="text-sm">
+                {isNew ? "Add to Queries" : "Edit Query"}
+              </DialogTitle>
+              <DialogDescription className="text-xs">
+                Saved queries are listed in the sidebar's Queries pane. Type the keyword in the SQL
+                editor to insert the query.
+              </DialogDescription>
+            </DialogHeader>
+            <form className="flex flex-col gap-3" onSubmit={(e) => void save(e)}>
+              <FormField orientation="inline" htmlFor="saved-query-name" label="Name">
+                <Input
+                  id="saved-query-name"
+                  autoFocus
+                  onFocus={(e) => e.currentTarget.select()}
+                  value={draft.name}
+                  onChange={(e) => set({ name: e.target.value })}
+                  placeholder="Untitled Query"
+                  autoComplete="off"
+                  className="h-7 rounded-md text-xs md:text-xs"
+                />
+              </FormField>
+              <FormField
+                orientation="inline"
+                htmlFor="saved-query-keyword"
+                label="Keyword"
+                error={keywordError}
+                hint={
+                  sharedWith
+                    ? `“${sharedWith.name}” has this keyword too: both are offered.`
+                    : "Typing it in the SQL editor offers this query."
                 }
-                spellCheck={false}
-                autoComplete="off"
-                className="h-7 rounded-md font-mono text-xs md:text-xs"
-              />
-            </FormField>
-            <FormField orientation="inline" htmlFor="saved-query-sql" label="SQL">
-              <Textarea
-                id="saved-query-sql"
-                value={draft.sql}
-                onChange={(e) => set({ sql: e.target.value })}
-                spellCheck={false}
-                rows={10}
-                className="max-h-[40dvh] min-h-40 resize-y rounded-md font-mono text-xs leading-5 md:text-xs"
-              />
-            </FormField>
-            <div className="grid grid-cols-2 gap-3">
-              <FormField orientation="inline" htmlFor="saved-query-folder" label="Folder">
-                <Select
-                  value={draft.folderId ?? TOP}
-                  onValueChange={(v) => set({ folderId: v === TOP ? null : v })}
-                >
-                  <SelectTrigger id="saved-query-folder" size="sm" className="w-full text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent data-scope="dialog">
-                    <SelectItem value={TOP} className="text-xs">
-                      None
-                    </SelectItem>
-                    {options.map(({ folder, depth }) => (
-                      <SelectItem key={folder.id} value={folder.id} className="text-xs">
-                        <span style={{ paddingLeft: depth * 10 }}>{folder.name}</span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+              >
+                <Input
+                  id="saved-query-keyword"
+                  value={draft.keyword}
+                  onChange={(e) => set({ keyword: e.target.value })}
+                  placeholder="Optional, e.g. recent"
+                  aria-invalid={keywordError !== null}
+                  aria-describedby={
+                    keywordError !== null ? "saved-query-keyword-error" : "saved-query-keyword-hint"
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className="h-7 rounded-md font-mono text-xs md:text-xs"
+                />
               </FormField>
-              <FormField orientation="inline" htmlFor="saved-query-scope" label="Connection">
-                <Select
-                  value={draft.profileId ?? ALL}
-                  onValueChange={(v) => set({ profileId: v === ALL ? null : v })}
-                  disabled={scopeProfile === null}
-                >
-                  <SelectTrigger id="saved-query-scope" size="sm" className="w-full text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent data-scope="dialog">
-                    <SelectItem value={ALL} className="text-xs">
-                      All connections
-                    </SelectItem>
-                    {scopeProfile !== null && (
-                      <SelectItem value={scopeProfile} className="text-xs">
-                        Only {scopeName}
-                      </SelectItem>
-                    )}
-                  </SelectContent>
-                </Select>
+              <FormField orientation="inline" htmlFor="saved-query-sql" label="SQL">
+                <Textarea
+                  id="saved-query-sql"
+                  value={draft.sql}
+                  onChange={(e) => set({ sql: e.target.value })}
+                  spellCheck={false}
+                  rows={10}
+                  className="max-h-[40dvh] min-h-40 resize-y rounded-md font-mono text-xs leading-5 md:text-xs"
+                />
               </FormField>
-            </div>
-            {error && <FormError>{error}</FormError>}
-            {/* ↩ in a single-line field saves. */}
-            <button type="submit" hidden aria-hidden tabIndex={-1} />
-          </form>
-          <DialogFooter className="items-center">
-            {autoSave && (
-              <span className="text-muted-foreground mr-auto text-xs" role="status">
-                {autoStatus === "saving"
-                  ? "Saving…"
-                  : autoStatus === "saved"
-                    ? "Saved automatically"
-                    : "Changes save automatically"}
-              </span>
-            )}
-            <Button size="sm" variant="outline" onClick={guard.requestClose}>
-              {autoSave && autoStatus === "saved" ? "Close" : "Cancel"}
-            </Button>
-            <Button size="sm" onClick={() => void save()} disabled={!canSave}>
-              Save
-              <KbdHint combo="Mod+S" />
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+              <div className="grid grid-cols-2 gap-3">
+                <FormField orientation="inline" htmlFor="saved-query-folder" label="Folder">
+                  <Select
+                    value={draft.folderId ?? TOP}
+                    onValueChange={(v) => set({ folderId: v === TOP ? null : v })}
+                  >
+                    <SelectTrigger id="saved-query-folder" size="sm" className="w-full text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent data-scope="dialog">
+                      <SelectItem value={TOP} className="text-xs">
+                        None
+                      </SelectItem>
+                      {options.map(({ folder, depth }) => (
+                        <SelectItem key={folder.id} value={folder.id} className="text-xs">
+                          <span style={{ paddingLeft: depth * 10 }}>{folder.name}</span>
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </FormField>
+                <FormField orientation="inline" htmlFor="saved-query-scope" label="Connection">
+                  <Select
+                    value={draft.profileId ?? ALL}
+                    onValueChange={(v) => set({ profileId: v === ALL ? null : v })}
+                    disabled={scopeProfile === null}
+                  >
+                    <SelectTrigger id="saved-query-scope" size="sm" className="w-full text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent data-scope="dialog">
+                      <SelectItem value={ALL} className="text-xs">
+                        All connections
+                      </SelectItem>
+                      {scopeProfile !== null && (
+                        <SelectItem value={scopeProfile} className="text-xs">
+                          Only {scopeName}
+                        </SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </FormField>
+              </div>
+              {error && <FormError>{error}</FormError>}
+              {/* ↩ in a single-line field saves. */}
+              <button type="submit" hidden aria-hidden tabIndex={-1} />
+            </form>
+            <DialogFooter className="items-center">
+              {autoSave && (
+                <span className="text-muted-foreground mr-auto text-xs" role="status">
+                  {autoStatus === "saving"
+                    ? "Saving…"
+                    : autoStatus === "saved"
+                      ? "Saved automatically"
+                      : "Changes save automatically"}
+                </span>
+              )}
+              <Button size="sm" variant="outline" onClick={guard.requestClose}>
+                {autoSave && autoStatus === "saved" ? "Close" : "Cancel"}
+              </Button>
+              <Button size="sm" onClick={() => void save()} disabled={!canSave}>
+                Save
+                <KbdHint combo="Mod+S" />
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </NativePromptGate>
       {guard.confirm}
     </>
   );

@@ -16,3 +16,12 @@ pub async fn set_setting(
 ) -> Result<(), AppError> {
     state.appdb.set_setting(&key, &value)
 }
+
+#[tauri::command]
+pub async fn compare_and_set_settings(
+    state: State<'_, AppState>,
+    expected: serde_json::Map<String, serde_json::Value>,
+    values: serde_json::Map<String, serde_json::Value>,
+) -> Result<bool, AppError> {
+    state.appdb.compare_and_set_settings(&expected, &values)
+}

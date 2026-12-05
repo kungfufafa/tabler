@@ -193,6 +193,15 @@ describe("menu accelerators", () => {
       "workspace.split-right",
       // File ▸ Reopen last closed workspace… has no TablePlus default key.
       "workspace.reopen-last-closed",
+      "sync.task-history",
+      "mcp.activity",
+      "language.auto",
+      "language.en-US",
+      "language.vi",
+      "language.zh-CN",
+      "language.ja",
+      "language.fr",
+      "language.de",
     ]);
     for (const id of MENU_UNBOUND_ACTIONS) expect(SYNCED_IDS).not.toContain(id);
     // Their keys are the editor items' (⌘I Beautify, ⇧⌘D Split Pane) or context-scoped copy keys.

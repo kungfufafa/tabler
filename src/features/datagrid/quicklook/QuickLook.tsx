@@ -32,6 +32,7 @@ import { isCancelled, type Value } from "@/lib/ipc";
 import { FormError } from "@/components/FormError";
 import { KbdHint } from "@/components/KbdHint";
 import { QuietStatus } from "@/components/QuietLoading";
+import { formatCombo } from "@/lib/keys/combo";
 import { KEYMAP } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
 import { cellDisplay, decodeBytesText, editText, formatBytes } from "@/lib/values";
@@ -64,12 +65,12 @@ export interface QuickLookProps {
   /** 1-based row number, shown in the title. */
   rowNumber?: number;
   /** Stages an edited value (editable tables only); absent = read-only. */
-  onSave?: (value: Value) => void;
+  onSave?: (value: Value) => void | boolean | Promise<void | boolean>;
   onClose: () => void;
   /** Loads the referenced row of an FK cell (`=` filter on the referenced column). */
   loadReferenced?: () => Promise<ReferencedRows>;
   /** Opens the referenced table filtered to the value. */
-  onOpenReferenced?: () => void;
+  onOpenReferenced?: (value: Value) => void;
   /** Loads a blob whose preview was cut off in full. */
   loadFull?: (signal: AbortSignal) => Promise<Value>;
   /**
@@ -79,6 +80,13 @@ export interface QuickLookProps {
   detached?: boolean;
   /** Shows the Detach button (the dialog becomes the floating panel). */
   onDetach?: () => void;
+  /** Opens a fixed cell in a separate native window; false lets the browser mock detach it. */
+  onOpenWindow?: (value: Value) => Promise<boolean>;
+  /** The Quick Look editor is hosted by a resizable native window instead of a dialog/panel. */
+  windowMode?: boolean;
+  /** A replacement cell is waiting; stage this editor before switching the window to it. */
+  replacementRequestId?: string | null;
+  onReplacementReady?: (requestId: string, ok: boolean) => void;
   /**
    * Told whenever the editor holds an edit that was not saved (and `false` when it goes away), so
    * the grid does not hand a floating panel another cell while its edit would be lost.
@@ -508,7 +516,11 @@ export function QuickLook({
   loadFull,
   detached = false,
   onDetach,
+  onOpenWindow,
+  windowMode = false,
   onDirtyChange,
+  replacementRequestId,
+  onReplacementReady,
 }: QuickLookProps) {
   const lacksFields = useLacksFields();
   const [shown, setShown] = useState(value);
@@ -537,6 +549,8 @@ export function QuickLook({
   const base = textOf(shown, pretty, sorted);
   const [text, setText] = useState(base);
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [openingWindow, setOpeningWindow] = useState(false);
   const [view, setView] = useState<View>(loadReferenced ? "referenced" : "value");
   const [jsonView, setJsonView] = useState<JsonView>("json");
   const [bytesPick, setBytesPick] = useState<BytesView | null>(null);
@@ -581,16 +595,111 @@ export function QuickLook({
   );
   const language = raw || bytes ? null : detectLanguage(column.kind, column.dataType, text);
 
-  const save = () => {
+  const save = async () => {
+    if (saving || openingWindow) return;
     if (!editable || !dirty) return onClose();
     const result = parseFieldText(column, text, shown);
     if (!result.ok) return setError(result.error);
-    onSave?.(result.value);
-    // What was saved is the value now: the edit is staged, no longer pending (the floating panel
-    // stays open on its cell).
-    setShown(result.value);
-    setText(textOf(result.value, pretty, sorted));
-    setError(null);
+    setSaving(true);
+    try {
+      const staged = await onSave?.(result.value);
+      if (staged === false)
+        return setError("The table changed or closed before this edit could be staged.");
+      // What was saved is the value now: the edit is staged, no longer pending (the floating
+      // panel stays open on its cell).
+      setShown(result.value);
+      setText(textOf(result.value, pretty, sorted));
+      setError(null);
+    } catch (e) {
+      setError((e as Error).message || "Could not stage this edit");
+    } finally {
+      setSaving(false);
+    }
+  };
+  const replacementInFlight = useRef<string | null>(null);
+  useEffect(() => {
+    const requestId = replacementRequestId;
+    if (!requestId || !onReplacementReady || saving || openingWindow) return;
+    if (replacementInFlight.current === requestId) return;
+    replacementInFlight.current = requestId;
+    let completed = false;
+    const finish = (ok: boolean) => {
+      if (completed) return;
+      completed = true;
+      onReplacementReady(requestId, ok);
+    };
+    const prepare = async () => {
+      if (!dirty) return finish(true);
+      if (!editable) {
+        setError("This value cannot be edited.");
+        return finish(false);
+      }
+      const result = parseFieldText(column, text, shown);
+      if (!result.ok) {
+        setError(result.error);
+        return finish(false);
+      }
+      setSaving(true);
+      try {
+        const staged = await onSave?.(result.value);
+        if (staged === false) {
+          setError("The table changed or closed before this edit could be staged.");
+          return finish(false);
+        }
+        finish(true);
+      } catch (error) {
+        setError((error as Error).message || "Could not stage this edit");
+        finish(false);
+      } finally {
+        setSaving(false);
+      }
+    };
+    void prepare();
+  }, [
+    replacementRequestId,
+    onReplacementReady,
+    saving,
+    openingWindow,
+    dirty,
+    editable,
+    column,
+    text,
+    shown,
+    onSave,
+  ]);
+  const openInWindow = async () => {
+    if (saving || openingWindow) return;
+    let next = shown;
+    if (dirty) {
+      const result = parseFieldText(column, text, shown);
+      if (!result.ok) return setError(result.error);
+      next = result.value;
+    }
+    setOpeningWindow(true);
+    try {
+      const opened = await onOpenWindow?.(next);
+      if (!opened) {
+        onDetach?.();
+        return;
+      }
+      if (dirty) {
+        setSaving(true);
+        const staged = await onSave?.(next);
+        if (staged === false) {
+          setError("The table changed or closed before this edit could be staged.");
+          return;
+        }
+        setShown(next);
+        setText(textOf(next, pretty, sorted));
+        setError(null);
+      }
+      onClose();
+    } catch (e) {
+      setError((e as Error).message || "Could not open Quick Look in a window");
+    } finally {
+      setSaving(false);
+      setOpeningWindow(false);
+    }
   };
   useShieldShortcuts(save, onClose, !detached || focused);
 
@@ -808,11 +917,26 @@ export function QuickLook({
           <PictureInPicture2 /> Detach
         </Button>
       )}
+      {!detached && !windowMode && onOpenWindow && (
+        <Button
+          variant="ghost"
+          size="xs"
+          title="Open this value in a resizable window while you work in the table"
+          onClick={() => void openInWindow()}
+          disabled={openingWindow || saving}
+          className="text-muted-foreground hover:text-foreground"
+        >
+          <ExternalLink /> Open in Window
+        </Button>
+      )}
     </div>
   );
   const body =
     view === "referenced" && loadReferenced ? (
-      <ReferencedBody load={loadReferenced} onOpen={onOpenReferenced} />
+      <ReferencedBody
+        load={loadReferenced}
+        onOpen={onOpenReferenced ? () => onOpenReferenced(shown) : undefined}
+      />
     ) : bytes && editable && bytesView === "hex" ? (
       <div className="flex min-h-0 flex-1 flex-col gap-2">
         {shown.t === "bytes" && <ImagePreview base64={shown.v.base64} />}
@@ -855,7 +979,9 @@ export function QuickLook({
         (isNull && view === "value" && !(bytes && !editable)
           ? "NULL"
           : dirty
-            ? "Edited — not staged yet"
+            ? saving
+              ? "Saving…"
+              : "Edited — not staged yet"
             : editable
               ? ""
               : "Read-only")}
@@ -863,16 +989,20 @@ export function QuickLook({
   );
   const buttons = (
     <div className="flex shrink-0 gap-1.5">
-      {!detached && (
+      {!detached && !windowMode && (
         <Button variant="outline" size="sm" onClick={onClose}>
           {editable ? "Cancel" : "Close"}
         </Button>
       )}
-      {detached && dirty && (
+      {(detached || windowMode) && dirty && (
         <Button
           variant="outline"
           size="sm"
-          title="Drop the edit; the panel follows the focused cell again"
+          title={
+            windowMode
+              ? "Drop the edit and restore the value from when Quick Look opened"
+              : "Drop the edit; the panel follows the focused cell again"
+          }
           onClick={() => {
             setText(base);
             setError(null);
@@ -882,7 +1012,7 @@ export function QuickLook({
         </Button>
       )}
       {editable && (
-        <Button size="sm" onClick={save} disabled={!dirty}>
+        <Button size="sm" onClick={() => void save()} disabled={!dirty || saving}>
           Save
           <KbdHint combo="Mod+Enter" />
         </Button>
@@ -890,6 +1020,31 @@ export function QuickLook({
     </div>
   );
   const fullError = fullState?.status === "error" && <FormError>{fullState.error}</FormError>;
+
+  if (windowMode)
+    return (
+      <section
+        data-scope="grid-edit"
+        data-shortcut-scope="editor"
+        aria-label={`Quick Look: ${column.name}`}
+        className="flex h-full min-h-0 flex-col gap-3 p-3"
+        onKeyDown={onKeyDown}
+      >
+        <header className="border-border flex shrink-0 items-center justify-between border-b pb-2">
+          <h1 className="flex min-w-0 items-center gap-2 text-sm font-medium">{titleText}</h1>
+          <Button variant="ghost" size="icon-xs" aria-label="Close Quick Look" onClick={onClose}>
+            <X />
+          </Button>
+        </header>
+        {toolbar}
+        {body}
+        {fullError}
+        <div className="flex items-center justify-between gap-2">
+          {status}
+          {buttons}
+        </div>
+      </section>
+    );
 
   if (detached)
     return (
@@ -927,7 +1082,7 @@ export function QuickLook({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-sm">{titleText}</DialogTitle>
           <DialogDescription className="sr-only">
-            The cell value in a larger editor. Save with Command-Return, close with Escape.
+            The cell value in a larger editor. Save with {formatCombo("Mod+Enter")}, close with Escape.
           </DialogDescription>
         </DialogHeader>
         {toolbar}

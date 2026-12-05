@@ -121,6 +121,122 @@ pub async fn window_open_export(app: AppHandle, webview: Webview) -> Result<Stri
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 
+/// Opens a standalone native Backup or Restore window with its initial connection and database.
+#[tauri::command]
+pub async fn window_open_backup(
+    app: AppHandle,
+    webview: Webview,
+    mode: String,
+    profile_id: Option<String>,
+    database: Option<String>,
+) -> Result<String, AppError> {
+    if mode != "backup" && mode != "restore" {
+        return Err(AppError::InvalidInput(
+            "Unknown Backup or Restore mode".into(),
+        ));
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, mode, profile_id, database);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::open_backup_window(
+        &app,
+        webview.label(),
+        &mode,
+        serde_json::json!({ "mode": mode, "profileId": profile_id, "database": database }),
+    )
+    .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Delivers the one-shot initial request to a native Backup or Restore child window.
+#[tauri::command]
+pub fn window_take_backup_request(
+    webview: Webview,
+    registry: State<'_, WindowRegistry>,
+) -> Option<serde_json::Value> {
+    webview
+        .label()
+        .starts_with(windows::BACKUP_WINDOW_PREFIX)
+        .then(|| registry.take_backup_request(webview.label()))
+        .flatten()
+}
+
+/// The Backup / Restore child asks its workspace host to show Sync Database.
+#[tauri::command]
+pub fn window_request_backup_sync(app: AppHandle, webview: Webview) -> Result<(), AppError> {
+    windows::request_backup_sync(&app, webview.label())
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+// Window creation from a synchronous Tauri command can deadlock on Windows.
+pub async fn window_open_quick_look(
+    app: AppHandle,
+    webview: Webview,
+    context: serde_json::Value,
+) -> Result<windows::QuickLookOpenResult, AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, context);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::open_quick_look_window(&app, webview.label(), context)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub fn window_take_quick_look(
+    webview: Webview,
+    registry: State<'_, WindowRegistry>,
+) -> Option<serde_json::Value> {
+    webview
+        .label()
+        .starts_with(windows::QUICK_LOOK_WINDOW_PREFIX)
+        .then(|| registry.take_quick_look(webview.label()))
+        .flatten()
+}
+
+#[tauri::command]
+pub fn window_quick_look_message(
+    app: AppHandle,
+    webview: Webview,
+    child: String,
+    message: serde_json::Value,
+) -> Result<(), AppError> {
+    windows::send_quick_look_message(&app, webview.label(), &child, message)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub fn window_close_quick_look(
+    app: AppHandle,
+    webview: Webview,
+    child: String,
+) -> Result<(), AppError> {
+    windows::close_quick_look_window(&app, webview.label(), &child)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub fn window_open_export_pattern(
+    app: AppHandle,
+    webview: Webview,
+    pattern: String,
+    context: serde_json::Value,
+) -> Result<String, AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, pattern, context);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::open_export_pattern_window(&app, webview.label(), pattern, context)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
 /// Opens one native database picker owned by the current Welcome / workspace window.
 #[tauri::command]
 pub async fn window_open_connection_picker(
@@ -287,6 +403,34 @@ pub fn window_export_message(
     message: serde_json::Value,
 ) -> Result<(), AppError> {
     windows::send_export_message(&app, webview.label(), &child, message)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub fn window_take_export_pattern(
+    webview: Webview,
+    registry: State<'_, WindowRegistry>,
+) -> Option<serde_json::Value> {
+    webview
+        .label()
+        .starts_with(windows::EXPORT_PATTERN_WINDOW_PREFIX)
+        .then(|| registry.take_export_pattern(webview.label()))
+        .flatten()
+}
+
+#[tauri::command]
+pub fn window_finish_export_pattern(
+    app: AppHandle,
+    webview: Webview,
+    pattern: Option<String>,
+) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, pattern);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::finish_export_pattern_window(&app, webview.label(), pattern)
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 
