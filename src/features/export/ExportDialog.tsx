@@ -13,7 +13,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Segmented } from "@/features/settings/controls";
+import { useProfiles } from "@/features/connections/useConnections";
 import { connectionCaps, useCaps } from "@/lib/caps";
 import { toIpcError } from "@/lib/ipc";
 import { isReadOnlyStatement } from "@/lib/sql/statement";
@@ -21,17 +23,18 @@ import { useConnectionsStore } from "@/stores/connections";
 import { cn } from "@/lib/utils";
 import { allResultsFor, type RunResult } from "./allResults";
 import { pickExportFolder, pickExportPath } from "./destination";
-import { Check, FormatOptions, Row } from "./formParts";
+import { FormatOptions, Row } from "./formParts";
 import {
   BATCH_SIZE_RANGE,
+  EXPORT_NAME_PATTERN_TOKENS,
   UNTITLED_TABLE,
   buildExportRequest,
   buildExportResultsRequest,
   clampBatchSize,
   csvProblem,
-  defaultFileName,
   dirname,
   encodingForCharset,
+  expandExportNamePattern,
   exportProblem,
   exportsQueries,
   fieldsProblem,
@@ -47,6 +50,8 @@ import {
   parseFieldList,
   resultsLayout,
   resultsProblem,
+  safeExportName,
+  safeFileBase,
   saveExportOptions,
   saveLastDir,
   sqlWritesStructure,
@@ -216,7 +221,11 @@ function allResultsHint(format: FormatKind, ext: string, results: readonly RunRe
 function ExportForm({ target }: { target: OpenExportArgs }) {
   const run = useExportStore((s) => s.run);
   const error = useExportStore((s) => s.error);
-  const driver = useConnectionsStore((s) => s.byId[target.connectionId]?.info.driver);
+  const connection = useConnectionsStore((s) => s.byId[target.connectionId]);
+  const driver = connection?.info.driver;
+  const profiles = useProfiles();
+  const profileTag =
+    profiles.data?.find((profile) => profile.id === connection?.info.profileId)?.options.tag ?? "";
   const isSql = target.source.kind === "sql";
   const held = target.source.kind === "rows" ? target.source : null;
   const capped = useMemo(() => (held ? hasCappedBytes(held.rows) : false), [held]);
@@ -267,7 +276,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
   );
   const [resultsScope, setResultsScope] = useState<ResultsScope>(draft?.resultsScope ?? "this");
   const allResults = runResults !== null && resultsScope === "all" ? runResults : null;
-  const [visibleOnly, setVisibleOnly] = useState(draft?.visibleOnly ?? true);
+  const [visibleOnly] = useState(draft?.visibleOnly ?? true);
   const [fieldsText, setFieldsText] = useState(draft?.fieldsText ?? "");
   const [tableName, setTableName] = useState(draft?.tableName ?? "");
   // The rows shown by default, unless they can't be written as they are.
@@ -277,6 +286,34 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
   );
   const [picking, setPicking] = useState(false);
   const src = useExportSource(target, scope, visibleOnly);
+  const currentPageExport = target.intent === "currentPage";
+  const resultDialog = currentPageExport || held !== null;
+  const resultsFiles = allResults !== null && resultsLayout(options.format) === "filePerTable";
+  // TablePlus starts table exports with the table name and query-result exports with the result
+  // name. Date/time tokens are available through the export name pattern when the user wants them.
+  const suggestedStem = safeFileBase(allResults ? "results" : src.fileBase);
+  const [fileNameText, setFileNameText] = useState(draft?.fileNameText ?? suggestedStem);
+  const [fileNameTouched, setFileNameTouched] = useState(draft?.fileNameTouched ?? false);
+  const [namePattern, setNamePattern] = useState(draft?.namePattern ?? "{table}");
+  const [patternOpen, setPatternOpen] = useState(false);
+  const [editingPattern, setEditingPattern] = useState(namePattern);
+  useEffect(() => {
+    if (!fileNameTouched) setFileNameText(suggestedStem);
+  }, [suggestedStem, fileNameTouched]);
+  const nameContext = {
+    connection: connection?.info.name ?? "",
+    database: connection?.info.currentDatabase ?? "",
+    schema: target.source.kind === "table" ? (target.source.table.schema ?? "") : "",
+    table:
+      target.source.kind === "table"
+        ? target.source.table.name
+        : allResults
+          ? "results"
+          : src.fileBase,
+    tag: profileTag,
+  };
+  const patternPreview = expandExportNamePattern(namePattern, nameContext, new Date());
+  const editingPreview = expandExportNamePattern(editingPattern, nameContext, new Date());
   const rerun = rerunSql !== null && allRows;
   // "Fields" narrows a table or a shown result; running a statement again writes what it returns.
   const offersFields = src.fieldNames !== null && !rerun && allResults === null;
@@ -298,6 +335,9 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
         scope,
         visibleOnly,
         fieldsText,
+        fileNameText,
+        fileNameTouched,
+        namePattern,
         tableName,
         batchText,
         allRows,
@@ -310,23 +350,15 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
       scope,
       visibleOnly,
       fieldsText,
+      fileNameText,
+      fileNameTouched,
+      namePattern,
       tableName,
       batchText,
       allRows,
       resultsScope,
       encodingTouched,
     ],
-  );
-
-  const resultsFiles = allResults !== null && resultsLayout(options.format) === "filePerTable";
-  const fileName = useMemo(
-    () =>
-      allResults
-        ? resultsFiles
-          ? `${allResults.length} .${fileExtension(options)} files into a folder`
-          : defaultFileName("results", options, new Date())
-        : defaultFileName(src.fileBase, options, new Date()),
-    [src.fileBase, options, allResults, resultsFiles],
   );
 
   const running = run !== null;
@@ -354,7 +386,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
     csvIssue === null &&
     fieldsIssue === null;
 
-  /** "All results": one file (Excel, HTML, SQL) or a folder with a file per result (CSV, JSON). */
+  /** "All results": one file (Excel, SQL) or a folder with a file per result (CSV, JSON). */
   const submitAllResults = async (
     results: readonly RunResult[],
     finalOptions: ExportOptions,
@@ -365,7 +397,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
     try {
       destination = oneFile
         ? await pickExportPath(
-            defaultFileName("results", finalOptions, new Date()),
+            `${safeExportName(fileNameText.trim() || suggestedStem)}.${fileExtension(finalOptions)}`,
             fileFilter(finalOptions),
             loadLastDir(),
           )
@@ -388,7 +420,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
         items: results,
         options: finalOptions,
         target: destination,
-        name: "results",
+        name: safeExportName(fileNameText.trim() || suggestedStem),
       });
     } catch (e) {
       useExportStore.setState({ error: toIpcError(e).message });
@@ -412,7 +444,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
     }
     let path: string | null;
     try {
-      const name = defaultFileName(src.fileBase, finalOptions, new Date());
+      const name = `${safeExportName(fileNameText.trim() || suggestedStem)}.${fileExtension(finalOptions)}`;
       path = await pickExportPath(name, fileFilter(finalOptions), loadLastDir());
     } catch (e) {
       if (isCurrent())
@@ -469,22 +501,28 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
       <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
         <DialogTitle className="flex items-center gap-2 text-sm">
           <FileDown aria-hidden className="text-brand size-4 shrink-0" />
-          Export
+          {resultDialog ? "Export result" : "Export"}
         </DialogTitle>
-        <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">
-          <span
-            className={cn("text-foreground truncate", !isSql && !held && "font-mono")}
-            title={src.title}
-          >
-            {src.title}
-          </span>
-          {src.details.map((d) => (
-            <span key={d} className="shrink-0">
-              · {d}
+        {resultDialog ? (
+          <DialogDescription className="sr-only">
+            Export the current page of {src.title}.
+          </DialogDescription>
+        ) : (
+          <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">
+            <span
+              className={cn("text-foreground truncate", !isSql && !held && "font-mono")}
+              title={src.title}
+            >
+              {src.title}
             </span>
-          ))}
-        </DialogDescription>
-        {statementText !== null && (
+            {src.details.map((d) => (
+              <span key={d} className="shrink-0">
+                · {d}
+              </span>
+            ))}
+          </DialogDescription>
+        )}
+        {!resultDialog && statementText !== null && (
           <pre className="border-border bg-surface-2 text-muted-foreground mt-1 line-clamp-3 max-h-16 overflow-hidden rounded-md border px-2 py-1 font-mono text-[11.5px] leading-4 whitespace-pre-wrap">
             {statementText.trim() || <span className="text-null italic">(empty query)</span>}
           </pre>
@@ -494,7 +532,40 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
       {/* The wrapper scrolls: a fieldset does not clip its own overflow in every engine. */}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <fieldset disabled={running} className="flex min-w-0 flex-col gap-3 p-4">
-          {src.fromTab && (
+          <Row
+            id="export-file-name"
+            label={resultsFiles ? "File prefix" : "File name"}
+            hint={`.${fileExtension(options)} will be added`}
+          >
+            <div className="flex w-full min-w-0 items-center gap-2">
+              <Input
+                id="export-file-name"
+                value={fileNameText}
+                onChange={(e) => {
+                  const nextName = e.target.value;
+                  setNamePattern(nextName);
+                  setFileNameTouched(true);
+                  setFileNameText(nextName);
+                }}
+                placeholder={suggestedStem}
+                spellCheck={false}
+                autoComplete="off"
+                className="h-7 min-w-0 flex-1 rounded-md font-mono text-xs md:text-xs"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setEditingPattern(namePattern);
+                  setPatternOpen(true);
+                }}
+              >
+                Customize
+              </Button>
+            </div>
+          </Row>
+          {src.fromTab && !currentPageExport && (
             <Row id="export-rows" label="Rows" hint={rowsHint(src, scope, problem)}>
               <Segmented<RowScope>
                 id="export-rows"
@@ -582,56 +653,41 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
               </Row>
             )}
           {offersFields && (
-            <Row
-              id="export-fields"
-              label="Fields"
-              hint={
-                fieldsIssue ? (
-                  <span className="text-warning">{fieldsIssue}</span>
-                ) : fields.length > 0 ? (
-                  `${fields.length} of ${src.fieldNames!.length} fields, in the order typed`
-                ) : (
-                  "Field names separated by commas, in the order to write them"
-                )
-              }
-            >
-              <Input
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <label htmlFor="export-fields" className="text-xs">
+                Select fields to export (separate by , and without space)
+              </label>
+              <Textarea
                 id="export-fields"
                 value={fieldsText}
                 onChange={(e) => setFieldsText(e.target.value)}
-                placeholder="All fields"
+                placeholder="Export all fields..."
+                rows={3}
                 autoFocus={target.focus === "fields"}
                 aria-invalid={fieldsIssue ? true : undefined}
                 spellCheck={false}
                 autoComplete="off"
-                className="h-7 w-full rounded-md font-mono text-xs md:text-xs"
+                className="h-20 min-h-20 w-full resize-y rounded-md font-mono text-xs md:text-xs"
               />
-            </Row>
+              {fieldsIssue ? (
+                <span className="text-warning text-xs">{fieldsIssue}</span>
+              ) : fields.length > 0 ? (
+                <span className="text-muted-foreground text-xs">
+                  {fields.length} of {src.fieldNames!.length} fields, in the order typed
+                </span>
+              ) : null}
+            </div>
           )}
-          {!isSql &&
-            !held &&
-            fields.length === 0 &&
-            (src.columns.hidden || src.columns.reordered) && (
-              <Row
-                id="export-columns"
-                label="Columns"
-                hint={problem?.field === "columns" ? problemHint(problem) : undefined}
-              >
-                <Check checked={visibleOnly} onChange={setVisibleOnly}>
-                  {src.columns.hidden
-                    ? `Only visible columns${src.columns.reordered ? ", in grid order" : ""} (${src.columns.visible} of ${src.columns.total})`
-                    : "Columns in grid order"}
-                </Check>
-              </Row>
-            )}
-          <Row id="export-format" label="Format">
-            <Segmented<FormatKind>
-              id="export-format"
-              value={options.format}
-              onChange={(format) => setOptions((o) => ({ ...o, format }))}
-              options={formats}
-            />
-          </Row>
+          <span id="export-format-label" className="sr-only">
+            Format
+          </span>
+          <Segmented<FormatKind>
+            id="export-format"
+            value={options.format}
+            onChange={(format) => setOptions((o) => ({ ...o, format }))}
+            options={formats}
+            variant="tabs"
+          />
 
           <FormatOptions
             options={options}
@@ -711,14 +767,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
             <FormError clamp title={src.error}>
               {src.error}
             </FormError>
-          ) : (
-            <span
-              className="text-muted-foreground block truncate font-mono text-xs"
-              title={fileName}
-            >
-              {fileName}
-            </span>
-          )}
+          ) : null}
         </div>
         {run ? (
           <Button
@@ -742,6 +791,66 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
           </>
         )}
       </DialogFooter>
+      <Dialog modal={false} open={patternOpen} onOpenChange={setPatternOpen}>
+        <DialogContent className="sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Customize file name</DialogTitle>
+          </DialogHeader>
+          <div className="flex min-w-0 items-center gap-3 text-xs">
+            <span className="text-muted-foreground shrink-0">File name:</span>
+            <code
+              aria-label="File name preview"
+              className="bg-surface-2 min-w-0 truncate rounded px-1.5 py-1 font-mono"
+            >
+              {editingPreview || "—"}
+            </code>
+          </div>
+          <div className="flex min-h-0 flex-col gap-2">
+            <label htmlFor="export-file-name-pattern" className="text-xs font-medium">
+              Patterns
+            </label>
+            <textarea
+              id="export-file-name-pattern"
+              aria-label="Patterns"
+              value={editingPattern}
+              onChange={(event) => setEditingPattern(event.target.value)}
+              spellCheck={false}
+              rows={5}
+              className="border-input bg-background placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 min-h-28 w-full resize-none rounded-md border px-3 py-2 font-mono text-xs shadow-xs outline-none focus-visible:ring-3"
+            />
+          </div>
+          <div className="flex flex-col gap-2">
+            <h3 className="text-xs font-medium">Available patterns</h3>
+            <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+              {EXPORT_NAME_PATTERN_TOKENS.map((token) => (
+                <Button
+                  key={token.key}
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setEditingPattern((pattern) => `${pattern}{${token.key}}`)}
+                >
+                  {token.label}
+                </Button>
+              ))}
+            </div>
+          </div>
+          <DialogFooter className="justify-center">
+            <Button
+              type="button"
+              disabled={!editingPattern.trim()}
+              onClick={() => {
+                setNamePattern(editingPattern);
+                setFileNameText(safeExportName(editingPreview || patternPreview));
+                setFileNameTouched(true);
+                setPatternOpen(false);
+              }}
+            >
+              OK
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </form>
   );
 }
@@ -760,8 +869,8 @@ export function ExportDialog() {
         className={cn(
           "flex max-h-[calc(100dvh-4rem)] flex-col gap-0 overflow-hidden p-0",
           target?.source.kind === "tables"
-            ? "sm:h-[min(34rem,calc(100dvh-4rem))] sm:max-w-[min(48rem,calc(100%-2rem))]"
-            : "sm:max-w-[34rem]",
+            ? "sm:h-[min(30rem,calc(100dvh-4rem))] sm:max-w-[min(50rem,calc(100%-2rem))]"
+            : "sm:h-[min(32rem,calc(100dvh-4rem))] sm:max-w-[min(25rem,calc(100%-2rem))]",
         )}
         // Closed and animated out: the source (a shown result's rows) is no longer needed.
         onCloseAutoFocus={releaseExportTarget}

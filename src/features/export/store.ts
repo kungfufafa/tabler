@@ -17,6 +17,7 @@ import {
 import { announceFileDone } from "@/features/notify/done";
 import { exportInBackground, notifyInBackground } from "@/features/notify/notify";
 import { useLockStore } from "@/features/lock/store";
+import { guardExecution } from "@/features/safety/guard";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore } from "@/stores/tabs";
@@ -80,6 +81,8 @@ export type ExportSourceSpec =
 export interface OpenExportArgs {
   connectionId: string;
   source: ExportSourceSpec;
+  /** A cell-menu export of the current page is fixed to that page and titled "Export result". */
+  intent?: "currentPage";
   /** The control that takes focus: "fields" for Export this Table with Column Selection…. */
   focus?: "fields";
 }
@@ -103,8 +106,13 @@ export interface ExportDraft {
   options: ExportOptions;
   scope: RowScope;
   visibleOnly: boolean;
-  /** "Fields": the field names typed, comma-separated (empty = all, or the visible ones). */
+  /** "Fields": names typed, comma-separated (empty = all, or the grid's visible fields). */
   fieldsText?: string;
+  /** The editable file name without its extension. */
+  fileNameText?: string;
+  fileNameTouched?: boolean;
+  /** The TablePlus-style pattern applied by Customize. */
+  namePattern?: string;
   tableName: string;
   batchText: string;
   /** A cut-off editor result: export all its rows by running its statement again. */
@@ -390,6 +398,12 @@ export async function runExport(
   }: { expectedRows?: number | null; now?: () => number } = {},
 ): Promise<ExportResult | null> {
   if (!canStartExport(connectionId)) return null;
+  // A query export sends the user's SQL to the server: the safety guard decides first.
+  if (
+    req.source.kind === "sql" &&
+    !(await guardExecution(connectionId, { kind: "query", statements: [req.source.sql] }))
+  )
+    return null;
   useExportStore.setState({
     error: null,
     run: {

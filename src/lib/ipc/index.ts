@@ -51,6 +51,7 @@ import type { ExportResultsRequest } from "./bindings/ExportResultsRequest";
 import type { ExportResultsResult } from "./bindings/ExportResultsResult";
 import type { ExportTablesProgress } from "./bindings/ExportTablesProgress";
 import type { ExportTablesRequest } from "./bindings/ExportTablesRequest";
+import type { TableScriptFlags } from "./bindings/TableScriptFlags";
 import type { ExportTablesResult } from "./bindings/ExportTablesResult";
 import type { CsvImportProgress } from "./bindings/CsvImportProgress";
 import type { CsvImportReport } from "./bindings/CsvImportReport";
@@ -61,6 +62,7 @@ import type { SqlDumpPreview } from "./bindings/SqlDumpPreview";
 import type { SqlImportProgress } from "./bindings/SqlImportProgress";
 import type { SqlImportReport } from "./bindings/SqlImportReport";
 import type { SqlImportRequest } from "./bindings/SqlImportRequest";
+import type { TextEncoding } from "./bindings/TextEncoding";
 import type { JsonImportRequest } from "./bindings/JsonImportRequest";
 import type { JsonPreview } from "./bindings/JsonPreview";
 import type { JsonPreviewRequest } from "./bindings/JsonPreviewRequest";
@@ -145,6 +147,7 @@ import {
 } from "./sqlTrace";
 // Read lazily (inside `query.run`): the prefs store itself imports this facade.
 import { getPrefs } from "@/stores/prefs";
+import { cancellable } from "./cancellable";
 import {
   invoke,
   makeChannel,
@@ -153,6 +156,7 @@ import {
   type ErrorPayload,
 } from "./transport";
 
+export { isCancelled } from "./cancellable";
 export {
   IpcError,
   isConnectionFailure,
@@ -333,6 +337,7 @@ export type {
   ExportResultsResult,
   ExportTablesProgress,
   ExportTablesRequest,
+  TableScriptFlags,
   ExportTablesResult,
   SqlDumpPreview,
   SqlImportProgress,
@@ -351,7 +356,7 @@ export type { ImportTarget } from "./bindings/ImportTarget";
 export type { ImportType } from "./bindings/ImportType";
 export type { InsertMode } from "./bindings/InsertMode";
 export type { SqlImportError } from "./bindings/SqlImportError";
-export type { TextEncoding } from "./bindings/TextEncoding";
+export type { TextEncoding };
 export type { ExportEncoding } from "./bindings/ExportEncoding";
 export type { JsonLayout } from "./bindings/JsonLayout";
 export type { JsonImportRequest, JsonPreview, JsonPreviewRequest };
@@ -448,6 +453,11 @@ function executed(sql: string | string[], fields: Partial<LogFields> = {}): LogF
 }
 
 /** A `-- …` description for a command that does not report the SQL it ran. */
+/** The `queryId` argument of a cancellable command, left out where the call has none. */
+function queryIdArg(queryId: string | null): { queryId?: string } {
+  return queryId === null ? {} : { queryId };
+}
+
 function described(text: string): LogFields {
   return { sql: `-- ${text}`, meta: true };
 }
@@ -805,8 +815,6 @@ export const ipc = {
     selectConnectionKind: (kind: DatabaseKind) =>
       invoke<void>("window_select_connection_kind", { kind }),
     closeConnectionPicker: () => invoke<void>("window_close_connection_picker"),
-    hideConnectionChildren: (hidden: boolean) =>
-      invoke<void>("window_hide_connection_children", { hidden }),
     connectionPickerAction: (action: "import" | "new-group") =>
       invoke<void>("window_connection_picker_action", { action }),
     openConnectionForm: (
@@ -819,8 +827,8 @@ export const ipc = {
       invoke<string | null>("window_take_connection_form_profile_id"),
     takeConnectionFormPrefill: () => invoke<unknown>("window_take_connection_form_prefill"),
     closeConnectionForm: () => invoke<void>("window_close_connection_form"),
-    connectionFormResult: (profileId: string, connect: boolean, notice: string | null = null) =>
-      invoke<void>("window_connection_form_result", { profileId, connect, notice }),
+    connectionFormResult: (profileId: string, connect: boolean) =>
+      invoke<void>("window_connection_form_result", { profileId, connect }),
     connectionFormDirty: (dirty: boolean, title: string) =>
       invoke<void>("window_connection_form_dirty", { dirty, title }),
     openExport: () => invoke<string>("window_open_export"),
@@ -945,12 +953,19 @@ export const ipc = {
   },
 
   browse: {
-    rows: (connectionId: string, req: BrowseRequest) =>
+    /**
+     * One page of rows. Aborting `opts.signal` cancels the load on the server (`cancel_query`
+     * under a query id) and rejects at once with `CANCELLED`.
+     */
+    rows: (connectionId: string, req: BrowseRequest, opts?: { signal?: AbortSignal }) =>
       logged(
         connectionId,
         "data",
         () => described(`browse ${tableName(req.table)}`),
-        () => invoke<BrowsePage>("browse_table", { connectionId, req }),
+        () =>
+          cancellable(connectionId, opts?.signal, (queryId) =>
+            invoke<BrowsePage>("browse_table", { connectionId, req, ...queryIdArg(queryId) }),
+          ),
         (page) => executed(page.sql, { durationMs: page.durationMs, rows: page.rows.length }),
       ),
     /**
@@ -963,30 +978,54 @@ export const ipc = {
       filter: FilterGroup | null,
       exact = false,
       estimateAbove: number | null = null,
+      opts?: { signal?: AbortSignal },
     ) =>
       logged(
         connectionId,
         "data",
         () => described(`count rows of ${tableName(table)}${filter ? " (filtered)" : ""}`),
         () =>
-          invoke<RowCount>("count_table_rows", {
-            connectionId,
-            table,
-            filter,
-            exact,
-            estimateAbove,
-          }),
+          cancellable(connectionId, opts?.signal, (queryId) =>
+            invoke<RowCount>("count_table_rows", {
+              connectionId,
+              table,
+              filter,
+              exact,
+              estimateAbove,
+              ...queryIdArg(queryId),
+            }),
+          ),
         (c) => ({
           ...(c.exact ? {} : described(`estimate the row count of ${tableName(table)}`)),
           rows: c.count,
         }),
       ),
-    cell: (connectionId: string, table: TableRef, key: RowKey, column: string) =>
+    /**
+     * One cell's full value ("Load full value"). Aborting `opts.signal` cancels the fetch like a
+     * table load (`cancel_query`, best effort on engines that cannot interrupt a single read) and
+     * rejects at once with `CANCELLED`.
+     */
+    cell: (
+      connectionId: string,
+      table: TableRef,
+      key: RowKey,
+      column: string,
+      opts?: { signal?: AbortSignal },
+    ) =>
       logged(
         connectionId,
         "data",
         () => described(`fetch the full value of ${column} in ${tableName(table)}`),
-        () => invoke<Value>("fetch_cell", { connectionId, table, key, column }),
+        () =>
+          cancellable(connectionId, opts?.signal, (queryId) =>
+            invoke<Value>("fetch_cell", {
+              connectionId,
+              table,
+              key,
+              column,
+              ...queryIdArg(queryId),
+            }),
+          ),
       ),
   },
 
@@ -1039,7 +1078,13 @@ export const ipc = {
      * the transaction it wraps around an Analyze. The submitted statement is only described, when
      * nothing was recorded (it failed before it reached the server).
      */
-    explain: (connectionId: string, sql: string, mode: ExplainMode, queryId?: string) =>
+    explain: (
+      connectionId: string,
+      sql: string,
+      mode: ExplainMode,
+      queryId?: string,
+      schema?: string,
+    ) =>
       logged(
         connectionId,
         "query",
@@ -1048,7 +1093,13 @@ export const ipc = {
           label: explainLabel(mode),
         }),
         () =>
-          invoke<ExplainResult>("explain", { connectionId, sql, mode, queryId: queryId ?? null }),
+          invoke<ExplainResult>("explain", {
+            connectionId,
+            sql,
+            mode,
+            queryId: queryId ?? null,
+            schema: schema ?? null,
+          }),
         (r) => ({ durationMs: r.durationMs, rows: r.rows.length }),
       ),
   },
@@ -1293,20 +1344,29 @@ export const ipc = {
         }),
       );
     },
-    previewSql: (connectionId: string, path: string) =>
-      invoke<SqlDumpPreview>("preview_sql_dump", { connectionId, req: { path } }),
+    previewSql: (connectionId: string, path: string, encoding: TextEncoding | null) =>
+      invoke<SqlDumpPreview>("preview_sql_dump", { connectionId, req: { path }, encoding }),
     sql: async (
       connectionId: string,
       req: SqlImportRequest,
+      encoding: TextEncoding | null,
       onProgress: (p: SqlImportProgress) => void,
     ) => {
       const channel = await makeChannel<SqlImportProgress>(onProgress);
       return logged(
         connectionId,
         "query",
-        () => described(`import SQL dump ${req.path.slice(req.path.lastIndexOf("/") + 1)}`),
         () =>
-          invoke<SqlImportReport>("import_sql_dump", { connectionId, req, onProgress: channel }),
+          described(
+            `import SQL dump ${req.path.slice(Math.max(req.path.lastIndexOf("/"), req.path.lastIndexOf("\\")) + 1)}`,
+          ),
+        () =>
+          invoke<SqlImportReport>("import_sql_dump", {
+            connectionId,
+            req,
+            encoding,
+            onProgress: channel,
+          }),
         (r) => ({
           durationMs: r.durationMs,
           error: r.errors[0]?.message,
@@ -1709,7 +1769,7 @@ export const ipc = {
       invoke<SqliteSshSync>("sqlite_ssh_upload", { connectionId, force }),
   },
 
-  // Plugins ▸ Manage Plugins… (⌘L): the plugins in <app data>/Plugins and the native menu.
+  // Tools ▸ Manage Plugins… (⌘L): the plugins in <app data>/Plugins and the native menu.
   plugins: {
     list: () => invoke<PluginList>("plugins_list"),
     /** Install from Folder…: copies the folder in (replacing the same identifier). */

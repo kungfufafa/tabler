@@ -49,8 +49,6 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "grid", keys: "PageDown", label: "Page Up / Down" },
   { scope: "grid", keys: "Enter", label: "Edit Cell (typing does not edit)" },
   { scope: "grid", keys: "F2", label: "Edit Cell (typing does not edit)" },
-  { scope: "grid", keys: "Backspace", label: "Delete Selected Rows" },
-  { scope: "grid", keys: "Delete", label: "Delete Selected Rows" },
   { scope: "grid", keys: "Escape", label: "Select Only the Focused Row" },
   { scope: "grid", keys: "Mod+A", label: "Select All Rows" },
   { scope: "grid", keys: "Alt+Click", label: "Select a Column (on its header)" },
@@ -104,6 +102,7 @@ export const SCOPE_TITLES: Record<Scope, string> = {
   grid: "Table grid",
   "grid-edit": "Cell editor",
   filter: "Filter bar",
+  find: "Find and replace",
   editor: "SQL editor",
   dialog: "Dialogs",
 };
@@ -114,6 +113,7 @@ export const SCOPE_ORDER: Scope[] = [
   "grid",
   "grid-edit",
   "filter",
+  "find",
   "editor",
   "dialog",
 ];

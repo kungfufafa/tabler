@@ -24,7 +24,7 @@ export interface ResolvedExportSource {
   details: string[];
   /** The tab's filter narrows the rows. */
   filtered: boolean;
-  /** File name stem: the table name, or `query`. */
+  /** File name stem: the table name, the held result label, or `query`. */
   fileBase: string;
   /**
    * INSERT target used when the "Table name" field is left empty (null for SQL sources and for
@@ -92,7 +92,7 @@ export function useExportSource(
           ...(held.stopped ? [STOPPED_LABEL[held.stopped]] : []),
         ],
         filtered: false,
-        fileBase: held.table ?? "query",
+        fileBase: held.label.replace(/^Result\s+(\d+)$/i, "result_$1"),
         defaultTableName: held.table,
         fromTab: false,
         count: { count: held.rows.length, exact: true },
@@ -141,6 +141,7 @@ export function useExportSource(
     if (n > 0) details.push(`${n} filter${n === 1 ? "" : "s"}`);
     const sorted = sortText(sort);
     if (sorted) details.push(sorted);
+    const fieldNames = meta.data ? columns.map((c) => c.name) : null;
     return {
       input: meta.data
         ? {
@@ -169,7 +170,7 @@ export function useExportSource(
         hidden: changes?.hidden ?? false,
         reordered: changes?.reordered ?? false,
       },
-      fieldNames: meta.data ? columns.map((c) => c.name) : null,
+      fieldNames,
       loading: meta.isPending && table !== null,
       error: meta.isError ? meta.error.message : null,
     };

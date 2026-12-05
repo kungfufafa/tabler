@@ -248,7 +248,7 @@ describe("guardExecution", () => {
     setup("safe");
     const asked = guardExecution("c1", query("SELECT 1"));
     const dialog = await screen.findByRole("alertdialog", {
-      name: "Enter the password of Local Postgres to continue",
+      name: "Enter the password of Local Postgres : tabler_dev to continue",
     });
     expect(dialog).toHaveTextContent("Safe Mode 1");
     const field = within(dialog).getByLabelText("Password");
@@ -293,6 +293,41 @@ describe("guardExecution", () => {
     await user.type(field, "Local Postgres{Enter}");
     await expect(asked).resolves.toBe(true);
     expect(verify).not.toHaveBeenCalled();
+  });
+
+  it("names the database in the alert, and a file database by its file name", async () => {
+    render(<SafetyHost />);
+    vi.spyOn(ipc.profiles, "get").mockResolvedValue({
+      ...profile("alert"),
+      sqlitePath: "C:\\data\\shop.sqlite",
+    } as ConnectionProfile);
+    useConnectionsStore.getState().add(info({ currentDatabase: "main" }));
+    const asked = guardExecution("c1", query("DELETE FROM t"));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.querySelector("[data-slot=safety-connection]")).toHaveTextContent(
+      "Local Postgres : main (shop.sqlite)",
+    );
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await expect(asked).resolves.toBe(false);
+  });
+
+  it("the typed-name prompt still compares the connection name alone", async () => {
+    const user = userEvent.setup();
+    hasPassword = false;
+    render(<SafetyHost />);
+    setup("safe");
+    const asked = guardExecution("c1", query("DELETE FROM t"));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.querySelector("[data-slot=safety-connection]")).toHaveTextContent(
+      "Local Postgres : tabler_dev",
+    );
+    const field = within(dialog).getByLabelText("Connection name");
+    expect(field).toHaveAttribute("placeholder", "Local Postgres");
+    await user.type(field, "Local Postgres : tabler_dev{Enter}");
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("not the name");
+    await user.clear(field);
+    await user.type(field, "Local Postgres{Enter}");
+    await expect(asked).resolves.toBe(true);
   });
 
   it("queues concurrent requests: one dialog at a time, in order", async () => {
@@ -367,7 +402,7 @@ describe("Safe Mode on a connection whose secret is a token", () => {
     useConnectionsStore.getState().add(info({ name: "Edge D1", driver: "d1" }));
     const asked = guardExecution("c1", { kind: "commit", statements: ["DELETE FROM t"] });
     const dialog = await screen.findByRole("alertdialog", {
-      name: "Enter the app passcode to continue on Edge D1",
+      name: "Enter the app passcode to continue on Edge D1 : tabler_dev",
     });
     const field = within(dialog).getByLabelText("Passcode");
     await user.type(field, "1111{Enter}");

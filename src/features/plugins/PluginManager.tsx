@@ -130,7 +130,7 @@ function PluginRow({
   );
 }
 
-/** Plugins ▸ Manage Plugins… (⌘L): the built-in and installed plugins, install / remove / reload. */
+/** Tools ▸ Manage Plugins… (⌘L): the built-in and installed plugins, install / remove / reload. */
 export function PluginManager() {
   const open = usePluginsStore((s) => s.managerOpen);
   const list = usePluginsStore((s) => s.list);

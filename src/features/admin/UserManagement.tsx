@@ -12,13 +12,22 @@ import {
   UserRound,
   Users,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { FormField } from "@/components/FormField";
 import { Kbd } from "@/components/Kbd";
 import { KbdHint } from "@/components/KbdHint";
 import { SectionLabel } from "@/components/SectionLabel";
+import { TypedConfirmField } from "@/components/TypedConfirmField";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -99,7 +108,7 @@ const NEW_KEY = "\u0000new";
 /** What waits for the "Discard changes?" answer. */
 type Pending = { kind: "select"; key: string } | { kind: "new" } | { kind: "close" };
 
-/** Connection ▸ User Management…: accounts on the left, the selected one's editor on the right. */
+/** Tools ▸ User Management…: accounts on the left, the selected one's editor on the right. */
 export function UserManagementDialog({
   connectionId,
   driver,
@@ -483,29 +492,80 @@ function UserManagementBody({
       )}
 
       {confirmDrop && (
-        <AlertDialog open onOpenChange={(open) => !open && setConfirmDrop(null)}>
-          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-            <AlertDialogHeader>
-              <AlertDialogTitle className="text-sm">
-                Drop {driver === "postgres" ? "role" : "user"} {userLabel(confirmDrop)}?
-              </AlertDialogTitle>
-              <AlertDialogDescription className="text-xs">
-                {driver === "postgres"
-                  ? "A role that owns objects or still holds privileges cannot be dropped until they are reassigned or revoked."
-                  : "The account and all of its privileges are removed; its open sessions keep running until they disconnect."}{" "}
-                This cannot be undone.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-              <Button variant="destructive" size="sm" onClick={() => void drop(confirmDrop)}>
-                Drop
-              </Button>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+        <DropUserDialog
+          postgres={driver === "postgres"}
+          state={confirmDrop}
+          onCancel={() => setConfirmDrop(null)}
+          onConfirm={() => void drop(confirmDrop)}
+        />
       )}
     </div>
+  );
+}
+
+/** Drop user/role confirmation: the account name has to be typed. */
+function DropUserDialog({
+  postgres,
+  state,
+  onCancel,
+  onConfirm,
+}: {
+  postgres: boolean;
+  state: UserState;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const id = useId();
+  const [typed, setTyped] = useState("");
+  const confirmRef = useRef<HTMLInputElement>(null);
+  // The anonymous MySQL account has an empty name: it is confirmed by typing '' (never by nothing).
+  const expected = state.name === "" ? "''" : state.name;
+  const confirmed = typed === expected;
+  return (
+    <AlertDialog open onOpenChange={(open) => !open && onCancel()}>
+      <AlertDialogContent
+        className="data-[size=default]:sm:max-w-md"
+        onOpenAutoFocus={(e) => {
+          e.preventDefault();
+          confirmRef.current?.focus();
+        }}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (confirmed) onConfirm();
+          }}
+          className="grid gap-4"
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-sm">
+              Drop {postgres ? "role" : "user"} {userLabel(state)}?
+            </AlertDialogTitle>
+            <AlertDialogDescription className="text-xs">
+              {postgres
+                ? "A role that owns objects or still holds privileges cannot be dropped until they are reassigned or revoked."
+                : "The account and all of its privileges are removed; its open sessions keep running until they disconnect."}{" "}
+              This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <TypedConfirmField
+            id={`${id}-confirm`}
+            ref={confirmRef}
+            expected={expected}
+            value={typed}
+            onChange={setTyped}
+          />
+          <AlertDialogFooter>
+            <AlertDialogCancel type="button" size="sm">
+              Cancel
+            </AlertDialogCancel>
+            <Button type="submit" variant="destructive" size="sm" disabled={!confirmed}>
+              Drop
+            </Button>
+          </AlertDialogFooter>
+        </form>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 

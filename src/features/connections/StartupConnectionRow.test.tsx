@@ -19,7 +19,7 @@ describe("Settings ▸ General ▸ At launch", () => {
     const user = userEvent.setup();
     render(<StartupConnectionRow />);
     const select = screen.getByRole("combobox", { name: "At launch" });
-    expect(select).toHaveTextContent("Show the welcome screen");
+    expect(select).toHaveTextContent("Reopen previous workspaces");
     expect(screen.queryByRole("checkbox", { name: "Prompt the input form" })).toBeNull();
     const pg = SEED_PROFILES[0]!;
     select.focus();

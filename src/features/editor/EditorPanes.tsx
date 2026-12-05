@@ -16,6 +16,7 @@ import { readClipboardText, writeClipboard } from "@/features/datagrid/clipboard
 import type { ActionId } from "@/features/palette/actions";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { has, useCaps } from "@/lib/caps";
 import { cn } from "@/lib/utils";
 import { toggleBlockCommentSmart } from "./cmExtensions";
 import type { EditorBarHandlers } from "./EditorBar";
@@ -57,17 +58,22 @@ function selectionText(view: EditorView): string {
  */
 function EditorContextMenu({
   tabId,
+  connectionId,
   editorKey,
   split,
   handlers,
   children,
 }: {
   tabId: string;
+  connectionId: string;
   editorKey: string;
   split: boolean;
   handlers: EditorPaneHandlers;
   children: ReactNode;
 }) {
+  // Beautify / Uglify follow the same capability as the toolbar button.
+  const caps = useCaps(connectionId ?? null);
+  const canFormat = caps === null || has(caps, "format");
   const withView = (fn: (view: EditorView) => void) => () => {
     const view = getEditorView(editorKey);
     if (view) fn(view);
@@ -138,14 +144,18 @@ function EditorContextMenu({
           Toggle Block Comment
           <Shortcut action="query.comment-block" />
         </ContextMenuItem>
-        <ContextMenuItem onSelect={handlers.format}>
-          Beautify SQL
-          <Shortcut action="query.format" />
-        </ContextMenuItem>
-        <ContextMenuItem onSelect={handlers.minify}>
-          Uglify SQL
-          <Shortcut action="query.minify" />
-        </ContextMenuItem>
+        {canFormat && (
+          <>
+            <ContextMenuItem onSelect={handlers.format}>
+              Beautify SQL
+              <Shortcut action="query.format" />
+            </ContextMenuItem>
+            <ContextMenuItem onSelect={handlers.minify}>
+              Uglify SQL
+              <Shortcut action="query.minify" />
+            </ContextMenuItem>
+          </>
+        )}
         <ContextMenuSeparator />
         <ContextMenuItem onSelect={handlers.addToQueries}>
           Add to Queries…
@@ -192,7 +202,13 @@ function Pane({
     };
   }, [pane, tabId, editorKey]);
   return (
-    <EditorContextMenu tabId={tabId} editorKey={editorKey} split={split} handlers={handlers}>
+    <EditorContextMenu
+      tabId={tabId}
+      connectionId={props.connectionId}
+      editorKey={editorKey}
+      split={split}
+      handlers={handlers}
+    >
       <div
         className="relative h-full min-h-0"
         data-pane={pane}

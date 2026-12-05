@@ -11,6 +11,7 @@ import {
   isTableTab,
   maxQueryNumber,
   pickNeighbour,
+  registerRunningSource,
   registerUnsavedSource,
   setWindowCloseHooks,
   unsavedCount,
@@ -272,7 +273,27 @@ describe("tabs store", () => {
     expect(unsavedCount(tabOf(q))).toBe(0);
     const remove = registerUnsavedSource((tab) => (tab.id === q ? 3 : 0));
     expect(unsavedCount(tabOf(q))).toBe(3);
-    expect(dirtyTabs(state().tabs)).toEqual([{ id: q, kind: "query", title: "Query 1", count: 3 }]);
+    expect(dirtyTabs(state().tabs)).toEqual([
+      { id: q, kind: "query", title: "Query 1", count: 3, workspaceId: "c1" },
+    ]);
+    remove();
+    expect(unsavedCount(tabOf(q))).toBe(0);
+  });
+
+  it("counts a running tab as work flagged running, without marking the tab dirty", () => {
+    const s = state();
+    const q = s.newQuery("c1");
+    let running = true;
+    const remove = registerRunningSource((tab) => tab.id === q && running);
+    expect(unsavedCount(tabOf(q))).toBe(1);
+    expect((tabOf(q) as { dirty?: boolean }).dirty).toBeFalsy();
+    expect(dirtyTabs(state().tabs)).toEqual([
+      { id: q, kind: "query", title: "Query 1", count: 1, workspaceId: "c1", running: true },
+    ]);
+    running = false;
+    expect(unsavedCount(tabOf(q))).toBe(0);
+    expect(dirtyTabs(state().tabs)).toEqual([]);
+    running = true;
     remove();
     expect(unsavedCount(tabOf(q))).toBe(0);
   });
@@ -289,8 +310,8 @@ describe("tabs store", () => {
     expect(unsavedCount(tabOf(q))).toBe(0);
     s.setDirty(q, true);
     expect(dirtyTabs(state().tabs)).toEqual([
-      { id: a, kind: "structure", title: "users", count: 5 },
-      { id: q, kind: "query", title: "Query 1", count: 1 },
+      { id: a, kind: "structure", title: "users", count: 5, workspaceId: "c1" },
+      { id: q, kind: "query", title: "Query 1", count: 1, workspaceId: "c1" },
     ]);
     s.closeAll();
     expect(state().closeRequest?.total).toBe(6);

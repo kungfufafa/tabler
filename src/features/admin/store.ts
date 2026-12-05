@@ -49,10 +49,10 @@ export function closeAdmin(): void {
   useAdminStore.setState({ request: null });
 }
 
-/** Connection ▸ Process List… */
+/** Tools ▸ Process List… */
 export const openProcessList = (connectionId: string) =>
   openAdmin({ panel: "processList", connectionId });
-/** Connection ▸ User Management… */
+/** Tools ▸ User Management… */
 export const openUserManagement = (connectionId: string) =>
   openAdmin({ panel: "users", connectionId });
 /** ⌘K database list "+" / New Database… */

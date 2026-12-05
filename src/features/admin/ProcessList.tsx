@@ -50,7 +50,7 @@ import {
 } from "./processes";
 import { errorInfo } from "./run";
 
-/** Connection ▸ Process List… (⌘.): the server's sessions, with Kill Query / Kill Connection. */
+/** Tools ▸ Process List… (⌘.): the server's sessions, with Kill Query / Kill Connection. */
 export function ProcessListDialog({
   connectionId,
   driver,

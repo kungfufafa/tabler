@@ -656,9 +656,9 @@ describe("TableTab filters", () => {
     await setup({ stage: false });
     await waitFor(() => expect(actions.has("grid.columns")).toBe(true));
     await act(() => actions.run("grid.columns"));
-    expect(await screen.findByText("Show All")).toBeInTheDocument();
+    expect(await screen.findByText("Columns to Show…")).toBeInTheDocument();
     await act(() => actions.run("grid.columns"));
-    await waitFor(() => expect(screen.queryByText("Show All")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText("Columns to Show…")).not.toBeInTheDocument());
   });
 });
 
@@ -819,7 +819,9 @@ describe("TableTab bottom bar", () => {
 
     fireEvent.click(settings());
     fireEvent.click(await screen.findByRole("button", { name: "Count Rows Exactly" }));
-    expect(count).toHaveBeenCalledWith(info.connectionId, users, null, true);
+    expect(count).toHaveBeenCalledWith(info.connectionId, users, null, true, null, {
+      signal: expect.any(AbortSignal),
+    });
     await waitFor(() => expect(summary).toHaveTextContent(/^1–10 of 50 rows/));
     fireEvent.click(settings());
     expect(await screen.findByRole("button", { name: "Count Rows Exactly" })).toBeDisabled();
@@ -833,7 +835,9 @@ describe("TableTab bottom bar", () => {
       );
     await setup({ stage: false, limit: 10 });
     fireEvent.click(await screen.findByRole("button", { name: "~1,000" }));
-    expect(count).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), null, true);
+    expect(count).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), null, true, null, {
+      signal: expect.any(AbortSignal),
+    });
     await waitFor(() =>
       expect(screen.getByTestId("row-summary")).toHaveTextContent(/^1–10 of 50 rows/),
     );
@@ -1061,6 +1065,7 @@ describe("TableTab M8 grid features", () => {
       null,
       false,
       500_000,
+      { signal: expect.any(AbortSignal) },
     );
   });
 
@@ -1202,9 +1207,12 @@ describe("TableTab exact count with a custom estimate threshold", () => {
       null,
       false,
       1000,
+      { signal: expect.any(AbortSignal) },
     );
     fireEvent.click(await screen.findByRole("button", { name: "~1,000" }));
-    expect(count).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), null, true);
+    expect(count).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), null, true, null, {
+      signal: expect.any(AbortSignal),
+    });
     // The exact count lands under the key the shown count was fetched with: the "~" goes.
     await waitFor(() => expect(summary).toHaveTextContent(/^1–10 of 50 rows/));
     expect(screen.queryByRole("button", { name: /^~/ })).not.toBeInTheDocument();
@@ -1524,6 +1532,60 @@ describe("TableTab ways out", () => {
     rowsCall.mockRestore();
     fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
     await waitFor(() => expect(screen.queryByText("Could not load the rows")).toBeNull());
+  });
+
+  it("a slow load can be stopped: it is cancelled, the grid says Load cancelled and Try Again reloads", async () => {
+    const { id } = await setup({ stage: false });
+    const signals: AbortSignal[] = [];
+    const rowsCall = vi.spyOn(ipc.browse, "rows").mockImplementation(
+      (_c, _r, opts) =>
+        new Promise((_, reject) => {
+          signals.push(opts!.signal!);
+          opts!.signal!.addEventListener("abort", () =>
+            reject({ code: "CANCELLED", message: "Load cancelled" }),
+          );
+        }),
+    );
+    act(() =>
+      useTableTabsStore.getState().update(id, { filters: [newFilterRow("name", "eq", "Ann")] }),
+    );
+    // Not at once (fast loads show nothing), but once it takes a while.
+    expect(screen.queryByRole("button", { name: "Stop loading" })).toBeNull();
+    const stop = await screen.findByRole("button", { name: "Stop loading" }, { timeout: 4000 });
+    fireEvent.click(stop);
+    expect(await screen.findByText("Load cancelled")).toBeInTheDocument();
+    expect(screen.queryByText("Could not load the rows")).toBeNull();
+    expect(signals.every((s) => s.aborted)).toBe(true);
+    expect(screen.queryByRole("button", { name: "Stop loading" })).toBeNull();
+    rowsCall.mockRestore();
+    fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+    await waitFor(() => expect(screen.queryByText("Load cancelled")).toBeNull());
+  }, 15_000);
+
+  it("a load abandoned for another filter is cancelled without an error", async () => {
+    const { id } = await setup({ stage: false });
+    const signals: AbortSignal[] = [];
+    vi.spyOn(ipc.browse, "rows").mockImplementation(
+      (_c, _r, opts) =>
+        new Promise((_, reject) => {
+          signals.push(opts!.signal!);
+          opts!.signal!.addEventListener("abort", () =>
+            reject({ code: "CANCELLED", message: "Load cancelled" }),
+          );
+        }),
+    );
+    act(() =>
+      useTableTabsStore.getState().update(id, { filters: [newFilterRow("name", "eq", "Ann")] }),
+    );
+    await waitFor(() => expect(signals).toHaveLength(1));
+    act(() =>
+      useTableTabsStore.getState().update(id, { filters: [newFilterRow("name", "eq", "Bob")] }),
+    );
+    await waitFor(() => expect(signals).toHaveLength(2));
+    expect(signals[0]!.aborted).toBe(true);
+    expect(signals[1]!.aborted).toBe(false);
+    expect(screen.queryByText("Load cancelled")).toBeNull();
+    expect(screen.queryByText("Could not load the rows")).toBeNull();
   });
 
   it("a filter that matches nothing offers Clear Filters inside the grid", async () => {

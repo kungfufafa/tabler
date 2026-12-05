@@ -45,8 +45,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("At launch: the default connection (§10.1 Connection startup)", () => {
-  it("shows the welcome screen by default", async () => {
+describe("At launch: specific connection startup (§10.1 Connection startup)", () => {
+  it("leaves default previous-workspace restore to the session host", async () => {
     const d = deps();
     expect(await d.run()).toBe("welcome");
     expect(d.openProfile).not.toHaveBeenCalled();

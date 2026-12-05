@@ -3,23 +3,14 @@ import {
   ArrowDown,
   ArrowDownUp,
   ArrowUp,
-  ClipboardPaste,
   Copy,
   ExternalLink,
   Eye,
   EyeOff,
-  FileDown,
-  FileUp,
   Filter,
   KeyRound,
   Link2,
-  Maximize2,
   MoveHorizontal,
-  PanelRight,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Trash2,
 } from "lucide-react";
 import {
   useCallback,
@@ -60,9 +51,8 @@ import { comboFromEvent, formatCombo, isMac } from "@/lib/keys/combo";
 import { findShortcut, shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
 import { cellDisplay, displayValue, editText, valueText } from "@/lib/values";
-import { toggleRowDetail, useInspectorStore } from "@/stores/inspector";
+import { toggleRowDetail } from "@/stores/inspector";
 import { usePrefs } from "@/stores/prefs";
-import { useUiStore } from "@/stores/ui";
 import { CellEditor, type EditorExit } from "./CellEditor";
 import { bytesHex, wholeBytes } from "./cellText";
 import {
@@ -96,7 +86,14 @@ import {
   setActiveGridMenuContext,
   type GridMenuContext,
 } from "./menuExtensions";
-import { holdsWholeRows, pastedRows, pastedValue, planPaste, type PastedRow } from "./paste";
+import {
+  holdsWholeRows,
+  pastedRows,
+  pastedValue,
+  planPaste,
+  planPasteWithinRange,
+  type PastedRow,
+} from "./paste";
 import { QuickLook, type ReferencedRows } from "./quicklook/QuickLook";
 import {
   EMPTY_SELECTION,
@@ -149,7 +146,7 @@ export type GridAction =
    * Add a File… (a file's bytes into binary columns; the owner asks for the file).
    */
   | { type: "setNull" | "setEmpty" | "setDefault" | "setNow" | "setFile"; cells: CellPos[] }
-  /** Delete, Duplicate and Discard Changes on the selected rows. */
+  /** Delete or duplicate selected rows; restore staged row values when requested by the owner. */
   | { type: "deleteRows" | "duplicateRows" | "revertRows"; rows: number[] }
   | { type: "newRow" }
   /** ⌘V of whole rows: new rows with these cells set (`c` SOURCE index), the rest at their defaults. */
@@ -172,7 +169,7 @@ export type GridImportKind = "csv" | "json" | "sql";
 const IMPORT_ITEMS: ReadonlyArray<{ kind: GridImportKind; label: string }> = [
   { kind: "csv", label: "From CSV…" },
   { kind: "json", label: "From JSON…" },
-  { kind: "sql", label: "From SQL Dump…" },
+  { kind: "sql", label: "From SQL dump…" },
 ];
 
 export interface FocusedCell {
@@ -250,7 +247,7 @@ export interface DataGridProps {
    * keys the grid asks which one first and passes it as `fk`.
    */
   onGenerateJoin?: (column: GridColumn, fk?: FkRef) => void;
-  /** Enables the cell menu's "Import ▸ From CSV… / From JSON… / From SQL Dump…". */
+  /** Enables the cell menu's "Import ▸ From CSV… / From JSON… / From SQL dump…". */
   onImport?: (kind: GridImportKind) => void;
   /** Enables the cell menu's "Export Current Page…" (table grids). */
   onExportPage?: () => void;
@@ -269,12 +266,14 @@ export interface DataGridProps {
   /** Quick Look on an FK cell: the row(s) it references. */
   onLoadReferenced?: (column: GridColumn, value: Value) => Promise<ReferencedRows>;
   /** Quick Look on a blob cut to its preview: the whole value (`c` is a SOURCE index). */
-  onLoadFullValue?: (r: number, c: number) => Promise<Value>;
+  onLoadFullValue?: (r: number, c: number, signal?: AbortSignal) => Promise<Value>;
   /**
    * Selects (as a click would) and scrolls to this cell (`c` a SOURCE index) each time a new
    * object is passed: the SQL editor's find in results steps through its matches with it.
    */
   revealCell?: CellPos | null;
+  /** Shows the column if hidden, then scrolls to and focuses it. `request` permits repeated jumps. */
+  jumpColumn?: { id: string; request: number } | null;
   /** The grid scrolls back to the top whenever this changes (a table tab's page, TablePlus). */
   scrollResetKey?: unknown;
   viewport?: GridViewport;
@@ -305,22 +304,16 @@ interface CopyChoice {
   headers?: boolean;
 }
 
-/**
- * Copy Rows As ▸ / Copy Selected Cells As ▸ (TablePlus's list and order — macOS's HTML and the
- * Windows build's TSV pair included — then "Raw": the values without any quoting); ⌘⌥C opens it
- * with number keys 1–9 and 0 for the tenth.
- */
+/** Copy Rows As ▸: the observed TablePlus Windows 27.2 choices, in their original order. */
 const COPY_CHOICES: CopyChoice[] = [
-  { label: "Plain text", short: "plain text", format: "tsv" },
+  { label: "Plain Text", short: "Plain Text", format: "tsv" },
   { label: "JSON", short: "JSON", format: "json" },
-  { label: "HTML", short: "HTML", format: "html" },
-  { label: "Markdown", short: "Markdown", format: "markdown" },
+  { label: "Markdown Table", short: "Markdown Table", format: "markdown" },
   { label: "TSV", short: "TSV", format: "tsv" },
-  { label: "TSV with header", short: "TSV with header", format: "tsv", headers: true },
+  { label: "TSV with Header", short: "TSV with Header", format: "tsv", headers: true },
   { label: "CSV", short: "CSV", format: "csv" },
-  { label: "CSV with header", short: "CSV with header", format: "csv", headers: true },
-  { label: "SQL Insert statement", short: "INSERT statements", format: "insert" },
-  { label: "Raw", short: "raw values", format: "raw" },
+  { label: "CSV with Header", short: "CSV with Header", format: "csv", headers: true },
+  { label: "INSERT Statement", short: "INSERT statements", format: "insert" },
 ];
 
 /** The Copy As choices a grid offers: SQL INSERTs only with a core dialect to write them in. */
@@ -396,29 +389,6 @@ function QuickFilterItems({
       )}
     </>
   );
-}
-
-/** "Discard Changes", shown only when a selected row has staged changes (checked as the menu opens). */
-function DiscardChangesItem({
-  hasChanges,
-  onSelect,
-}: {
-  hasChanges: () => boolean;
-  onSelect: () => void;
-}) {
-  const [show] = useState(hasChanges);
-  if (!show) return null;
-  return (
-    <ContextMenuItem onSelect={onSelect}>
-      <RotateCcw /> Discard Changes
-    </ContextMenuItem>
-  );
-}
-
-/** Context menu ▸ Open Row Details: the right sidebar on the focused row (kept open if it is). */
-function openRowDetail(): void {
-  if (useUiStore.getState().inspectorOpen) useInspectorStore.getState().setMode("row");
-  else toggleRowDetail();
 }
 
 type MenuTarget = { kind: "cell" } | { kind: "header"; id: string };
@@ -529,6 +499,7 @@ export function DataGrid({
   onLoadReferenced,
   onLoadFullValue,
   revealCell,
+  jumpColumn,
   scrollResetKey,
   viewport,
   deselectKey,
@@ -537,6 +508,7 @@ export function DataGrid({
   const scrollerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [localColumnState, setLocalColumnState] = useState<ColumnState>(EMPTY_COLUMN_STATE);
+  const [jumpFlashId, setJumpFlashId] = useState<string | null>(null);
   const columnState = columnStateProp ?? localColumnState;
   const setColumnState = useCallback(
     (next: ColumnState) => {
@@ -626,7 +598,6 @@ export function DataGrid({
     source: number;
     initialText: string;
   } | null>(null);
-  const [copyMenu, setCopyMenu] = useState(false);
   const [quickMenu, setQuickMenu] = useState<QuickMenu | null>(null);
   /** The menu of a cell whose column holds several foreign keys (its arrow, ⌘J, the cell menu). */
   const [fkMenu, setFkMenu] = useState<FkMenu | null>(null);
@@ -777,6 +748,24 @@ export function DataGrid({
   }, [selection.rows, onSelectedRowsChange]);
 
   const focusGrid = useCallback(() => scrollerRef.current?.focus({ preventScroll: true }), []);
+
+  // One jump request acts once: later column/row changes must not pull the focus back.
+  const handledJump = useRef(0);
+  useEffect(() => {
+    if (!jumpColumn || handledJump.current === jumpColumn.request) return;
+    const c = cols.findIndex((column) => column.id === jumpColumn.id);
+    if (c < 0) return;
+    handledJump.current = jumpColumn.request;
+    colVirtualizer.scrollToIndex(c, { align: "auto" });
+    if (rowCount > 0) {
+      const r = Math.min(selectionRef.current.focus?.r ?? 0, rowCount - 1);
+      dispatch({ type: "set", pos: { r, c } });
+    }
+    focusGrid();
+    setJumpFlashId(jumpColumn.id);
+    const timer = window.setTimeout(() => setJumpFlashId(null), 700);
+    return () => window.clearTimeout(timer);
+  }, [jumpColumn, cols, colVirtualizer, rowCount, dispatch, focusGrid]);
 
   // ---- editing -------------------------------------------------------------
   const canEditCell = useCallback(
@@ -995,9 +984,15 @@ export function DataGrid({
       }),
     [act],
   );
-  const deleteRows = useCallback(() => rowAction("deleteRows"), [rowAction]);
+  const deleteRows = useCallback(() => {
+    if (!editable || !onAction) {
+      if (readOnlyNotice) toast.message(readOnlyNotice);
+      return;
+    }
+    rowAction("deleteRows");
+  }, [editable, onAction, readOnlyNotice, rowAction]);
   const duplicateRows = useCallback(() => rowAction("duplicateRows"), [rowAction]);
-  useAction("grid.delete-rows", enabled ? deleteRows : null);
+  useAction("grid.delete-rows", active ? deleteRows : null);
   useAction("grid.duplicate-row", enabled ? duplicateRows : null);
   useAction("grid.new-row", enabled ? newRow : null);
   useAction("grid.undo", enabled ? () => act(() => ({ type: "undo" })) : null);
@@ -1099,18 +1094,14 @@ export function DataGrid({
     const indexes = byColumn ? span(0, rowCount - 1) : selectedRows(s);
     return collectBlock(indexes, vcs);
   }, [cols, rowCount, collectBlock]);
-  /**
-   * Copy Selected Cells (As): the cell range, else the focused column of the selected rows (every
-   * row of the selected columns).
-   */
+  /** Copy Selected Cells (As): the cell range, one focused cell, or every selected whole-column value. */
   const collectCells = useCallback((): { columns: GridColumn[]; rows: Value[][] } | null => {
     const s = selectionRef.current;
     const rect = selectionRect(s);
     if (rect) return collectBlock(span(rect.r0, rect.r1), span(rect.c0, rect.c1));
     if (s.cols.length > 0) return collectBlock(span(0, rowCount - 1), selectedColumns(s));
     if (!s.focus) return null;
-    const rows = selectedRows(s);
-    return collectBlock(rows.length > 0 ? rows : [s.focus.r], [s.focus.c]);
+    return collectBlock([s.focus.r], [s.focus.c]);
   }, [rowCount, collectBlock]);
   /** For the cell menu's extensions (Plugins ▸) and, in the active grid, the menu bar's plugins. */
   const extensionContext = useCallback((): GridMenuContext => {
@@ -1167,7 +1158,7 @@ export function DataGrid({
     }
     if (done) toast.success(done);
   }, []);
-  /** Context menu ▸ Copy Cell Value: the focused cell's text (NULL as empty). */
+  /** Edit ▸ Copy Cell Value: the focused cell's text (NULL as empty). */
   const copyCellValue = useCallback(() => {
     const f = selectionRef.current.focus;
     const row = f ? getRow(f.r) : undefined;
@@ -1230,27 +1221,10 @@ export function DataGrid({
     toast.success(`Copied ${plural(block.rows.length * block.columns.length, "cell")}`);
   }, [collectCells, tsvOf]);
 
-  const openCopyMenu = useCallback(() => {
-    if (selectionRef.current.focus) setCopyMenu(true);
-  }, []);
-  // Highlight the first format once the menu has mounted (and focused itself) so ↩ copies at once.
-  const copyMenuRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!copyMenu) return;
-    const id = window.setTimeout(
-      () =>
-        copyMenuRef.current
-          ?.querySelector<HTMLElement>('[role="menuitem"]')
-          ?.focus({ preventScroll: true }),
-      0,
-    );
-    return () => window.clearTimeout(id);
-  }, [copyMenu]);
-
   // ---- paste ---------------------------------------------------------------
   const canPaste = editable && !!onAction;
   const pasteText = useCallback(
-    (text: string) => {
+    (text: string, selectedCells = false) => {
       if (!canPaste) {
         if (readOnlyNotice) toast.message(readOnlyNotice);
         return;
@@ -1263,8 +1237,9 @@ export function DataGrid({
       const markers = copiedMarkers(text);
       const s = selectionRef.current;
       const rect = selectionRect(s);
-      // TablePlus: copied rows (one field per visible column) paste as new rows.
-      if (!rect && holdsWholeRows(block, cols.length)) {
+      // TablePlus: copied rows (one field per visible column) paste as new rows. Its separate
+      // "Paste to Selected Cells" command always writes into the current selection instead.
+      if (!selectedCells && !rect && holdsWholeRows(block, cols.length)) {
         const { rows, skipped } = pastedRows(block, cols, src, markers);
         pendingRows.current = { before: rowCount, count: rows.length };
         onAction?.({ type: "insertRows", rows });
@@ -1280,16 +1255,21 @@ export function DataGrid({
       // A value goes into the focused cell; a block starts in its column, on the first row of the
       // selected rows around it. With whole columns selected (or a cell range), a value fills them
       // and a block starts at their top-left.
-      const ranges: Rect[] = rect
-        ? [rect]
-        : mergeSpans(s.cols).map(([c0, c1]) => ({ r0: 0, r1: rowCount - 1, c0, c1 }));
       const f = s.focus;
+      const cellRange = rect ?? { r0: f.r, r1: f.r, c0: f.c, c1: f.c };
+      const ranges: Rect[] = selectedCells
+        ? [cellRange]
+        : rect
+          ? [rect]
+          : mergeSpans(s.cols).map(([c0, c1]) => ({ r0: 0, r1: rowCount - 1, c0, c1 }));
       const value = block.length === 1 && block[0]!.length === 1;
       const run = mergeSpans(s.rows).find(([r0, r1]) => f.r >= r0 && f.r <= r1);
       const anchor = { r: value ? f.r : (run?.[0] ?? f.r), c: f.c };
-      const plan = planPaste(block, ranges, anchor, rowCount, cols.length);
+      const plan = selectedCells
+        ? planPasteWithinRange(block, cellRange, rowCount, cols.length)
+        : planPaste(block, ranges, anchor, rowCount, cols.length);
       const edits: Array<{ r: number; c: number; value: Value }> = [];
-      let skipped = 0;
+      let skipped = plan.skippedValues ?? 0;
       for (const t of plan.targets) {
         const col = cols[t.c];
         const row = getRow(t.r);
@@ -1320,7 +1300,8 @@ export function DataGrid({
       }
       if (edits.length > 0) onAction?.({ type: "setValues", edits });
       let msg = `Pasted ${plural(edits.length, "cell")}`;
-      if (skipped > 0) msg += ` · ${skipped} skipped`;
+      if (skipped > 0)
+        msg += selectedCells ? ` · ${plural(skipped, "value")} skipped` : ` · ${skipped} skipped`;
       if (plan.clippedRows > 0) msg += ` · ${plural(plan.clippedRows, "row")} did not fit`;
       if (plan.clippedCols > 0) msg += ` · ${plural(plan.clippedCols, "column")} did not fit`;
       if (edits.length > 0) toast.success(msg);
@@ -1328,20 +1309,23 @@ export function DataGrid({
     },
     [canPaste, readOnlyNotice, rowCount, cols, getRow, src, onAction, lacksFields],
   );
-  const paste = useCallback(async () => {
-    if (!canPaste) {
-      if (readOnlyNotice) toast.message(readOnlyNotice);
-      return;
-    }
-    let text: string;
-    try {
-      text = await readClipboardText();
-    } catch (e) {
-      toast.error("Could not read the clipboard", { description: (e as Error).message });
-      return;
-    }
-    pasteText(text);
-  }, [canPaste, readOnlyNotice, pasteText]);
+  const paste = useCallback(
+    async (selectedCells = false) => {
+      if (!canPaste) {
+        if (readOnlyNotice) toast.message(readOnlyNotice);
+        return;
+      }
+      let text: string;
+      try {
+        text = await readClipboardText();
+      } catch (e) {
+        toast.error("Could not read the clipboard", { description: (e as Error).message });
+        return;
+      }
+      pasteText(text, selectedCells);
+    },
+    [canPaste, readOnlyNotice, pasteText],
+  );
 
   // ---- Quick Look --------------------------------------------------------
   const openQuickLook = useCallback(
@@ -1362,10 +1346,11 @@ export function DataGrid({
   useAction("grid.quick-look", active && quickLookKey ? () => openQuickLook() : null);
 
   useAction("grid.copy", active ? () => void copy() : null);
-  useAction("grid.copy-as", active ? openCopyMenu : null);
   // Edit ▸ Copy Cell Value: the same text the cell menu's Copy Cell Value copies.
   useAction("grid.copy-cell", active ? copyCellValue : null);
+  useAction("grid.copy-selected-cells", active ? () => void copyCells() : null);
   useAction("grid.paste", enabled ? () => void paste() : null);
+  useAction("grid.paste-selected", enabled ? () => void paste(true) : null);
 
   // ---- column header -------------------------------------------------------
   const fitColumn = useCallback(
@@ -1527,8 +1512,15 @@ export function DataGrid({
       focusGrid();
       if (contextClick) {
         setMenuTarget({ kind: "cell" });
+        // Inside the selection the rows stay selected; the clicked row takes the focus, so Quick
+        // Filter, Copy Cell Value and the foreign-key items act on it, not on a stale cell.
         if (!isRowSelected(selection, r))
           dispatch({ type: "selectRow", r, shift: false, meta: false });
+        else
+          dispatch({
+            type: "focus",
+            pos: { r, c: Math.min(selection.focus?.c ?? 0, Math.max(0, cols.length - 1)) },
+          });
         return;
       }
       if (e.button !== 0) return;
@@ -1541,7 +1533,16 @@ export function DataGrid({
       return;
     }
     const cell = cellFromEvent(target);
-    if (!cell) return;
+    if (!cell) {
+      // The blank area under the rows: the menu opens without a stale focused cell, so the items
+      // that act on a cell (Quick Filter, Copy Cell Value, Set Value…) are disabled.
+      if (contextClick) {
+        focusGrid();
+        setMenuTarget({ kind: "cell" });
+        dispatch({ type: "clear" });
+      }
+      return;
+    }
     focusGrid();
     if (contextClick) {
       // A right-click inside the selection keeps it (the menu works on every selected row) and
@@ -1693,7 +1694,6 @@ export function DataGrid({
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (
       editing ||
-      copyMenu ||
       quickMenu ||
       fkMenu ||
       (quickLook && !quickLook.detached) ||
@@ -1712,13 +1712,17 @@ export function DataGrid({
         e.preventDefault();
         void copy();
         return;
-      case "grid.copy-as":
+      case "grid.copy-selected-cells":
         e.preventDefault();
-        openCopyMenu();
+        void copyCells();
         return;
       case "grid.paste":
         e.preventDefault();
         void paste();
+        return;
+      case "grid.paste-selected":
+        e.preventDefault();
+        void paste(true);
         return;
       case "grid.toggle-detail":
         // Space shows the row detail; it never starts an edit with a space.
@@ -1780,8 +1784,12 @@ export function DataGrid({
         });
       }
       case "Tab":
-        // ⇥ / ⇧⇥ move the focused cell within its row.
         e.preventDefault();
+        if (!e.shiftKey && selection.focus && canEditCell(selection.focus)) {
+          startEdit(selection.focus);
+          return;
+        }
+        // ⇧⇥ moves back when no cell editor is open; readonly cells remain navigable with Tab.
         return dispatch({
           type: "move",
           dr: 0,
@@ -1792,7 +1800,6 @@ export function DataGrid({
       case "Escape":
         return dispatch({ type: "collapse" });
       case "Enter":
-      case "F2":
         if (!selection.focus) return;
         if (canEditCell(selection.focus)) {
           e.preventDefault();
@@ -1815,7 +1822,7 @@ export function DataGrid({
           dispatch({ type: "selectAll" });
         }
         return;
-      // Typing does not edit (TablePlus): ↩, F2 or a double-click do, so a stray key changes nothing.
+      // Typing does not edit (TablePlus): ↩, ⇥ or a double-click do, so a stray key changes nothing.
     }
   };
 
@@ -1982,10 +1989,6 @@ export function DataGrid({
     return out;
   };
 
-  /** Whether a selected row has staged changes (Discard Changes), checked when the menu opens. */
-  const selectionHasChanges = (): boolean =>
-    selectedRows(selectionRef.current).some((r) => !!getRow(r)?.status);
-
   // Selected rows get a full-row accent tint (row number included), selected columns a full-height
   // one, a cell range a tinted box with an accent border. Drawn above the cells, so staged
   // colours show through.
@@ -2065,7 +2068,7 @@ export function DataGrid({
   };
 
   const altClick = isMac ? "⌥Click" : "Alt+Click";
-  /** Row and value actions (Set Value, Insert / Duplicate / Delete, Discard Changes). */
+  /** Row and value actions (Set Value, Insert / Duplicate / Delete). */
   const canAct = editable && !!onAction;
   const focusedFks = focusedCol ? fksOf(focusedCol) : [];
   const openFkItem = focusedFks.length > 0 && focusedValue && focusedValue.t !== "null" && (
@@ -2180,6 +2183,8 @@ export function DataGrid({
                       "border-border bg-surface-2 text-foreground hover:bg-accent absolute top-0 flex h-full items-center justify-between gap-2 border-r border-b px-2 text-[12px] font-medium",
                       col.align === "right" && "flex-row-reverse",
                       reorder?.id === col.id && "opacity-50",
+                      jumpFlashId === col.id &&
+                        "bg-brand-soft text-brand ring-brand/50 ring-1 ring-inset",
                     )}
                     style={{ left: vc.start, width: vc.size }}
                   >
@@ -2332,48 +2337,6 @@ export function DataGrid({
                 }
               />
             )}
-            {copyMenu && selection.focus && (
-              <DropdownMenu open onOpenChange={(open) => !open && setCopyMenu(false)}>
-                <DropdownMenuTrigger asChild>
-                  <div
-                    aria-hidden
-                    className="pointer-events-none absolute size-0"
-                    style={{
-                      left: gutterW + (offsets[selection.focus.c] ?? 0),
-                      top: HEADER_H + (selection.focus.r + 1) * ROW_H,
-                    }}
-                  />
-                </DropdownMenuTrigger>
-                <DropdownMenuContent
-                  align="start"
-                  sideOffset={2}
-                  className="w-52"
-                  ref={copyMenuRef}
-                  onCloseAutoFocus={(e) => {
-                    e.preventDefault();
-                    focusGrid();
-                  }}
-                  onKeyDown={(e) => {
-                    e.stopPropagation();
-                    const n = /^\d$/.test(e.key) ? Number(e.key) : -1;
-                    const choice = n >= 0 ? copyChoices[n === 0 ? 9 : n - 1] : undefined;
-                    if (choice && !e.metaKey && !e.ctrlKey && !e.altKey) {
-                      e.preventDefault();
-                      setCopyMenu(false);
-                      void copyAs(choice);
-                    }
-                  }}
-                >
-                  <DropdownMenuLabel>Copy {plural(copyRows, "row")} as</DropdownMenuLabel>
-                  {copyChoices.map((choice, i) => (
-                    <DropdownMenuItem key={choice.label} onSelect={() => void copyAs(choice)}>
-                      {choice.label}
-                      {i < 10 && <DropdownMenuShortcut>{(i + 1) % 10}</DropdownMenuShortcut>}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            )}
             {quickMenu && selection.focus && (
               <DropdownMenu open onOpenChange={(open) => !open && setQuickMenu(null)}>
                 <DropdownMenuTrigger asChild>
@@ -2489,7 +2452,7 @@ export function DataGrid({
               }
               loadFull={
                 onLoadFullValue && quickLookCell.row.status !== "inserted"
-                  ? () => onLoadFullValue(quickLook!.r, quickLook!.source)
+                  ? (signal) => onLoadFullValue(quickLook!.r, quickLook!.source, signal)
                   : undefined
               }
             />
@@ -2661,83 +2624,73 @@ export function DataGrid({
         ) : (
           <>
             <ContextMenuItem disabled={!selection.focus} onSelect={() => openQuickLook()}>
-              <Maximize2 /> Quick Look Editor
+              Quick Look Editor
               {quickLookKey && <MenuKeys id="grid.quick-look" />}
             </ContextMenuItem>
-            <ContextMenuItem disabled={!selection.focus} onSelect={openRowDetail}>
-              <PanelRight /> Open Row Details
-              <MenuKeys id="grid.toggle-detail" />
-            </ContextMenuItem>
+            {canAct && (
+              <ContextMenuSub>
+                <ContextMenuSubTrigger disabled={!selection.focus}>Set Value</ContextMenuSubTrigger>
+                <ContextMenuSubContent className="w-44">
+                  <ContextMenuItem disabled={!settable.empty} onSelect={setEmpty}>
+                    EMPTY
+                    <MenuKeys id="grid.set-empty" />
+                  </ContextMenuItem>
+                  <ContextMenuItem disabled={!settable.null} onSelect={setNull}>
+                    NULL
+                    <MenuKeys id="grid.set-null" />
+                  </ContextMenuItem>
+                  <ContextMenuItem disabled={!settable.default} onSelect={setDefault}>
+                    DEFAULT
+                    <MenuKeys id="grid.set-default" />
+                  </ContextMenuItem>
+                  {settable.now && <ContextMenuItem onSelect={setNow}>{NOW_LABEL}</ContextMenuItem>}
+                  {settable.file && (
+                    <>
+                      <ContextMenuSeparator />
+                      <ContextMenuItem onSelect={setFile}>Add a File…</ContextMenuItem>
+                    </>
+                  )}
+                </ContextMenuSubContent>
+              </ContextMenuSub>
+            )}
             {onRefresh && (
               <ContextMenuItem onSelect={onRefresh}>
-                <RefreshCw /> Refresh
-                <ContextMenuShortcut>{formatCombo("Mod+Alt+R")}</ContextMenuShortcut>
+                Refresh
+                <MenuKeys id="view.refresh" />
               </ContextMenuItem>
             )}
             {(canPaste || canAct) && <ContextMenuSeparator />}
             {canPaste && (
               <ContextMenuItem onSelect={() => void paste()}>
-                <ClipboardPaste /> Paste
+                Paste
                 <MenuKeys id="grid.paste" />
+              </ContextMenuItem>
+            )}
+            {canPaste && (
+              <ContextMenuItem onSelect={() => void paste(true)}>
+                Paste to Selected Cells
+                <MenuKeys id="grid.paste-selected" />
               </ContextMenuItem>
             )}
             {canAct && (
               <>
                 <ContextMenuItem onSelect={newRow}>
-                  <Plus /> Add Row
+                  Add row
                   <MenuKeys id="grid.new-row" />
                 </ContextMenuItem>
-                <ContextMenuItem inset disabled={selectedCount === 0} onSelect={duplicateRows}>
+                <ContextMenuItem disabled={selectedCount === 0} onSelect={duplicateRows}>
                   Duplicate
                   <MenuKeys id="grid.duplicate-row" />
                 </ContextMenuItem>
-                <ContextMenuSub>
-                  <ContextMenuSubTrigger inset disabled={!selection.focus}>
-                    Set Value
-                    <MenuKeys id="grid.set-value" />
-                  </ContextMenuSubTrigger>
-                  <ContextMenuSubContent className="w-44">
-                    <ContextMenuItem disabled={!settable.empty} onSelect={setEmpty}>
-                      EMPTY
-                      <MenuKeys id="grid.set-empty" />
-                    </ContextMenuItem>
-                    <ContextMenuItem disabled={!settable.null} onSelect={setNull}>
-                      NULL
-                      <MenuKeys id="grid.set-null" />
-                    </ContextMenuItem>
-                    <ContextMenuItem disabled={!settable.default} onSelect={setDefault}>
-                      DEFAULT
-                      <MenuKeys id="grid.set-default" />
-                    </ContextMenuItem>
-                    {settable.now && (
-                      <ContextMenuItem onSelect={setNow}>{NOW_LABEL}</ContextMenuItem>
-                    )}
-                    {settable.file && (
-                      <>
-                        <ContextMenuSeparator />
-                        <ContextMenuItem onSelect={setFile}>Add a File…</ContextMenuItem>
-                      </>
-                    )}
-                  </ContextMenuSubContent>
-                </ContextMenuSub>
               </>
             )}
-            <ContextMenuSeparator />
+            {(canPaste || canAct || onRefresh) && <ContextMenuSeparator />}
             <ContextMenuItem disabled={copyRows === 0} onSelect={() => void copy()}>
-              <Copy /> Copy
+              Copy Rows
               <MenuKeys id="grid.copy" />
             </ContextMenuItem>
-            <ContextMenuItem inset disabled={!focusedValue} onSelect={copyCellValue}>
-              Copy Cell Value
-            </ContextMenuItem>
-            <ContextMenuItem inset disabled={!focusedCol} onSelect={copyColumnValues}>
-              Copy All Column Values
-            </ContextMenuItem>
             <ContextMenuSub>
-              <ContextMenuSubTrigger inset disabled={copyRows === 0}>
-                Copy Rows As
-                <MenuKeys id="grid.copy-as" />
-              </ContextMenuSubTrigger>
+              <ContextMenuSubTrigger disabled={copyRows === 0}>Copy Rows As</ContextMenuSubTrigger>
               <ContextMenuSubContent className="w-48">
                 {copyChoices.map((choice) => (
                   <ContextMenuItem key={choice.label} onSelect={() => void copyAs(choice)}>
@@ -2746,11 +2699,12 @@ export function DataGrid({
                 ))}
               </ContextMenuSubContent>
             </ContextMenuSub>
-            <ContextMenuItem inset disabled={!selection.focus} onSelect={() => void copyCells()}>
+            <ContextMenuItem disabled={!selection.focus} onSelect={() => void copyCells()}>
               Copy Selected Cells
+              <MenuKeys id="grid.copy-selected-cells" />
             </ContextMenuItem>
             <ContextMenuSub>
-              <ContextMenuSubTrigger inset disabled={!selection.focus}>
+              <ContextMenuSubTrigger disabled={!selection.focus}>
                 Copy Selected Cells As
               </ContextMenuSubTrigger>
               <ContextMenuSubContent className="w-48">
@@ -2761,12 +2715,13 @@ export function DataGrid({
                 ))}
               </ContextMenuSubContent>
             </ContextMenuSub>
+            <ContextMenuItem disabled={!focusedCol} onSelect={copyColumnValues}>
+              Copy All Column Values
+            </ContextMenuItem>
             {(canQuickFilter || openFkItem || joinItem) && <ContextMenuSeparator />}
             {canQuickFilter && (
               <ContextMenuSub>
-                <ContextMenuSubTrigger>
-                  <Filter /> Quick Filter
-                </ContextMenuSubTrigger>
+                <ContextMenuSubTrigger>Quick Filter</ContextMenuSubTrigger>
                 <ContextMenuSubContent className="max-w-80 min-w-48">
                   <QuickFilterItems
                     column={focusedCol}
@@ -2782,9 +2737,7 @@ export function DataGrid({
             {(onImport || onExportPage || onExportResult) && <ContextMenuSeparator />}
             {onImport && (
               <ContextMenuSub>
-                <ContextMenuSubTrigger>
-                  <FileUp /> Import
-                </ContextMenuSubTrigger>
+                <ContextMenuSubTrigger>Import</ContextMenuSubTrigger>
                 <ContextMenuSubContent className="w-44">
                   {IMPORT_ITEMS.map(({ kind, label }) => (
                     <ContextMenuItem
@@ -2806,7 +2759,7 @@ export function DataGrid({
                   afterMenuClose.current = onExportResult;
                 }}
               >
-                <FileDown /> Export Result…
+                Export result…
               </ContextMenuItem>
             ) : (
               onExportPage && (
@@ -2815,7 +2768,7 @@ export function DataGrid({
                     afterMenuClose.current = onExportPage;
                   }}
                 >
-                  <FileDown /> Export Current Page…
+                  Export current page…
                 </ContextMenuItem>
               )
             )}
@@ -2827,16 +2780,9 @@ export function DataGrid({
                   disabled={selectedCount === 0}
                   onSelect={deleteRows}
                 >
-                  <Trash2 /> Delete
-                  {/* ⌫ on a Mac keyboard; elsewhere the Delete key (both work, see onKeyDown). */}
-                  <ContextMenuShortcut>
-                    {formatCombo(isMac ? "Backspace" : "Delete")}
-                  </ContextMenuShortcut>
+                  Delete Rows
+                  <MenuKeys id="grid.delete-rows" />
                 </ContextMenuItem>
-                <DiscardChangesItem
-                  hasChanges={selectionHasChanges}
-                  onSelect={() => rowAction("revertRows")}
-                />
               </>
             )}
             {renderGridMenuExtensions(extensionContext)}

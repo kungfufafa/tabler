@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { create } from "zustand";
-import type { Driver } from "@/lib/ipc";
+import type { ConnectionTag, Driver } from "@/lib/ipc";
 import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
 import { workspaceKey } from "@/stores/session";
 import { useTabsStore } from "@/stores/tabs";
@@ -133,6 +133,9 @@ export interface WorkspaceEntry {
   color: string | null;
   driver: Driver;
   database: string | null;
+  /** The profile's environment tag (production, local, …). */
+  tag: ConnectionTag | null;
+  readOnly: boolean;
   tabCount: number;
 }
 
@@ -142,6 +145,7 @@ export function workspaceEntries(
   byId: Readonly<Record<string, OpenConnection>>,
   tabCounts: ReadonlyMap<string, number>,
   query = "",
+  tagOf: (profileId: string) => ConnectionTag | null = () => null,
 ): WorkspaceEntry[] {
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   return order.flatMap((id) => {
@@ -153,6 +157,8 @@ export function workspaceEntries(
       color: c.info.color,
       driver: c.info.driver,
       database: c.info.currentDatabase,
+      tag: tagOf(c.info.profileId),
+      readOnly: c.info.readOnly,
       tabCount: tabCounts.get(id) ?? 0,
     };
     const text = `${entry.name} ${entry.database ?? ""}`.toLowerCase();

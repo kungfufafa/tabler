@@ -446,6 +446,27 @@ describe("an encrypted SQLite file (Finder double-click, b336)", () => {
     await dropTemporary(qc, profile!.id);
   });
 
+  it("opens the workspace on the link's database, not the newest of the profile", async () => {
+    const qc = new QueryClient();
+    const pg = await createTemporary(
+      qc,
+      { driver: "postgres", host: "db.example.com", user: "u", database: "shop", name: "pg" },
+      null,
+      null,
+    );
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    const s = useConnectionsStore.getState();
+    s.add(info({ connectionId: "w1", profileId: pg!.id, currentDatabase: "shop" }));
+    s.add(info({ connectionId: "w2", profileId: pg!.id, currentDatabase: "blog" }));
+    s.setActive("w2");
+    const connect = vi.spyOn(ipc.connections, "connect");
+    expect(await connectProfile(qc, pg!.id, null, null)).toBe("w1");
+    expect(useConnectionsStore.getState().activeId).toBe("w1");
+    expect(connect).not.toHaveBeenCalled();
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    await dropTemporary(qc, pg!.id);
+  });
+
   it("does not ask for a key for other connect errors, nor for another driver", async () => {
     const qc = new QueryClient();
     const error = vi.spyOn(toast, "error").mockReturnValue(1);

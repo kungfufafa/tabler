@@ -20,6 +20,7 @@ use crate::drivers::{
 use crate::error::{AppError, ErrorPayload, ErrorPos};
 use crate::sqlgen::classify::StatementClass;
 use crate::sqlgen::dialect::DialectRef;
+use crate::sqlgen::search_path as schema_path;
 use crate::sqlgen::split::{SplitStatement, is_meta_command, leading_keywords};
 use crate::sqlgen::sql::{
     analyze_wrapper, code_only, explain_offset, is_single_statement, split_statements,
@@ -498,13 +499,31 @@ pub async fn query_limited(
     params: &[Value],
     limit: Option<Duration>,
 ) -> Result<ResultSet, AppError> {
-    if limit.is_none() {
-        return session.query(sql, params).await;
-    }
-    let slot = CancelSlot::default();
+    query_limited_by(session, sql, params, limit, None).await
+}
+
+/// [`query_limited`] that can also be stopped by the user: `cancel` is the slot registered under
+/// the load's query id (`ActiveQuery`), which `cancel_query` fires; the statement then fails with
+/// `Cancelled`.
+pub async fn query_limited_by(
+    session: &dyn DbSession,
+    sql: &str,
+    params: &[Value],
+    limit: Option<Duration>,
+    cancel: Option<&CancelSlot>,
+) -> Result<ResultSet, AppError> {
+    let own;
+    let slot = match cancel {
+        Some(slot) => slot,
+        None if limit.is_none() => return session.query(sql, params).await,
+        None => {
+            own = CancelSlot::default();
+            &own
+        }
+    };
     let (result, expired) = with_timeout(
         session,
-        &slot,
+        slot,
         limit,
         session.query_cancellable(sql, params, slot.clone()),
     )
@@ -578,6 +597,82 @@ pub async fn run_sql_inner(
     .await
 }
 
+/// The first cell of what `sql` returns, as text (`None`: it failed or returned nothing).
+async fn read_setting(session: &dyn DbSession, sql: &str) -> Option<String> {
+    let mut sink = CollectSink::default();
+    match session
+        .run_statement(sql, 1, &mut sink, CancelSlot::default())
+        .await
+    {
+        Ok(_) => {
+            let cell = sink
+                .sets
+                .into_iter()
+                .next()?
+                .rows
+                .into_iter()
+                .next()?
+                .into_iter()
+                .next()?;
+            Some(match cell {
+                Value::Null => String::new(),
+                other => other.as_text().unwrap_or_default(),
+            })
+        }
+        Err(e) => {
+            log::debug!("run schema: `{sql}` failed: {e}");
+            None
+        }
+    }
+}
+
+/// Makes `schema` (selected in the workspace) the first the run resolves unqualified names
+/// against, on a PostgreSQL editor session: its `search_path` becomes `"schema", <the old path>`
+/// for the run. Returns the old path to put back (`restore_run_schema`), or `None` when nothing was
+/// changed or nothing has to be undone: another dialect, the schema is already what names resolve
+/// to, the script sets the path itself, or the session would not answer (an aborted transaction:
+/// the run's statements fail on their own then). Runs with the editor held, so no other tab's run
+/// sees the changed path. The statements are quick and not the user's: they run on a slot of
+/// their own, unlogged.
+async fn apply_run_schema(session: &dyn DbSession, schema: &str, sql: &str) -> Option<String> {
+    if session.dialect() != SqlDialect::Postgres || schema_path::script_sets_path(sql) {
+        return None;
+    }
+    if read_setting(session, schema_path::CURRENT_SCHEMA).await? == schema {
+        return None;
+    }
+    let previous = read_setting(session, schema_path::SHOW_SEARCH_PATH).await?;
+    let set = match schema_path::apply(schema, &previous) {
+        Ok(set) => set,
+        Err(e) => {
+            log::debug!("run schema: {e}");
+            return None;
+        }
+    };
+    match session
+        .run_statement(&set, 1, &mut DiscardSink, CancelSlot::default())
+        .await
+    {
+        Ok(_) => Some(previous),
+        Err(e) => {
+            log::warn!("run schema: `{set}` failed: {e}");
+            None
+        }
+    }
+}
+
+/// Puts the `search_path` `apply_run_schema` replaced back, also after a cancelled run. A failure
+/// is logged only: the run's own results matter more.
+async fn restore_run_schema(session: &dyn DbSession, previous: &str) {
+    let sql = schema_path::restore(previous);
+    if let Err(e) = session
+        .run_statement(&sql, 1, &mut DiscardSink, CancelSlot::default())
+        .await
+    {
+        log::warn!("run schema: `{sql}` failed: {e}");
+    }
+}
+
 async fn run_statements(
     session: &dyn DbSession,
     sql: &str,
@@ -594,6 +689,10 @@ async fn run_statements(
     let mut results = Vec::with_capacity(statements.len());
     // Err: cancelled while waiting for another run; the first statement reports it.
     let editor = lock_editor_runs(session, cancel).await;
+    let run_schema = match (&options.schema, &editor) {
+        (Some(schema), Ok(_)) => apply_run_schema(session, schema, sql).await,
+        _ => None,
+    };
 
     for (index, st) in statements.iter().enumerate() {
         let span = StatementSpan {
@@ -727,6 +826,9 @@ async fn run_statements(
             break;
         }
     }
+    if let Some(previous) = run_schema {
+        restore_run_schema(session, &previous).await;
+    }
     drop(editor);
     emit(QueryEvent::Done {
         total_ms: run_started.elapsed().as_millis() as u64,
@@ -823,6 +925,20 @@ pub async fn explain_limited(
     cancel: &CancelSlot,
     limit: Option<Duration>,
 ) -> Result<ExplainResult, AppError> {
+    explain_in_schema(session, sql, mode, cancel, limit, None).await
+}
+
+/// `explain_limited` that resolves unqualified names against `schema` the way a run does
+/// (`RunOptions::schema`): on a PostgreSQL editor session the `search_path` is changed for the
+/// EXPLAIN and put back afterwards, also when it fails or is cancelled (`apply_run_schema`).
+pub async fn explain_in_schema(
+    session: &dyn DbSession,
+    sql: &str,
+    mode: ExplainMode,
+    cancel: &CancelSlot,
+    limit: Option<Duration>,
+    schema: Option<&str>,
+) -> Result<ExplainResult, AppError> {
     session.require(explain_feature(mode))?;
     let dialect = session.dialect();
     let statements = split_statements(dialect, sql);
@@ -836,6 +952,10 @@ pub async fn explain_limited(
     let (exec_sql, shift) = explain_text(session, &st.sql, mode)?;
     let mut sink = CollectSink::default();
     let _editor = lock_editor_runs(session, cancel).await?;
+    let run_schema = match schema {
+        Some(schema) => apply_run_schema(session, schema, &st.sql).await,
+        None => None,
+    };
     let started = Instant::now();
     let (outcome, expired) = with_timeout(
         session,
@@ -853,6 +973,9 @@ pub async fn explain_limited(
         ),
     )
     .await;
+    if let Some(previous) = run_schema {
+        restore_run_schema(session, &previous).await;
+    }
     // A MySQL `KILL` can end an EXPLAIN ANALYZE without an error, leaving a plan of a statement
     // that did not run to completion: past the limit that counts as timed out too.
     let outcome = match outcome {
@@ -872,13 +995,13 @@ pub async fn explain_limited(
 }
 
 /// Registers a running query's cancel slot under (connection, query id); removed on drop.
-struct ActiveQuery<'a> {
+pub(crate) struct ActiveQuery<'a> {
     state: &'a AppState,
     key: (Uuid, String),
 }
 
 impl<'a> ActiveQuery<'a> {
-    fn register(
+    pub(crate) fn register(
         state: &'a AppState,
         connection_id: Uuid,
         query_id: String,
@@ -1087,6 +1210,7 @@ pub async fn explain(
     mode: ExplainMode,
     query_id: Option<String>,
     timeout_secs: Option<u32>,
+    schema: Option<String>,
 ) -> Result<ExplainResult, AppError> {
     let conn = state.connection(connection_id).await?;
     let session = conn.session_for(explain_feature(mode)).await?;
@@ -1104,7 +1228,15 @@ pub async fn explain(
             None => None,
         };
         let limit = query_time_limit(&state.appdb, timeout_secs);
-        explain_limited(session.as_ref(), &sql, mode, &slot, limit).await
+        explain_in_schema(
+            session.as_ref(),
+            &sql,
+            mode,
+            &slot,
+            limit,
+            schema.as_deref(),
+        )
+        .await
     };
     let statement = split_statements(session.dialect(), &sql)
         .into_iter()
@@ -1603,6 +1735,9 @@ mod tests {
         autocommit: i64,
         /// MariaDB, whose `@@in_transaction` reports this.
         mariadb_in_tx: Option<i64>,
+        /// What `SHOW search_path` and `SELECT current_schema()` return.
+        search_path: &'static str,
+        current_schema: &'static str,
         log: std::sync::Mutex<Vec<String>>,
     }
 
@@ -1620,6 +1755,8 @@ mod tests {
                 cancel_during: None,
                 autocommit: 1,
                 mariadb_in_tx: None,
+                search_path: "\"$user\", public",
+                current_schema: "public",
                 log: Default::default(),
             }
         }
@@ -1697,6 +1834,22 @@ mod tests {
                 request_cancel(&cancel);
                 return Err(AppError::Cancelled);
             }
+            let one_text = match sql {
+                "SHOW search_path" => Some(self.search_path),
+                "SELECT current_schema()" => Some(self.current_schema),
+                _ => None,
+            };
+            if let Some(text) = one_text {
+                sink.begin_set(vec![ResultColumn {
+                    name: "setting".into(),
+                    data_type: "text".into(),
+                    kind: crate::types::schema::ValueKind::Text,
+                    nullable: None,
+                    table: None,
+                    origin: None,
+                }]);
+                let _ = sink.rows(vec![vec![Value::Text(text.into())]]);
+            }
             if let Some(vars) = sql.strip_prefix("SELECT @@") {
                 let row: Vec<Value> = vars
                     .split(", @@")
@@ -1750,6 +1903,174 @@ mod tests {
         fn is_mariadb(&self) -> bool {
             self.mariadb_in_tx.is_some()
         }
+    }
+
+    fn schema_options(schema: &str) -> RunOptions {
+        RunOptions {
+            schema: Some(schema.into()),
+            ..RunOptions::default()
+        }
+    }
+
+    /// The selected schema is the run's first search_path entry, and the session's own path is
+    /// back once the run is over.
+    #[tokio::test]
+    async fn a_postgres_run_resolves_names_in_the_selected_schema() {
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        let (results, _) = run(&session, "SELECT * FROM t", schema_options("sales")).await;
+        assert!(results[0].error.is_none());
+        assert_eq!(
+            session.log(),
+            [
+                "SELECT current_schema()",
+                "SHOW search_path",
+                "SET search_path TO \"sales\", \"$user\", public",
+                "SELECT * FROM t",
+                "SET search_path TO \"$user\", public",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_schema_name_is_quoted_and_the_path_restored_after_an_error() {
+        let mut session = Recorder::new(Dialect::Postgres, Some(false));
+        session.fail = Some("boom");
+        let (results, _) = run(
+            &session,
+            "SELECT boom",
+            schema_options("a\"; DROP TABLE t; --"),
+        )
+        .await;
+        assert!(results[0].error.is_some());
+        let log = session.log();
+        assert_eq!(
+            log[2],
+            "SET search_path TO \"a\"\"; DROP TABLE t; --\", \"$user\", public"
+        );
+        assert_eq!(log.last().unwrap(), "SET search_path TO \"$user\", public");
+    }
+
+    #[tokio::test]
+    async fn the_path_is_left_alone_when_nothing_needs_changing() {
+        // No schema selected.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        run(&session, "SELECT 1", RunOptions::default()).await;
+        assert_eq!(session.log(), ["SELECT 1"]);
+        // The selected schema is already where names resolve.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        run(&session, "SELECT 1", schema_options("public")).await;
+        assert_eq!(session.log(), ["SELECT current_schema()", "SELECT 1"]);
+        // The script sets the path itself.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        run(&session, "SET search_path = x", schema_options("sales")).await;
+        assert_eq!(session.log(), ["SET search_path = x"]);
+        // Another dialect has no such path.
+        let session = Recorder::new(Dialect::Mysql, Some(false));
+        run(&session, "SELECT 1", schema_options("sales")).await;
+        assert_eq!(session.log(), ["SELECT 1"]);
+    }
+
+    async fn explain_in(
+        session: &Recorder,
+        sql: &str,
+        mode: ExplainMode,
+        schema: Option<&str>,
+    ) -> Result<ExplainResult, AppError> {
+        explain_in_schema(session, sql, mode, &CancelSlot::default(), None, schema).await
+    }
+
+    /// Explain resolves names in the selected schema like a run, and puts the path back.
+    #[tokio::test]
+    async fn a_postgres_explain_resolves_names_in_the_selected_schema() {
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        explain_in(
+            &session,
+            "SELECT * FROM t",
+            ExplainMode::Plan,
+            Some("sales"),
+        )
+        .await
+        .unwrap();
+        let log = session.log();
+        assert_eq!(log.len(), 5, "{log:?}");
+        assert_eq!(log[0], "SELECT current_schema()");
+        assert_eq!(log[1], "SHOW search_path");
+        assert_eq!(log[2], "SET search_path TO \"sales\", \"$user\", public");
+        assert!(log[3].starts_with("EXPLAIN"), "{log:?}");
+        assert_eq!(log[4], "SET search_path TO \"$user\", public");
+    }
+
+    #[tokio::test]
+    async fn an_explain_restores_the_path_after_an_error() {
+        let mut session = Recorder::new(Dialect::Postgres, Some(false));
+        session.fail = Some("EXPLAIN");
+        let err = explain_in(
+            &session,
+            "SELECT * FROM t",
+            ExplainMode::Plan,
+            Some("sales"),
+        )
+        .await
+        .unwrap_err();
+        assert!(!matches!(err, AppError::Cancelled), "{err:?}");
+        let log = session.log();
+        assert_eq!(log[2], "SET search_path TO \"sales\", \"$user\", public");
+        assert_eq!(log.last().unwrap(), "SET search_path TO \"$user\", public");
+        // Cancelled while the EXPLAIN runs.
+        let mut session = Recorder::new(Dialect::Postgres, Some(false));
+        session.cancel_during = Some("EXPLAIN");
+        let err = explain_in(
+            &session,
+            "SELECT * FROM t",
+            ExplainMode::Plan,
+            Some("sales"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Cancelled), "{err:?}");
+        assert_eq!(
+            session.log().last().unwrap(),
+            "SET search_path TO \"$user\", public"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explain_leaves_the_path_alone_when_nothing_needs_changing() {
+        // No schema selected.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        explain_in(&session, "SELECT 1", ExplainMode::Plan, None)
+            .await
+            .unwrap();
+        assert_eq!(session.log().len(), 1);
+        // The selected schema is already where names resolve.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        explain_in(&session, "SELECT 1", ExplainMode::Plan, Some("public"))
+            .await
+            .unwrap();
+        let log = session.log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(log[0], "SELECT current_schema()");
+        // The statement sets the path itself.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        let _ = explain_in(
+            &session,
+            "SELECT set_config('search_path', 'x', false)",
+            ExplainMode::Plan,
+            Some("sales"),
+        )
+        .await;
+        assert!(
+            session
+                .log()
+                .iter()
+                .all(|s| !s.contains("SHOW search_path"))
+        );
+        // Another dialect has no such path.
+        let session = Recorder::new(Dialect::Mysql, Some(false));
+        explain_in(&session, "SELECT 1", ExplainMode::Plan, Some("sales"))
+            .await
+            .unwrap();
+        assert_eq!(session.log().len(), 1);
     }
 
     const PG_ANALYZE: &str = "EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT TEXT) DELETE FROM t";
@@ -2128,6 +2449,53 @@ mod tests {
             .find(|t| t.sql.contains("with recursive"))
             .unwrap();
         assert!(cancelled.error.is_some(), "{trace:?}");
+    }
+
+    /// A table load stopped through its slot (what `cancel_query` fires for the load's query id)
+    /// fails with `Cancelled` — not a time out — also without any query time limit, and leaves
+    /// the connection usable.
+    #[tokio::test]
+    async fn query_limited_by_stops_a_load_through_its_slot() {
+        let (session, _dir) = sqlite_session().await;
+        let slot = CancelSlot::default();
+        let started = Instant::now();
+        let stop = {
+            let slot = slot.clone();
+            let session = &session;
+            async move {
+                while !slot.is_armed() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let handle = crate::drivers::request_cancel(&slot).expect("armed");
+                session.cancel(handle).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(
+            query_limited_by(&session, ENDLESS, &[], None, Some(&slot)),
+            stop
+        );
+        assert!(
+            matches!(result, Err(AppError::Cancelled)),
+            "stopped: {result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let rs = session.query("select 41 + 1", &[]).await.unwrap();
+        assert_eq!(rs.rows, vec![vec![Value::Int(42)]]);
+    }
+
+    /// A Stop that arrives before the statement starts (the load is still reading metadata) is not
+    /// lost: the statement does not run.
+    #[tokio::test]
+    async fn query_limited_by_honours_a_stop_that_came_first() {
+        let (session, _dir) = sqlite_session().await;
+        let slot = CancelSlot::default();
+        assert!(crate::drivers::request_cancel(&slot).is_none());
+        let started = Instant::now();
+        let err = query_limited_by(&session, ENDLESS, &[], None, Some(&slot))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Cancelled), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

@@ -84,24 +84,24 @@ afterEach(() => {
 const tiles = async () =>
   within(await screen.findByRole("radiogroup", { name: "Database" }))
     .getAllByRole("radio")
-    .map((t) => t.textContent);
+    .map((t) => t.lastElementChild?.textContent);
 
 describe("the picker", () => {
   it("shows a lane's tile only when this build has its database", async () => {
     renderDialog();
-    expect(await tiles()).toEqual(["MsMySQL", "MaMariaDB", "SlSQLite", "PgPostgreSQL"]);
+    expect(await tiles()).toEqual(["MySQL", "MariaDB", "SQLite", "PostgreSQL"]);
   });
 
   it("lists every database of a fuller build, in the picker's order", async () => {
     built("mongodb", "cockroachdb");
     renderDialog();
     expect(await tiles()).toEqual([
-      "MsMySQL",
-      "MaMariaDB",
-      "SlSQLite",
-      "CrCockroach",
-      "PgPostgreSQL",
-      "MgMongoDB",
+      "MySQL",
+      "MariaDB",
+      "SQLite",
+      "Cockroach",
+      "PostgreSQL",
+      "MongoDB",
     ]);
   });
 
@@ -111,7 +111,7 @@ describe("the picker", () => {
     renderDialog();
     const search = await screen.findByRole("textbox", { name: "Search databases" });
     await user.type(search, "mongo");
-    expect(await tiles()).toEqual(["MgMongoDB"]);
+    expect(await tiles()).toEqual(["MongoDB"]);
     // The selection followed the search: the only match is the picked tile, and ↩ opens its form.
     expect(screen.getByRole("radio", { name: "MongoDB" })).toHaveAttribute("aria-checked", "true");
     await user.keyboard("{Enter}");

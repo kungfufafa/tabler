@@ -1,4 +1,4 @@
-import type { Dialect, Value } from "@/lib/ipc";
+import type { Dialect, ResultColumn, TableRef, Value } from "@/lib/ipc";
 import { isTauri } from "@/lib/ipc/transport";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
@@ -18,6 +18,25 @@ export interface CopyContext {
    * the spatial decoder writes MySQL's storage order (see `mysqlLongLat`).
    */
   mysqlLongLat?: boolean;
+}
+
+/** The table name INSERTs name when a result does not come from one single table. */
+export const INSERT_PLACEHOLDER_TABLE = "table_name";
+
+/**
+ * The table Copy as INSERT writes into for a query result: the one base table every column reads
+ * (schema included when the server tells it), else a placeholder name, never a guess from the first
+ * column (a join, a computed column or a view's columns have no single target).
+ */
+export function insertTarget(columns: readonly ResultColumn[]): TableRef {
+  let only: TableRef | null = null;
+  for (const c of columns) {
+    const t = c.origin?.table;
+    if (!t || (only && (only.name !== t.name || only.schema !== t.schema)))
+      return { schema: null, name: INSERT_PLACEHOLDER_TABLE };
+    only ??= t;
+  }
+  return only ?? { schema: null, name: INSERT_PLACEHOLDER_TABLE };
 }
 
 /**
@@ -176,8 +195,8 @@ const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]
 const UNQUOTED: ReadonlySet<Value["t"]> = new Set(["int", "bigInt", "float", "decimal", "bool"]);
 
 /**
- * "Copy All Column Values": one column's values as a comma-separated list, strings single-quoted
- * (a quote inside doubled) and numbers, booleans and NULL bare — ready for an `IN (…)` list.
+ * "Copy All Column Values": one column's values as a newline-separated list, strings single-quoted
+ * (a quote inside doubled) and numbers, booleans and NULL bare.
  */
 export function formatColumnValues(values: readonly Value[]): string {
   return values
@@ -186,7 +205,7 @@ export function formatColumnValues(values: readonly Value[]): string {
       if (text === null) return v.t === "default" ? "DEFAULT" : "NULL";
       return UNQUOTED.has(v.t) ? text : `'${text.replace(/'/g, "''")}'`;
     })
-    .join(", ");
+    .join("\n");
 }
 
 /**

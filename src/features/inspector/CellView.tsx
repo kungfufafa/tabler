@@ -1,12 +1,12 @@
 import { Copy, Download } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ValueKindIcon } from "@/components/TypeIcon";
 import { Button } from "@/components/ui/button";
 import { jsonError } from "@/features/datagrid/editors/json";
 import { Seg, Toggle } from "@/features/datagrid/quicklook/controls";
 import { readSortKeys, writeSortKeys } from "@/features/datagrid/quicklook/jsonPrefs";
 import { sortJsonKeys } from "@/features/datagrid/quicklook/jsonTree";
-import { ipc, type Value } from "@/lib/ipc";
+import { ipc, isCancelled, type Value } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { decodeBytesText, formatBytes } from "@/lib/values";
 import type { InspectedCell } from "@/stores/inspector";
@@ -38,11 +38,22 @@ export function CellView({ cell }: { cell: InspectedCell }) {
   const [sortKeys, setSortKeys] = useState(() => readSortKeys("cell"));
   const sortable = shown.t === "json" && jsonError(shown.v) === null;
 
+  // The load in flight is cancelled when the value is no longer wanted: another cell is shown,
+  // the inspector closes, or Cancel is pressed.
+  const loading = useRef<AbortController | null>(null);
+  useEffect(() => () => loading.current?.abort(), [fetchId]);
+  const cancelLoad = () => loading.current?.abort();
+
   const loadFull = async () => {
     if (!fetch || !fetchId) return;
+    loading.current?.abort();
+    const load = new AbortController();
+    loading.current = load;
     setFull({ id: fetchId, status: "loading" });
     try {
-      const v = await ipc.browse.cell(fetch.connectionId, fetch.table, fetch.key, fetch.column);
+      const v = await ipc.browse.cell(fetch.connectionId, fetch.table, fetch.key, fetch.column, {
+        signal: load.signal,
+      });
       // Never present a preview as the full value (Copy would silently copy only part of it).
       if (v.t === "bytes" && v.v.truncated) {
         setFull({
@@ -54,7 +65,14 @@ export function CellView({ cell }: { cell: InspectedCell }) {
       }
       setFull({ id: fetchId, status: "done", value: v });
     } catch (e) {
+      // A cancelled load is not a failure: show nothing, and let it be started again.
+      if (isCancelled(e) || load.signal.aborted) {
+        setFull((prev) => (prev?.id === fetchId && prev.status === "loading" ? null : prev));
+        return;
+      }
       setFull({ id: fetchId, status: "error", error: (e as Error).message });
+    } finally {
+      if (loading.current === load) loading.current = null;
     }
   };
 
@@ -109,6 +127,11 @@ export function CellView({ cell }: { cell: InspectedCell }) {
           >
             <Download />
             Load Full Value
+          </Button>
+        )}
+        {current?.status === "loading" && (
+          <Button variant="ghost" size="xs" onClick={cancelLoad}>
+            Cancel
           </Button>
         )}
       </div>

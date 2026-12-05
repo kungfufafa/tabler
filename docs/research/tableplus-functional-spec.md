@@ -31,10 +31,11 @@ behaviour that only applies to some drivers.
 ## 0. Global map (menus, toolbar, window anatomy)
 
 - [ ] Menu bar menus: **TablePlus, File, Edit, View, Connection, Plugins, Navigate, Window, Help** — #2491 (screenshot, 2021); the older order put Plugins before Navigate/View — #331 (screenshot). The native menu is on by default — [docs/menu](https://docs.tableplus.com/gui-tools/the-interface/menu)
+- Newer Windows runtime observation (TablePlus 27.2, 2026-11-06): root menus were **File, Edit, View, Tools, Connection, Plugins, Navigate, Language, Settings…, Help**; the File submenu included **Open file…**, **New workspace…**, **Reopen last closed workspace…**, Import and Close. See the [paired transfer-flow notes](tableplus-windows-2026-11-06-transfer/flow-log.md) and W11 audit. The older public macOS screenshots above show a different menu generation/platform.
 - [ ] File menu items: Open…, Open Recent ▸, New Connection…, New Workspace ⌘N, New SQL Viewer ⇧⌘O, Reload Workspace ⌘R, Backup…, Restore…, Export…, Import ▸, Close — #331 (screenshot, 2018)
 - [ ] Help menu: search field, Changelogs, **Enable SSH Debug log**, Private message…, Report bug & feedback — #2491 (screenshot); the debug-log item is also covered in [docs/troubleshooting](https://docs.tableplus.com/utilities/troubleshooting) and [blog: failed SSH](https://tableplus.com/blog/2018/10/failed-to-connect-via-ssh-tableplus.html), which calls it "Enable SSH & Bash Script Log"
-- [ ] Connection menu: View Using Encoding…, User Management…, Process List…, Reconnect, Disconnect — [docs/working-with-table/table](https://docs.tableplus.com/gui-tools/working-with-table/table), [docs/user-management](https://docs.tableplus.com/gui-tools/user-management), [docs/query-editor/untitled](https://docs.tableplus.com/query-editor/untitled), #2756, b160 (adds Disconnect). A later issue calls it "Tool(s) → Process List…" — #3289
-- [ ] Window menu: Move Tab to new Window — [docs/multi-tabs](https://docs.tableplus.com/gui-tools/the-interface/multi-tabs-workspaces-windows). Main menu has "Copy Cell Value" — b700. "Close all Tabs" — b354
+- [ ] Older public sources put View Using Encoding…, User Management…, and Process List… under Connection — [docs/working-with-table/table](https://docs.tableplus.com/gui-tools/working-with-table/table), [docs/user-management](https://docs.tableplus.com/gui-tools/user-management), [docs/query-editor/untitled](https://docs.tableplus.com/query-editor/untitled), #2756, b160 (adds Disconnect). The newer Windows 27.2 runtime observation puts Process List, User Management, Metrics Board, Show Diagram and Manage Plugins under Tools; Connection keeps encoding, reconnect and disconnect. A later issue calls it "Tool(s) → Process List…" — #3289.
+- [ ] Window menu: Move Tab to new Window — [docs/multi-tabs](https://docs.tableplus.com/gui-tools/the-interface/multi-tabs-workspaces-windows). Main menu has "Copy Cell Value" — b700. The tab menu also has "Close all Tabs" — b354.
 - [ ] Toolbar, left → right:
   - Action control (Discard / Preview / Commit)
   - Safe-mode lock button
@@ -250,12 +251,12 @@ Sources for the list: [docs/safe-mode](https://docs.tableplus.com/gui-tools/code
   - Double-click an item to open it pinned.
   - Right-click → **Open in new tab** always opens a new tab.
   - Holding ⌘ while opening from Open Anything opens a new tab.
-- [ ] Tab context menu: **Rename Tab**, **Close tab**, **Close other tabs**, **Close tabs to the right**. "Close all Tabs" is also in the main menu (b354) — [docs/multi-tabs](https://docs.tableplus.com/gui-tools/the-interface/multi-tabs-workspaces-windows)
+- [ ] Tab context menu: **New Tab**, **Close Tab**, **Close other Tabs**, **Close Tabs to the Right**, **Close all Tabs**, **Rename Tab** — [docs/multi-tabs](https://docs.tableplus.com/gui-tools/the-interface/multi-tabs-workspaces-windows)
 - [ ] ⌘T opens a new tab. Since b388 / 2021 it opens an **SQL Query** tab; the pref "Command + T should open" offers SQL Query Editor tab / empty tab — #3778, #1427, #3583 (screenshot)
 - [ ] ⌘W closes the tab. ⌘1…9 jumps to a tab. ⌘[ / ⌘] move to the previous/next tab — [docs/shortcut-keys](https://docs.tableplus.com/utilities/shortcut-keys)
 - [ ] Back/forward navigation (b586). Split the **workspace** horizontally (b586) and split the screen to the right with ⌘⇧D (b600) — b586, b600
 - [ ] One table can be open in several tabs (b182). Item tabs are not closed when the schema changes (b546)
-- [ ] Restore session: "**Reopen closed workspaces at startup**" (pref). Auto-restore of recently closed workspaces has been on by default since b556 — [docs/manage-connections](https://docs.tableplus.com/gui-tools/manage-connections), [docs/application](https://docs.tableplus.com/preferences/general/application), b240, b556
+- [x] Restore session: "**Reopen closed workspaces at startup**" (pref). Auto-restore of recently closed workspaces has been on by default since b556; Tabler now also defaults to restoring previous workspaces — [docs/manage-connections](https://docs.tableplus.com/gui-tools/manage-connections), [docs/application](https://docs.tableplus.com/preferences/general/application), b240, b556
 - [ ] SQL tabs restore on reopen per the "Auto Save SQL Query Tab" setting (§5.1); b632 added an option to restore all SQL Query tabs — #3626 (screenshot), b632
 
 ### 2.2 Left sidebar — top bar and tabs
@@ -290,19 +291,22 @@ Sources for the list: [docs/safe-mode](https://docs.tableplus.com/gui-tools/code
 
 ### 2.4 Sidebar item context menu (table / view)
 
-Order from #1464 and #1702 (screenshots, 2019–2020):
+Latest observed order in TablePlus Windows 27.2 (2026-11-06; [menu screenshot](tableplus-windows-2026-11-06-transfer/screenshots/01-table-context.jpeg)); the older #1464 / #1702 captures (2019–2020) show a previous order:
 
 - [ ] **Open in new tab**
 - [ ] **Open structure**
 - [ ] **Item overview** (older label "Overview items")
+- [ ] **Show diagram** (older notes call this "Generate diagram")
 - [ ] **Copy name** (applies to every selected item)
 - [ ] **Pin to top**
-- [ ] **Export…** (all selected items)
-- [ ] **Import ▸** with **From CSV…** and **From SQL Dump…** — [docs/import-and-export](https://docs.tableplus.com/gui-tools/import-and-export)
+- [ ] **Export ▸**: **Export Tables…** (`Ctrl+Shift+E`) and **Export this Table with Column Selection…** — [submenu screenshot](tableplus-windows-2026-11-06-transfer/screenshots/02-export-submenu.jpeg)
+- [ ] **Import ▸** with **From CSV…**, **From JSON…** and **From SQL dump…** — [docs/import-and-export](https://docs.tableplus.com/gui-tools/import-and-export)
 - [ ] **New ▸**
+- [ ] **Copy Script As ▸ CREATION / DROP / TRUNCATE / Laravel Migration**. Originally the Dump Table plugin, later "copy as creation". Only the clicked table is used — [docs/plugin](https://docs.tableplus.com/utilities/plugin), #3619, #3495, #3467
 - [ ] **Clone…** — duplicates the table (structure + data, Sequel-Pro style). It drops FKs and cannot choose a target schema — #2388, #1680, #2519, #3573
 - [ ] **Truncate…** ⌥⌫
 - [ ] **Delete…** ⌘⌫ (the docs also allow just pressing Delete) — [docs/table](https://docs.tableplus.com/gui-tools/working-with-table/table)
+- [x] **Rename is not a sidebar shortcut or menu action** in the current TablePlus shortcut list; rename through Structure's **Name** field and commit with ⌘S — [Shortcut Keys](https://tableplus.com/docs/utilities/shortcut-keys), [Table Basics](https://tableplus.com/docs/gui-tools/working-with-table/table).
 - [ ] Delete/truncate modifiers — #155, #1459, #1216, b233, b270, #3216, #3242:
   - plain Delete = drop
   - ⌥⌫ = truncate
@@ -311,8 +315,6 @@ Order from #1464 and #1702 (screenshots, 2019–2020):
   - The right-click Truncate dialog offers "disable foreign key check" and Cascade. The shortcut skips the dialog.
   - One statement is generated per table.
 - [ ] Truncate and Delete are **staged** and need ⌘S to commit — [docs/table](https://docs.tableplus.com/gui-tools/working-with-table/table)
-- [ ] **Copy Script As ▸ CREATION / DROP / TRUNCATE / Laravel Migration**. Originally the Dump Table plugin, later "copy as creation". Only the clicked table is used — [docs/plugin](https://docs.tableplus.com/utilities/plugin), #3619, #3495, #3467
-- [ ] **Generate diagram** (Diagram plugin, "create diagram from selected items"). A native diagram was added in b718 — #636, #2012, b718
 - [ ] Functions/procedures: open, **Delete** (or the Delete key) — [docs/function](https://docs.tableplus.com/gui-tools/database-objects/function), [docs/procedure](https://docs.tableplus.com/gui-tools/database-objects/procedure)
 
 ---
@@ -358,18 +360,19 @@ Order from #1464 and #1702 (screenshots, 2019–2020):
   - **Set Value ⌥↩ ▸**
   - Copy ⌘C, **Copy Cell Value**, **Copy All Column Values**, Copy Rows As ▸
   - Quick Filter ▸
-- [ ] **Copy Rows As ▸**: Plain text, JSON, HTML, Markdown table, CSV, CSV with header ("CSV include fields name"), SQL Insert statement, plus "copy as Raw" (b160) — [docs/row](https://docs.tableplus.com/gui-tools/working-with-table/row), #3915, b160, b200
+- [x] Cell context menu, TablePlus Windows 27.2 (observed 2026-11-06) — [grid screenshot](tableplus-windows-2026-11-06-transfer/screenshots/14-grid-context-menu.jpeg): Quick Look Editor, Set Value, Refresh, Paste, **Paste to Selected Cells** (`Ctrl+Shift+V`), Add row, Duplicate, Copy Rows / Copy Rows As, Copy Selected Cells / Copy Selected Cells As, Copy All Column Values, Quick Filter, Import, Export current page…, Delete Rows. Per-row discard is not offered; discard all staged changes from the toolbar or Edit menu — [Discard changes](https://tableplus.com/docs/gui-tools/code-review-and-safemode/discard-changes).
+- [x] **Copy Rows As ▸**, TablePlus Windows 27.2 (observed 2026-11-06): Plain Text, JSON, Markdown Table, TSV, TSV with Header, CSV, CSV with Header, INSERT Statement — [screenshot](tableplus-windows-2026-11-06-transfer/screenshots/16-copy-rows-formats.jpeg). Older public docs list HTML and Raw; those are not present in this current menu.
   - It respects the visible/selected columns (b174) and the current column order — #866, #1010
   - The CSV delimiter follows Preferences → CSV default options (so it can produce TSV) — #3651
   - Insert statements are split into ~250 KB chunks — #1645
 - [ ] "Copy Columns" / "Copy All Column Values" copies one column as a comma-separated list, single-quoted for strings (b314). Later behaviour changed to newline-separated — #350, #951, #3923
 - [ ] ⌘C copies rows in an internal CSV-like format that keeps NULL vs EMPTY. ⌘V pastes them as **new rows** and keeps PK values. ⌘D duplicates and clears auto-increment PKs — #1043, #1355, #1491, [docs/row](https://docs.tableplus.com/gui-tools/working-with-table/row)
-- [ ] ⌘⇧C copies the cell value (b446) **⚠ conflict**: the docs list ⌘⇧C as "Toggle console log"
-- [ ] Paste into existing rows/columns is not supported (FR) — #3857
+- [ ] Current TablePlus docs assign ⌘⇧C to **Copy Selected Cells** and ⌃⌘C to the console log; the 2019 b446 cell-value shortcut is historical — [row docs](https://tableplus.com/docs/gui-tools/working-with-table/row), [shortcut docs](https://tableplus.com/docs/utilities/shortcut-keys)
+- [ ] **Paste to Selected Cells** (⌘⇧V / `Ctrl+Shift+V`) starts at the selected range's top-left; values outside the range are skipped and reported — [row docs](https://tableplus.com/docs/gui-tools/working-with-table/row)
 
 ### 3.4 Editing cells and rows
 
-- [ ] Double-click a cell (or Enter) to edit inline. Tab moves to the next cell while editing. Changes are **staged** (modified cells tangerine/yellow, new rows green, deleted rows red) until ⌘S — [docs/row](https://docs.tableplus.com/gui-tools/working-with-table/row), [blog: customize-colors](https://tableplus.com/blog/2019/10/customize-colors.html), [docs/shortcut-keys](https://docs.tableplus.com/utilities/shortcut-keys)
+- [ ] Double-click a cell, press Return, or press Tab to edit inline. Tab in the editor saves and moves to the next cell. Changes are **staged** (modified cells tangerine/yellow, new rows green, deleted rows red) until ⌘S — [docs/row](https://tableplus.com/docs/gui-tools/working-with-table/row), [Shortcut Keys](https://tableplus.com/docs/utilities/shortcut-keys), [blog: customize-colors](https://tableplus.com/blog/2019/10/customize-colors.html)
 - [ ] Insert a row with **+ Row**, ⌘I, or double-click the blank area. Delete with the Delete key or right-click **Delete** — [docs/row](https://docs.tableplus.com/gui-tools/working-with-table/row), #1923
 - [ ] **Set Value ⌥↩ ▸** — #2459 (screenshot), #1951, #2205, #100, b360:
   - **EMPTY**, **NULL**, **DEFAULT**, **Add a file…** (load a file into a blob)
@@ -631,7 +634,7 @@ Order from #1464 and #1702 (screenshots, 2019–2020):
   - **Convert NULL to EMPTY** ☑
   - **Convert line break to space** ☐
   - **Put field names in the first row** ☑
-  - **Delimiter** (`,` / Tab / `;`)
+  - **Delimiter** (`,` / Tab / `;` / **Custom…** single character; transfer screenshot)
   - **Swap**/quote: `"`, `'`, Space, **Quote if needed** (default since b222)
   - **Line break** (`\n`, `\r\n`, `\r`)
   - **Decimal** (`.` / `,`)
@@ -661,16 +664,17 @@ Order from #1464 and #1702 (screenshots, 2019–2020):
   - **matching strategy** dropdown: Match Columns by Name and Order (default) / … – Case insensitive / Match Columns by Name / … – Case insensitive / Match Columns by Order
   - a per-column header dropdown mapping each CSV column to a table column or **Do not import**
   - status line "CSV n columns, table m columns, matched k columns"
-  - **Delimiter**, **Quote**, **Encoding** (utf8 …)
+  - **Delimiter** (comma, semicolon, Tab or custom), **Quote** (double, single or custom),
+    **Encoding** (utf8 …) — [Import & Export](https://tableplus.com/docs/gui-tools/import-and-export)
   - **Insert option**: **STOP ON ERROR** / **REPLACE** (MY) / **UPDATE ON DUPLICATE** — "update rows from CSV" (b402)
   - **Cancel**, **Import**
 - [ ] CSV semantics — #1523, #3691, #3200, #1780, #1264, b164:
   - quoted `""` = EMPTY; unquoted empty → EMPTY/NULL (inconsistent across builds)
-  - "Autodetect column datatype" when creating a table
+  - detect column types or create all columns as text when creating a table
   - rows are imported in chunks (no ignore-and-continue)
   - the console is suppressed during import
   - error details are shown
-- [ ] **Import SQL dump**: the app parses and sends statements (with a preview → Continue step). It falls back to ASCII / Windows-1252 if the file isn't UTF-8 (b154). Opens .gz files (b182). Not the native binaries; for big or complex dumps use Restore — [blog: import-export](https://tableplus.com/blog/2018/10/import-export-database.html), #1551, #3446
+- [ ] **Import SQL dump**: the wizard previews the first 100,000 characters, lets the user choose encoding, and starts with **Ignore errors and continue** off; **Import** runs the statements. Gzip is supported. Not the native binaries; for big or complex dumps use Restore — [Import & Export](https://tableplus.com/docs/gui-tools/import-and-export)
 - [ ] Press ⌘R after an import to reload — [docs/getting-started](https://docs.tableplus.com/getting-started)
 - [ ] Paste CSV/TSV straight into the grid (⌘V) as a lightweight import — #224, #1541
 
@@ -710,7 +714,7 @@ Order from #1464 and #1702 (screenshots, 2019–2020):
 
 ### 8.2 Users and privileges
 
-- [ ] Opened from **Connection → User Management…** or the toolbar button — [docs/user-management](https://docs.tableplus.com/gui-tools/user-management), [blog: manage users](https://tableplus.com/blog/2019/08/how-to-manage-user-mysql-tableplus-gui.html), b170
+- [ ] Opened from **Tools → User Management…** in the newer Windows menu, or the toolbar button; older docs call it Connection → User Management… — [docs/user-management](https://docs.tableplus.com/gui-tools/user-management), [blog: manage users](https://tableplus.com/blog/2019/08/how-to-manage-user-mysql-tableplus-gui.html), b170
 - [ ] The docs say MySQL only; PostgreSQL user management arrived in b348 and PG table privileges in b718
 - [ ] Left: list of users with **+** / **−** buttons (delete is also on right-click) — [docs/user-management](https://docs.tableplus.com/gui-tools/user-management), [blog: build 270](https://tableplus.com/blog/2019/10/whats-new-in-build-270.html), b194, #3859
 - [ ] Right side:
@@ -725,7 +729,7 @@ Order from #1464 and #1702 (screenshots, 2019–2020):
 
 ### 8.3 Process list / running queries
 
-- [ ] **Connection → Process List…** (⌘.) shows the "Running queries" window: select a query → **Kill**. It uses a separate connection — [docs/query-editor/untitled](https://docs.tableplus.com/query-editor/untitled), #343, #1875, b600, #3768
+- [ ] **Tools → Process List…** (⌘.) in the newer Windows menu shows the "Running queries" window: select a query → **Kill**. Older docs say Connection → Process List…; it uses a separate connection — [docs/query-editor/untitled](https://docs.tableplus.com/query-editor/untitled), #343, #1875, b600, #3768
   - Older builds showed only TablePlus's own queries. MySQL needs `information_schema.processlist` access — #1332
   - Database filter (b600); column sort (2025)
 - [ ] Killing unresponsive queries works for PG and MySQL (b233 and later) — #619, #783
@@ -765,7 +769,7 @@ Tabs (2023+): **General, Locations, Fonts & Colors, Security, Keymap** — #3583
 - [ ] Use loading wallpaper ☑ — [docs/application](https://docs.tableplus.com/preferences/general/application)
 - [ ] Receive Beta Updates ☐ — [docs/application](https://docs.tableplus.com/preferences/general/application)
 - [ ] Turn off auto update and update notification ☐ — [docs/application](https://docs.tableplus.com/preferences/general/application)
-- [ ] Reopen closed workspaces at startup (☑ default since b556) — [docs/application](https://docs.tableplus.com/preferences/general/application), b556
+- [x] Reopen closed workspaces at startup (☑ default since b556) — [docs/application](https://docs.tableplus.com/preferences/general/application), b556
 
 **General → Table Data**
 
@@ -849,7 +853,8 @@ Primary sources: [docs/shortcut-keys](https://docs.tableplus.com/utilities/short
 | ⇧⌘⌫          | Discard pending changes                                                                                                    | Workspace                                                                             |
 | ⌘T           | New tab (SQL Query by default)                                                                                             | Workspace; #3778                                                                      |
 | ⌘L           | Plugin manager                                                                                                             | Workspace                                                                             |
-| ⇧⌘C          | Toggle console log (docs) **⚠** also "Copy cell value" (b446); blog lists ⌃⌘C for console                                  | Workspace                                                                             |
+| ⌃⌘C          | Toggle console log; Windows uses Ctrl+Shift+C (grid scope copies selected cells)                                           | Workspace                                                                             |
+| ⇧⌘C          | Copy Selected Cells                                                                                                        | Table Data                                                                            |
 | ⌘.           | Cancel / Process List (blog, #343); docs label: "Run custom script"                                                        | Workspace                                                                             |
 | ⌘R           | Reload workspace (whole workspace, incl. enums since 2024)                                                                 | Workspace; #2462, #2630                                                               |
 | ⌥⌘R †        | Reload current tab / Refresh (grid menu)                                                                                   | b222, #2459                                                                           |
@@ -920,11 +925,11 @@ Primary sources: [docs/shortcut-keys](https://docs.tableplus.com/utilities/short
 
 ### 11.3 Console log
 
-- [ ] Toggle with ⇧⌘C or the toolbar. It records executed queries, with a filter for **Meta queries only / Data queries only / All queries** and a clear (trash) button. It has syntax highlighting (b320), and its show/hide state is remembered (b228) — [docs/console-log](https://docs.tableplus.com/gui-tools/the-interface/console-log), b125
+- [ ] Toggle with ⌃⌘C or the toolbar. It records executed queries, with a filter for **Meta queries only / Data queries only / All queries** and a clear (trash) button. It has syntax highlighting (b320), and its show/hide state is remembered (b228) — [docs/console-log](https://docs.tableplus.com/gui-tools/the-interface/console-log), [shortcut docs](https://tableplus.com/docs/utilities/shortcut-keys), b125
 
 ### 11.4 Plugins (⌘L, JavaScript)
 
-- [ ] **Plugin → Manage Plugins…** (⌘L) — [docs/plugin](https://docs.tableplus.com/utilities/plugin), #44, #636, #2012, b330, org repos
+- [ ] **Tools → Manage Plugins…** (⌘L) in the newer Windows menu; older docs call it Plugin → Manage Plugins… — [docs/plugin](https://docs.tableplus.com/utilities/plugin), #44, #636, #2012, b330, org repos
   - Official plugins:
     - **SQL Formatter** (Plugin → SQL Format, ⌃I)
     - **Dump Table** (Copy Script As: CREATION / DROP / TRUNCATE / Laravel Migration)

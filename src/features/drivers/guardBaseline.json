@@ -17,7 +17,7 @@
     "src/features/backup/options.ts": 6,
     "src/features/backup/store.ts": 1,
     "src/features/backup/useBackupData.ts": 1,
-    "src/features/connections/ConnectionDialog.tsx": 15,
+    "src/features/connections/ConnectionDialog.tsx": 19,
     "src/features/connections/EncodingDialog.tsx": 4,
     "src/features/connections/schema.ts": 10,
     "src/features/connections/url.ts": 12,

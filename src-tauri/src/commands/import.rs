@@ -19,7 +19,8 @@ use crate::commands::connections::{connect_password, connect_timeout};
 use crate::drivers::{self, CancelSlot, ConnectTarget, DbSession, request_cancel};
 use crate::error::AppError;
 use crate::import::{
-    preview_csv, preview_dump, preview_json, run_csv_import, run_json_import, run_sql_import,
+    preview_csv, preview_dump_with_encoding, preview_json, run_csv_import, run_json_import,
+    run_sql_import_with_encoding,
 };
 use crate::state::{AppState, Connection};
 use crate::types::caps::Feature;
@@ -27,7 +28,7 @@ use crate::types::driver::Location;
 use crate::types::import::{
     CsvImportProgress, CsvImportReport, CsvImportRequest, CsvPreview, CsvPreviewRequest,
     ImportTarget, JsonImportRequest, JsonPreview, JsonPreviewRequest, SqlDumpPreview,
-    SqlDumpPreviewRequest, SqlImportProgress, SqlImportReport, SqlImportRequest,
+    SqlDumpPreviewRequest, SqlImportProgress, SqlImportReport, SqlImportRequest, TextEncoding,
 };
 
 struct Running {
@@ -242,21 +243,32 @@ pub async fn preview_sql_dump(
     state: State<'_, AppState>,
     connection_id: Uuid,
     req: SqlDumpPreviewRequest,
+    encoding: Option<TextEncoding>,
 ) -> Result<SqlDumpPreview, AppError> {
-    preview_sql_dump_on(&state, connection_id, req).await
+    preview_sql_dump_with_encoding_on(&state, connection_id, req, encoding).await
 }
 
 /// The body of [`preview_sql_dump`], callable without a Tauri runtime.
+#[cfg(test)]
 pub(crate) async fn preview_sql_dump_on(
     state: &AppState,
     connection_id: Uuid,
     req: SqlDumpPreviewRequest,
 ) -> Result<SqlDumpPreview, AppError> {
+    preview_sql_dump_with_encoding_on(state, connection_id, req, None).await
+}
+
+pub(crate) async fn preview_sql_dump_with_encoding_on(
+    state: &AppState,
+    connection_id: Uuid,
+    req: SqlDumpPreviewRequest,
+    encoding: Option<TextEncoding>,
+) -> Result<SqlDumpPreview, AppError> {
     let dialect = state
         .session(connection_id)
         .await?
         .core_dialect(Feature::ImportSqlDump)?;
-    tokio::task::spawn_blocking(move || preview_dump(&req.path, dialect))
+    tokio::task::spawn_blocking(move || preview_dump_with_encoding(&req.path, dialect, encoding))
         .await
         .map_err(|e| AppError::internal(format!("preview task failed: {e}")))?
 }
@@ -337,16 +349,28 @@ pub async fn import_sql_dump(
     state: State<'_, AppState>,
     connection_id: Uuid,
     req: SqlImportRequest,
+    encoding: Option<TextEncoding>,
     on_progress: Channel<SqlImportProgress>,
 ) -> Result<SqlImportReport, AppError> {
-    import_sql_dump_on(&state, connection_id, req, on_progress).await
+    import_sql_dump_with_encoding_on(&state, connection_id, req, encoding, on_progress).await
 }
 
 /// The body of [`import_sql_dump`], callable without a Tauri runtime.
+#[cfg(test)]
 pub(crate) async fn import_sql_dump_on(
     state: &AppState,
     connection_id: Uuid,
     req: SqlImportRequest,
+    on_progress: Channel<SqlImportProgress>,
+) -> Result<SqlImportReport, AppError> {
+    import_sql_dump_with_encoding_on(state, connection_id, req, None, on_progress).await
+}
+
+pub(crate) async fn import_sql_dump_with_encoding_on(
+    state: &AppState,
+    connection_id: Uuid,
+    req: SqlImportRequest,
+    encoding: Option<TextEncoding>,
     on_progress: Channel<SqlImportProgress>,
 ) -> Result<SqlImportReport, AppError> {
     let conn = state.connection(connection_id).await?;
@@ -367,9 +391,10 @@ pub(crate) async fn import_sql_dump_on(
     let session = dump_session(state, &conn).await?;
     registered.set_session(session.clone());
     log::info!("import {} (SQL dump) started", req.import_id);
-    let report = run_sql_import(
+    let report = run_sql_import_with_encoding(
         session.as_ref(),
         &req,
+        encoding,
         slot,
         move |p| {
             if let Err(e) = on_progress.send(p) {

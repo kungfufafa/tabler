@@ -1,7 +1,12 @@
 import { useState } from "react";
 import { Input } from "@/components/ui/input";
-import { Segmented } from "@/features/settings/controls";
-import { mono } from "./glyph";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { CSV_DECIMALS, decimalProblem, isCustomDecimal } from "./options";
 
 /**
@@ -32,11 +37,10 @@ export function DecimalChoice({
   return (
     <div className="flex flex-col items-start gap-1">
       <div className="flex items-center gap-2">
-        <Segmented<string>
-          id={id}
+        <Select
           value={other ? "other" : value}
-          onChange={(v) => {
-            if (v === "other") {
+          onValueChange={(next) => {
+            if (next === "other") {
               setOther(true);
               // The field starts empty: choosing "Other…" is not a choice of a character yet.
               if (commitInvalid && !isCustomDecimal(value)) {
@@ -46,13 +50,28 @@ export function DecimalChoice({
               return;
             }
             setOther(false);
-            onChange(v);
+            onChange(next);
           }}
-          options={[
-            ...CSV_DECIMALS.map((d) => ({ ...d, label: mono(d.label) })),
-            { value: "other", label: "Other…", title: "Another single character" },
-          ]}
-        />
+        >
+          <SelectTrigger id={id} size="sm" aria-label="Decimal" className="w-32 text-xs">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {CSV_DECIMALS.map((decimal) => (
+              <SelectItem
+                key={decimal.value}
+                value={decimal.value}
+                title={decimal.title}
+                className="text-xs"
+              >
+                {decimal.label}
+              </SelectItem>
+            ))}
+            <SelectItem value="other" title="Another single character" className="text-xs">
+              Other…
+            </SelectItem>
+          </SelectContent>
+        </Select>
         {other && (
           <Input
             aria-label="Custom decimal separator"

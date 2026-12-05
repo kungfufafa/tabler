@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { toast } from "sonner";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { ConnectionUrlDialog } from "./ConnectionUrlDialog";
 import { ExportConnectionsDialog } from "./ExportConnectionsDialog";
@@ -14,7 +13,7 @@ import { profileKeys, useProfiles } from "./useConnections";
 import { useOpenProfile } from "./openProfile";
 import { ipc } from "@/lib/ipc";
 import { listenEvent } from "@/lib/ipc/events";
-import { registerWindowWork, useTabsStore } from "@/stores/tabs";
+import { registerWindowWork } from "@/stores/tabs";
 
 /** "New Group…" / "Rename Group…", with the groups it must not clash with. */
 function GroupDialogHost() {
@@ -68,7 +67,6 @@ export function ConnectionDialogHost() {
     let disposed = false;
     let stop: (() => void) | undefined;
     void listenEvent("connection:form-result", (event) => {
-      if (event.notice) toast.success(event.notice);
       void (async () => {
         await queryClient.invalidateQueries({ queryKey: profileKeys.all });
         await queryClient.fetchQuery({
@@ -109,13 +107,6 @@ export function ConnectionDialogHost() {
       stop?.();
     };
   }, []);
-  // Owned picker/form windows stay above this window and would cover its close prompt.
-  const closePromptShown = useTabsStore((s) => s.closeRequest?.kind === "window");
-  useEffect(() => {
-    if (!closePromptShown) return;
-    void ipc.windows.hideConnectionChildren(true).catch(() => undefined);
-    return () => void ipc.windows.hideConnectionChildren(false).catch(() => undefined);
-  }, [closePromptShown]);
   useEffect(
     () =>
       registerWindowWork(() =>

@@ -87,37 +87,31 @@ pub mod shell {
     /// Menu items that run a renderer action: (action id = menu item id, label, accelerator).
     const MENU_ACTIONS: &[(&str, &str, &str)] = &[
         ("settings.open", "Settings…", "CmdOrCtrl+,"),
-        // File ▸ New Window (TablePlus ⌘N; New Connection… has no key).
-        ("window.new", "New Window", "CmdOrCtrl+N"),
-        ("tab.new-query", "New Query Tab", "CmdOrCtrl+T"),
-        ("query.open", "Open SQL File…", "CmdOrCtrl+O"),
+        // File ▸ New Workspace (TablePlus ⌘N / Ctrl+N).
+        ("window.new", "New Workspace", "CmdOrCtrl+N"),
+        ("tab.new-query", "New Tab", "CmdOrCtrl+T"),
+        ("query.open", "Open…", "CmdOrCtrl+O"),
         // Ctrl+W with no tab left closes the window on macOS only (TablePlus for Windows keeps it).
-        (
-            "tab.close",
-            mac_or("Close Tab / Window", "Close Tab"),
-            "CmdOrCtrl+W",
-        ),
-        ("tab.close-all", "Close All Tabs", "CmdOrCtrl+Shift+W"),
-        ("tab.reopen", "Reopen Closed Tab", "CmdOrCtrl+Shift+T"),
+        ("tab.close", "Close", "CmdOrCtrl+W"),
         ("export.open", "Export…", "CmdOrCtrl+Shift+E"),
         // File ▸ New SQL Viewer (TablePlus ⇧⌘O); the connection manager has no key.
         ("sqlviewer.new", "New SQL Viewer", "CmdOrCtrl+Shift+O"),
         ("palette.open", "Open Anything…", "CmdOrCtrl+P"),
-        ("palette.databases", "Switch Database…", "CmdOrCtrl+K"),
+        ("palette.databases", "Open a Database…", "CmdOrCtrl+K"),
         (
             "palette.connections",
-            "Switch Connection…",
+            "Open a Connection…",
             "CmdOrCtrl+Shift+K",
         ),
         (
             "view.data",
             "Data",
-            mac_or("CmdOrCtrl+Ctrl+[", "CmdOrCtrl+Alt+["),
+            mac_or("CmdOrCtrl+Ctrl+[", "CmdOrCtrl+Alt+Shift+["),
         ),
         (
             "view.structure",
             "Structure",
-            mac_or("CmdOrCtrl+Ctrl+]", "CmdOrCtrl+Alt+]"),
+            mac_or("CmdOrCtrl+Ctrl+]", "CmdOrCtrl+Alt+Shift+]"),
         ),
         ("ui.toggle-sidebar", "Toggle Sidebar", "CmdOrCtrl+0"),
         (
@@ -128,22 +122,26 @@ pub mod shell {
         (
             "ui.toggle-console",
             "Toggle Console Log",
-            "CmdOrCtrl+Shift+C",
+            mac_or("CmdOrCtrl+Ctrl+C", "CmdOrCtrl+Shift+C"),
         ),
         ("workspace.reload", "Reload Workspace", "CmdOrCtrl+R"),
-        ("view.refresh", "Refresh", "CmdOrCtrl+Alt+R"),
+        ("view.refresh", "Reload Current Tab", "CmdOrCtrl+Alt+R"),
         ("connection.reconnect", "Reconnect", "CmdOrCtrl+Shift+R"),
+        ("connection.disconnect", "Disconnect", "CmdOrCtrl+Alt+."),
+        ("grid.commit", "Commit", "CmdOrCtrl+S"),
+        ("grid.preview", "Preview", "CmdOrCtrl+Shift+P"),
+        ("grid.discard", "Discard", "CmdOrCtrl+Shift+Backspace"),
         ("admin.process-list", "Process List…", "CmdOrCtrl+."),
         ("workspace.show", "Show Workspaces", "CmdOrCtrl+Shift+\\"),
         (
             "workspace.next",
             "Select Next Workspace",
-            mac_or("CmdOrCtrl+Ctrl+Right", "CmdOrCtrl+Alt+Right"),
+            "CmdOrCtrl+Shift+]",
         ),
         (
             "workspace.prev",
             "Select Previous Workspace",
-            mac_or("CmdOrCtrl+Ctrl+Left", "CmdOrCtrl+Alt+Left"),
+            "CmdOrCtrl+Shift+[",
         ),
         // File: the SQL editor's save items.
         (
@@ -163,18 +161,21 @@ pub mod shell {
         ),
         ("query.split", "Split Pane", "CmdOrCtrl+Shift+D"),
         // Edit: the data grid's items with keys of their own.
-        ("grid.delete-rows", "Delete Rows", "CmdOrCtrl+Backspace"),
+        ("grid.delete-rows", "Delete", mac_or("Backspace", "Delete")),
         ("grid.set-null", "NULL", "CmdOrCtrl+Shift+N"),
-        ("grid.copy-as", "Copy Rows As…", "CmdOrCtrl+Alt+C"),
-        ("grid.quick-look", "Quick Look", "CmdOrCtrl+Enter"),
         // View.
         ("grid.columns", "Columns", "CmdOrCtrl+Alt+F"),
         ("grid.filter", "Filters", "CmdOrCtrl+F"),
+        (
+            "query.toggle-results",
+            "Toggle Query Results Pane",
+            mac_or("Ctrl+`", "CmdOrCtrl+`"),
+        ),
         // Navigate.
-        ("tab.back", "Back", mac_or("Ctrl+-", "Alt+Left")),
+        ("tab.back", "Go Back", mac_or("Ctrl+-", "Alt+Left")),
         (
             "tab.forward",
-            "Forward",
+            "Go Forward",
             mac_or("Ctrl+Shift+-", "Alt+Right"),
         ),
         ("tab.next", "Select Next Tab", "CmdOrCtrl+]"),
@@ -188,53 +189,71 @@ pub mod shell {
         ("tab.goto-7", "Tab 7", "CmdOrCtrl+7"),
         ("tab.goto-8", "Tab 8", "CmdOrCtrl+8"),
         ("tab.goto-9", "Last Tab", "CmdOrCtrl+9"),
-        ("ui.next-pane", "Select Next Pane", "CmdOrCtrl+Shift+]"),
-        ("ui.prev-pane", "Select Previous Pane", "CmdOrCtrl+Shift+["),
+        ("ui.next-pane", "Select Next Pane", "CmdOrCtrl+Alt+]"),
+        ("ui.prev-pane", "Select Previous Pane", "CmdOrCtrl+Alt+["),
         // Window: the app lock (Settings ▸ Security ▸ Passcode).
         (
             "app.lock",
             "Lock Tabler",
             mac_or("CmdOrCtrl+Ctrl+L", "CmdOrCtrl+Alt+L"),
         ),
-        // Plugins ▸ Manage Plugins… (TablePlus ⌘L).
+        // Tools ▸ Manage Plugins… (TablePlus ⌘L).
         ("plugins.manage", "Manage Plugins…", "CmdOrCtrl+L"),
+        ("query.run-current", "Run Current Query", "CmdOrCtrl+Enter"),
+        ("query.run", "Run All Queries", "CmdOrCtrl+Shift+Enter"),
     ];
 
-    /// Menu items without a keyboard shortcut (TablePlus gives them none): (action id, label).
+    /// Menu items without a native accelerator: (action id, label).
     /// Also the items whose keys are context-dependent and belong to another menu item here
-    /// (⌘I Beautify / Insert Row, ⇧⌘D Split Pane / Split Right, ⇧⌘C Copy Cell Value / the console
-    /// log, ⌘D the editor's next occurrence): the page resolves those keys by focus
+    /// (⌘I Beautify / Insert Row, ⇧⌘D Split Pane / Split Right, Windows' ⇧⌘C selected-cell copy /
+    /// the console log, ⌘D the editor's next occurrence): the page resolves those keys by focus
     /// (`MENU_UNBOUND_ACTIONS` in useNativeMenu.ts).
     const PLAIN_MENU_ACTIONS: &[(&str, &str)] = &[
         // The app menu (Help elsewhere): looks for a newer build (`crate::updater`).
         ("app.check-updates", "Check for Updates…"),
-        ("connection.new", "New Connection…"),
-        // File ▸ New Workspace (the connection picker); File ▸ Connection Manager.
-        ("workspace.new", "New Workspace"),
+        // The renderer resolves Ctrl/Cmd+L by focus (Jump in a grid, Manage Plugins elsewhere).
+        ("grid.jump-column", "Jump…"),
+        // Tools ▸ Search in database… (TablePlus Windows 27.2): no default key.
+        ("palette.search-database", "Search in Database…"),
+        // View ▸ font size (TablePlus Windows 27.2): the keys belong to the SQL editor's scope.
+        ("query.font-bigger", "Increase Font Size"),
+        ("query.font-smaller", "Decrease Font Size"),
+        ("connection.new", "New…"),
+        ("connection.edit", "Edit…"),
+        // File ▸ Connection Manager.
         ("ui.launcher", "Connection Manager"),
-        // Edit ▸ Copy Cell Value: ⇧⌘C in a grid (the page decides by focus; the console log has
-        // the menu's ⇧⌘C everywhere else).
-        ("grid.copy-cell", "Copy Cell Value"),
+        (
+            "workspace.reopen-last-closed",
+            "Reopen last closed workspace…",
+        ),
+        // Selected-cell copy/paste use renderer-scoped shortcuts; Copy Selected Cells also
+        // conflicts with the console key on Windows.
+        ("grid.copy-selected-cells", "Copy Selected Cells"),
+        ("grid.paste-selected", "Paste to Selected Cells"),
         ("window.move-tab", "Move Tab to New Window"),
         // ⇧⌘D outside the SQL editor (inside it the same key is Split Pane); no accelerator here
         // because Split Pane has it.
-        ("workspace.split-right", "Split Right"),
+        ("workspace.split-right", "Split Pane Right"),
         ("backup.open", "Backup…"),
         ("restore.open", "Restore…"),
+        ("diagram.open", "Show Diagram"),
         ("admin.users", "User Management…"),
         ("metrics.open", "Metrics Board"),
-        ("connection.disconnect", "Disconnect"),
         ("connection.encoding", "View Using Encoding…"),
         ("import.csv", "From CSV…"),
         ("import.json", "From JSON…"),
-        ("import.sql", "From SQL Dump…"),
+        ("import.sql", "From SQL dump…"),
         ("query.save-as", "Save SQL As…"),
-        ("grid.new-row", "Insert Row"),
-        ("grid.duplicate-row", "Duplicate Row"),
+        ("grid.new-row", "Add Row"),
+        ("grid.duplicate-row", "Duplicate Rows"),
         ("grid.set-empty", "EMPTY"),
         ("grid.set-default", "DEFAULT"),
         ("grid.set-now", "Now (local time)"),
     ];
+
+    /// Menu labels that expose an existing renderer action from another root menu.
+    /// File ▸ Close and Navigate ▸ Close Tab are two TablePlus entries for the same command.
+    pub const MENU_ACTION_ALIASES: &[(&str, &str)] = &[("navigate.close-tab", "tab.close")];
 
     /// The renderer action a menu item id stands for; `None` for predefined items and Quit.
     pub fn menu_action(id: &str) -> Option<&'static str> {
@@ -247,6 +266,12 @@ pub mod shell {
                     .iter()
                     .find(|(action, _)| *action == id)
                     .map(|(action, _)| *action)
+            })
+            .or_else(|| {
+                MENU_ACTION_ALIASES
+                    .iter()
+                    .find(|(menu_id, _)| *menu_id == id)
+                    .map(|(_, action)| *action)
             })
     }
 
@@ -284,9 +309,10 @@ pub mod shell {
             .build()
     }
 
-    /// App / File / Edit / View / Connection / Navigate / Window, TablePlus's menu bar. Edit keeps
-    /// the predefined items: they are what makes ⌘C / ⌘V / ⌘Z work in text fields on macOS.
-    /// Elsewhere there is no app menu: Settings and Exit end File, About ends Help.
+    /// App / File / Edit / View / Tools / Connection / Plugins / Navigate / Window, following
+    /// TablePlus's menu bar. Edit keeps the predefined items: they make ⌘C / ⌘V / ⌘Z work in text
+    /// fields on macOS.
+    /// Elsewhere there is no app menu: Exit ends File, Settings is a root item, About ends Help.
     #[cfg(desktop)]
     pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         let name = app.package_info().name.clone();
@@ -321,11 +347,7 @@ pub mod shell {
             .build()?;
         let file = SubmenuBuilder::new(app, "File")
             .item(&action_item(app, "window.new")?)
-            .item(&action_item(app, "connection.new")?)
-            .item(&action_item(app, "workspace.new")?)
-            .item(&action_item(app, "sqlviewer.new")?)
-            .item(&action_item(app, "workspace.reload")?)
-            .item(&action_item(app, "tab.new-query")?)
+            .item(&action_item(app, "workspace.reopen-last-closed")?)
             .item(&action_item(app, "query.open")?)
             .item(&crate::recent::submenu(app)?)
             .separator()
@@ -333,9 +355,7 @@ pub mod shell {
             .item(&action_item(app, "query.save-selection")?)
             .item(&action_item(app, "query.add-to-queries")?)
             .separator()
-            .item(&action_item(app, "tab.close")?)
-            .item(&action_item(app, "tab.close-all")?)
-            .item(&action_item(app, "tab.reopen")?)
+            .item(&action_item(app, "sqlviewer.new")?)
             .separator()
             .item(&action_item(app, "backup.open")?)
             .item(&action_item(app, "restore.open")?)
@@ -347,19 +367,26 @@ pub mod shell {
                     .item(&action_item(app, "import.sql")?)
                     .build()?,
             )
+            .separator()
+            .item(&action_item(app, "tab.close")?)
+            .separator()
             .item(&action_item(app, "ui.launcher")?);
         #[cfg(not(target_os = "macos"))]
-        let file = file
-            .separator()
-            .item(&action_item(app, "settings.open")?)
-            .separator()
-            .item(&quit);
+        let file = file.separator().item(&quit);
         let file = file.build()?;
+        #[cfg(not(target_os = "macos"))]
+        let settings = action_item(app, "settings.open")?;
         // The SQL editor's items, then the data grid's (TablePlus resolves the shared keys by
         // focus; so does the page, see `PLAIN_MENU_ACTIONS`).
         let edit = SubmenuBuilder::new(app, "Edit")
             .undo()
             .redo()
+            .separator()
+            .item(&action_item(app, "grid.commit")?)
+            .item(&action_item(app, "grid.discard")?)
+            .item(&action_item(app, "grid.preview")?)
+            .item(&action_item(app, "grid.new-row")?)
+            .item(&action_item(app, "grid.duplicate-row")?)
             .separator()
             .cut()
             .copy()
@@ -372,8 +399,6 @@ pub mod shell {
             .item(&action_item(app, "query.comment-block")?)
             .item(&action_item(app, "query.split")?)
             .separator()
-            .item(&action_item(app, "grid.new-row")?)
-            .item(&action_item(app, "grid.duplicate-row")?)
             .item(&action_item(app, "grid.delete-rows")?)
             .item(
                 &SubmenuBuilder::new(app, "Set Value")
@@ -383,50 +408,75 @@ pub mod shell {
                     .item(&action_item(app, "grid.set-now")?)
                     .build()?,
             )
-            .item(&action_item(app, "grid.copy-cell")?)
-            .item(&action_item(app, "grid.copy-as")?)
-            .item(&action_item(app, "grid.quick-look")?)
+            .item(&action_item(app, "grid.copy-selected-cells")?)
+            .item(&action_item(app, "grid.paste-selected")?)
             .build()?;
         let view = SubmenuBuilder::new(app, "View")
-            .item(&action_item(app, "palette.open")?)
-            .item(&action_item(app, "palette.databases")?)
-            .item(&action_item(app, "palette.connections")?)
-            .separator()
-            .item(&action_item(app, "view.data")?)
-            .item(&action_item(app, "view.structure")?)
-            .separator()
             .item(&action_item(app, "grid.columns")?)
             .item(&action_item(app, "grid.filter")?)
             .separator()
             .item(&action_item(app, "ui.toggle-sidebar")?)
             .item(&action_item(app, "ui.toggle-inspector")?)
             .item(&action_item(app, "ui.toggle-console")?)
-            .item(&action_item(app, "workspace.show")?)
-            .item(&action_item(app, "workspace.split-right")?)
-            .item(&action_item(app, "metrics.open")?)
             .separator()
-            .item(&action_item(app, "view.refresh")?)
+            .item(&action_item(app, "query.font-bigger")?)
+            .item(&action_item(app, "query.font-smaller")?)
             .separator()
+            .item(&action_item(app, "query.toggle-results")?)
             .item(&PredefinedMenuItem::fullscreen(app, None)?)
+            .build()?;
+        // TablePlus's Tools menu: utilities previously split between View and Connection.
+        let tools = SubmenuBuilder::new(app, "Tools")
+            .item(&action_item(app, "admin.process-list")?)
+            .item(&action_item(app, "palette.search-database")?)
+            .item(&action_item(app, "diagram.open")?)
+            .item(&action_item(app, "metrics.open")?)
+            .item(&action_item(app, "admin.users")?)
+            .separator()
+            .item(&action_item(app, "plugins.manage")?)
             .build()?;
         // TablePlus's Connection menu.
         let connection = SubmenuBuilder::new(app, "Connection")
+            .item(&action_item(app, "connection.new")?)
+            .item(&action_item(app, "connection.edit")?)
+            .separator()
+            .item(&action_item(app, "palette.databases")?)
+            .item(&action_item(app, "palette.connections")?)
+            .separator()
+            .item(&action_item(app, "query.run-current")?)
+            .item(&action_item(app, "query.run")?)
+            .separator()
             .item(&action_item(app, "connection.encoding")?)
             .separator()
-            .item(&action_item(app, "admin.process-list")?)
-            .item(&action_item(app, "admin.users")?)
+            .item(&action_item(app, "workspace.reload")?)
+            .item(&action_item(app, "view.refresh")?)
             .separator()
             .item(&action_item(app, "connection.reconnect")?)
             .item(&action_item(app, "connection.disconnect")?)
             .build()?;
-        // Plugins ▸ Manage Plugins…, the enabled plugins' commands, Open Plugins Folder.
-        let plugins = crate::plugins::menu::build(app, &action_item(app, "plugins.manage")?)?;
+        // Plugins ▸ the enabled plugins' commands and Open Plugins Folder.
+        let plugins = crate::plugins::menu::build(app)?;
         let mut go_to_tab = SubmenuBuilder::new(app, "Go to Tab");
         for n in 1..=9 {
             go_to_tab = go_to_tab.item(&action_item(app, &format!("tab.goto-{n}"))?);
         }
+        let navigate_close = MenuItemBuilder::with_id("navigate.close-tab", "Close Tab")
+            .accelerator("CmdOrCtrl+W")
+            .build(app)?;
         // TablePlus's Navigate menu (and Keymap ▸ Navigate).
         let navigate = SubmenuBuilder::new(app, "Navigate")
+            .item(&action_item(app, "palette.open")?)
+            .item(&action_item(app, "grid.jump-column")?)
+            .separator()
+            .item(&action_item(app, "tab.new-query")?)
+            .item(&navigate_close)
+            .separator()
+            .item(&action_item(app, "view.data")?)
+            .item(&action_item(app, "view.structure")?)
+            .separator()
+            .item(&action_item(app, "workspace.split-right")?)
+            .item(&action_item(app, "workspace.show")?)
+            .separator()
             .item(&action_item(app, "tab.back")?)
             .item(&action_item(app, "tab.forward")?)
             .separator()
@@ -440,6 +490,7 @@ pub mod shell {
             .item(&action_item(app, "ui.next-pane")?)
             .item(&action_item(app, "ui.prev-pane")?)
             .build()?;
+        #[cfg(target_os = "macos")]
         let window = SubmenuBuilder::new(app, "Window")
             .minimize()
             .item(&PredefinedMenuItem::maximize(app, None)?)
@@ -468,10 +519,14 @@ pub mod shell {
                 &file,
                 &edit,
                 &view,
+                &tools,
                 &connection,
                 &plugins,
                 &navigate,
+                #[cfg(target_os = "macos")]
                 &window,
+                #[cfg(not(target_os = "macos"))]
+                &settings,
                 &help,
             ])
             .build()
@@ -826,6 +881,7 @@ pub mod shell {
         #[test]
         fn maps_menu_items_to_renderer_actions() {
             assert_eq!(menu_action("tab.new-query"), Some("tab.new-query"));
+            assert_eq!(menu_action("navigate.close-tab"), Some("tab.close"));
             assert_eq!(menu_action("settings.open"), Some("settings.open"));
             assert_eq!(menu_action("view.refresh"), Some("view.refresh"));
             assert_eq!(menu_action("backup.open"), Some("backup.open"));
@@ -841,7 +897,7 @@ pub mod shell {
                 Some("connection.disconnect")
             );
             assert_eq!(menu_action(QUIT_ITEM_ID), None);
-            assert_eq!(menu_action("grid.commit"), None);
+            assert_eq!(menu_action("grid.commit"), Some("grid.commit"));
             assert_eq!(menu_action(""), None);
             // Every entry has a label and an accelerator, and ids are unique.
             for (i, (id, label, accel)) in MENU_ACTIONS.iter().enumerate() {
@@ -904,6 +960,10 @@ pub mod shell {
             renderer.sort();
             rust.sort();
             assert_eq!(renderer, rust);
+            for (menu_id, action_id) in MENU_ACTION_ALIASES {
+                assert_eq!(menu_action(menu_id), Some(*action_id));
+                assert!(renderer.iter().any(|id| id == action_id));
+            }
             for id in list("export const MENU_UNBOUND_ACTIONS") {
                 assert!(
                     PLAIN_MENU_ACTIONS.iter().any(|(plain, _)| *plain == id),
@@ -1209,7 +1269,6 @@ pub fn run() {
             commands::app::window_open_connection_picker,
             commands::app::window_select_connection_kind,
             commands::app::window_close_connection_picker,
-            commands::app::window_hide_connection_children,
             commands::app::window_connection_picker_action,
             commands::app::window_open_connection_form,
             commands::app::window_take_connection_form_kind,

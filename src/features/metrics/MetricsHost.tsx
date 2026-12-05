@@ -23,7 +23,7 @@ registerToolTab<MetricsParams>(METRICS_TOOL, {
 
 /**
  * App-wide host of the Metrics Board: the `metrics.open` action (toolbar Metrics Board,
- * View ▸ Metrics Board, ⌘P "Metrics Board") opens the active connection's board tab.
+ * Tools ▸ Metrics Board, ⌘P "Metrics Board") opens the active connection's board tab.
  */
 export function MetricsHost() {
   const activeId = useConnectionsStore((s) => s.activeId);

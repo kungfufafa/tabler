@@ -7,6 +7,8 @@ import type { ConnectionTag, Driver, SafeModeLevel } from "@/lib/ipc";
 export interface PromptTarget {
   profileId: string;
   name: string;
+  /** The database (and, for a file database, its file name) the connection is on. */
+  database: string | null;
   driver: Driver;
   tag: ConnectionTag | null;
   level: SafeModeLevel;

@@ -112,7 +112,7 @@ describe("SettingsDialog", () => {
       "duplicate",
     );
     expect(within(dialog).getByText("Duplicate Row")).toBeInTheDocument();
-    expect(within(dialog).queryByText("New Query Tab")).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("New Tab")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Global")).not.toBeInTheDocument();
 
     // Esc clears a non-empty search before it closes the dialog.
@@ -228,7 +228,6 @@ describe("SettingsDialog", () => {
     const user = userEvent.setup();
     const background = {
       "tab.goto-1": vi.fn(),
-      "tab.close-all": vi.fn(),
       "tab.new-query": vi.fn(),
       "ui.toggle-sidebar": vi.fn(),
     } satisfies Partial<Record<ActionId, () => void>>;

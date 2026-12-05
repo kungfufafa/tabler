@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 use tauri::State;
 use uuid::Uuid;
 
-use super::query::{query_limited, query_time_limit, timed_out_as_error, with_timeout_by};
+use super::query::{
+    ActiveQuery, query_limited_by, query_time_limit, timed_out_as_error, with_timeout_by,
+};
 use crate::drivers::postgres::decode::text_to_value;
 use crate::drivers::{CancelSlot, DbSession, Session};
 use crate::error::AppError;
@@ -82,13 +84,16 @@ fn decode_rows(
 
 /// Loads a page of a table's rows. The load runs under the query time out (Settings ▸ Connections;
 /// `timeout_secs` overrides it, 0 = no limit): a statement still running past it is cancelled on
-/// the server and the call fails with `QUERY_TIMEOUT`.
+/// the server and the call fails with `QUERY_TIMEOUT`. With a `query_id` the load is registered
+/// like an editor run: `cancel_query` stops it (`CANCELLED`), which the grid does when the page
+/// is abandoned or the user presses Stop.
 #[tauri::command]
 pub async fn browse_table(
     state: State<'_, AppState>,
     connection_id: Uuid,
     req: BrowseRequest,
     timeout_secs: Option<u32>,
+    query_id: Option<String>,
 ) -> Result<BrowsePage, AppError> {
     if req.limit == 0 || req.limit > 10_000 {
         return Err(AppError::InvalidInput(
@@ -97,14 +102,40 @@ pub async fn browse_table(
     }
     let conn = state.connection(connection_id).await?;
     let limit = query_time_limit(&state.appdb, timeout_secs);
-    browse_rows(&conn, &req, limit).await
+    let slot = CancelSlot::default();
+    let _active = register_load(&state, connection_id, query_id, &slot)?;
+    browse_rows_by(&conn, &req, limit, &slot).await
 }
 
-/// The body of [`browse_table`] on an open connection, under `limit`.
+/// Registers a table load's cancel slot under its query id (none: not cancellable by id); the
+/// registration ends when the guard is dropped.
+fn register_load<'a>(
+    state: &'a AppState,
+    connection_id: Uuid,
+    query_id: Option<String>,
+    slot: &CancelSlot,
+) -> Result<Option<ActiveQuery<'a>>, AppError> {
+    query_id
+        .map(|id| ActiveQuery::register(state, connection_id, id, slot.clone()))
+        .transpose()
+}
+
+/// The body of [`browse_table`] on an open connection, under `limit` (no cancel handle: tests).
+#[cfg(test)]
 pub(crate) async fn browse_rows(
     conn: &Connection,
     req: &BrowseRequest,
     limit: Option<Duration>,
+) -> Result<BrowsePage, AppError> {
+    browse_rows_by(conn, req, limit, &CancelSlot::default()).await
+}
+
+/// [`browse_rows`] whose statement `slot` can cancel.
+pub(crate) async fn browse_rows_by(
+    conn: &Connection,
+    req: &BrowseRequest,
+    limit: Option<Duration>,
+    slot: &CancelSlot,
 ) -> Result<BrowsePage, AppError> {
     let session = conn.any_session_for(Feature::StructureView).await?;
     log::debug!(
@@ -117,25 +148,29 @@ pub(crate) async fn browse_rows(
     let meta = cached_meta(conn, &req.table).await?;
     // A store (or an engine) that reads its rows through its own API, by offset or by cursor.
     if let Some(source) = session.table_source() {
-        return source_limited(&session, limit, |slot| source.browse(&meta, req, slot)).await;
+        return source_limited(&session, limit, slot, |slot| {
+            source.browse(&meta, req, slot)
+        })
+        .await;
     }
-    browse_page(session.sql()?.as_ref(), &meta, req, limit).await
+    browse_page_by(session.sql()?.as_ref(), &meta, req, limit, Some(slot)).await
 }
 
 /// A read of a `TableSource` under the query time out, like `query_limited`: past `limit` it is
-/// cancelled through the session and fails with `QueryTimeout`.
+/// cancelled through the session and fails with `QueryTimeout`. `slot` is also what the user's
+/// Stop fires (`cancel_query`).
 async fn source_limited<T, F>(
     session: &Session,
     limit: Option<Duration>,
+    slot: &CancelSlot,
     read: impl FnOnce(CancelSlot) -> F,
 ) -> Result<T, AppError>
 where
     F: std::future::Future<Output = Result<T, AppError>>,
 {
-    let slot = CancelSlot::default();
     let (result, expired) = with_timeout_by(
         |handle| session.cancel(handle),
-        &slot,
+        slot,
         limit,
         read(slot.clone()),
     )
@@ -159,6 +194,17 @@ pub async fn browse_page(
     meta: &TableMeta,
     req: &BrowseRequest,
     limit: Option<Duration>,
+) -> Result<BrowsePage, AppError> {
+    browse_page_by(session, meta, req, limit, None).await
+}
+
+/// [`browse_page`] whose statement `cancel` (the slot of the load's query id) can stop.
+pub async fn browse_page_by(
+    session: &dyn DbSession,
+    meta: &TableMeta,
+    req: &BrowseRequest,
+    limit: Option<Duration>,
+    cancel: Option<&CancelSlot>,
 ) -> Result<BrowsePage, AppError> {
     let driver = session.driver();
     let dialect = session.dialect();
@@ -197,7 +243,7 @@ pub async fn browse_page(
                 identity,
             },
         )?;
-        match query_limited(session, &built.sql, &built.params, limit).await {
+        match query_limited_by(session, &built.sql, &built.params, limit, cancel).await {
             Ok(rs) => {
                 let mut rows = rs.rows;
                 let mut row_ids = None;
@@ -264,6 +310,7 @@ fn estimated_count(
 /// rows (default 500,000) reports the planner estimate, unless `exact` is set. The count runs
 /// under the query time out (see `browse_table`).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // the command's own arguments, as the renderer sends them
 pub async fn count_table_rows(
     state: State<'_, AppState>,
     connection_id: Uuid,
@@ -272,23 +319,28 @@ pub async fn count_table_rows(
     exact: Option<bool>,
     estimate_above: Option<i64>,
     timeout_secs: Option<u32>,
+    query_id: Option<String>,
 ) -> Result<RowCount, AppError> {
     let conn = state.connection(connection_id).await?;
     let limit = query_time_limit(&state.appdb, timeout_secs);
-    count_rows(
+    let slot = CancelSlot::default();
+    let _active = register_load(&state, connection_id, query_id, &slot)?;
+    count_rows_by(
         &conn,
         &table,
         filter.as_ref(),
         exact.unwrap_or(false),
         estimate_above.unwrap_or(DEFAULT_ESTIMATE_ABOVE),
         limit,
+        &slot,
     )
     .await
 }
 
 /// The body of [`count_table_rows`] on an open connection, under `limit`. An exact count (asked
 /// for, or with no estimate to give) needs `ExactCount`: on some engines it scans, and bills, the
-/// whole table.
+/// whole table. (No cancel handle: tests.)
+#[cfg(test)]
 pub(crate) async fn count_rows(
     conn: &Connection,
     table: &TableRef,
@@ -296,6 +348,28 @@ pub(crate) async fn count_rows(
     exact: bool,
     estimate_above: i64,
     limit: Option<Duration>,
+) -> Result<RowCount, AppError> {
+    count_rows_by(
+        conn,
+        table,
+        filter,
+        exact,
+        estimate_above,
+        limit,
+        &CancelSlot::default(),
+    )
+    .await
+}
+
+/// [`count_rows`] whose statement `slot` can cancel.
+pub(crate) async fn count_rows_by(
+    conn: &Connection,
+    table: &TableRef,
+    filter: Option<&FilterGroup>,
+    exact: bool,
+    estimate_above: i64,
+    limit: Option<Duration>,
+    slot: &CancelSlot,
 ) -> Result<RowCount, AppError> {
     let any = conn.any_session().await;
     // A filtered count is never estimated. Otherwise whether there is an estimate to give is
@@ -306,7 +380,10 @@ pub(crate) async fn count_rows(
     let meta = cached_meta(conn, table).await?;
     // A source counts its own way: an estimate of its own unless asked for an exact count.
     if let Some(source) = any.table_source() {
-        return source_limited(&any, limit, |slot| source.count(&meta, filter, exact, slot)).await;
+        return source_limited(&any, limit, slot, |slot| {
+            source.count(&meta, filter, exact, slot)
+        })
+        .await;
     }
     if let Some(estimate) = estimated_count(&meta, filter.is_some(), exact, estimate_above) {
         return Ok(estimate);
@@ -321,7 +398,14 @@ pub(crate) async fn count_rows(
         &meta.columns,
         filter,
     )?;
-    let rs = query_limited(session.as_ref(), &built.sql, &built.params, limit).await?;
+    let rs = query_limited_by(
+        session.as_ref(),
+        &built.sql,
+        &built.params,
+        limit,
+        Some(slot),
+    )
+    .await?;
     let count = match rs.rows.first().and_then(|r| r.first()) {
         Some(Value::Int(i)) => *i,
         Some(Value::BigInt(s)) | Some(Value::Decimal(s)) | Some(Value::Text(s)) => {
@@ -354,8 +438,12 @@ fn hex_text(v: Value) -> Option<String> {
 }
 
 /// Fetches one full cell (the inspector's "Load full value" for blobs beyond the preview cap),
-/// under the query time out (see `browse_table`).
+/// under the query time out (see `browse_table`). With a `query_id` the fetch is registered like
+/// an editor run: `cancel_query` stops it (`CANCELLED`), which the inspector does when the value
+/// is no longer wanted. A table source (document and key-value engines) has no cancel handle for
+/// a single fetch: there the cancel is best-effort and the renderer stops waiting on its own.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // the command's own arguments, as the renderer sends them
 pub async fn fetch_cell(
     state: State<'_, AppState>,
     connection_id: Uuid,
@@ -363,19 +451,35 @@ pub async fn fetch_cell(
     key: RowKey,
     column: String,
     timeout_secs: Option<u32>,
+    query_id: Option<String>,
 ) -> Result<Value, AppError> {
     let conn = state.connection(connection_id).await?;
     let limit = query_time_limit(&state.appdb, timeout_secs);
-    fetch_cell_on(&conn, &table, &key, &column, limit).await
+    let slot = CancelSlot::default();
+    let _active = register_load(&state, connection_id, query_id, &slot)?;
+    fetch_cell_by(&conn, &table, &key, &column, limit, &slot).await
 }
 
-/// The body of [`fetch_cell`] on an open connection, under `limit`.
+/// The body of [`fetch_cell`] on an open connection, under `limit` (no cancel handle: tests).
+#[cfg(test)]
 pub(crate) async fn fetch_cell_on(
     conn: &Connection,
     table: &TableRef,
     key: &RowKey,
     column: &str,
     limit: Option<Duration>,
+) -> Result<Value, AppError> {
+    fetch_cell_by(conn, table, key, column, limit, &CancelSlot::default()).await
+}
+
+/// [`fetch_cell_on`] whose statement `slot` can cancel.
+pub(crate) async fn fetch_cell_by(
+    conn: &Connection,
+    table: &TableRef,
+    key: &RowKey,
+    column: &str,
+    limit: Option<Duration>,
+    slot: &CancelSlot,
 ) -> Result<Value, AppError> {
     let session = conn.any_session_for(Feature::StructureView).await?;
     let meta = cached_meta(conn, table).await?;
@@ -393,7 +497,15 @@ pub(crate) async fn fetch_cell_on(
             None => fetch.await,
         };
     }
-    fetch_cell_limited(session.sql()?.as_ref(), &meta, column, key, limit).await
+    fetch_cell_limited_by(
+        session.sql()?.as_ref(),
+        &meta,
+        column,
+        key,
+        limit,
+        Some(slot),
+    )
+    .await
 }
 
 /// The statements the connection's session ran for the app since the last call (introspection,
@@ -429,6 +541,18 @@ pub async fn fetch_cell_limited(
     key: &RowKey,
     limit: Option<Duration>,
 ) -> Result<Value, AppError> {
+    fetch_cell_limited_by(session, meta, column, key, limit, None).await
+}
+
+/// [`fetch_cell_limited`] whose statement `cancel` can stop.
+pub async fn fetch_cell_limited_by(
+    session: &dyn DbSession,
+    meta: &TableMeta,
+    column: &str,
+    key: &RowKey,
+    limit: Option<Duration>,
+    cancel: Option<&CancelSlot>,
+) -> Result<Value, AppError> {
     let col = meta
         .columns
         .iter()
@@ -441,7 +565,7 @@ pub async fn fetch_cell_limited(
     };
     let narrowing = Narrowing::for_caps(&session.capabilities());
     let (query, params) = sql::fetch_cell_on(&narrowing, dialect, &target, col, key)?;
-    let rs = query_limited(session, &query, &params, limit).await?;
+    let rs = query_limited_by(session, &query, &params, limit, cancel).await?;
     fetched_value(dialect, col, rs.rows.into_iter().next().unwrap_or_default())
 }
 
@@ -570,6 +694,27 @@ mod tests {
     fn assert_full(v: &Value) {
         assert_eq!(*v, Value::from_bytes_uncapped(&big_blob()));
         assert!(matches!(v, Value::Bytes(b) if !b.truncated));
+    }
+
+    /// "Load full value" under a slot that `cancel_query` already fired (the inspector let go of
+    /// the cell while the fetch was still reading metadata): the statement does not run, and the
+    /// same fetch under a fresh slot still works.
+    #[tokio::test]
+    async fn a_cancelled_fetch_fails_with_cancelled() {
+        let (session, _dir) = sqlite_session().await;
+        let files = meta(session.as_ref(), "files").await;
+        let key = RowKey::Pk(BTreeMap::from([("id".to_string(), Value::Int(1))]));
+        let slot = CancelSlot::default();
+        assert!(crate::drivers::request_cancel(&slot).is_none());
+        let err = fetch_cell_limited_by(session.as_ref(), &files, "data", &key, None, Some(&slot))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Cancelled), "{err:?}");
+        let fresh = CancelSlot::default();
+        let ok = fetch_cell_limited_by(session.as_ref(), &files, "data", &key, None, Some(&fresh))
+            .await
+            .unwrap();
+        assert_full(&ok);
     }
 
     /// Views have no primary key, rowid or ctid: the renderer keys them by every non-blob column,

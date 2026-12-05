@@ -15,23 +15,45 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { formatBytes, formatCount } from "@/features/export/options";
 import { notifyInBackground } from "@/features/notify/notify";
 import { guardExecution } from "@/features/safety/guard";
 import { invalidateConnectionSchema, reportHeldTables } from "@/features/structure/invalidate";
-import { ipc, toIpcError, type SqlImportProgress, type SqlImportReport } from "@/lib/ipc";
+import {
+  ipc,
+  toIpcError,
+  type SqlImportProgress,
+  type SqlImportReport,
+  type TextEncoding,
+} from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { ENCODINGS, fileNameOf } from "./mapping";
+import { ImportTarget, importTargetText } from "./ImportTarget";
 import { closeImport, type ImportRequest } from "./store";
 
 const statements = (n: number) => `${formatCount(n)} statement${n === 1 ? "" : "s"}`;
 
 /** The preview's warning about bytes that are not UTF-8, or null. */
-function invalidUtf8Warning(count: number, firstLine: number | null): string | null {
+function invalidUtf8Warning(
+  count: number,
+  firstLine: number | null,
+  selectedEncoding: TextEncoding | "auto",
+): string | null {
   if (count === 0) return null;
   const sequences = `${formatCount(count)} byte sequence${count === 1 ? " is" : "s are"}`;
   const at = firstLine !== null ? ` (the first on line ${formatCount(firstLine)})` : "";
-  return `${sequences} not UTF-8${at}: they will be read as Windows-1252.`;
+  const resolution =
+    selectedEncoding === "utf8"
+      ? "they will be read as Windows-1252 because UTF-8 is invalid."
+      : "they will be read as Windows-1252.";
+  return `${sequences} not UTF-8${at}: ${resolution}`;
 }
 
 interface RunState {
@@ -41,13 +63,14 @@ interface RunState {
 }
 
 /**
- * Import ▸ From SQL Dump…: the first statements of the file and its size, then "Continue" runs
- * every statement on the connection, with progress, "Stop on error" and cancel. A run with
- * errors keeps the dialog open on its report.
+ * Import ▸ From SQL Dump…: a preview of the file; "Import" runs every statement on the connection,
+ * with progress, cancel, and an opt-in "Ignore errors and continue" checkbox. A run with errors
+ * keeps the dialog open on its report.
  */
 export function SqlImportDialog({ request, path }: { request: ImportRequest; path: string }) {
   const { connectionId } = request;
   const qc = useQueryClient();
+  const [selectedEncoding, setSelectedEncoding] = useState<TextEncoding | "auto">("auto");
   const [stopOnError, setStopOnError] = useState(true);
   const [run, setRun] = useState<RunState | null>(null);
   const [report, setReport] = useState<SqlImportReport | null>(null);
@@ -56,8 +79,13 @@ export function SqlImportDialog({ request, path }: { request: ImportRequest; pat
   const starting = useRef(false);
   const [guarding, setGuarding] = useState(false);
   const preview = useQuery({
-    queryKey: ["sqlDumpPreview", connectionId, path],
-    queryFn: () => ipc.imports.previewSql(connectionId, path),
+    queryKey: ["sqlDumpPreview", connectionId, path, selectedEncoding],
+    queryFn: () =>
+      ipc.imports.previewSql(
+        connectionId,
+        path,
+        selectedEncoding === "auto" ? null : selectedEncoding,
+      ),
     staleTime: Infinity,
     gcTime: 60_000,
     retry: false,
@@ -101,8 +129,11 @@ export function SqlImportDialog({ request, path }: { request: ImportRequest; pat
     setReport(null);
     setRun({ importId, progress: null, cancelling: false });
     try {
-      const result = await ipc.imports.sql(connectionId, { importId, path, stopOnError }, (p) =>
-        setRun((r) => (r?.importId === importId ? { ...r, progress: p } : r)),
+      const result = await ipc.imports.sql(
+        connectionId,
+        { importId, path, stopOnError },
+        selectedEncoding === "auto" ? null : selectedEncoding,
+        (p) => setRun((r) => (r?.importId === importId ? { ...r, progress: p } : r)),
       );
       // The dump may have changed any table; press ⌘R in a tab to see its new rows.
       if (result.executed > 0) reportHeldTables(invalidateConnectionSchema(qc, connectionId));
@@ -124,7 +155,7 @@ export function SqlImportDialog({ request, path }: { request: ImportRequest; pat
         setReport(result);
       } else if (result.failed === 0) {
         toast.success("Imported SQL dump", {
-          description: `${fileName} · ${statements(result.executed)}${result.skipped > 0 ? ` · ${formatCount(result.skipped)} psql commands skipped` : ""}`,
+          description: `${fileName} · ${statements(result.executed)}${result.skipped > 0 ? ` · ${formatCount(result.skipped)} psql commands skipped` : ""} · ${importTargetText(connectionId)}`,
         });
         closeImport();
       } else {
@@ -154,7 +185,10 @@ export function SqlImportDialog({ request, path }: { request: ImportRequest; pat
     progress && progress.totalBytes > 0
       ? Math.min(100, (progress.bytes / progress.totalBytes) * 100)
       : null;
-  const encoding = ENCODINGS.find((e) => e.value === data?.encoding)?.label;
+  const resolvedEncoding = ENCODINGS.find((e) => e.value === data?.encoding)?.label;
+  const encodingWarning = data
+    ? invalidUtf8Warning(data.invalidUtf8, data.firstInvalidLine, selectedEncoding)
+    : null;
 
   return (
     <Dialog open onOpenChange={(open) => !open && close()}>
@@ -183,10 +217,10 @@ export function SqlImportDialog({ request, path }: { request: ImportRequest; pat
               <span className="shrink-0">
                 · {formatBytes(data.size)}
                 {data.compressed ? " (gzip)" : ""}
-                {encoding ? ` · ${encoding}` : ""}
               </span>
             )}
           </DialogDescription>
+          <ImportTarget connectionId={connectionId} />
         </DialogHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4">
@@ -235,23 +269,45 @@ export function SqlImportDialog({ request, path }: { request: ImportRequest; pat
             <QuietStatus delay={400}>Reading the file</QuietStatus>
           ) : (
             <>
-              <div className="text-muted-foreground text-xs">
-                {data.statements.length === 0
-                  ? "The file holds no SQL statements."
-                  : `The first ${statements(data.statements.length)}${data.more ? " of many" : ""}:`}
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-muted-foreground text-xs">
+                  Preview{data.previewMore ? " (first 100,000 characters)" : ""}
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground text-xs">Encoding</span>
+                  <Select
+                    value={selectedEncoding}
+                    onValueChange={(v) => setSelectedEncoding(v as TextEncoding | "auto")}
+                    disabled={running}
+                  >
+                    <SelectTrigger aria-label="Encoding" size="sm" className="h-7 w-44 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto" className="text-xs">
+                        Auto Detect ({resolvedEncoding ?? "…"})
+                      </SelectItem>
+                      {ENCODINGS.map((option) => (
+                        <SelectItem key={option.value} value={option.value} className="text-xs">
+                          {option.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
-              {invalidUtf8Warning(data.invalidUtf8, data.firstInvalidLine) && (
+              {encodingWarning && (
                 <div role="note" className="flex items-start gap-1.5 text-xs">
                   <TriangleAlert aria-hidden className="text-warning mt-px size-3.5 shrink-0" />
-                  {invalidUtf8Warning(data.invalidUtf8, data.firstInvalidLine)}
+                  {encodingWarning}
                 </div>
               )}
               <pre
                 data-testid="sql-preview"
                 className="selectable border-border bg-surface-2 min-h-24 flex-1 overflow-auto rounded-md border px-2 py-1.5 font-mono text-[11.5px] leading-4 whitespace-pre-wrap"
               >
-                {data.statements.map((s) => `${s};`).join("\n\n")}
-                {data.more ? "\n\n…" : ""}
+                {data.preview}
+                {data.previewMore ? "\n\n…" : ""}
               </pre>
             </>
           )}
@@ -259,11 +315,11 @@ export function SqlImportDialog({ request, path }: { request: ImportRequest; pat
             <div className="flex flex-col gap-1">
               <label className="flex h-7 cursor-default items-center gap-2 text-xs">
                 <Checkbox
-                  checked={stopOnError}
+                  checked={!stopOnError}
                   disabled={running}
-                  onCheckedChange={(v) => setStopOnError(v === true)}
+                  onCheckedChange={(v) => setStopOnError(v !== true)}
                 />
-                Stop on error
+                Ignore errors and continue
               </label>
               <p className="text-muted-foreground text-xs leading-4">
                 The statements run one by one on this connection. For large or complex dumps use
@@ -329,10 +385,10 @@ export function SqlImportDialog({ request, path }: { request: ImportRequest; pat
               <Button
                 type="button"
                 size="sm"
-                disabled={!data || data.statements.length === 0}
+                disabled={!data || data.preview.trim().length === 0}
                 onClick={() => void start()}
               >
-                Continue
+                Import
                 <KbdHint combo="Mod+Enter" />
               </Button>
             </>

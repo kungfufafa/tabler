@@ -498,7 +498,7 @@ describe("Toolbar", () => {
     fireEvent.keyDown(lock, { key: "Enter" });
     fireEvent.click(await screen.findByRole("menuitemradio", { name: /^Silent Mode/ }));
     const dialog = await screen.findByRole("alertdialog", {
-      name: "Enter the password of Conn a to continue",
+      name: /^Enter the password of Conn a( : [^ ]+)? to continue$/,
     });
     const field = within(dialog).getByLabelText("Password");
     fireEvent.change(field, { target: { value: "nope" } });

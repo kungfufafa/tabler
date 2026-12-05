@@ -3,6 +3,7 @@ import type { ExportEncoding } from "./ExportEncoding";
 import type { ExportFormat } from "./ExportFormat";
 import type { ExportLayout } from "./ExportLayout";
 import type { TableRef } from "./TableRef";
+import type { TableScriptFlags } from "./TableScriptFlags";
 
 /**
  * Several tables at once (File ▸ Export… on a table selection).
@@ -29,4 +30,14 @@ database: string | null,
  * `FilePerTable`: create the folder `target` (and its parents) when it does not exist yet
  * (a multi-database export writes a folder per database).
  */
-createFolder: boolean, };
+createFolder: boolean, 
+/**
+ * `FilePerTable`: optional filename stems from the user's name pattern, in table order.
+ * Path separators create subfolders under `target`; every segment is sanitized by the writer.
+ */
+fileNames?: Array<string>, 
+/**
+ * SQL scripts: what each table contributes, in table order. `None` = every table gets the
+ * format's own Drop / Structure / Content choices.
+ */
+tableScripts?: Array<TableScriptFlags>, };

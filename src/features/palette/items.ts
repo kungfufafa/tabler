@@ -20,7 +20,6 @@ import {
   CircleMinus,
   CirclePlay,
   CircleSlash2,
-  ClipboardCopy,
   ClipboardPaste,
   ClipboardType,
   Columns2,
@@ -62,7 +61,6 @@ import {
   Puzzle,
   Redo2,
   RefreshCw,
-  RotateCcw,
   RotateCw,
   Save,
   SaveAll,
@@ -80,7 +78,6 @@ import {
   SquareChevronRight,
   SquareFunction,
   Sparkles,
-  SquareX,
   Table2,
   TableProperties,
   TextAlignStart,
@@ -93,8 +90,11 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
+import { databaseLabel } from "@/app/connectionLabels";
 import type {
+  ConnectionInfo,
   ConnectionProfile,
+  ConnectionTag,
   DatabaseInfo,
   Driver,
   RoutineKind,
@@ -194,6 +194,10 @@ export interface PaletteItem {
    * views). Shared by many items, so a partial query must not pull them all in.
    */
   tags?: string[];
+  /** A connection's environment tag, shown as a pill after the label. */
+  tag?: ConnectionTag;
+  /** A read-only connection: shown with a lock. */
+  readOnly?: boolean;
   /** Right-aligned muted text (row estimate, connection name, …). */
   meta?: string;
   /** What the object is ("table", "view", "schema", …), shown on the right in Open Anything. */
@@ -715,6 +719,28 @@ export function savedQueryItems(
   }));
 }
 
+/**
+ * What an open tab's right-hand meta names its connection: the connection's name, or
+ * "name / database" when more than one workspace of that profile is open (tabs of different
+ * databases of one server would look alike). Empty when only one connection is open.
+ */
+export function tabConnectionLabels(
+  conns: readonly Pick<
+    ConnectionInfo,
+    "connectionId" | "profileId" | "name" | "driver" | "currentDatabase"
+  >[],
+): Map<string, string> {
+  const perProfile = new Map<string, number>();
+  for (const c of conns) perProfile.set(c.profileId, (perProfile.get(c.profileId) ?? 0) + 1);
+  const labels = new Map<string, string>();
+  if (conns.length < 2) return labels;
+  for (const c of conns) {
+    const database = (perProfile.get(c.profileId) ?? 0) > 1 ? databaseLabel(c) : "";
+    labels.set(c.connectionId, database ? `${c.name} / ${database}` : c.name);
+  }
+  return labels;
+}
+
 export function tabItems(
   tabs: readonly Tab[],
   ctx: {
@@ -766,6 +792,8 @@ export function connectionItems(
       detail: ctx.summary(p) || undefined,
       keywords: [p.driver, p.group ?? "", p.database ?? "", p.host ?? ""].filter(Boolean),
       kind: "connection",
+      ...(p.options.tag ? { tag: p.options.tag } : {}),
+      ...(p.options.readOnly ? { readOnly: true } : {}),
       icon: { type: "connection", color: p.color, driver: p.driver },
       ...(ctx.menu ? { menu: ctx.menu(p) } : {}),
     } satisfies Partial<PaletteItem>;
@@ -896,8 +924,6 @@ export function createItem(
 const ACTION_ICONS: Partial<Record<ActionId, LucideIcon>> = {
   "tab.new-query": Plus,
   "tab.close": X,
-  "tab.close-all": SquareX,
-  "tab.reopen": RotateCcw,
   "tab.next": ChevronRight,
   "tab.prev": ChevronLeft,
   "palette.open": Search,
@@ -918,6 +944,7 @@ const ACTION_ICONS: Partial<Record<ActionId, LucideIcon>> = {
   "grid.discard": Eraser,
   "grid.filter": Funnel,
   "grid.columns": Columns3Cog,
+  "grid.jump-column": Search,
   "grid.new-row": Plus,
   "grid.delete-rows": Trash2,
   "grid.duplicate-row": CopyPlus,
@@ -929,9 +956,10 @@ const ACTION_ICONS: Partial<Record<ActionId, LucideIcon>> = {
   "grid.redo": Redo2,
   "grid.toggle-detail": PanelRightOpen,
   "grid.copy": Copy,
-  "grid.copy-as": ClipboardCopy,
+  "grid.copy-selected-cells": ClipboardType,
   "grid.copy-cell": ClipboardType,
   "grid.paste": ClipboardPaste,
+  "grid.paste-selected": ClipboardPaste,
   "query.run": Play,
   "query.run-current": CirclePlay,
   "query.cancel": Square,
@@ -1004,7 +1032,6 @@ export function isListedAction(id: ActionId): boolean {
 export interface ActionContext {
   hasConnection: boolean;
   tabCount: number;
-  closedCount: number;
 }
 
 /**
@@ -1022,13 +1049,10 @@ export function actionApplies(id: ActionId, ctx: ActionContext): boolean {
     case "import.sql":
       return ctx.hasConnection;
     case "tab.close":
-    case "tab.close-all":
       return ctx.tabCount > 0;
     case "tab.next":
     case "tab.prev":
       return ctx.tabCount > 1;
-    case "tab.reopen":
-      return ctx.closedCount > 0;
     default:
       return true;
   }

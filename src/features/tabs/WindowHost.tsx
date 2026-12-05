@@ -11,8 +11,8 @@ const newWindow = () => void openNewWindow();
 const moveTab = () => void moveTabToNewWindow();
 
 /**
- * The window-level actions: File ▸ New Window (⌘N), Window ▸ Move Tab to New Window, View ▸
- * Split Right (⇧⌘D); and the connections this window owns. Mounted once by the app shell.
+ * The window-level actions: File ▸ New Workspace (⌘N / Ctrl+N), Window ▸ Move Tab to New Window,
+ * and Navigate ▸ Split Right (⇧⌘D); plus the connections this window owns. Mounted once by the app shell.
  */
 export function WindowHost() {
   useAction("window.new", newWindow);

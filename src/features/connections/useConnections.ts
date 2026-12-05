@@ -8,6 +8,7 @@ import { closeExport, useExportStore } from "@/features/export/store";
 import { ipc, toIpcError, type ConnectionProfile, type ProfileInput } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTabsStore } from "@/stores/tabs";
+import { rememberClosedWorkspace } from "@/stores/sessionPersist";
 import { useUiStore } from "@/stores/ui";
 import { closeConnectionTabs } from "./closeGuard";
 import {
@@ -313,6 +314,7 @@ export function useDisconnect() {
 }
 
 function removeFromWorkspace(connectionId: string): void {
+  rememberClosedWorkspace(connectionId);
   useTabsStore.getState().closeForConnection(connectionId);
   useConnectionsStore.getState().remove(connectionId);
   if (useConnectionsStore.getState().order.length === 0) useUiStore.getState().setView("launcher");

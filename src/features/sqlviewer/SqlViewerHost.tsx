@@ -69,7 +69,7 @@ function StandaloneViewer() {
  * The SQL Viewer's app-wide part (mount once): the viewer tab kind, the standalone viewer, the
  * large-file question (`LargeFileDialog`, asked by every way to open an .sql file), the
  * unsaved-changes count of viewer tabs and of the standalone viewer (the window's close / quit
- * guard asks about both), and File ▸ Open SQL File… with no connection open (the file opens in
+ * guard asks about both), and File ▸ Open… with no connection open (the file opens in
  * the viewer rather than nowhere).
  */
 export function SqlViewerHost() {

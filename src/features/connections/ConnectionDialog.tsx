@@ -66,7 +66,7 @@ import {
   visibleKinds,
   type CoreDriver,
 } from "@/features/drivers/catalog";
-import { matchingKinds, pickerBadge } from "@/features/drivers/pickerTiles";
+import { PICKER_BADGE, TABLEPLUS_PICKER_ORDER } from "@/features/drivers/pickerTiles";
 import { awaitKindUi, useKindUi } from "@/features/drivers/registry";
 import type { FormIssue, KindUi, SharedRow } from "@/features/drivers/types";
 import { rememberSafeModeLevel } from "@/features/safety/guard";
@@ -554,6 +554,21 @@ function SslFileButton({
   );
 }
 
+/** The databases whose name contains `query` (all of them for a blank one), in the picker's order. */
+export function matchingKinds(kinds: readonly DatabaseKind[], query: string): DatabaseKind[] {
+  const q = query.trim().toLowerCase();
+  const ordered = [...kinds].sort((a, b) => pickerOrder(a) - pickerOrder(b));
+  if (q === "") return ordered;
+  return ordered.filter(
+    (k) => KIND_LABEL[k].toLowerCase().includes(q) || k.toLowerCase().includes(q),
+  );
+}
+
+function pickerOrder(kind: DatabaseKind): number {
+  const index = TABLEPLUS_PICKER_ORDER.indexOf(kind);
+  return index < 0 ? TABLEPLUS_PICKER_ORDER.length : index;
+}
+
 /**
  * New connection, step 1: one big tile per database (TablePlus's list; MariaDB apart from MySQL). A click selects, a double-click or ↩ (or the
  * dialog's Create button) goes on to the form; ←/→ move between the tiles.
@@ -596,10 +611,7 @@ export function DriverPicker({
       aria-label="Database"
       className={cn(
         "grid",
-        wide
-          ? // TablePlus's seven columns on desktop; phones wrap to as many as fit.
-            "mx-auto max-w-[43.75rem] grid-cols-[repeat(auto-fill,minmax(5.75rem,1fr))] gap-x-2 gap-y-6 sm:grid-cols-7 sm:gap-x-0"
-          : "grid-cols-4 gap-3",
+        wide ? "mx-auto max-w-[43.75rem] grid-cols-7 gap-x-0 gap-y-6" : "grid-cols-4 gap-3",
       )}
     >
       {kinds.length === 0 && (
@@ -639,7 +651,7 @@ export function DriverPicker({
           }}
           className={cn(
             "flex flex-col items-center rounded-sm border text-center transition-colors outline-none",
-            wide ? "min-h-[104px] min-w-0 gap-2 px-1.5 py-1" : "min-w-0 gap-3 px-1 pt-6 pb-5",
+            wide ? "min-h-[104px] gap-2 px-1.5 py-1" : "gap-3 px-3 pt-6 pb-5",
             "focus-visible:ring-ring/50 focus-visible:ring-2",
             value === d
               ? wide
@@ -653,17 +665,17 @@ export function DriverPicker({
           <span
             aria-hidden
             className="flex size-[52px] shrink-0 items-center justify-center rounded-full text-[22px] font-medium text-white"
-            style={{ backgroundColor: pickerBadge(d).color }}
+            style={{ backgroundColor: PICKER_BADGE[d].color }}
           >
-            {pickerBadge(d).text}
+            {PICKER_BADGE[d].text}
           </span>
           <span
             className={cn(
-              "text-center leading-tight font-medium",
-              wide ? "text-[13px]" : "text-[13px] sm:text-sm",
+              "max-w-full text-center font-medium",
+              wide ? "text-[13px] leading-tight" : "text-sm",
             )}
           >
-            {pickerBadge(d).label}
+            {PICKER_BADGE[d].label}
           </span>
         </button>
       ))}
@@ -871,13 +883,12 @@ function GeneralFields({
   const passwordMode = watch("passwordMode");
   const ssl = watch("ssl");
   const sqlite = driver === "sqlite";
-  const mysql = driver === "mysql";
-  const mysqlWindowFields = windowMode && mysql;
+  const mysqlWindowFields = windowMode && driver === "mysql";
   const keychain = passwordMode === "keychain";
-  const socket = mysql && watch("useSocket");
+  const socket = driver === "mysql" && watch("useSocket");
   const socketOverSsh = socket && watch("sshEnabled");
   /** MySQL "Use socket": swaps Host / Port for the socket path. */
-  const socketToggle = mysql && (
+  const socketToggle = driver === "mysql" && (
     <label className="text-muted-foreground flex shrink-0 items-center gap-1.5 text-xs whitespace-nowrap">
       <Controller
         control={control}
@@ -1032,7 +1043,7 @@ function GeneralFields({
             )}
           >
             <>
-              {mysqlWindowFields ? (
+              {windowMode && driver === "mysql" ? (
                 <Row
                   label=""
                   htmlFor={socket ? `${uid}-socket` : `${uid}-host`}
@@ -1125,7 +1136,7 @@ function GeneralFields({
                 </Row>
               ) : (
                 <Row
-                  label={mysqlWindowFields ? "Host/IP" : "Host"}
+                  label={windowMode && driver === "mysql" ? "Host/IP" : "Host"}
                   htmlFor={`${uid}-host`}
                   error={errors.host?.message ?? errors.port?.message}
                 >
@@ -1599,11 +1610,6 @@ const OTHER_OPTIONS: Record<
   ],
 };
 
-/** The "Other options" toggles of a driver's form (none for SQLite and the lanes). */
-function otherOptionsOf(driver: Driver) {
-  return isCoreDriver(driver) && driver !== "sqlite" ? OTHER_OPTIONS[driver] : null;
-}
-
 /** "Other options": the driver's toggles, beside User in the compact native form. */
 function OtherOptionsMenu({ form, compact = false }: { form: Form; compact?: boolean }) {
   const driver = form.watch("driver");
@@ -1612,8 +1618,8 @@ function OtherOptionsMenu({ form, compact = false }: { form: Form; compact?: boo
     mysqlLocalInfile: form.watch("mysqlLocalInfile"),
     pgDisableChannelBinding: form.watch("pgDisableChannelBinding"),
   };
-  const options = otherOptionsOf(driver);
-  if (!options) return null;
+  if (!isCoreDriver(driver) || driver === "sqlite") return null;
+  const options = OTHER_OPTIONS[driver];
   return (
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>
@@ -1651,8 +1657,8 @@ function OtherOptionsRow({ form }: { form: Form }) {
     mysqlLocalInfile: form.watch("mysqlLocalInfile"),
     pgDisableChannelBinding: form.watch("pgDisableChannelBinding"),
   };
-  const options = otherOptionsOf(driver);
-  if (!options) return null;
+  if (!isCoreDriver(driver) || driver === "sqlite") return null;
+  const options = OTHER_OPTIONS[driver];
   const on = options.filter(([field]) => flags[field]);
   return (
     <Row
@@ -2299,7 +2305,6 @@ export function ConnectionDialog({
   windowMode = false,
   onOpenChange,
   onSaved,
-  onSaveNotice,
   onConnect,
   onDirtyChange,
 }: {
@@ -2317,8 +2322,6 @@ export function ConnectionDialog({
   windowMode?: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved?: (profile: ConnectionProfile) => void;
-  /** Shows the Save toast elsewhere (a native form's owner window) instead of here. */
-  onSaveNotice?: (profile: ConnectionProfile, notice: string) => void;
   onConnect?: (profile: ConnectionProfile) => void | Promise<void>;
   onDirtyChange?: (dirty: boolean, title: string) => void;
 }) {
@@ -2591,12 +2594,7 @@ export function ConnectionDialog({
       setBusy(null);
       // The form stays open when saving failed.
       if (!saved) return;
-      if (!connect) {
-        const notice = updating ? "Connection updated" : "Connection created";
-        // A native form closes on Save, so its owner window shows the toast.
-        if (onSaveNotice) onSaveNotice(saved, notice);
-        else toast.success(notice);
-      }
+      if (!connect) toast.success(updating ? "Connection updated" : "Connection created");
       if (!connect) {
         onOpenChange(false);
         return;

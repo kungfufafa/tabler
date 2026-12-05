@@ -51,6 +51,7 @@ import { useCursorLabel } from "./cursor";
 import { EditorSettingsMenu } from "./EditorSettingsMenu";
 import { ElapsedTimer } from "./ElapsedTimer";
 import { runSummaryText } from "./labels";
+import { useRunSchema } from "./runSchema";
 import { resolvePane } from "./panes";
 import { RUN_BUTTON_ACTION, useRunButtonStore, type RunButtonMode } from "./runButton";
 import { activeEditorKey, useActiveEditorKey } from "./split";
@@ -308,6 +309,20 @@ function RunSummary({ tabId }: { tabId: string }) {
       >
         {runSummaryText(s, shown ? rows : null)}
       </span>
+    </span>
+  );
+}
+
+/** The schema the next run resolves unqualified names against, when one is selected. */
+export function RunSchemaLabel({ connectionId }: { connectionId: string | undefined }) {
+  const schema = useRunSchema(connectionId);
+  if (schema === null) return null;
+  return (
+    <span
+      className="text-muted-foreground max-w-40 min-w-0 truncate text-[12px] whitespace-nowrap @max-[560px]:hidden"
+      title={`Unqualified table names in this tab run against the schema "${schema}" (selected in the sidebar)`}
+    >
+      schema: {schema}
     </span>
   );
 }
@@ -693,6 +708,7 @@ export function EditorBar({ tabId, handlers }: { tabId: string; handlers: Editor
         </div>
         <Divider className="@max-[440px]:hidden" />
         {/* On the narrowest panes the outcome of the run takes a row of its own. */}
+        <RunSchemaLabel connectionId={connectionId} />
         <div className="flex min-w-0 flex-1 items-center empty:hidden @max-[440px]:order-last @max-[440px]:basis-full">
           <RunSummary tabId={tabId} />
         </div>

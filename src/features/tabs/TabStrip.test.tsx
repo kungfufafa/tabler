@@ -7,7 +7,7 @@ import { emptyStaging, insertRow } from "@/features/staging/model";
 import { useStructureStore } from "@/features/structure/store";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTabsStore } from "@/stores/tabs";
-import { newFilterRow, useTableTabsStore } from "@/stores/tableTabs";
+import { useTableTabsStore } from "@/stores/tableTabs";
 import { useUiStore } from "@/stores/ui";
 import { TabStrip as Strip } from "./TabStrip";
 import { UnsavedChangesDialog } from "./UnsavedChangesDialog";
@@ -91,6 +91,36 @@ describe("TabStrip", () => {
     expect(document.querySelectorAll("[data-slot=tab-dirty-dot]")).toHaveLength(2);
   });
 
+  it("shows the schema in the label when same-named tables of two schemas are open or it is not the current one", () => {
+    const s = useTabsStore.getState();
+    s.openTable("c1", users);
+    s.openTable("c1", { schema: "audit", name: "users" });
+    s.openTable("c1", posts);
+    s.openTable("c1", { schema: "audit", name: "logs" });
+    render(<TabStrip />);
+    const label = (name: RegExp) => tabEl(name).querySelector("span.truncate")?.textContent;
+    // Both "users" tabs say their schema; "posts" is alone, and no current schema is known.
+    expect(label(/^public.users$/)).toBe("public.users");
+    expect(label(/^audit.users$/)).toBe("audit.users");
+    expect(label(/^public.posts$/)).toBe("posts");
+    expect(label(/^audit.logs$/)).toBe("logs");
+    // Once the workspace is on "public", a table of another schema says so.
+    act(() => {
+      useConnectionsStore.setState({
+        byId: {
+          c1: {
+            info: { driver: "postgres", color: null },
+            status: "connected",
+            message: null,
+            currentSchema: "public",
+          } as never,
+        },
+      });
+    });
+    expect(label(/^audit.logs$/)).toBe("audit.logs");
+    expect(label(/^public.posts$/)).toBe("posts");
+  });
+
   it("counts staged rows and staged DDL of a table's tab in either view", () => {
     const s = useTabsStore.getState();
     const a = s.openTable("c1", users);
@@ -119,19 +149,6 @@ describe("TabStrip", () => {
     expect(useTabsStore.getState().tabs.find((t) => t.id === a)).not.toHaveProperty("preview");
     expect(tabEl(/users/)).not.toHaveAttribute("data-preview");
     expect(title(tabEl(/users/))).not.toHaveClass("italic");
-  });
-
-  it("offers Keep Open on preview tabs only", () => {
-    const s = useTabsStore.getState();
-    const a = s.openTable("c1", users, "table", { preview: true });
-    s.newQuery("c1");
-    render(<TabStrip />);
-    fireEvent.contextMenu(tabEl(/Query 1/));
-    expect(screen.queryByRole("menuitem", { name: "Keep Open" })).not.toBeInTheDocument();
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-    fireEvent.contextMenu(tabEl(/users/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Keep Open" }));
-    expect(useTabsStore.getState().tabs.find((t) => t.id === a)).not.toHaveProperty("preview");
   });
 
   it("scrolls the active tab into view when it changes", () => {
@@ -217,12 +234,12 @@ describe("TabStrip", () => {
     s.newQuery("c1");
     render(<TabStrip />);
     fireEvent.contextMenu(tabEl(/posts/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Close Others" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Close other Tabs" }));
     expect(ids()).toEqual([b]);
     expect(useTabsStore.getState().activeId).toBe(b);
   });
 
-  it("offers Duplicate Tab on query and table tabs, not on tool tabs", () => {
+  it("opens a new query tab from the TablePlus tab menu on any tab", () => {
     const s = useTabsStore.getState();
     s.openTable("c1", users);
     const q = s.newQuery("c1");
@@ -230,51 +247,9 @@ describe("TabStrip", () => {
     render(<TabStrip />);
     fireEvent.contextMenu(tabEl(/Metrics/));
     expect(screen.queryByRole("menuitem", { name: "Duplicate Tab" })).not.toBeInTheDocument();
-    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-    fireEvent.contextMenu(tabEl(/Query 1/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Duplicate Tab" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^New Tab/ }));
     expect(ids()).toHaveLength(4);
-    expect(ids()[2]).not.toBe(q);
-  });
-
-  it("duplicates a table tab with its filters, sort and columns but not its staged edits", () => {
-    const s = useTabsStore.getState();
-    const a = s.openTable("c1", users);
-    const row = { ...newFilterRow("id", "eq", "5"), enabled: true };
-    let staging = emptyStaging();
-    staging = insertRow(staging, "new:0", []);
-    useTableTabsStore.getState().update(a, {
-      filters: [row],
-      filtersVisible: true,
-      sort: [{ column: "name", dir: "desc", nulls: null }],
-      columnState: { widths: { id: 90 }, order: ["name", "id"], hidden: ["secret"] },
-      staging,
-    });
-    render(<TabStrip />);
-    fireEvent.contextMenu(tabEl(/users/));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Duplicate Tab" }));
-    expect(ids()).toHaveLength(2);
-    const copyId = ids()[1]!;
-    expect(copyId).not.toBe(a);
-    expect(useTabsStore.getState().activeId).toBe(copyId);
-    const copy = useTabsStore.getState().tabs[1]!;
-    expect(copy).toMatchObject({ kind: "table", connectionId: "c1", table: users, title: "users" });
-    expect((copy as { preview?: boolean }).preview).toBeUndefined();
-    const slice = useTableTabsStore.getState().slices[copyId]!;
-    expect(slice.filters).toMatchObject([{ column: "id", op: "eq", value: "5", enabled: true }]);
-    expect(slice.filters[0]!.id).not.toBe(row.id);
-    expect(slice.filtersVisible).toBe(true);
-    expect(slice.sort).toEqual([{ column: "name", dir: "desc", nulls: null }]);
-    expect(slice.columnState).toEqual({
-      widths: { id: 90 },
-      order: ["name", "id"],
-      hidden: ["secret"],
-    });
-    expect(slice.staging.changes.size).toBe(0);
-    // The source keeps its own staged work; the copy diverges from here on.
-    expect(useTableTabsStore.getState().slices[a]!.staging.changes.size).toBe(1);
-    useTableTabsStore.getState().update(copyId, { filters: [] });
-    expect(useTableTabsStore.getState().slices[a]!.filters).toHaveLength(1);
+    expect(ids()[3]).not.toBe(q);
   });
 
   it("opens a new query on double-click in the empty strip, even with no tabs", () => {
@@ -457,14 +432,11 @@ describe("TabStrip", () => {
       expect(document.activeElement).toBe(document.body);
     });
 
-    it("renames the focused tab with F2 and gives the focus back after Enter", () => {
+    it("does not bind F2 to tab rename", () => {
       three();
       tabEl(/posts/).focus();
       fireEvent.keyDown(tabEl(/posts/), { key: "F2" });
-      const input = screen.getByRole("textbox", { name: "Tab name" });
-      fireEvent.change(input, { target: { value: "articles" } });
-      fireEvent.keyDown(input, { key: "Enter" });
-      expect(tabEl(/articles/)).toHaveFocus();
+      expect(screen.queryByRole("textbox", { name: "Tab name" })).not.toBeInTheDocument();
     });
 
     it("ignores the keys outside a tab and with a modifier", () => {

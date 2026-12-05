@@ -8,12 +8,12 @@ import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
 import { getQueryTab } from "@/stores/queryTabs";
 import { parseTab, type SessionTab, type SessionWorkspace } from "@/stores/session";
 import { useTableTabsStore, type FilterRowSpec } from "@/stores/tableTabs";
-import { isTableTab, unsavedCount, useTabsStore, type Tab } from "@/stores/tabs";
+import { dirtyTabs, isTableTab, unsavedCount, useTabsStore, type Tab } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { shapedWindows, useWindowShape } from "@/stores/windowShape";
 
 /**
- * Multi-window (TablePlus: File ▸ New Window ⌘N, "Open in New Window" on a connection, Window ▸
+ * Multi-window (TablePlus: File ▸ New Workspace ⌘N, "Open in New Window" on a connection, Window ▸
  * Move Tab to New Window). Every window has its own renderer stores and its own connections: a
  * new window connects again to the profile, with what to open handed over through the backend
  * (`WindowHandoff`, parked under the new window's label until its renderer takes it). A moved
@@ -122,7 +122,11 @@ export function handoffWorkspace(handoff: WindowHandoff | null): SessionWorkspac
  * moves with it.)
  */
 export function moveRefusal(tab: Tab): string | null {
-  const pending = unsavedCount(tab) - (tab.kind === "query" && tab.dirty ? 1 : 0);
+  const running = dirtyTabs([tab])[0]?.running === true;
+  const pending =
+    unsavedCount(tab) - (tab.kind === "query" && tab.dirty ? 1 : 0) - (running ? 1 : 0);
+  if (running && pending <= 0)
+    return `“${tab.title}” is still running: wait for it to finish first.`;
   if (pending <= 0) return null;
   return `“${tab.title}” has ${pending} uncommitted change${pending === 1 ? "" : "s"}: commit or discard ${pending === 1 ? "it" : "them"} first.`;
 }
@@ -130,8 +134,8 @@ export function moveRefusal(tab: Tab): string | null {
 const errorText = (e: unknown) => toIpcError(e).message;
 
 /**
- * File ▸ New Window (⌘N): an empty window (its connection list). On macOS that is the Welcome
- * window, and there is one of it: this window when it is, else an open one comes to the front,
+ * File ▸ New Workspace (⌘N / Ctrl+N): an empty window (its connection list). On macOS that is the
+ * Welcome window, and there is one of it: this window when it is, else an open one comes to the front,
  * else the backend builds it (at its own size, shown once the list is laid out). A workspace
  * window's connection list (the rail's +, ⇧⌘K) comes up the same way: in the Welcome window,
  * never inside the workspace window.

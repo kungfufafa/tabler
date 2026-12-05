@@ -34,7 +34,6 @@ import { StructureTab } from "@/features/structure/StructureTab";
 import { TableTab } from "@/features/table-tab/TableTab";
 import { TabBody } from "@/features/tabs/TabContent";
 import { ipc, type ConnectionInfo, type Driver, type SqlDialectId } from "@/lib/ipc";
-import { isMac } from "@/lib/keys/combo";
 import { fakeMockDriver } from "@/lib/ipc/mock/drivers/fake";
 import { buildMockDrivers, registerMockDriver, resetMockBuild } from "@/lib/ipc/mock/drivers";
 import { mockProfiles } from "@/lib/ipc/mock/handlers";
@@ -85,8 +84,6 @@ const gridProps = () => grid.props!;
 const { DataGrid: RealDataGrid } = await vi.importActual<
   typeof import("@/features/datagrid/DataGrid")
 >("@/features/datagrid/DataGrid");
-
-const mod = { [isMac ? "metaKey" : "ctrlKey"]: true };
 
 /** jsdom has no layout: gives the grid a size so its virtualizers render rows and columns. */
 function sizeTheGrid() {
@@ -489,8 +486,8 @@ describe("panes and menus reachable from either fake session (critique A10)", ()
       });
       await waitFor(() => expect(result.current).toBeTruthy());
 
-      // The grid's Copy As: its formats, and no SQL INSERTs in a dialect the session does not
-      // speak (they would be PostgreSQL's). The real grid, with the props the table tab gives it.
+      // The grid's TablePlus right-click Copy Rows As list, and no SQL INSERTs in a dialect the
+      // session does not speak (they would be PostgreSQL's). Use the real table grid.
       const tableView = wrap(<TableTab tab={tableTab(info, 10)} />);
       await waitFor(() => expect(shownIds()).toHaveLength(10));
       const props = gridProps();
@@ -500,21 +497,22 @@ describe("panes and menus reachable from either fake session (critique A10)", ()
       const realGrid = wrap(<RealDataGrid {...props} active={false} />);
       const first = document.querySelector<HTMLElement>('[data-cell][data-r="0"][data-c="0"]')!;
       fireEvent.pointerDown(first, { button: 0 });
-      const scope = document.querySelector<HTMLElement>('[data-scope="grid"]')!;
-      fireEvent.keyDown(scope, { key: "ç", code: "KeyC", ...mod, altKey: true });
-      const offered = screen
-        .getAllByRole("menuitem")
-        .map((el) => el.textContent?.replace(/\d$/, "").trim());
+      fireEvent.pointerDown(first, { button: 2 });
+      fireEvent.contextMenu(first);
+      const copyRowsAs = screen.getByRole("menuitem", { name: "Copy Rows As" });
+      fireEvent.pointerDown(copyRowsAs, { button: 0 });
+      fireEvent.keyDown(copyRowsAs, { key: "ArrowRight" });
+      const offered = [
+        ...screen.getAllByRole("menu").at(-1)!.querySelectorAll<HTMLElement>("[role=menuitem]"),
+      ].map((el) => el.textContent?.replace(/\d$/, "").trim());
       expect(offered).toEqual([
-        "Plain text",
+        "Plain Text",
         "JSON",
-        "HTML",
-        "Markdown",
+        "Markdown Table",
         "TSV",
-        "TSV with header",
+        "TSV with Header",
         "CSV",
-        "CSV with header",
-        "Raw",
+        "CSV with Header",
       ]);
       realGrid.unmount();
 

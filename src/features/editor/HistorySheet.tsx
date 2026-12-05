@@ -72,6 +72,19 @@ function useDebounced<T>(value: T, ms: number): T {
   return debounced;
 }
 
+/** The connection and database a query tab runs on. */
+export interface HistoryScope {
+  profileId: string;
+  connectionName: string;
+  database: string | null;
+}
+
+/** True when running `e` here would hit another connection or database than it was run on. */
+function isForeign(e: HistoryEntry, scope: HistoryScope): boolean {
+  if (e.profileId !== scope.profileId) return true;
+  return Boolean(e.database && scope.database && e.database !== scope.database);
+}
+
 function EntryMeta({ e }: { e: HistoryEntry }) {
   const parts = [
     timeOfDay(e.startedAt),
@@ -116,8 +129,8 @@ const isTextField = (el: HTMLElement) =>
   el.closest("input, textarea, [contenteditable='true']") !== null;
 
 /**
- * ⌘H: every statement the backend recorded, newest first, grouped by day. A click only selects the
- * entry; a double-click (or Enter) inserts the SQL at the cursor and NEVER runs it; ⌘↩ (or the
+ * History: every statement the backend recorded, newest first, grouped by day. A click only selects
+ * the entry; a double-click (or Enter) inserts the SQL at the cursor and NEVER runs it; ⌘↩ (or the
  * entry's Run button) runs it. The search field drives the list as a combobox (arrows, Enter, ⌘↩)
  * and has the History pane's options (Match Case, Whole Word, Regex; remembered and shared with
  * the pane); ⌘⌫ deletes the active entry while the list itself has focus.
@@ -128,23 +141,29 @@ export function HistorySheet({
   onOpenChange,
   onInsert,
   onRun,
+  scope,
 }: {
   tabId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onInsert: (sql: string) => void;
   onRun: (sql: string) => void;
+  /** The tab's connection: the list defaults to it, and only its entries run from here. */
+  scope?: HistoryScope;
 }) {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
+  const [allConnections, setAllConnections] = useState(false);
+  const scoped = scope && !allConnections ? scope : null;
+  const profileId = scoped?.profileId ?? null;
   const [options, setOptionsState] = useState(readHistorySearchOptions);
   const term = useDebounced(search.trim(), SEARCH_DEBOUNCE_MS);
   const needle = search.trim();
   const typedMatcher = historyMatcher(needle, options);
   const invalidRegex = typedMatcher === "invalid";
   const history = useQuery({
-    queryKey: [...HISTORY_KEY, term, options],
-    queryFn: () => ipc.history.list({ search: term || null, limit: 200, ...options }),
+    queryKey: [...HISTORY_KEY, term, options, profileId],
+    queryFn: () => ipc.history.list({ profileId, search: term || null, limit: 200, ...options }),
     enabled: open && historyMatcher(term, options) !== "invalid",
     placeholderData: (prev) => prev,
   });
@@ -158,11 +177,14 @@ export function HistorySheet({
         ? []
         : (history.data ?? []).filter(
             (e) =>
-              !undoable.has(e.id) && (typeof typedMatcher !== "function" || typedMatcher(e.sql)),
+              !undoable.has(e.id) &&
+              // This connection's list is the current database's: statements of its others hide.
+              !(scoped?.database && e.database && e.database !== scoped.database) &&
+              (typeof typedMatcher !== "function" || typedMatcher(e.sql)),
           ),
     // The matcher is rebuilt each render; what it depends on is listed instead.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [history.data, needle, options, undoable],
+    [history.data, needle, options, undoable, scoped?.profileId, scoped?.database],
   );
   const setOptions = (patch: Partial<HistorySearchOptions>) =>
     setOptionsState((o) => {
@@ -275,7 +297,19 @@ export function HistorySheet({
     then(e.sql);
   };
   const insert = (e: HistoryEntry | undefined) => pick(e, onInsert);
-  const run = (e: HistoryEntry | undefined) => pick(e, onRun);
+  const run = (e: HistoryEntry | undefined) => {
+    if (!e || !scope || !isForeign(e, scope)) return pick(e, onRun);
+    // Another connection's (or database's) statement never runs on this tab unseen: it lands in
+    // the editor, to read and run on purpose.
+    const source = e.database ? `${e.connectionName} / ${e.database}` : e.connectionName;
+    const target = scope.database
+      ? `${scope.connectionName} / ${scope.database}`
+      : scope.connectionName;
+    pick(e, onInsert);
+    toast.message(`Inserted without running: it ran on ${source}`, {
+      description: `This tab is connected to ${target}.`,
+    });
+  };
 
   const onKeyDown = (ev: KeyboardEvent<HTMLElement>) => {
     const target = ev.target as HTMLElement;
@@ -359,6 +393,24 @@ export function HistorySheet({
               </OptionToggle>
             </div>
           </div>
+          {scope && (
+            <div className="mt-1 flex items-center gap-2 text-xs">
+              <span className="text-muted-foreground min-w-0 truncate">
+                {allConnections
+                  ? "Showing every connection"
+                  : `Showing ${scope.connectionName}${scope.database ? ` / ${scope.database}` : ""}`}
+              </span>
+              <Toggle
+                size="sm"
+                pressed={allConnections}
+                onPressedChange={setAllConnections}
+                aria-label="All connections"
+                className="data-[state=on]:bg-brand-soft data-[state=on]:text-brand ml-auto h-6 px-2 text-xs"
+              >
+                All connections
+              </Toggle>
+            </div>
+          )}
         </SheetHeader>
 
         <div

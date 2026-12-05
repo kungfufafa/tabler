@@ -166,7 +166,7 @@ export function SqlViewer({ viewerKey, active, onOpenPath, notice }: SqlViewerPr
   const fontBigger = useCallback(() => changeEditorFontSize(getPrefs().editorFontSize, 1), []);
   const fontSmaller = useCallback(() => changeEditorFontSize(getPrefs().editorFontSize, -1), []);
 
-  // File ▸ Open SQL File… / Save… and the SQL editor's keys act on the viewer while it shows.
+  // File ▸ Open… / Save… and the SQL editor's keys act on the viewer while it shows.
   useAction("query.open", active ? open : null);
   useAction("query.save", active ? save : null);
   useAction("query.save-as", active ? saveAs : null);

@@ -121,7 +121,7 @@ export function AdminHost() {
 /**
  * ⌘. while the SQL tab on screen runs a query stops it instead of opening the Process List,
  * wherever the focus is in that tab (the editor has its own ⌘. Cancel; the results grid and the
- * rest reach this). Connection ▸ Process List… and the palette always open the list.
+ * rest reach this). Tools ▸ Process List… and the palette always open the list.
  */
 function cancelsRunningQuery(): boolean {
   if (!isShortcutDispatch()) return false;

@@ -5,8 +5,7 @@ import { Input } from "@/components/ui/input";
 import { KINDS, visibleKinds } from "@/features/drivers/catalog";
 import { ipc, isMock, type DatabaseKind } from "@/lib/ipc";
 import { useAppInfo } from "@/stores/appInfo";
-import { matchingKinds } from "@/features/drivers/pickerTiles";
-import { DriverPicker } from "./ConnectionDialog";
+import { DriverPicker, matchingKinds } from "./ConnectionDialog";
 import { useLauncherPrefs } from "./store";
 
 /** Native child window shown by the Welcome screen's Add Connection actions. */
@@ -20,8 +19,8 @@ export function ConnectionPickerWindow() {
   const kinds = matchingKinds(built, query);
 
   useEffect(() => {
-    const builtKinds = builtKindsKey.split("|");
-    const available = KINDS.map((k) => k.kind).filter((k) => builtKinds.includes(k));
+    const keys = builtKindsKey.split("|");
+    const available = KINDS.map((k) => k.kind).filter((k) => keys.includes(k));
     setKind(
       lastKind && available.includes(lastKind)
         ? lastKind
@@ -69,12 +68,6 @@ export function ConnectionPickerWindow() {
           <Input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && kinds.length > 0) {
-                event.preventDefault();
-                choose(kind);
-              }
-            }}
             aria-label="Search databases"
             placeholder="Search…"
             className="h-[22px] pl-7 text-xs focus-visible:border-[#26b7dc] focus-visible:ring-0"

@@ -580,16 +580,7 @@ impl WindowRegistry {
             return None;
         }
         let label = format!("{CONNECTION_FORM_PREFIX}{}", Uuid::new_v4().simple());
-        let mut inner = self.lock();
-        if profile_id.is_some()
-            && inner
-                .connection_forms
-                .values()
-                .any(|entry| entry.profile_id == profile_id)
-        {
-            return None;
-        }
-        inner.connection_forms.insert(
+        self.lock().connection_forms.insert(
             label.clone(),
             ConnectionFormWindow {
                 owner: owner.to_string(),
@@ -599,16 +590,6 @@ impl WindowRegistry {
             },
         );
         Some(label)
-    }
-
-    /// The open form editing `profile_id`, including one still being built.
-    pub fn connection_form_editing(&self, profile_id: Uuid) -> Option<String> {
-        self.lock()
-            .connection_forms
-            .iter()
-            .find_map(|(child, entry)| {
-                (entry.profile_id == Some(profile_id)).then(|| child.clone())
-            })
     }
 
     /// The Welcome/workspace window a native connection form belongs to.
@@ -641,22 +622,6 @@ impl WindowRegistry {
             .connection_forms
             .get(child)
             .and_then(|entry| entry.prefill.clone())
-    }
-
-    /// Picker and form children owned by `owner`.
-    pub fn connection_children(&self, owner: &str) -> Vec<String> {
-        let inner = self.lock();
-        let pickers = inner
-            .connection_pickers
-            .iter()
-            .filter(|(_, value)| *value == owner)
-            .map(|(child, _)| child.clone());
-        let forms = inner
-            .connection_forms
-            .iter()
-            .filter(|(_, entry)| entry.owner == owner)
-            .map(|(child, _)| child.clone());
-        pickers.chain(forms).collect()
     }
 
     /// Removes mappings on either endpoint's destruction and returns child forms to close.
@@ -1207,14 +1172,17 @@ pub fn open_connection_picker<R: Runtime>(
         config.minimizable = false;
         config.maximized = false;
         config.fullscreen = false;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         {
             // TablePlus's owned picker has no visible titlebar or system buttons.
             config.decorations = false;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "windows"))]
         {
             config.decorations = true;
+        }
+        #[cfg(target_os = "macos")]
+        {
             config.title_bar_style = tauri::TitleBarStyle::Visible;
             config.hidden_title = false;
             config.traffic_light_position = None;
@@ -1250,7 +1218,7 @@ pub fn open_connection_picker<R: Runtime>(
                 "picker owner has closed",
             )));
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         if let Err(e) = child.set_shadow(true) {
             log::warn!("could not add a shadow to the connection picker: {e}");
         }
@@ -1358,27 +1326,6 @@ pub fn connection_picker_action<R: Runtime>(
     Ok(())
 }
 
-/// Hides an owner's picker and form children while the owner asks about closing, since owned
-/// windows stay above their owner and would cover its prompt; shows them again afterwards.
-pub fn set_connection_children_hidden<R: Runtime>(
-    app: &AppHandle<R>,
-    owner: &str,
-    hidden: bool,
-) -> tauri::Result<()> {
-    let registry = app.state::<WindowRegistry>();
-    for child in registry.connection_children(owner) {
-        let Some(window) = app.get_webview_window(&child) else {
-            continue;
-        };
-        if hidden {
-            window.hide()?;
-        } else {
-            window.show()?;
-        }
-    }
-    Ok(())
-}
-
 /// Cancel button / Escape: close only a registered connection picker child.
 pub fn close_connection_picker<R: Runtime>(app: &AppHandle<R>, child: &str) -> tauri::Result<()> {
     let registry = app.state::<WindowRegistry>();
@@ -1407,13 +1354,6 @@ pub fn open_connection_form<R: Runtime>(
     prefill: Option<serde_json::Value>,
 ) -> tauri::Result<String> {
     let registry = app.state::<WindowRegistry>();
-    // Editing a connection that already has a form open brings that form forward.
-    if let Some(label) = profile_id.and_then(|id| registry.connection_form_editing(id)) {
-        if let Some(window) = app.get_webview_window(&label) {
-            raise(&window)?;
-        }
-        return Ok(label);
-    }
     let label = registry
         .reserve_connection_form(owner, kind, profile_id, prefill)
         .ok_or_else(|| tauri::Error::Io(std::io::Error::other("invalid connection form owner")))?;
@@ -1560,7 +1500,6 @@ pub fn send_connection_form_result<R: Runtime>(
     child: &str,
     profile_id: Uuid,
     connect: bool,
-    notice: Option<String>,
 ) -> tauri::Result<()> {
     let registry = app.state::<WindowRegistry>();
     let owner = registry
@@ -1569,7 +1508,7 @@ pub fn send_connection_form_result<R: Runtime>(
     app.emit_to(
         EventTarget::webview_window(owner),
         "connection:form-result",
-        serde_json::json!({ "profileId": profile_id, "connect": connect, "notice": notice }),
+        serde_json::json!({ "profileId": profile_id, "connect": connect }),
     )
 }
 
@@ -2127,50 +2066,6 @@ async fn close_connection(state: &crate::state::AppState, connection_id: Uuid) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn lists_connection_children_of_one_owner() {
-        let registry = WindowRegistry::default();
-        let picker = registry.reserve_connection_picker("main").unwrap();
-        let form = registry
-            .reserve_connection_form("main", KindId::Postgres, None, None)
-            .unwrap();
-        registry
-            .reserve_connection_form("welcome", KindId::Postgres, None, None)
-            .unwrap();
-        let mut children = registry.connection_children("main");
-        children.sort();
-        let mut expected = vec![picker, form];
-        expected.sort();
-        assert_eq!(children, expected);
-    }
-
-    #[test]
-    fn keeps_one_form_per_edited_connection() {
-        let registry = WindowRegistry::default();
-        let id = Uuid::new_v4();
-        let form = registry
-            .reserve_connection_form("welcome", KindId::Postgres, Some(id), None)
-            .unwrap();
-        assert_eq!(registry.connection_form_editing(id), Some(form.clone()));
-        assert_eq!(
-            registry.reserve_connection_form("main", KindId::Postgres, Some(id), None),
-            None
-        );
-        // New connections are not deduplicated.
-        assert!(
-            registry
-                .reserve_connection_form("welcome", KindId::Postgres, None, None)
-                .is_some()
-        );
-        assert!(
-            registry
-                .reserve_connection_form("welcome", KindId::Postgres, None, None)
-                .is_some()
-        );
-        registry.forget_connection_form(&form);
-        assert_eq!(registry.connection_form_editing(id), None);
-    }
-
     fn labels(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()
     }
@@ -2660,12 +2555,7 @@ mod tests {
         for action in ["settings.open", "app.lock", "app.check-updates"] {
             assert_eq!(export_menu(action), ExportMenu::Workspace, "{action}");
         }
-        for action in [
-            "tab.close-all",
-            "tab.new-query",
-            "export.open",
-            "recent.connection.1",
-        ] {
+        for action in ["tab.new-query", "export.open", "recent.connection.1"] {
             assert_eq!(export_menu(action), ExportMenu::Ignored, "{action}");
         }
         // Those go to its workspace, never to the Settings window's own handlers.

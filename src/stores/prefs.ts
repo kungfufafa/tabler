@@ -318,7 +318,7 @@ export interface Prefs {
    * unset; the sidebar then lists the schemas and loads one's items when it is expanded.
    */
   sidebarLazyLoad: boolean;
-  /** Plugins ▸ Manage Plugins…: per plugin, enabled / permissions granted / links confirmed. */
+  /** Tools ▸ Manage Plugins…: per plugin, enabled / permissions granted / links confirmed. */
   pluginStates: PluginStates;
   /** Settings ▸ Appearance ▸ SQL editor: font family ("" = the system monospace) and line height. */
   editorFontFamily: string;
@@ -381,7 +381,8 @@ export const DEFAULT_PREFS: Readonly<Prefs> = Object.freeze({
   gridLoadingWallpaper: false,
   geometryToWkt: true,
   reopenWorkspaces: true,
-  startupAction: "welcome",
+  // TablePlus reopens the previously open workspaces by default; Welcome remains selectable.
+  startupAction: "workspaces",
   startupProfileId: "",
   startupPromptForm: false,
   autoSaveQueryTabs: "all",

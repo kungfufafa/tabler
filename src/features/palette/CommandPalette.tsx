@@ -2,6 +2,7 @@ import { Command as CommandPrimitive } from "cmdk";
 import {
   Check,
   Database,
+  Lock,
   Minus,
   Plus,
   FileCode2,
@@ -38,6 +39,7 @@ import {
 } from "@/components/ui/context-menu";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { openCreateDatabase, openDropDatabase } from "@/features/admin/store";
+import { TagPill } from "@/features/connections/badges";
 import { comboFromEvent, isMac } from "@/lib/keys/combo";
 import { KEYMAP } from "@/lib/keys/keymap";
 import { accentColor } from "@/lib/theme";
@@ -586,6 +588,10 @@ function PaletteItemRow({
       <span className="min-w-0 truncate">
         <Highlight text={item.label} ranges={ranges} />
       </span>
+      {item.tag && <TagPill tag={item.tag} />}
+      {item.readOnly && (
+        <Lock className="text-muted-foreground size-3 shrink-0" aria-label="Read-only" />
+      )}
       {item.detail && !showKind && (
         <span className="text-muted-foreground min-w-0 shrink-[3] truncate text-xs">
           {item.detail}

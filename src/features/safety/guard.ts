@@ -94,13 +94,15 @@ export async function passwordSecret(
 }
 
 /** Title of a Safe Mode prompt. */
-export function passwordTitle(secret: SafeSecret, name: string): string {
+export function passwordTitle(secret: SafeSecret, name: string, database?: string | null): string {
+  const where = database ? `${name} : ${database}` : name;
   switch (secret) {
     case "password":
-      return `Enter the password of ${name} to continue`;
+      return `Enter the password of ${where} to continue`;
     case "passcode":
-      return `Enter the app passcode to continue on ${name}`;
+      return `Enter the app passcode to continue on ${where}`;
     case "name":
+      // The typed text is the connection's name alone: the title says exactly that.
       return `Type the name of ${name} to continue`;
   }
 }
@@ -126,13 +128,33 @@ export function lines(...parts: (string | null | undefined)[]): string | null {
   return kept.length > 0 ? kept.join("\n") : null;
 }
 
+/** Last segment of a file path (either separator). */
+function fileNameOf(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
+/**
+ * The database a prompt is about: the session's current database, else the profile's; a file
+ * database (SQLite, DuckDB…) adds its short file name, unless that is already the name.
+ */
+export function targetDatabase(
+  currentDatabase: string | null | undefined,
+  profile: Pick<ConnectionProfile, "database" | "sqlitePath"> | null,
+): string | null {
+  const db = currentDatabase?.trim() || profile?.database?.trim() || null;
+  const file = profile?.sqlitePath?.trim() ? fileNameOf(profile.sqlitePath.trim()) : null;
+  if (file && db && db !== file) return `${db} (${file})`;
+  return db ?? file;
+}
+
 export function promptTarget(
-  info: { profileId: string; name: string; driver: Driver },
+  info: { profileId: string; name: string; driver: Driver; currentDatabase?: string | null },
   profile: ConnectionProfile | null,
 ): PromptTarget {
   return {
     profileId: info.profileId,
     name: profile?.name ?? info.name,
+    database: targetDatabase(info.currentDatabase, profile),
     driver: info.driver,
     tag: profile?.options.tag ?? null,
     level: profile ? effectiveLevel(profile.options.safeMode) : fallbackLevel(info.profileId),
@@ -239,7 +261,7 @@ export async function guardExecution(
     kind: "password",
     secret,
     target,
-    title: passwordTitle(secret, target.name),
+    title: passwordTitle(secret, target.name, target.database),
     description: lines(
       request.kind === "operation" ? request.label : null,
       nameReason(secret, profile),

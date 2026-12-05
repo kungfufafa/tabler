@@ -7,6 +7,7 @@ import type {
   ExportRequest,
   ExportResultsRequest,
   ExportTablesRequest,
+  TableScriptFlags,
   ExportSource,
   FilterGroup,
   ResultColumn,
@@ -20,7 +21,7 @@ import { isCoreSession } from "@/lib/caps";
 import { isCsvDecimal } from "@/stores/prefs";
 
 export type FormatKind = ExportFormat["format"];
-export type CsvDelimiter = "," | "\t" | ";";
+export type CsvDelimiter = string;
 export type CsvLineBreak = "\n" | "\r\n" | "\r";
 /** `.`, `,` or one custom character (see `csvProblem`). */
 export type CsvDecimal = string;
@@ -78,19 +79,44 @@ const DEFAULTS: ExportOptions = {
 };
 export const DEFAULT_EXPORT_OPTIONS: Readonly<ExportOptions> = Object.freeze(DEFAULTS);
 
-export const CSV_DELIMITERS: ReadonlyArray<{ value: CsvDelimiter; label: string; title: string }> =
-  [
-    { value: ",", label: ",", title: "Comma" },
-    { value: "\t", label: "Tab", title: "Tab" },
-    { value: ";", label: ";", title: "Semicolon" },
-  ];
+type CsvDelimiterPreset = "," | "\t" | ";";
+export const CSV_DELIMITERS: ReadonlyArray<{
+  value: CsvDelimiterPreset;
+  label: string;
+  title: string;
+}> = [
+  { value: ",", label: ",", title: "Comma" },
+  { value: "\t", label: "Tab", title: "Tab" },
+  { value: ";", label: ";", title: "Semicolon" },
+];
+
+/** A delimiter can be a preset or one printable ASCII character the writer can emit. */
+export function isCsvDelimiter(value: unknown): value is CsvDelimiter {
+  return (
+    typeof value === "string" &&
+    value.length === 1 &&
+    (value === "\t" ||
+      (value.charCodeAt(0) >= 0x20 && value.charCodeAt(0) <= 0x7e && !/["'\r\n]/.test(value)))
+  );
+}
+
+/** The delimiter is custom when it is not one of the three common choices. */
+export const isCustomDelimiter = (delimiter: CsvDelimiter): boolean =>
+  !CSV_DELIMITERS.some((d) => d.value === delimiter);
+
+/** Why a CSV delimiter cannot be written, or null. */
+export function delimiterProblem(delimiter: string): string | null {
+  if (delimiter === "") return "Type a delimiter, or choose comma, Tab or semicolon.";
+  if (!isCsvDelimiter(delimiter))
+    return "The delimiter must be one printable ASCII character other than a quote.";
+  return null;
+}
 
 export const FORMATS: ReadonlyArray<{ value: FormatKind; label: string; title: string }> = [
   { value: "csv", label: "CSV", title: "Comma-separated values" },
   { value: "json", label: "JSON", title: "JSON array or newline-delimited JSON" },
   { value: "sqlInsert", label: "SQL", title: "A SQL script: structure and INSERT statements" },
   { value: "xlsx", label: "Excel", title: "Excel workbook (.xlsx)" },
-  { value: "html", label: "HTML", title: "An HTML table (.html)" },
 ];
 
 /**
@@ -199,7 +225,10 @@ export const isCustomDecimal = (decimal: CsvDecimal): boolean =>
  * character that is not a digit or a quote and differs from the delimiter.
  */
 export function decimalProblem(decimal: CsvDecimal, delimiter: string): string | null {
-  if (!isCustomDecimal(decimal)) return null;
+  if (!isCustomDecimal(decimal))
+    return decimalClashes(decimal, delimiter)
+      ? "The decimal separator must differ from the delimiter."
+      : null;
   if (decimal === "") return "Type the decimal separator, or choose . or ,";
   if (!isCsvDecimal(decimal))
     return "The decimal separator is one character that is not a digit or a quote.";
@@ -213,6 +242,8 @@ export function decimalProblem(decimal: CsvDecimal, delimiter: string): string |
  * `decimalProblem`; a space delimiter cannot go with the Space quote.
  */
 export function csvProblem(csv: ExportOptions["csv"]): string | null {
+  const delimiterIssue = delimiterProblem(csv.delimiter);
+  if (delimiterIssue) return delimiterIssue;
   if (csv.quote === "space" && (csv.delimiter as string) === " ")
     return "The delimiter cannot be a space when values are quoted with spaces.";
   return decimalProblem(csv.decimal, csv.delimiter);
@@ -541,15 +572,22 @@ export function buildExportTablesRequest(args: {
   database?: string | null;
   /** File per table: create the folder (a multi-database export writes one per database). */
   createFolder?: boolean;
+  /** Optional file name stems, one for each table. The backend sanitizes each path component. */
+  fileNames?: string[];
+  /** SQL scripts: what each table contributes, one entry per table (the table tree's columns). */
+  tableScripts?: TableScriptFlags[];
 }): ExportTablesRequest {
   const { exportId, tables, options, target } = args;
   if (tables.length === 0) throw new Error("Choose at least one table to export.");
-  if (
-    options.format === "sqlInsert" &&
-    !options.sql.content &&
-    !options.sql.structure &&
-    !options.sql.dropTable
-  )
+  if (args.fileNames && args.fileNames.length !== tables.length)
+    throw new Error("The file name pattern did not produce one name per table.");
+  const scripts = options.format === "sqlInsert" ? args.tableScripts : undefined;
+  if (scripts && scripts.length !== tables.length)
+    throw new Error("The script options did not cover every table.");
+  const nothing = scripts
+    ? !scripts.some((f) => f.content || f.structure || f.dropTable)
+    : !options.sql.content && !options.sql.structure && !options.sql.dropTable;
+  if (options.format === "sqlInsert" && nothing)
     throw new Error("Nothing to export: include the table structure or its content.");
   const csvIssue = options.format === "csv" ? csvProblem(options.csv) : null;
   if (csvIssue) throw new Error(csvIssue);
@@ -563,6 +601,8 @@ export function buildExportTablesRequest(args: {
     encoding: exportEncoding(options),
     database: args.database ?? null,
     createFolder: args.createFolder ?? false,
+    ...(args.fileNames ? { fileNames: args.fileNames } : {}),
+    ...(scripts ? { tableScripts: scripts } : {}),
   };
 }
 
@@ -708,6 +748,89 @@ export function safeFileBase(name: string): string {
   return cleaned || "export";
 }
 
+/** A user-edited file name: keep spaces, replace path / platform-reserved characters. */
+export function safeExportName(name: string): string {
+  const characters: string[] = [];
+  let inInvalidRun = false;
+  for (const character of name.normalize("NFC")) {
+    const code = character.codePointAt(0)!;
+    if (/[<>:"/\\|?*]/.test(character) || code <= 0x1f) {
+      if (!inInvalidRun) characters.push("_");
+      inInvalidRun = true;
+    } else {
+      characters.push(character);
+      inInvalidRun = false;
+    }
+  }
+  const cleaned = characters
+    .join("")
+    .replace(/[. ]+$/g, "")
+    .trim();
+  const base = cleaned || "export";
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(base) ? `_${base}` : base;
+}
+
+export const EXPORT_NAME_PATTERN_TOKENS = [
+  { key: "connection", label: "connection name" },
+  { key: "database", label: "database name" },
+  { key: "schema", label: "schema name" },
+  { key: "table", label: "table name" },
+  { key: "tag", label: "tag" },
+  { key: "year", label: "year" },
+  { key: "month", label: "month" },
+  { key: "monthPretty", label: "month pretty" },
+  { key: "day", label: "day" },
+  { key: "hour", label: "hour" },
+  { key: "minute", label: "minute" },
+  { key: "second", label: "second" },
+  { key: "hyphen", label: "-" },
+  { key: "underscore", label: "_" },
+  { key: "slash", label: "/" },
+  { key: "space", label: "Space" },
+] as const;
+
+export type ExportNamePatternToken = (typeof EXPORT_NAME_PATTERN_TOKENS)[number]["key"];
+
+export interface ExportNamePatternContext {
+  connection: string;
+  database: string;
+  schema: string;
+  table: string;
+  tag: string;
+}
+
+const patternValue = (value: string) => value.replace(/[\\/]/g, "_");
+
+/** Expands TablePlus-style file name tokens using the local date and time. */
+export function expandExportNamePattern(
+  pattern: string,
+  context: ExportNamePatternContext,
+  now: Date,
+): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const values: Record<ExportNamePatternToken, string> = {
+    connection: patternValue(context.connection),
+    database: patternValue(context.database),
+    schema: patternValue(context.schema),
+    table: patternValue(context.table),
+    tag: patternValue(context.tag),
+    year: String(now.getFullYear()),
+    month: pad(now.getMonth() + 1),
+    monthPretty: now.toLocaleString(undefined, { month: "long" }),
+    day: pad(now.getDate()),
+    hour: pad(now.getHours()),
+    minute: pad(now.getMinutes()),
+    second: pad(now.getSeconds()),
+    hyphen: "-",
+    underscore: "_",
+    slash: "/",
+    space: " ",
+  };
+  return pattern.replace(/\{([A-Za-z]+)\}/g, (token, key: string) =>
+    key in values ? values[key as ExportNamePatternToken]! : token,
+  );
+}
+
 /** `users_20261011-0930.csv`; SQL sources are named `query_…`. */
 export function defaultFileName(base: string, options: ExportOptions, now: Date): string {
   return `${safeFileBase(base)}_${timestamp(now)}.${fileExtension(options)}`;
@@ -827,11 +950,19 @@ export function parseExportOptions(
   const formats: FormatKind[] = ["csv", "json", "sqlInsert", "xlsx", "html"];
   const legacyQuote = csv.quoteAll === true ? "double" : undefined;
   const legacyNull = typeof csv.nullAs === "string" ? csv.nullAs === "" : undefined;
-  const delimiter = remembered ? oneOf(CSV_DELIMITERS, csv.delimiter, c.delimiter) : c.delimiter;
+  const delimiter = remembered
+    ? isCsvDelimiter(csv.delimiter)
+      ? csv.delimiter
+      : c.delimiter
+    : c.delimiter;
   const rememberedDecimal = isCsvDecimal(csv.decimal) ? (csv.decimal as string) : c.decimal;
   // A custom decimal separator equal to the delimiter could not be told apart: points stay.
   const decimalChoice = remembered ? rememberedDecimal : c.decimal;
-  const decimal = decimalClashes(decimalChoice, delimiter) ? DEFAULTS.csv.decimal : decimalChoice;
+  const decimal = decimalClashes(decimalChoice, delimiter)
+    ? delimiter === DEFAULTS.csv.decimal
+      ? ","
+      : DEFAULTS.csv.decimal
+    : decimalChoice;
   return {
     format: formats.includes(r.format as FormatKind) ? (r.format as FormatKind) : d.format,
     csv: {

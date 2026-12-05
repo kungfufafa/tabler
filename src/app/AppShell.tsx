@@ -165,7 +165,7 @@ export function AppShell() {
       <AppearanceHost />
       {/* App-wide hosts: the export dialog (and its ⌘⇧E default) and the SSH host-key prompt. */}
       <ExportHost />
-      {/* File ▸ Import ▸ From CSV… / From SQL Dump…. */}
+      {/* File ▸ Import ▸ From CSV… / From SQL dump…. */}
       <ImportHost />
       {/* File ▸ Backup… / Restore… (pg_dump, mysqldump…). */}
       <BackupHost />
@@ -187,14 +187,14 @@ export function AppShell() {
       <ObjectsHost />
       {/* Generate Diagram… (sidebar menus, the palette). */}
       <DiagramHost />
-      {/* Metrics Board (toolbar, View ▸ Metrics Board, the palette). */}
+      {/* Metrics Board (toolbar, Tools ▸ Metrics Board, the palette). */}
       <MetricsHost />
       {/* Safe-mode alerts and password prompts (guardExecution). */}
       <SafetyHost />
       {/* Startup, session restore / auto-save, and Show Workspaces (⇧⌘\). */}
       <SessionHost />
       <WorkspaceSwitcherHost />
-      {/* New Window (⌘N), Move Tab to New Window, Split Right (⇧⌘D); this window's connections. */}
+      {/* New Workspace (⌘N / Ctrl+N), Move Tab to New Window, Split Right (⇧⌘D). */}
       <WindowHost />
       {/* macOS and Windows: the Welcome window while nothing is open, the workspace window otherwise. */}
       <WindowShapeHost />
@@ -210,7 +210,7 @@ export function AppShell() {
       <RecentHost />
       {/* File ▸ New SQL Viewer (⇧⌘O): viewer tabs, and the standalone viewer with no connection. */}
       <SqlViewerHost />
-      {/* Plugins ▸ Manage Plugins… (⌘L), the plugins' commands, menus and dialogs. */}
+      {/* Tools ▸ Manage Plugins… (⌘L), the plugins' commands, menus and dialogs. */}
       <PluginsHost />
       {/* The palette's "Ask Assistant…" (right sidebar, Assistant tab). */}
       <AssistantHost />

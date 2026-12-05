@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { emptyStaging, insertRow } from "@/features/staging/model";
+import { emptyStaging, insertRow, pendingCount } from "@/features/staging/model";
 import {
   openExportTables,
   resetExportStore,
@@ -303,5 +303,30 @@ describe("per-database workspaces", () => {
     await switchDatabase(qc, "c1", "shop");
     expect(useUiStore.getState().railOrder).toEqual(["p2\u0000app", "p1\u0000shop"]);
     expect(railOrder()).toEqual(["c2", "c1"]);
+  });
+});
+
+describe("switchDatabase when the backend refuses", () => {
+  it("closes nothing: tabs and staged edits survive a failed switch after a confirmed Discard", async () => {
+    const { qc, tab } = setup();
+    useTableTabsStore.getState().update(tab, { staging: insertRow(emptyStaging(), "n", []) });
+    vi.spyOn(ipc.connections, "switchDatabase").mockRejectedValue(new Error("no such database"));
+    const result = switchDatabase(qc, "c1", "gone");
+    expect(useTabsStore.getState().closeRequest).toMatchObject({ keepTabs: true });
+    useTabsStore.getState().confirmClose();
+    await expect(result).resolves.toBe(false);
+    expect(toast.error).toHaveBeenCalled();
+    expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual([tab]);
+    expect(pendingCount(useTableTabsStore.getState().slices[tab]!.staging)).toBe(1);
+  });
+
+  it("keeps the tabs while the backend is still switching", async () => {
+    const { qc, tab } = setup();
+    const { resolve } = holdSwitch();
+    const switched = switchDatabase(qc, "c1", "shop");
+    expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual([tab]);
+    resolve("shop");
+    await expect(switched).resolves.toBe(true);
+    expect(useTabsStore.getState().tabs).toEqual([]);
   });
 });

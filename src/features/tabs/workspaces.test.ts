@@ -75,6 +75,8 @@ describe("workspaces", () => {
         color: null,
         driver: "postgres",
         database: "tabler_dev",
+        tag: null,
+        readOnly: false,
         tabCount: 0,
       },
       {
@@ -83,9 +85,15 @@ describe("workspaces", () => {
         color: null,
         driver: "postgres",
         database: "shop",
+        tag: null,
+        readOnly: false,
         tabCount: 3,
       },
     ]);
+    const tagged = workspaceEntries(order, byId, counts, "", (id) =>
+      id === "p-b" ? "production" : null,
+    );
+    expect(tagged.map((e) => e.tag)).toEqual([null, "production"]);
     expect(workspaceEntries(order, byId, counts, "SHOP").map((e) => e.connectionId)).toEqual(["b"]);
     expect(workspaceEntries(order, byId, counts, "local dev").map((e) => e.connectionId)).toEqual([
       "a",

@@ -248,6 +248,55 @@ describe("HistorySheet", () => {
     expect(toggle("Regex")).toHaveAttribute("aria-pressed", "false");
   });
 
+  describe("connection scope", () => {
+    const mine = { profileId: "p-local-pg", connectionName: "Local", database: "tabler_dev" };
+    const other = { profileId: "p-other", connectionName: "Staging", database: "app" };
+
+    function scoped(scope: typeof mine) {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const onInsert = vi.fn();
+      const onRun = vi.fn();
+      render(
+        <QueryClientProvider client={qc}>
+          <HistorySheet
+            tabId="t-scope"
+            open
+            onOpenChange={vi.fn()}
+            onInsert={onInsert}
+            onRun={onRun}
+            scope={scope}
+          />
+        </QueryClientProvider>,
+      );
+      return { onInsert, onRun };
+    }
+
+    it("defaults to this connection and runs its entries", async () => {
+      const { onRun } = scoped(mine);
+      const entry = (await screen.findByText(UPDATE, { selector: "pre" })).closest<HTMLElement>(
+        "[role=option]",
+      )!;
+      fireEvent.click(within(entry).getByTestId("history-run"));
+      expect(onRun).toHaveBeenCalledExactlyOnceWith(UPDATE);
+    });
+
+    it("lists another connection's entries only under All connections, and never runs them", async () => {
+      const { onRun, onInsert } = scoped(other);
+      expect(await screen.findByText("No history yet")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "All connections" }));
+      const entry = (await screen.findByText(UPDATE, { selector: "pre" })).closest<HTMLElement>(
+        "[role=option]",
+      )!;
+      fireEvent.click(within(entry).getByTestId("history-run"));
+      expect(onRun).not.toHaveBeenCalled();
+      expect(onInsert).toHaveBeenCalledExactlyOnceWith(UPDATE);
+      expect(toast.message).toHaveBeenCalledWith(
+        expect.stringContaining("Inserted without running"),
+        expect.objectContaining({ description: expect.stringContaining("Staging / app") }),
+      );
+    });
+  });
+
   it("badges the statements an MCP client ran", async () => {
     const base = (await ipc.history.list({ search: null, limit: 1 }))[0]!;
     vi.spyOn(ipc.history, "list").mockResolvedValue([

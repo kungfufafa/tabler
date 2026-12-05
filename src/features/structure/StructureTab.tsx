@@ -739,10 +739,12 @@ function StructureTabView({
     if (active?.closest("[data-grid='indexes']")) onAddIndex();
     else if (active?.closest("[data-grid='checks']")) onAddCheck();
     else if (showTriggers) onAddTrigger();
+    // The Index segment shows no column grid: a new column there would be invisible.
+    else if (indexesOnly) onAddIndex();
     else onAddColumn();
-  }, [onAddIndex, onAddCheck, onAddTrigger, onAddColumn, showTriggers]);
+  }, [onAddIndex, onAddCheck, onAddTrigger, onAddColumn, showTriggers, indexesOnly]);
   /**
-   * ⌘⌫: drops the row holding the focus (column, index, check, foreign key or trigger). A column
+   * Backspace or Delete: drops the row holding the focus (column, index, check, foreign key or trigger). A column
    * of a selection of several takes the whole selection with it, in one step.
    */
   const dropFocused = useCallback(() => {
@@ -821,7 +823,13 @@ function StructureTabView({
   useAction("grid.redo", isActive && canRedo ? redo : null);
   useAction("grid.new-row", isActive && editable ? newRow : null);
   useAction("grid.delete-rows", isActive && editable ? dropFocused : null);
-  useAction("grid.filter", isActive && !!meta.data && !isView ? focusSearch : null);
+  // The search field is not shown in the Index segment or the Triggers view.
+  useAction(
+    "grid.filter",
+    isActive && !!meta.data && !isView && !indexesOnly && !showTriggers ? focusSearch : null,
+  );
+  // Space opens / closes the right sidebar, where the selected columns are bulk-edited.
+  useAction("grid.toggle-detail", isActive ? () => void actions.run("ui.toggle-inspector") : null);
   useAction("view.refresh", isActive ? refresh : null);
   useAction("view.data", isActive ? showData : null);
   // ⌘↩ resolves to Quick Look in this grid scope, which a structure has nothing to show for: it

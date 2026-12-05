@@ -40,6 +40,7 @@ import { closeFind, setFind, useFind } from "./store";
 
 export interface FindBarProps {
   tabId: string;
+  targetLabel?: "result" | "table";
   /** The grid's rows, in its order (staged changes applied, new rows last). */
   rowCount: number;
   getRow: (r: number) => ViewRow | undefined;
@@ -94,13 +95,13 @@ function OptionToggle({
 const INPUT = "h-6 rounded-md px-2 text-xs md:text-xs";
 
 /**
- * Find (and replace) in a SQL editor result, above its grid: ↩ / ⇧↩ step through the matches
- * (the grid selects and scrolls to each), ⎋ closes. Matching runs over the loaded rows as the grid
- * shows them; NULL never matches. Replace stages cell edits like typing them would, so it needs an
- * editable result; ⌘S commits them, ⌘Z undoes a Replace All in one step.
+ * Find (and replace) in the rows the grid has loaded: ↩ / ⇧↩ step through matches, ⌘↩ replaces
+ * all, and ⎋ closes. Replace stages cell edits like typing them would; ⌘S commits them, ⌘Z undoes
+ * a Replace All in one step.
  */
 export function FindBar({
   tabId,
+  targetLabel = "result",
   rowCount,
   getRow,
   columns,
@@ -247,9 +248,9 @@ export function FindBar({
     step(e.shiftKey ? -1 : 1);
   };
   const onReplaceKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== "Enter" || e.metaKey || e.ctrlKey || !canReplace) return;
+    if (e.key !== "Enter" || e.altKey || !canReplace) return;
     e.preventDefault();
-    if (e.altKey) replaceAll();
+    if (e.metaKey || e.ctrlKey) replaceAll();
     else replaceOne();
   };
 
@@ -263,7 +264,8 @@ export function FindBar({
   return (
     <div
       role="search"
-      aria-label="Find in result"
+      aria-label={`Find in ${targetLabel}`}
+      data-scope="find"
       className="border-border bg-surface-2 flex shrink-0 flex-col gap-1 border-b px-1.5 py-1 text-xs"
       onKeyDown={onKeyDown}
     >
@@ -388,14 +390,14 @@ export function FindBar({
             variant="outline"
             size="xs"
             disabled={!canReplace}
-            title={readOnlyReason ?? `Replace every match (${formatCombo("Alt+Enter")})`}
+            title={readOnlyReason ?? `Replace every match (${formatCombo("Mod+Enter")})`}
             onClick={replaceAll}
           >
             Replace All
           </Button>
           {readOnlyReason !== null && (
             <span className="text-muted-foreground min-w-0 truncate" title={readOnlyReason}>
-              Read-only result
+              Read-only {targetLabel}
             </span>
           )}
         </div>

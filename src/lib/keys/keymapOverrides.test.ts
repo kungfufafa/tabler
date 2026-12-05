@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getPrefs, resetPrefsForTests, setPref } from "@/stores/prefs";
-import { comboFromEvent } from "./combo";
+import { comboFromEvent, isMac } from "./combo";
 import {
   applyKeymapOverrides,
   DEFAULT_KEYMAP,
@@ -56,15 +56,15 @@ describe("keymap overrides", () => {
     expect(id("Mod+9")).toBe("tab.goto-9");
     expect(id("Mod+[")).toBe("tab.prev");
     expect(id("Mod+]")).toBe("tab.next");
-    expect(id("Mod+Shift+T")).toBe("tab.reopen");
+    expect(id("Mod+Shift+T")).toBeUndefined();
     expect(id("Mod+Shift+\\")).toBe("workspace.show");
-    // Tests run off macOS: ⌃⌘→ / ⌃- are Ctrl+Alt+→ / Alt+← there (`nonMacKeys`).
-    expect(id("Mod+Alt+Right")).toBe("workspace.next");
-    expect(id("Mod+Alt+Left")).toBe("workspace.prev");
+    // Workspaces: ⇧⌘] / ⇧⌘[ (Ctrl+Shift+] / [ on Windows). Back / forward are Alt+← / Alt+→ there.
+    expect(id("Mod+Shift+]")).toBe("workspace.next");
+    expect(id("Mod+Shift+[")).toBe("workspace.prev");
     expect(id("Alt+Left")).toBe("tab.back");
     expect(id("Alt+Right")).toBe("tab.forward");
     // They work while typing SQL too.
-    for (const c of ["Mod+Shift+\\", "Mod+Alt+Right", "Alt+Left", "Mod+]"])
+    for (const c of ["Mod+Shift+\\", "Mod+Shift+]", "Alt+Left", "Mod+]"])
       expect(findShortcut(c, "editor")?.scope).toBe("global");
   });
 });
@@ -79,16 +79,15 @@ describe("menus3: File / Edit keys", () => {
     expect(shortcutFor("view.refresh")).toBe("Mod+Alt+R");
   });
 
-  it("gives ⇧⌘O to New SQL Viewer; the connection manager has no key", () => {
+  it("gives ⇧⌘O to New SQL Viewer and ⇧⌘C to Copy Selected Cells", () => {
     expect(findShortcut("Mod+Shift+O", "global")?.id).toBe("sqlviewer.new");
     expect(findShortcut("Mod+Shift+O", "editor")?.id).toBe("sqlviewer.new");
     expect(shortcutFor("ui.launcher")).toBeUndefined();
-    // ⇧⌘C is the console log, and in a grid (scope wins) Copy Cell Value.
-    expect(findShortcut("Mod+Shift+C", "grid")?.id).toBe("grid.copy-cell");
-    expect(findShortcut("Mod+Shift+C", "global")?.id).toBe("ui.toggle-console");
-    expect(findShortcut("Mod+Shift+C", "sidebar")?.id).toBe("ui.toggle-console");
-    expect(shortcutFor("grid.copy-cell")).toBe("Mod+Shift+C");
-    expect(shortcutFor("ui.toggle-console")).toBe("Mod+Shift+C");
+    expect(findShortcut("Mod+Shift+C", "grid")?.id).toBe("grid.copy-selected-cells");
+    expect(shortcutFor("grid.copy-selected-cells")).toBe("Mod+Shift+C");
+    expect(shortcutFor("grid.copy-cell")).toBeUndefined();
+    expect(shortcutFor("ui.toggle-console")).toBe(isMac ? "Mod+Ctrl+C" : "Mod+Shift+C");
+    expect(findShortcut(shortcutFor("ui.toggle-console")!, "global")?.id).toBe("ui.toggle-console");
   });
 
   it("opens the SQL editor with ⌘↩ only outside the scoped areas", () => {
@@ -156,19 +155,19 @@ describe("menus3: File / Edit keys", () => {
 });
 
 describe("installMenuAcceleratorSync", () => {
-  it("sends nothing until a binding differs, then the menu's accelerators", async () => {
+  it("syncs remapped bindings for native menu items", async () => {
     const send = vi.fn(async () => {});
     const stop = installMenuAcceleratorSync(send);
     expect(send).not.toHaveBeenCalled();
-    setPref("keymapOverrides", { "tab.close-all": ["Mod+Alt+W"] });
+    setPref("keymapOverrides", { "tab.close": ["Mod+Alt+W"] });
     expect(send).toHaveBeenCalledTimes(1);
     const sent = (send.mock.calls[0] as unknown as [Record<string, string | null>])[0];
-    expect(sent["tab.close-all"]).toBe("CmdOrCtrl+Alt+W");
+    expect(sent["tab.close"]).toBe("CmdOrCtrl+Alt+W");
     expect(sent["tab.new-query"]).toBe("CmdOrCtrl+T");
     setPref("keymapOverrides", EMPTY_OVERRIDES);
     expect(send).toHaveBeenCalledTimes(2);
     const reset = (send.mock.calls[1] as unknown as [Record<string, string | null>])[0];
-    expect(reset["tab.close-all"]).toBe("CmdOrCtrl+Shift+W");
+    expect(reset["tab.close"]).toBe("CmdOrCtrl+W");
     stop();
   });
 });

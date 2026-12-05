@@ -155,10 +155,44 @@ describe("InspectorPanel", () => {
         value: { id: { t: "int", v: 1 } },
       },
       "avatar",
+      { signal: expect.any(AbortSignal) },
     );
     expect(screen.queryByRole("button", { name: /Load Full Value/ })).not.toBeInTheDocument();
     expect(screen.queryByText(/\(preview\)/)).not.toBeInTheDocument();
     expect(screen.getByText(/Showing the first 4\.0 KB of 68\.4 KB/)).toBeInTheDocument();
+  });
+
+  it("cancels a full-value load that is abandoned, and shows no error for it", async () => {
+    const signals: AbortSignal[] = [];
+    vi.spyOn(ipc.browse, "cell").mockImplementation(
+      (_c, _t, _k, _col, opts) =>
+        new Promise<Value>((_, reject) => {
+          signals.push(opts!.signal!);
+          opts!.signal!.addEventListener("abort", () =>
+            reject(Object.assign(new Error("Load cancelled"), { code: "CANCELLED" })),
+          );
+        }),
+    );
+    cellMode();
+    const { unmount } = render(<InspectorPanel />);
+    show({ focused: 2 });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ })));
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+    // Another cell selected: the load is stopped, nothing is reported, the button is back.
+    await act(async () => show({ focused: 1 }));
+    expect(signals[0]!.aborted).toBe(true);
+    await act(async () => show({ focused: 2 }));
+    expect(screen.queryByText(/Load cancelled/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Load Full Value/ })).toBeEnabled();
+    // The Cancel button stops it too; the inspector closing stops the next one.
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Cancel" })));
+    expect(signals[1]!.aborted).toBe(true);
+    expect(screen.queryByText(/Load cancelled/)).not.toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ })));
+    unmount();
+    expect(signals[2]!.aborted).toBe(true);
   });
 
   it("never presents a still-truncated result as the full value", async () => {
@@ -269,6 +303,7 @@ describe("InspectorPanel", () => {
       expect.anything(),
       expect.anything(),
       "avatar",
+      { signal: expect.any(AbortSignal) },
     );
     // Back on Details, the grid's focused field is still the highlighted one.
     fireEvent.click(screen.getByRole("radio", { name: "Details" }));

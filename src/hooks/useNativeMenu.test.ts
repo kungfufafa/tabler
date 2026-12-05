@@ -52,7 +52,7 @@ describe("useNativeMenu", () => {
 
   it("knows exactly the menu's action ids", () => {
     expect(MENU_ACTIONS).toContain("tab.new-query");
-    // TablePlus's newer items: File / Edit / View / Navigate.
+    // TablePlus's newer items: File / Edit / View / Tools / Connection / Navigate.
     for (const id of [
       "query.save-as",
       "query.save-selection",
@@ -61,8 +61,11 @@ describe("useNativeMenu", () => {
       "query.comment-line",
       "query.split",
       "grid.delete-rows",
+      "grid.commit",
+      "grid.preview",
+      "grid.discard",
       "grid.set-now",
-      "grid.copy-as",
+      "query.toggle-results",
       "grid.filter",
       "grid.columns",
       "tab.back",
@@ -73,14 +76,14 @@ describe("useNativeMenu", () => {
       expect(isMenuAction(id), id).toBe(true);
     expect(new Set(MENU_ACTIONS).size).toBe(MENU_ACTIONS.length);
     expect(isMenuAction("ui.toggle-sidebar")).toBe(true);
-    expect(isMenuAction("grid.commit")).toBe(false);
+    expect(isMenuAction("grid.commit")).toBe(true);
     expect(isMenuAction("app.quit")).toBe(false);
     expect(isMenuAction(42)).toBe(false);
   });
 
   it("dispatches menu:action events into the action registry", async () => {
     const toggle = register("ui.toggle-sidebar");
-    const commit = register("grid.commit");
+    const undo = register("grid.undo");
     const { unmount } = renderHook(() => useNativeMenu());
     await flush();
     const emit = events.handlers.get("menu:action");
@@ -89,15 +92,15 @@ describe("useNativeMenu", () => {
     await flush();
     expect(toggle).toHaveBeenCalledTimes(1);
     // Ids the menu never sends are ignored, even when a handler exists.
-    emit!("grid.commit");
+    emit!("grid.undo");
     emit!("rm -rf");
     await flush();
-    expect(commit).not.toHaveBeenCalled();
+    expect(undo).not.toHaveBeenCalled();
     unmount();
     expect(events.unlisten).toHaveBeenCalledTimes(1);
   });
 
-  it("opens a query tab first when Open SQL File… has no query tab to handle it", async () => {
+  it("opens a query tab first when Open… has no query tab to handle it", async () => {
     const open = vi.fn();
     register("tab.new-query").mockImplementation(() => {
       // The new tab registers its handlers once it has rendered.
@@ -172,21 +175,34 @@ describe("useNativeMenu", () => {
 describe("menu accelerators", () => {
   it("syncs every keyed item's keymap combo, never the context-dependent grid ones", () => {
     expect(MENU_UNBOUND_ACTIONS).toEqual([
+      "connection.new",
+      "connection.edit",
+      // Ctrl/Cmd+L is Jump in a grid, Manage Plugins elsewhere.
+      "grid.jump-column",
+      "palette.search-database",
+      // View ▸ font size: the keys are the SQL editor's.
+      "query.font-bigger",
+      "query.font-smaller",
       "grid.new-row",
       "grid.duplicate-row",
       "grid.set-default",
-      // ⇧⌘C in a grid, where the console log's key is Copy Cell Value.
-      "grid.copy-cell",
+      // The renderer resolves selected-cell copy vs the console by focus.
+      "grid.copy-selected-cells",
+      "grid.paste-selected",
       // ⇧⌘D outside the SQL editor, where it is Split Pane.
       "workspace.split-right",
+      // File ▸ Reopen last closed workspace… has no TablePlus default key.
+      "workspace.reopen-last-closed",
     ]);
     for (const id of MENU_UNBOUND_ACTIONS) expect(SYNCED_IDS).not.toContain(id);
-    // Their keys are the editor items' (⌘I Beautify, ⇧⌘D Split Pane) or another item's (⇧⌘C is the
-    // console log's): the page decides by focus. Copy Cell Value has a key now, still no accelerator.
+    // Their keys are the editor items' (⌘I Beautify, ⇧⌘D Split Pane) or context-scoped copy keys.
     expect(SYNCED_IDS).toEqual(expect.arrayContaining(["query.format", "query.split"]));
     expect(SYNCED_IDS).toContain("ui.toggle-console");
     expect(SYNCED_IDS).not.toContain("grid.copy-cell");
-    expect(DEFAULT_KEYMAP.some((d) => d.id === "grid.copy-cell")).toBe(true);
+    expect(SYNCED_IDS).not.toContain("grid.copy-selected-cells");
+    expect(SYNCED_IDS).not.toContain("grid.paste-selected");
+    expect(DEFAULT_KEYMAP.some((d) => d.id === "grid.copy-cell")).toBe(false);
+    expect(DEFAULT_KEYMAP.some((d) => d.id === "grid.copy-selected-cells")).toBe(true);
     const modifiers = new Set(["CmdOrCtrl", "Ctrl", "Alt", "Shift"]);
     for (const id of SYNCED_IDS) {
       const combo = DEFAULT_KEYMAP.find((d) => d.id === id)!.keys;
@@ -198,11 +214,11 @@ describe("menu accelerators", () => {
     }
   });
 
-  it("gives the pane keys (⇧⌘] / ⇧⌘[) to Select Next / Previous Pane", () => {
+  it("gives the pane keys (⌥⌘] / ⌥⌘[) to Select Next / Previous Pane", () => {
     const keys = (id: string) => DEFAULT_KEYMAP.filter((d) => d.id === id).map((d) => d.keys);
-    expect(keys("ui.next-pane")).toEqual(["Mod+Shift+]"]);
-    expect(keys("ui.prev-pane")).toEqual(["Mod+Shift+["]);
-    expect(keys("tab.next")).not.toContain("Mod+Shift+]");
+    expect(keys("ui.next-pane")).toEqual(["Mod+Alt+]"]);
+    expect(keys("ui.prev-pane")).toEqual(["Mod+Alt+["]);
+    expect(keys("tab.next")).not.toContain("Mod+Alt+]");
   });
 });
 
@@ -269,7 +285,7 @@ describe("menuActionAllowed", () => {
       expect(menuActionAllowed(id, "editor"), id).toBe(true);
       expect(menuActionAllowed(id, "global"), id).toBe(true);
     }
-    // The File menu's editor items act on the tab: Open SQL File… works from anywhere but dialogs.
+    // The File menu's editor items act on the tab: Open… works from anywhere but dialogs.
     expect(menuActionAllowed("query.open", "sidebar")).toBe(true);
     expect(menuActionAllowed("query.open", "grid")).toBe(true);
     expect(menuActionAllowed("query.save-as", "grid")).toBe(true);

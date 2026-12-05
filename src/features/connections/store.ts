@@ -63,10 +63,8 @@ export function openConnectionDialog(
       void openNativeConnectionForm(kindOf(profile), profile.id);
       return;
     }
-    const values = prefill?.values;
-    const kind =
-      initialKind ??
-      (values?.driver ? databaseKind(values.driver, values.mysqlVersion, values.pgFlavor) : null);
+    const prefillDriver = prefill?.values.driver;
+    const kind = initialKind ?? (prefillDriver ? databaseKind(prefillDriver) : undefined);
     if (prefill && !kind) {
       openConnectionPicker(prefill);
       return;

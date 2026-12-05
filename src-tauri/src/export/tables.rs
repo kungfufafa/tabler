@@ -8,7 +8,7 @@
 //! set of files).
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -63,7 +63,7 @@ pub fn file_stem(name: &str) -> String {
             c => c,
         })
         .collect();
-    out = out.trim().to_string();
+    out = out.trim().trim_end_matches(['.', ' ']).to_string();
     if out.starts_with('.') {
         out.replace_range(..1, "_");
     }
@@ -77,7 +77,54 @@ pub fn file_stem(name: &str) -> String {
         }
         out.truncate(end);
     }
+    let device_name = out
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(device_name.as_str(), "con" | "prn" | "aux" | "nul")
+        || windows_numbered_device(&device_name)
+    {
+        out.insert(0, '_');
+    }
     out
+}
+
+fn windows_numbered_device(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["com", "lpt"].iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|digits| digits.len() == 1 && matches!(digits.as_bytes()[0], b'1'..=b'9'))
+    })
+}
+
+/// Splits only the explicit pattern separator. Each component is sanitized independently so a
+/// connection, database, schema or table name can never introduce an extra path component.
+fn pattern_stem(name: &str) -> PathBuf {
+    let parts: Vec<String> = name
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(file_stem)
+        .collect();
+    if parts.is_empty() {
+        return PathBuf::from("table");
+    }
+    parts.iter().collect()
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+fn numbered_stem(stem: &str, number: usize) -> String {
+    let suffix = format!("_{number}");
+    let max_stem = STEM_MAX.saturating_sub(suffix.len());
+    let mut end = stem.len().min(max_stem);
+    while !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &stem[..end])
 }
 
 /// One file of a multi-table export and the tables (indexes into the request) it holds.
@@ -106,8 +153,30 @@ pub fn plan_outputs_in(
     format: &ExportFormat,
     create_folder: bool,
 ) -> Result<Vec<OutputFile>, AppError> {
+    plan_outputs_named_in(layout, target, tables, format, create_folder, None)
+}
+
+/// Like `plan_outputs_in`, with optional TablePlus-style filename stems aligned to `tables`.
+pub fn plan_outputs_named_in(
+    layout: ExportLayout,
+    target: &str,
+    tables: &[TableRef],
+    format: &ExportFormat,
+    create_folder: bool,
+    file_names: Option<&[String]>,
+) -> Result<Vec<OutputFile>, AppError> {
     if tables.is_empty() {
         return Err(AppError::InvalidInput("no tables to export".into()));
+    }
+    if file_names.is_some_and(|names| names.len() != tables.len()) {
+        return Err(AppError::InvalidInput(
+            "file name count does not match the table count".into(),
+        ));
+    }
+    if layout == ExportLayout::SingleFile && file_names.is_some() {
+        return Err(AppError::InvalidInput(
+            "file names only apply to file-per-table exports".into(),
+        ));
     }
     let ext = file_extension(format);
     match layout {
@@ -130,35 +199,50 @@ pub fn plan_outputs_in(
                 create_export_folder(target)?;
             }
             let dir = validate_folder(target)?;
-            let plain: Vec<String> = tables.iter().map(|t| file_stem(&t.name)).collect();
-            let clashes = |stem: &str| {
-                plain
+            let stems: Vec<PathBuf> = if let Some(names) = file_names {
+                names.iter().map(|name| pattern_stem(name)).collect()
+            } else {
+                let plain: Vec<String> = tables.iter().map(|t| file_stem(&t.name)).collect();
+                let clashes = |stem: &str| {
+                    plain
+                        .iter()
+                        .filter(|s| s.to_lowercase() == stem.to_lowercase())
+                        .count()
+                        > 1
+                };
+                tables
                     .iter()
-                    .filter(|s| s.to_lowercase() == stem.to_lowercase())
-                    .count()
-                    > 1
+                    .enumerate()
+                    .map(|(i, table)| {
+                        let mut stem = plain[i].clone();
+                        if clashes(&stem)
+                            && let Some(schema) = table.schema.as_deref().filter(|s| !s.is_empty())
+                        {
+                            stem = file_stem(&format!("{schema}.{}", table.name));
+                        }
+                        PathBuf::from(stem)
+                    })
+                    .collect()
             };
             let mut taken: Vec<String> = Vec::new();
             let mut out = Vec::with_capacity(tables.len());
-            for (i, t) in tables.iter().enumerate() {
-                let mut stem = plain[i].clone();
-                if clashes(&stem)
-                    && let Some(schema) = t.schema.as_deref().filter(|s| !s.is_empty())
-                {
-                    stem = file_stem(&format!("{schema}.{}", t.name));
-                }
+            for (i, stem_path) in stems.iter().enumerate() {
+                let stem = stem_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("table");
+                let parent = stem_path.parent().unwrap_or_else(|| Path::new(""));
                 let mut name = format!("{stem}.{ext}");
+                let mut relative = parent.join(&name);
                 let mut n = 2;
-                while taken
-                    .iter()
-                    .any(|x| x.to_lowercase() == name.to_lowercase())
-                {
-                    name = format!("{stem}_{n}.{ext}");
+                while taken.iter().any(|key| key == &path_key(&relative)) {
+                    name = format!("{}.{ext}", numbered_stem(stem, n));
+                    relative = parent.join(&name);
                     n += 1;
                 }
-                taken.push(name.clone());
+                taken.push(path_key(&relative));
                 out.push(OutputFile {
-                    path: dir.join(name),
+                    path: dir.join(relative),
                     tables: vec![i],
                 });
             }
@@ -185,6 +269,61 @@ fn create_export_folder(target: &str) -> Result<(), AppError> {
     }
     std::fs::create_dir_all(&dir)
         .map_err(|e| AppError::Io(format!("cannot create \"{}\": {e}", dir.display())))
+}
+
+/// Creates a pattern's subfolders without allowing a pre-existing symlink to leave the chosen
+/// export folder, then opens the atomic temporary output next to its destination.
+fn create_output_target(root: &Path, path: &Path) -> Result<(TempTarget, std::fs::File), AppError> {
+    if !path.starts_with(root) {
+        return Err(AppError::InvalidInput(
+            "the filename pattern escaped the export folder".into(),
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::InvalidInput("the export path has no folder".into()))?;
+    let root_real = std::fs::canonicalize(root)
+        .map_err(|e| AppError::Io(format!("cannot resolve \"{}\": {e}", root.display())))?;
+    let relative_parent = parent.strip_prefix(root).map_err(|_| {
+        AppError::InvalidInput("the filename pattern escaped the export folder".into())
+    })?;
+    let mut current = root.to_path_buf();
+    for component in relative_parent.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(AppError::InvalidInput(
+                "the filename pattern contains an invalid folder".into(),
+            ));
+        };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(AppError::Io(format!(
+                    "\"{}\" is not a folder",
+                    current.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current).map_err(|e| {
+                    AppError::Io(format!("cannot create \"{}\": {e}", current.display()))
+                })?;
+            }
+            Err(error) => {
+                return Err(AppError::Io(format!(
+                    "cannot inspect \"{}\": {error}",
+                    current.display()
+                )));
+            }
+        }
+        let current_real = std::fs::canonicalize(&current)
+            .map_err(|e| AppError::Io(format!("cannot resolve \"{}\": {e}", current.display())))?;
+        if !current_real.starts_with(&root_real) {
+            return Err(AppError::InvalidInput(
+                "the filename pattern cannot write outside the export folder".into(),
+            ));
+        }
+    }
+    TempTarget::create(path)
 }
 
 /// A table's heading in a multi-table HTML page: `schema.table`, or the name alone.
@@ -254,18 +393,34 @@ pub async fn run_export_tables(
             "table metadata does not match the request",
         ));
     }
-    let outputs = plan_outputs_in(
+    let outputs = plan_outputs_named_in(
         req.layout,
         &req.target,
         &req.tables,
         &req.format,
         req.create_folder,
+        req.file_names.as_deref(),
     )?;
     let text_encoding = effective_encoding(&req.format, req.encoding);
     let replaced = Arc::new(AtomicU64::new(0));
     let script = SqlScript::of(&req.format);
+    if req
+        .table_scripts
+        .as_ref()
+        .is_some_and(|flags| flags.len() != req.tables.len())
+    {
+        return Err(AppError::InvalidInput(
+            "script option count does not match the table count".into(),
+        ));
+    }
+    let flags_of = |i: usize| req.table_scripts.as_ref().map(|f| f[i]);
     if let Some(s) = script
-        && !(s.content || s.structure || s.drop_table)
+        && !match &req.table_scripts {
+            Some(flags) => flags
+                .iter()
+                .any(|f| f.content || f.structure || f.drop_table),
+            None => s.content || s.structure || s.drop_table,
+        }
     {
         return Err(AppError::InvalidInput(
             "nothing to export: include the table structure or its content".into(),
@@ -311,8 +466,17 @@ pub async fn run_export_tables(
             return Err(AppError::Cancelled);
         }
         let (target, file) = {
+            let root = PathBuf::from(&req.target);
             let path = output.path.clone();
-            blocking("file", move || TempTarget::create(&path)).await?
+            let layout = req.layout;
+            blocking("file", move || {
+                if layout == ExportLayout::FilePerTable {
+                    create_output_target(&root, &path)
+                } else {
+                    TempTarget::create(&path)
+                }
+            })
+            .await?
         };
         let path_text = output.path.to_string_lossy().into_owned();
         let out: FileOut = file_out(file, bytes.clone());
@@ -328,8 +492,12 @@ pub async fn run_export_tables(
             ExportFormat::SqlInsert { .. } => {
                 let script = script.unwrap_or_default();
                 let core = script_dialect(dialect)?;
-                let long_lat = script.content && mysql_long_lat(session, core).await;
-                let zone = if script.content {
+                let any_rows = order.iter().any(|&i| match flags_of(i) {
+                    Some(f) => f.content,
+                    None => script.content,
+                });
+                let long_lat = any_rows && mysql_long_lat(session, core).await;
+                let zone = if any_rows {
                     session_time_zone(session, core).await
                 } else {
                     None
@@ -339,23 +507,34 @@ pub async fn run_export_tables(
                     text_encoding,
                     replaced.clone(),
                 );
-                let wants_header = script.drop_table || script.structure || order.len() > 1;
+                let wants_header = order.len() > 1
+                    || order.iter().any(|&i| match flags_of(i) {
+                        Some(f) => f.drop_table || f.structure,
+                        None => script.drop_table || script.structure,
+                    });
                 let mut tables = Vec::with_capacity(order.len());
                 for &i in &order {
                     if cancel.is_cancelled() {
                         return Err(AppError::Cancelled);
                     }
                     let meta = metas[i].as_ref();
+                    let flags = flags_of(i);
+                    let structure = flags.map_or(script.structure, |f| f.structure);
                     let context =
-                        context_for(session, core, meta, script.structure, order.len() > 1).await;
-                    tables.push(ScriptTable { meta, context });
+                        context_for(session, core, meta, structure, order.len() > 1).await;
+                    tables.push(ScriptTable {
+                        meta,
+                        context,
+                        flags,
+                    });
                 }
                 let layout = script_layout(core, &tables, script, wants_header, zone.as_deref());
                 out.write_all(layout.opening.as_bytes())?;
                 for &k in &layout.order {
                     let i = order[k];
                     report(i, 0, done_rows);
-                    let rows = if script.content && layout.rows[k] {
+                    let content = flags_of(i).map_or(script.content, |f| f.content);
+                    let rows = if content && layout.rows[k] {
                         let base = done_rows;
                         let mut on_rows = |rows: u64| report(i, rows, base + rows);
                         write_sql_rows(
@@ -641,10 +820,56 @@ mod tests {
     }
 
     #[test]
+    fn plans_custom_patterns_into_safe_nested_paths_and_disambiguates_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.to_string_lossy().into_owned();
+        let tables = [
+            TableRef::new(Some("public"), "users"),
+            TableRef::new(Some("public"), "users_copy"),
+            TableRef::new(Some("public"), "other"),
+        ];
+        let names = [
+            "exports/database/public_users".into(),
+            "exports/database/public_users".into(),
+            "../outside".into(),
+        ];
+        let plan = plan_outputs_named_in(
+            ExportLayout::FilePerTable,
+            &target,
+            &tables,
+            &csv(),
+            false,
+            Some(&names),
+        )
+        .unwrap();
+        assert_eq!(plan[0].path, root.join("exports/database/public_users.csv"));
+        assert_eq!(
+            plan[1].path,
+            root.join("exports/database/public_users_2.csv")
+        );
+        assert_eq!(plan[2].path, root.join("table/outside.csv"));
+        assert!(plan.iter().all(|output| output.path.starts_with(root)));
+        assert!(
+            plan_outputs_named_in(
+                ExportLayout::FilePerTable,
+                &target,
+                &tables,
+                &csv(),
+                false,
+                Some(&names[..2]),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn stems() {
         assert_eq!(file_stem("Order Items"), "Order Items");
         assert_eq!(file_stem("x:y*z?"), "x_y_z_");
         assert_eq!(file_stem("  "), "table");
         assert_eq!(file_stem(&"é".repeat(150)).len(), 200);
+        assert_eq!(file_stem("CON"), "_CON");
+        assert_eq!(file_stem("name. "), "name");
     }
 }

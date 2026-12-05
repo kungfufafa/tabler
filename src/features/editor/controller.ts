@@ -73,6 +73,7 @@ import { askParams } from "./paramsPrompt";
 import { minifySql, statementAt } from "./scanner";
 import { changesSchema } from "./schemaChange";
 import { activeEditorKey, splitKey } from "./split";
+import { runSchemaFor } from "./runSchema";
 import { recordSubmission, unsubstituteRange } from "./submissions";
 
 /**
@@ -93,6 +94,24 @@ export const BUSY_LABEL_DELAY_MS = 1000;
 /** `maxRows` of a run for the tab's row limit. */
 export function maxRowsFor(limit: number | null): number {
   return limit === null ? NO_LIMIT_MAX_ROWS : Math.max(1, Math.min(limit, NO_LIMIT_MAX_ROWS));
+}
+
+/**
+ * The options of an editor run: the row cap, "Return on Error", and the schema selected in the
+ * sidebar when the session can resolve names against it (`runSchemaOf`), so the run really queries
+ * the schema the workspace shows.
+ */
+export function runOptionsFor(
+  connectionId: string,
+  rowLimit: number | null,
+  stopOnError: boolean,
+): { maxRows: number; stopOnError: boolean; schema?: string } {
+  const schema = runSchemaFor(connectionId);
+  return {
+    maxRows: maxRowsFor(rowLimit),
+    stopOnError,
+    ...(schema !== null ? { schema } : {}),
+  };
 }
 
 export interface ControllerHooks {
@@ -309,7 +328,7 @@ export async function runQuery(
       queryId,
       sub.sql,
       // "Return on Error" off: the statements after a failing one still run.
-      { maxRows: maxRowsFor(before.rowLimit), stopOnError: getPrefs().editorStopOnError },
+      runOptionsFor(info.connectionId, before.rowLimit, getPrefs().editorStopOnError),
       onEvent,
     );
     ran = results;
@@ -412,7 +431,13 @@ export async function explainQuery(
         s.plan?.id === id ? { plan: { ...s.plan, ...patch, finishedAt: Date.now() } } : {},
       );
   try {
-    const result = await ipc.query.explain(info.connectionId, sub.sql, mode, id);
+    const result = await ipc.query.explain(
+      info.connectionId,
+      sub.sql,
+      mode,
+      id,
+      runSchemaFor(info.connectionId) ?? undefined,
+    );
     settle({ status: "done", result });
   } catch (e) {
     const error = normalizeError(toIpcError(e).payload);

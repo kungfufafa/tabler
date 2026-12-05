@@ -52,7 +52,8 @@ export function ConnectionFormWindow() {
       })
       .catch((error: unknown) => {
         console.warn("[connection-form] could not read the selected database", error);
-        if (!gone) setLoadError(error instanceof Error ? error.message : String(error));
+        if (!gone)
+          setLoadError(error instanceof Error ? error.message : String(error));
       });
     return () => {
       gone = true;
@@ -110,9 +111,6 @@ export function ConnectionFormWindow() {
               });
           }}
           onSaved={(profile) => saved(profile, false)}
-          onSaveNotice={(profile, notice) =>
-            void ipc.windows.connectionFormResult(profile.id, false, notice).catch(() => undefined)
-          }
           onConnect={(profile) => ipc.windows.connectionFormResult(profile.id, true)}
           onDirtyChange={reportDirty}
         />

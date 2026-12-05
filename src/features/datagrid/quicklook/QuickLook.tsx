@@ -28,7 +28,7 @@ import {
 import { base64Head, hexDump } from "@/features/inspector/hex";
 import { parseFieldText } from "@/features/inspector/fields";
 import { actions, type ActionId } from "@/features/palette/actions";
-import type { Value } from "@/lib/ipc";
+import { isCancelled, type Value } from "@/lib/ipc";
 import { FormError } from "@/components/FormError";
 import { KbdHint } from "@/components/KbdHint";
 import { QuietStatus } from "@/components/QuietLoading";
@@ -71,7 +71,7 @@ export interface QuickLookProps {
   /** Opens the referenced table filtered to the value. */
   onOpenReferenced?: () => void;
   /** Loads a blob whose preview was cut off in full. */
-  loadFull?: () => Promise<Value>;
+  loadFull?: (signal: AbortSignal) => Promise<Value>;
   /**
    * A floating panel instead of a dialog (TablePlus's detached Quick Look): it stays open while
    * the grid is used, and the grid hands it the newly focused cell.
@@ -632,11 +632,18 @@ export function QuickLook({
     setSorted(false);
   };
 
+  // The full-value load in flight: stopped by its Cancel button and when Quick Look closes.
+  const fullLoad = useRef<AbortController | null>(null);
+  useEffect(() => () => fullLoad.current?.abort(), []);
+  const cancelWhole = () => fullLoad.current?.abort();
   const loadWhole = async () => {
     if (!loadFull) return;
+    fullLoad.current?.abort();
+    const load = new AbortController();
+    fullLoad.current = load;
     setFullState({ status: "loading" });
     try {
-      const v = await loadFull();
+      const v = await loadFull(load.signal);
       if (v.t === "bytes" && v.v.truncated) throw new Error("Only a preview could be loaded.");
       setShown(v);
       if (!dirty) {
@@ -645,7 +652,14 @@ export function QuickLook({
       }
       setFullState({ status: "done", data: null });
     } catch (e) {
+      // A load that was stopped or replaced is not a failure: no error, just no loading state.
+      if (isCancelled(e) || load.signal.aborted) {
+        if (fullLoad.current === load) setFullState(null);
+        return;
+      }
       setFullState({ status: "error", error: (e as Error).message });
+    } finally {
+      if (fullLoad.current === load) fullLoad.current = null;
     }
   };
 
@@ -762,6 +776,11 @@ export function QuickLook({
         >
           <Download />
           Load Full Value
+        </Button>
+      )}
+      {view === "value" && truncated && loadFull && fullState?.status === "loading" && (
+        <Button variant="ghost" size="xs" onClick={cancelWhole}>
+          Cancel
         </Button>
       )}
       {showsText && !bytes && (

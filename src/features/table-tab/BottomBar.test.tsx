@@ -1,8 +1,16 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { tableMetaFor } from "@/lib/ipc/mock/fixtures";
 import { TableBottomBar, type TableBottomBarProps } from "./BottomBar";
+
+beforeAll(() => {
+  // jsdom lacks these; Radix Select needs them to open and scroll to the selected item.
+  Element.prototype.hasPointerCapture ??= () => false;
+  Element.prototype.releasePointerCapture ??= () => {};
+  Element.prototype.scrollIntoView ??= () => {};
+});
 
 const columns = tableMetaFor("postgres", "public", "users")!.columns;
 
@@ -28,8 +36,9 @@ function mount(props: Partial<TableBottomBarProps> = {}) {
     hidden: [],
     columnsOpen: false,
     onColumnsOpenChange: vi.fn(),
-    onToggleColumn: vi.fn(),
-    onShowAllColumns: vi.fn(),
+    onApplyColumns: vi.fn(),
+    onJumpToColumn: vi.fn(),
+    onSearchReplace: vi.fn(),
     onExport: vi.fn(),
     ...props,
   };
@@ -166,51 +175,49 @@ describe("TableBottomBar", () => {
     expect(filters()).toHaveTextContent(/^Filters2$/);
   });
 
-  it("[Columns] lists the columns, shows how many are visible and shows them all", () => {
-    const { onToggleColumn, onShowAllColumns } = mount({ hidden: ["bio"], columnsOpen: true });
+  it("[Columns] matches the TablePlus menu and applies the visible column list", () => {
+    const { onApplyColumns } = mount({ hidden: ["bio"], columnsOpen: true });
     // The open menu hides the rest of the page from assistive tech.
     expect(screen.getByRole("button", { name: "Columns", hidden: true })).toHaveTextContent(
       `${columns.length - 1}/${columns.length}`,
     );
-    const bio = screen.getByRole("menuitemcheckbox", { name: "bio" });
-    expect(bio).toHaveAttribute("aria-checked", "false");
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "email" }));
-    expect(onToggleColumn).toHaveBeenCalledWith("email", false);
-    fireEvent.click(screen.getByRole("button", { name: "Show All" }));
-    expect(onShowAllColumns).toHaveBeenCalledOnce();
-  });
-
-  it("[Columns] keeps the last visible column (its box cannot be unchecked)", () => {
-    const keep = columns[0]!.name;
-    const { onToggleColumn } = mount({
-      hidden: columns.slice(1).map((c) => c.name),
-      columnsOpen: true,
-    });
-    const last = screen.getByRole("menuitemcheckbox", { name: keep });
-    expect(last).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(last);
-    expect(onToggleColumn).not.toHaveBeenCalled();
-    // The hidden ones can still be checked again.
-    expect(screen.getByRole("menuitemcheckbox", { name: columns[1]!.name })).not.toHaveAttribute(
-      "aria-disabled",
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual([
+      "Columns to Show…",
+      expect.stringContaining("Jump to Column…"),
+      "Search and Replace Within Table…",
+    ]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Columns to Show…" }));
+    expect(screen.getByLabelText("Selected columns")).toHaveTextContent(
+      columns
+        .filter((c) => c.name !== "bio")
+        .map((c) => c.name)
+        .join(""),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(onApplyColumns).toHaveBeenCalledWith(
+      columns.filter((c) => c.name !== "bio").map((c) => c.name),
     );
   });
 
-  it("[Columns] offers a search field for a wide table only", () => {
-    mount({ columns: columns.slice(0, 5), columnsOpen: true });
-    expect(screen.queryByRole("textbox", { name: "Search columns" })).toBeNull();
+  it("[Columns] Clear restores all columns", () => {
+    const { onApplyColumns } = mount({
+      hidden: columns.slice(1).map((c) => c.name),
+      columnsOpen: true,
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Columns to Show…" }));
+    expect(screen.getByLabelText("Selected columns")).toHaveTextContent(columns[0]!.name);
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(onApplyColumns).toHaveBeenCalledWith(columns.map((c) => c.name));
   });
 
-  it("[Columns] filters a wide table's columns by the search text", () => {
+  it("[Columns] adds a column to the list", async () => {
     const wide = Array.from({ length: 20 }, (_, i) => ({ ...columns[0]!, name: `col_${i}` }));
     mount({ columns: wide, columnsOpen: true });
-    const search = screen.getByRole("textbox", { name: "Search columns" });
-    fireEvent.change(search, { target: { value: "COL_1" } });
-    const names = screen.getAllByRole("menuitemcheckbox").map((i) => i.textContent);
-    expect(names).toEqual(["col_1", ...Array.from({ length: 10 }, (_, i) => `col_1${i}`)]);
-    fireEvent.change(search, { target: { value: "nope" } });
-    expect(screen.queryAllByRole("menuitemcheckbox")).toEqual([]);
-    expect(screen.getByText("No matching columns")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Columns to Show…" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Add a column" }));
+    fireEvent.click(await screen.findByRole("option", { name: "col_19" }));
+    expect(screen.getByLabelText("Selected columns")).toHaveTextContent("col_19");
   });
 
   it("shows why a read-only table cannot be edited, before any edit is tried", async () => {
@@ -237,13 +244,9 @@ describe("TableBottomBar", () => {
     }
   });
 
-  it("asks for the Columns menu to open (⌥⌘F opens it the same way)", () => {
+  it("asks for the Columns menu to open (⌥⌘F opens it the same way)", async () => {
     const { onColumnsOpenChange } = mount();
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Columns" }), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
+    await userEvent.setup().click(screen.getByRole("button", { name: "Columns" }));
     expect(onColumnsOpenChange).toHaveBeenCalledWith(true);
   });
 

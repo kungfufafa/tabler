@@ -20,7 +20,7 @@ export interface SelectionState {
   rows: Span[];
   /** Selected whole (visual) columns; only set while `rows` is empty. */
   cols: Span[];
-  /** The focused cell (VISUAL position): what ↩ edits and the row details show. */
+  /** The focused cell (VISUAL position): what ↩ / ⇥ edit and the row details show. */
   focus: CellPos | null;
   /** The fixed corner of a cell range; null outside a range. */
   anchor?: CellPos | null;
@@ -254,7 +254,7 @@ export function selectionReducer(s: SelectionState, a: SelectionAction, b: Bound
         if (s.focus.r === pos.r && s.focus.c === pos.c) return s;
         return range(anchor, pos);
       }
-      // ←→ / ⇥ move the focused cell within its row; the selected rows stay.
+      // ←→ / ⇧⇥ move the focused cell within its row; the selected rows stay.
       if (a.dr === 0 && s.rows.length > 0 && !s.anchor) {
         if (s.focus && s.focus.r === pos.r && s.focus.c === pos.c) return s;
         return { ...s, focus: pos };

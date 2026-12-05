@@ -191,6 +191,8 @@ async fn export_tables(s: &dyn DbSession, schema: &str, names: &[&str], file: &P
         database: None,
         create_folder: false,
         target: file.to_string_lossy().into_owned(),
+        file_names: None,
+        table_scripts: None,
     };
     run_export_tables(s, &req, &metas, |_| {}, CancellationToken::new())
         .await

@@ -148,7 +148,12 @@ describe("sidebar table dialogs", () => {
     const apply = vi.spyOn(ipc.ddl, "apply");
     await setup((t) => ({ kind: "truncate", table: byName(t, "posts") }));
     fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: "Truncate" }));
+    const go = screen.getByRole("button", { name: "Truncate" });
+    expect(go).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Type posts to confirm"), {
+      target: { value: "posts" },
+    });
+    fireEvent.click(go);
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Truncated posts"));
     expect(apply.mock.calls[0]?.[2]).toEqual([
       {

@@ -297,7 +297,7 @@ pub struct SqlDumpPreviewRequest {
     pub path: String,
 }
 
-/// The start of a SQL dump, before "Continue".
+/// The start of a SQL dump, before "Import".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -308,10 +308,14 @@ pub struct SqlDumpPreview {
     pub size: u64,
     pub compressed: bool,
     pub encoding: TextEncoding,
+    /// The first 100,000 decoded characters, as plain SQL text.
+    pub preview: String,
     /// The first statements, each cut to a few lines.
     pub statements: Vec<String>,
     /// The file has more statements than `statements`.
     pub more: bool,
+    /// The raw text preview ends at the 100,000 character limit.
+    pub preview_more: bool,
     /// Byte sequences of the previewed text that are not UTF-8 (decoded as Windows-1252).
     pub invalid_utf8: u64,
     /// Line of the first of them.

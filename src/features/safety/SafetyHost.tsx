@@ -46,7 +46,15 @@ function ConnectionLine({ target }: { target: PromptTarget }) {
       data-slot="safety-connection"
       className="text-muted-foreground flex min-w-0 flex-wrap items-center gap-1.5 text-xs"
     >
-      <span className="text-foreground min-w-0 truncate font-medium">{target.name}</span>
+      <span className="text-foreground min-w-0 truncate font-medium">
+        <span data-slot="safety-name">{target.name}</span>
+        {target.database && (
+          <span data-slot="safety-database" className="text-muted-foreground font-normal">
+            {" : "}
+            {target.database}
+          </span>
+        )}
+      </span>
       {target.tag && <TagPill tag={target.tag} />}
       <span aria-hidden>·</span>
       <span>{safeModeText(target.level)}</span>

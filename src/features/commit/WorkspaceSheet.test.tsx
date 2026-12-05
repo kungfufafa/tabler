@@ -112,6 +112,31 @@ afterEach(() => {
 
 const sheet = () => screen.findByRole("dialog", { name: "Preview Changes" });
 
+describe("the Preview SQL sheet's header", () => {
+  it("names the connection and its database", async () => {
+    useConnectionsStore.setState({
+      byId: {
+        [CONN]: {
+          info: {
+            connectionId: CONN,
+            driver: "mysql",
+            name: "Shop",
+            currentDatabase: "shop_prod",
+          } as ConnectionInfo,
+        },
+      },
+      order: [CONN],
+      activeId: CONN,
+    } as never);
+    rowsTab();
+    previewStub(true);
+    render(<WorkspaceSheet />);
+    act(() => openWorkspaceSheet(CONN));
+    const dialog = await sheet();
+    expect(dialog).toHaveTextContent("Shop : shop_prod: 1 pending change in 1 tab.");
+  });
+});
+
 describe("the Preview SQL sheet's wording on MySQL", () => {
   it("rows only: one transaction, no DDL talk, and a failure says everything was reverted", async () => {
     useConnection("mysql");
