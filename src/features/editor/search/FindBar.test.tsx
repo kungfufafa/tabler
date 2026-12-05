@@ -155,7 +155,7 @@ describe("find in results", { timeout: 20_000 }, () => {
     await waitFor(() =>
       expect(useResultsStore.getState().editability[resultId]?.kind).toBe("editable"),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Find in Result" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Find in result$/i }));
     const bar = findBar();
     fireEvent.change(within(bar).getByRole("textbox", { name: "Find" }), {
       target: { value: "example.com" },
@@ -261,7 +261,7 @@ describe("find in results", { timeout: 20_000 }, () => {
     const { run } = setup();
     await run("select 1 as n");
     await screen.findByRole("toolbar", { name: "Result" });
-    fireEvent.click(screen.getByRole("button", { name: "Find in Result" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Find in result$/i }));
     const bar = findBar();
     fireEvent.change(within(bar).getByRole("textbox", { name: "Find" }), {
       target: { value: "1" },
@@ -288,7 +288,7 @@ describe("comment-driven charts", { timeout: 20_000 }, () => {
     expect(document.querySelector('[data-scope="grid"]')).not.toBeNull();
     fireEvent.click(screen.getByRole("radio", { name: /Chart/ }));
     // Find switches back to the grid.
-    fireEvent.click(screen.getByRole("button", { name: "Find in Result" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Find in result$/i }));
     expect(screen.getByRole("radio", { name: /Grid/ })).toHaveAttribute("aria-checked", "true");
     expect(findBar()).toBeInTheDocument();
   });

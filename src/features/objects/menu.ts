@@ -898,7 +898,7 @@ export function plusMenu(
   dialect: Dialect | null = coreDialect(driver),
 ): MenuEntry[] {
   const items = newEntries(driver, dialect, readOnly, on, "…", { group: true }).map((e) =>
-    e.kind === "item" ? { ...e, label: `New ${e.label}` } : e,
+    e.kind === "item" ? { ...e, label: e.id === "new-group" ? "New Group…" : `New ${e.label}` } : e,
   );
   const entries: MenuEntry[] = [
     ...items,

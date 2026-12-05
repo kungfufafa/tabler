@@ -112,6 +112,7 @@ import {
 import { useAssistantSettings } from "./useAssistantSettings";
 
 const SEND_COMBO = "Enter";
+const EMPTY_SAVED_CHATS: SavedConversation[] = [];
 
 /**
  * The right sidebar's Assistant tab (TablePlus's Assistant): a chat about the active
@@ -144,7 +145,9 @@ function AssistantChat({ connection, dialect }: { connection: OpenConnection; di
   const connectionId = connection.info.connectionId;
   const historyScope = JSON.stringify([connection.info.profileId, connection.info.currentDatabase]);
   const conversation = useConversation(connectionId);
-  const savedChats = useAssistantStore((s) => s.historyByConnection[historyScope] ?? []);
+  const savedChats = useAssistantStore(
+    (s) => s.historyByConnection[historyScope] ?? EMPTY_SAVED_CHATS,
+  );
   const historyReady = useAssistantStore((s) => s.historyReady);
   const [historyOpen, setHistoryOpen] = useState(false);
   const custom = useAgentsStore((s) => s.custom);
@@ -833,9 +836,11 @@ function HistoryDialog({
   }, [open]);
 
   useEffect(() => {
+    if (!open) return;
     if (results.some((chat) => chat.id === selectedChatId)) return;
-    setSelectedChatId(results[0]?.id ?? "");
-  }, [results, selectedChatId]);
+    const next = results[0]?.id ?? "";
+    if (next !== selectedChatId) setSelectedChatId(next);
+  }, [open, results, selectedChatId]);
 
   const nativeSpec: NativePromptSpec | null = open
     ? {

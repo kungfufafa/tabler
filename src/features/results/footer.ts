@@ -7,7 +7,10 @@ import { formatCount, formatDuration } from "@/lib/format/time";
 export function autoLimitLabel(rows: number, t?: (message: string) => string): string {
   const n = `${formatCount(rows)} ${t ? t(rows === 1 ? "row" : "rows") : rows === 1 ? "row" : "rows"}`;
   if (!t) return `${n} (auto limited ${n})`;
-  return t("Rows auto limited").replaceAll("{rows}", n);
+  const template = t("Rows auto limited");
+  return template.includes("{rows}")
+    ? template.replaceAll("{rows}", n)
+    : `${n} (auto limited ${n})`;
 }
 
 /** Execution time of the statement ("6 ms", "1.20 s"); empty while it runs. */

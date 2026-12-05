@@ -947,7 +947,7 @@ describe("Launcher", () => {
         const picker = await screen.findByRole("dialog");
         await user.click(within(picker).getByRole("radio", { name: "PostgreSQL" }));
         await user.click(within(picker).getByRole("button", { name: "Create" }));
-        const form = await screen.findByRole("dialog", { name: /New MySQL Connection/ });
+        const form = await screen.findByRole("dialog", { name: /New PostgreSQL Connection/ });
         expect(within(form).getByLabelText("Group")).toHaveValue("Staging");
       });
 

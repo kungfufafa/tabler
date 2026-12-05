@@ -13,7 +13,9 @@ const facade = readFileSync(path.join(root, "src/lib/ipc/index.ts"), "utf8");
 const lib = readFileSync(path.join(root, "src-tauri/src/lib.rs"), "utf8");
 
 /** The command names of the facade's `invoke("…")` calls. */
-const invoked = [...facade.matchAll(/\binvoke\b[^(\n]*\(\s*"([a-z_0-9]+)"/g)].map((m) => m[1]!);
+const invoked = [...facade.matchAll(/\binvoke(?:\s*<[\s\S]*?>)?\s*\(\s*"([a-z_0-9]+)"/g)].map(
+  (m) => m[1]!,
+);
 
 /** The commands of `tauri::generate_handler![…]`. */
 function registered(): string[] {

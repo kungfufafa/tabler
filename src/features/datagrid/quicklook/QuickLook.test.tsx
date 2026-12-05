@@ -466,7 +466,7 @@ describe("QuickLook", () => {
     expect(last()).toBe(false);
   });
 
-  it("registers an unstaged edit with the window close guard until it is saved or discarded", () => {
+  it("registers an unstaged edit with the window close guard until it is saved or discarded", async () => {
     const view = render(
       <QuickLook
         column={col("bio", "text")}
@@ -481,17 +481,17 @@ describe("QuickLook", () => {
     typeText("two");
     expect(draft()).toMatchObject({ count: 1 });
     fireEvent.click(screen.getByRole("button", { name: /Save/ }));
-    expect(draft()).toBeUndefined();
+    await waitFor(() => expect(draft()).toBeUndefined());
     typeText("three");
     expect(draft()).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
-    expect(draft()).toBeUndefined();
+    await waitFor(() => expect(draft()).toBeUndefined());
     typeText("four");
     view.unmount();
     expect(draft()).toBeUndefined();
   });
 
-  it("a detached panel stops being dirty once its edit is saved, and can discard it", () => {
+  it("a detached panel stops being dirty once its edit is saved, and can discard it", async () => {
     const onDirtyChange = vi.fn();
     const onSave = vi.fn();
     render(
@@ -511,15 +511,17 @@ describe("QuickLook", () => {
     fireEvent.click(screen.getByRole("button", { name: /Save/ }));
     expect(onSave).toHaveBeenCalledWith({ t: "text", v: "two" });
     // The edit is staged: nothing is pending, the panel keeps showing it.
-    expect(last()).toBe(false);
-    expect(screen.queryByText("Edited — not staged yet")).not.toBeInTheDocument();
-    expect(editor().state.doc.toString()).toBe("two");
+    await waitFor(() => expect(last()).toBe(false));
+    await waitFor(() =>
+      expect(screen.queryByText("Edited — not staged yet")).not.toBeInTheDocument(),
+    );
+    await waitFor(() => expect(editor().state.doc.toString()).toBe("two"));
     // Discard drops what was typed.
     typeText("three");
     expect(last()).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
-    expect(last()).toBe(false);
-    expect(editor().state.doc.toString()).toBe("two");
+    await waitFor(() => expect(last()).toBe(false));
+    await waitFor(() => expect(editor().state.doc.toString()).toBe("two"));
     expect(screen.queryByRole("button", { name: "Discard" })).not.toBeInTheDocument();
   });
 

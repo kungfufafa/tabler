@@ -332,9 +332,11 @@ describe("SQL dump import", () => {
       "3 byte sequences are not UTF-8 (the first on line 12): they will be read as Windows-1252.",
     );
     await user.click(within(dialog).getByRole("button", { name: /^Import/ }));
-    const notes = await within(dialog).findByRole("list", { name: "Notes" });
+    await screen.findByText(/63 statements ran\./);
+    const reportDialog = screen.getByRole("dialog");
+    const notes = within(reportDialog).getByRole("list", { name: "Notes" });
     expect(notes).toHaveTextContent("decoded as Windows-1252");
-    expect(within(dialog).getByText(/63 statements ran\./)).toBeInTheDocument();
+    expect(within(reportDialog).getByText(/63 statements ran\./)).toBeInTheDocument();
     expect(toast.success).not.toHaveBeenCalled();
   });
 
@@ -373,10 +375,12 @@ describe("SQL dump import", () => {
     await within(dialog).findByTestId("sql-preview");
     await user.click(within(dialog).getByRole("checkbox", { name: "Ignore errors and continue" }));
     await user.click(within(dialog).getByRole("button", { name: /^Import/ }));
-    const errors = await within(dialog).findByRole("list", { name: "Errors" });
+    await screen.findByText(/63 statements ran/);
+    const reportDialog = screen.getByRole("dialog");
+    const errors = within(reportDialog).getByRole("list", { name: "Errors" });
     expect(errors).toHaveTextContent("doesn't exist");
-    expect(within(dialog).getByText(/63 statements ran/)).toBeInTheDocument();
-    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(within(reportDialog).getByText(/63 statements ran/)).toBeInTheDocument();
+    await user.click(within(reportDialog).getByRole("button", { name: "Done" }));
     await waitFor(() => expect(useImportStore.getState().request).toBeNull());
   });
 });

@@ -108,14 +108,14 @@ describe("connection form schema", () => {
     expect(edited.profile.port).toBeNull();
     expect(edited.profile.options.pgFlavor).toBe("cockroachdb");
     expect(edited.profile.options.driverParams).toEqual({ cluster: "blue-fox-42" });
-    // Another driver has neither.
+    // Switching to MySQL drops CockroachDB-only params and starts with MySQL's TLS defaults.
     const mysql = formToProfileInput(
       { ...profileToForm(cockroach), driver: "mysql" },
       cockroach,
       cockroach.id,
     );
     expect(mysql.profile.options.pgFlavor).toBeNull();
-    expect(mysql.profile.options.driverParams).toBeNull();
+    expect(mysql.profile.options.driverParams).toEqual({ mysqlTlsVersions: ["1.2", "1.3"] });
     // A new profile has neither.
     const fresh = formToProfileInput({ ...newProfileForm(15), name: "n", user: "u" }, null, "id-1");
     expect(fresh.profile.options.pgFlavor).toBeNull();

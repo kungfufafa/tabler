@@ -448,6 +448,7 @@ export function AddForeignKeyDialog({
   const editing = initial !== undefined;
   return (
     <ForeignKeyForm
+      key={open ? `open:${JSON.stringify(initial ?? {})}` : "closed"}
       connectionId={connectionId}
       table={table}
       columns={columns}

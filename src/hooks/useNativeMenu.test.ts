@@ -176,6 +176,7 @@ describe("menu accelerators", () => {
   it("syncs every keyed item's keymap combo, never the context-dependent grid ones", () => {
     expect(MENU_UNBOUND_ACTIONS).toEqual([
       "connection.new",
+      "connection.import",
       "connection.edit",
       // Ctrl/Cmd+L is Jump in a grid, Manage Plugins elsewhere.
       "grid.jump-column",
