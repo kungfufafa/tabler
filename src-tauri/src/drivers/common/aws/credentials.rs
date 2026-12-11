@@ -715,6 +715,10 @@ credential_process = never-run
             LoginShell::Cmd(_) => {
                 "echo {\"Version\": 1,& echo \"AccessKeyId\": \"A\", \"SecretAccessKey\": \"s\"}"
             }
+            #[cfg(windows)]
+            LoginShell::PowerShell(_) => {
+                "Write-Output '{\"Version\": 1,' '\"AccessKeyId\": \"A\", \"SecretAccessKey\": \"s\"}'"
+            }
         };
         let out = credential_process_runner()(command.into()).await.unwrap();
         assert_eq!(out.lines().count(), 2, "{out:?}");

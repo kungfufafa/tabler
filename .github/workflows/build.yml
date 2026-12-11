@@ -255,6 +255,24 @@ jobs:
             spctl --assess --type open --context context:primary-signature -v "$dmg"
           done
 
+      - name: Verify the Windows installer pair
+        if: matrix.name == 'windows'
+        shell: pwsh
+        env:
+          TABLER_WINDOWS_ARTIFACTS: ${{ matrix.bundle }}
+          TABLER_UPDATER_SIGNED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP ("tabler-windows-installer-check-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          foreach ($pattern in ($env:TABLER_WINDOWS_ARTIFACTS -split '\r?\n')) {
+            if ($pattern -and (Test-Path -Path $pattern -PathType Leaf)) {
+              Copy-Item -Path $pattern -Destination $stage
+            }
+          }
+          node dev/scripts/updater-manifest.mjs --dir $stage --version $env:VERSION --base-url http://127.0.0.1 --verify-windows
+          exit $LASTEXITCODE
+
       - name: Upload the installer
         uses: actions/upload-artifact@v4
         with:
@@ -363,12 +381,15 @@ jobs:
       # What the in-app updater reads: the version, the notes and, per platform, the updater
       # bundle and its signature. Not written when the builds were not signed.
       - name: latest.json for the in-app updater
+        env:
+          TABLER_UPDATER_SIGNED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           node dev/scripts/updater-manifest.mjs \
             --dir installers \
             --version "$VERSION" \
             --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" \
-            --notes-file "$RUNNER_TEMP/notes.txt"
+            --notes-file "$RUNNER_TEMP/notes.txt" \
+            --verify-windows
 
       - name: Reserve the build version
         if: env.TAG == 'nightly'

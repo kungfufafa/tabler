@@ -21,4 +21,8 @@ encoding: TextEncoding | null,
 /**
  * "First line is header".
  */
-header: boolean, };
+header: boolean, 
+/**
+ * Read blank data lines in a one-column file as empty unquoted fields.
+ */
+includeBlankLines?: boolean, };

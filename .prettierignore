@@ -2,8 +2,17 @@ dist
 node_modules
 src-tauri/target
 src-tauri/gen
+# WiX installer definitions use XML. Prettier treats .wxs as JavaScript.
+src-tauri/windows/*.wxs
 # golden files of the Rust tests: their bytes are the expected output
 src-tauri/tests/fixtures
+# Generated research exports and inventories preserved as captured.
+docs/research/tableplus-windows-2026-11-03/observations.json
+docs/research/tableplus-windows-2026-11-03/report.html
+docs/research/tableplus-windows-metadata-2026-11-30/*.json
+docs/research/tabler-dialog-inventory-2026-11-30.md
+docs/research/tabler-ui-audit-2026-11-30/dialog-render-inventory.md
+docs/research/tabler-ui-audit-2026-11-30/media-index.html
 src/lib/ipc/bindings
 pnpm-lock.yaml
 src/components/ui

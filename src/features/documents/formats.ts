@@ -259,6 +259,10 @@ interface Codec {
   read(node: JsonNode, hint: Value | undefined, field: string): Value;
 }
 
+function ownField(fields: DocumentFields, name: string): Value | undefined {
+  return Object.hasOwn(fields, name) ? fields[name] : undefined;
+}
+
 function makeFormat(id: string, label: string, codec: Codec): DocumentFormat {
   return {
     id,
@@ -281,25 +285,21 @@ function makeFormat(id: string, label: string, codec: Codec): DocumentFormat {
         return { error: (e as Error).message };
       }
       if (root.t !== "object") return { error: "A document is a JSON object ({…})" };
-      const fields: DocumentFields = {};
       try {
-        for (const [k, node] of root.entries) {
-          const before = original[k];
-          // Untouched: the value it was, whatever the format makes of its type.
-          const same =
-            before !== undefined &&
-            !isMissing(before) &&
-            (() => {
-              const written = codec.write(before);
-              return written !== null && stringifyJson(written) === stringifyJson(node);
-            })();
-          fields[k] = same ? before : codec.read(node, before, k);
-        }
+        const fields = Object.fromEntries(
+          root.entries.map(([k, node]) => {
+            const before = ownField(original, k);
+            // Untouched: the value it was, whatever the format makes of its type.
+            const written = before !== undefined && !isMissing(before) ? codec.write(before) : null;
+            const same = written !== null && stringifyJson(written) === stringifyJson(node);
+            return [k, same && before !== undefined ? before : codec.read(node, before, k)];
+          }),
+        );
+        return { fields };
       } catch (e) {
         if (e instanceof JsonError) return { error: e.message };
         throw e;
       }
-      return { fields };
     },
   };
 }
@@ -399,6 +399,8 @@ const extendedCodec: Codec = {
       case "other":
         if (isMissing(v)) return null;
         if (v.v.ty === "objectId") return obj(["$oid", str(v.v.text)]);
+        if (v.v.ty === "numberInt" || v.v.ty === "numberLong")
+          return obj([`$${v.v.ty}`, str(v.v.text)]);
         // The rare types (regex, timestamp, MinKey…) carry their canonical Extended JSON.
         return jsonCell(v.v.text);
       default:
@@ -412,8 +414,16 @@ const extendedCodec: Codec = {
       const text = inner.t === "string" ? inner.v : null;
       if (key === "$oid" && text !== null) return { t: "other", v: { ty: "objectId", text } };
       if (key === "$date" && text !== null) return { t: "timestampTz", v: text };
-      if ((key === "$numberLong" || key === "$numberInt") && text !== null && INTEGER.test(text))
-        return numberValue(text, true);
+      if (key === "$numberInt" || key === "$numberLong") {
+        if (text === null || !/^[+-]?\d+$/.test(text))
+          throw new JsonError(`Field "${field}" needs an integer string for ${key}`);
+        const limit = key === "$numberInt" ? 2n ** 31n : 2n ** 63n;
+        const value = BigInt(text);
+        if (value < -limit || value >= limit)
+          throw new JsonError(`Field "${field}" is outside the range of ${key}`);
+        // Carry the requested BSON width even when the integer fits in JavaScript.
+        return { t: "other", v: { ty: key.slice(1), text: value.toString() } };
+      }
       if (key === "$numberDecimal" && text !== null) return { t: "decimal", v: text };
       if (key === "$numberDouble" && text !== null) {
         const n = Number(text);
@@ -446,6 +456,8 @@ export const EXTENDED_JSON: DocumentFormat = makeFormat(
 );
 
 const DYNAMO_TYPES = ["S", "N", "B", "BOOL", "NULL", "M", "L", "SS", "NS", "BS"];
+
+export const DYNAMODB_ATTRIBUTE_VALUE = "dynamodbAttribute";
 
 /** Whether `node` is a typed AttributeValue (`{"S": "x"}`). */
 function typed(node: JsonNode): boolean {
@@ -542,6 +554,54 @@ const isNumeric = (v: Value) =>
 const numberText = (v: Value): string =>
   v.t === "int" || v.t === "float" ? String(v.v) : v.t === "bigInt" || v.t === "decimal" ? v.v : "";
 
+function validDynamoNumber(text: string): boolean {
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(text)) return false;
+  const digits = text.split(/[eE]/, 1)[0]!.replace(/\D/g, "");
+  return digits.replace(/^0+/, "").replace(/0+$/, "").length <= 38;
+}
+
+function validDynamoBinary(text: string): boolean {
+  try {
+    return btoa(atob(text.trim())) === text.trim();
+  } catch {
+    return false;
+  }
+}
+
+function validDynamoAttribute(node: JsonNode): boolean {
+  if (node.t !== "object" || !typed(node)) return false;
+  const [tag, value] = node.entries[0]!;
+  switch (tag) {
+    case "S":
+      return value.t === "string";
+    case "N":
+      return value.t === "string" && validDynamoNumber(value.v);
+    case "B":
+      return value.t === "string" && validDynamoBinary(value.v);
+    case "BOOL":
+      return value.t === "bool";
+    case "NULL":
+      return value.t === "bool" && value.v;
+    case "M":
+      return value.t === "object" && value.entries.every(([, item]) => validDynamoAttribute(item));
+    case "L":
+      return value.t === "array" && value.items.every(validDynamoAttribute);
+    default: {
+      if (value.t !== "array" || value.items.length === 0) return false;
+      const members = new Set<string>();
+      for (const item of value.items) {
+        if (item.t !== "string") return false;
+        const text = tag === "BS" ? item.v.trim() : item.v;
+        if (tag === "BS" && !validDynamoBinary(text)) return false;
+        if (tag === "NS" && !validDynamoNumber(text)) return false;
+        if (members.has(text)) return false;
+        members.add(text);
+      }
+      return true;
+    }
+  }
+}
+
 const dynamoCodec: Codec = {
   write(v) {
     switch (v.t) {
@@ -576,6 +636,7 @@ const dynamoCodec: Codec = {
         ]);
       }
       case "other":
+        if (v.v.ty === DYNAMODB_ATTRIBUTE_VALUE) return jsonCell(v.v.text);
         return isMissing(v) ? null : obj(["S", str(v.v.text)]);
       case "default":
         return null;
@@ -584,41 +645,11 @@ const dynamoCodec: Codec = {
     }
   },
   read(node, _hint, field) {
-    const fail = (): never => {
+    if (!validDynamoAttribute(node))
       throw new JsonError(
         `Field "${field}" is not DynamoDB JSON: write it as {"S": …}, {"N": …}, {"M": …}, {"L": …}…`,
       );
-    };
-    if (!typed(node) || node.t !== "object") return fail();
-    const [type, inner] = node.entries[0]!;
-    const strings = (): string[] =>
-      inner.t === "array" && inner.items.every((n) => n.t === "string")
-        ? inner.items.map((n) => (n.t === "string" ? n.v : ""))
-        : fail();
-    switch (type) {
-      case "S":
-        return inner.t === "string" ? { t: "text", v: inner.v } : fail();
-      case "N":
-        return inner.t === "string" && /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(inner.v)
-          ? numberValue(inner.v, true)
-          : fail();
-      case "B":
-        return inner.t === "string" ? bytesValue(inner.v) : fail();
-      case "BOOL":
-        return inner.t === "bool" ? { t: "bool", v: inner.v } : fail();
-      case "NULL":
-        return { t: "null" };
-      case "M":
-        return inner.t === "object" ? { t: "json", v: stringifyJson(inner) } : fail();
-      case "L":
-        return inner.t === "array" ? { t: "json", v: stringifyJson(inner) } : fail();
-      case "SS":
-        return { t: "array", v: strings().map((v) => ({ t: "text", v })) };
-      case "NS":
-        return { t: "array", v: strings().map((v) => numberValue(v, true)) };
-      default:
-        return { t: "array", v: strings().map(bytesValue) };
-    }
+    return { t: "other", v: { ty: DYNAMODB_ATTRIBUTE_VALUE, text: stringifyJson(node) } };
   },
 };
 
@@ -640,12 +671,17 @@ export const DYNAMODB_JSON: DocumentFormat = makeFormat(
   dynamoCodec,
 );
 
+const dynamoPlain = plainCodec(true, plainContent);
+
 /** A DynamoDB item as plain JSON: maps and lists unmarshalled, numbers exact, sets as lists. */
-export const DYNAMODB_PLAIN_JSON: DocumentFormat = makeFormat(
-  "dynamodbPlain",
-  "JSON",
-  plainCodec(true, plainContent),
-);
+export const DYNAMODB_PLAIN_JSON: DocumentFormat = makeFormat("dynamodbPlain", "JSON", {
+  ...dynamoPlain,
+  write(v) {
+    return v.t === "other" && v.v.ty === DYNAMODB_ATTRIBUTE_VALUE
+      ? unmarshall(jsonCell(v.v.text))
+      : dynamoPlain.write(v);
+  },
+});
 
 // ---- changes ----------------------------------------------------------------------------------
 
@@ -669,18 +705,18 @@ export function documentChanges(
   edited: DocumentFields,
   options: { readOnlyFields?: readonly string[]; canRemoveFields?: boolean } = {},
 ): DocumentChanges {
-  const changes: DocumentFields = {};
+  const changes: Array<[string, Value]> = [];
   const names = new Set([...Object.keys(original), ...Object.keys(edited)]);
   for (const name of names) {
-    const before = original[name] ?? MISSING;
-    const after = edited[name] ?? MISSING;
+    const before = ownField(original, name) ?? MISSING;
+    const after = ownField(edited, name) ?? MISSING;
     if (sameValue(before, after)) continue;
     if (options.readOnlyFields?.includes(name)) return { error: `"${name}" cannot be changed` };
     if (isMissing(after) && !options.canRemoveFields)
       return {
         error: `Removing a field ("${name}") is not supported here; set it to null instead`,
       };
-    changes[name] = after;
+    changes.push([name, after]);
   }
-  return { changes };
+  return { changes: Object.fromEntries(changes) };
 }

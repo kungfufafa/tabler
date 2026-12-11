@@ -38,6 +38,7 @@ import {
 import { defaultPresets, type DefaultPreset } from "./defaults";
 import { cellByKey, focusRowOnMouseDown, onRowItself, rowDeleteKey } from "./dom";
 import { ForeignKeyForm } from "./KeyDialogs";
+import { foreignKeyTableLabel } from "./tableActions";
 import type { ColumnRow, FkRow, StructureView } from "./model";
 import { columnCheck } from "./objects";
 import { BlankRow, EmptyRow } from "./OtherSections";
@@ -687,7 +688,8 @@ function FkCell({
   onOpenTable?: (table: TableRef) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const label = fk ? `${fk.refTable.name}(${fk.refColumns.join(", ")})` : "";
+  const targetLabel = fk ? foreignKeyTableLabel(fk.refTable, table.schema) : "";
+  const label = fk ? `${targetLabel}(${fk.refColumns.join(", ")})` : "";
   const trigger = (
     <button
       type="button"
@@ -715,7 +717,7 @@ function FkCell({
   // events on a read-only view.
   const follow = fk && onOpenTable && (
     <IconAction
-      label={`Open ${fk.refTable.name}`}
+      label={`Open ${targetLabel}`}
       onClick={() => onOpenTable(fk.refTable)}
       tabIndex={-1}
       className="size-5 shrink-0"
@@ -756,19 +758,9 @@ function FkCell({
           }
           showName={false}
           submitLabel="Ok"
-          onSubmit={(def) => {
-            onSave(fk?.key ?? null, def);
-            setOpen(false);
-          }}
-          onCancel={() => setOpen(false)}
-          onDelete={
-            fk
-              ? () => {
-                  onDelete(fk.key);
-                  setOpen(false);
-                }
-              : undefined
-          }
+          onSubmit={(def) => onSave(fk?.key ?? null, def)}
+          onClose={() => setOpen(false)}
+          onDelete={fk ? () => onDelete(fk.key) : undefined}
         />
       </CellPopover>
       {follow}

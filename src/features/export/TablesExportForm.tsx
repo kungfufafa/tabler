@@ -1,4 +1,4 @@
-import { useQueries, type UseQueryResult } from "@tanstack/react-query";
+import { hashKey, useQueries, type Query, type UseQueryResult } from "@tanstack/react-query";
 import { ChevronRight, Database, Eye, FileDown, Search, Table2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
@@ -7,9 +7,17 @@ import { KbdHint } from "@/components/KbdHint";
 import { QuietStatus } from "@/components/QuietLoading";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { useCurrentSchema, useDatabases } from "@/features/sidebar/useSchemaTree";
+import { useProfiles } from "@/features/connections/useConnections";
+import { useCurrentSchema, useDatabases, useSchemas } from "@/features/sidebar/useSchemaTree";
 import { Segmented } from "@/features/settings/controls";
 import { connectionCaps, useCaps } from "@/lib/caps";
 import {
@@ -17,28 +25,35 @@ import {
   toIpcError,
   type ExportTablesRequest,
   type TableRef,
+  type TableScriptFlags,
   type TableSummary,
 } from "@/lib/ipc";
+import { capturePickerFocus } from "@/lib/pickerFocus";
 import { cn } from "@/lib/utils";
 import { useConnectionsStore } from "@/stores/connections";
 import { Progress } from "./ExportDialog";
-import { pickExportFolder, pickExportPath } from "./destination";
-import { FormatOptions, Row } from "./formParts";
+import { pickExportDestination, pickExportFolder, pickExportPath } from "./destination";
+import { ExportRunError, FormatOptions, Row } from "./formParts";
 import {
   BATCH_SIZE_RANGE,
+  EXPORT_NAME_PATTERN_TOKENS,
+  basename,
   buildExportTablesRequest,
   clampBatchSize,
   csvProblem,
   dirname,
   encodingForCharset,
+  expandExportNamePattern,
   fileExtension,
   fileFilter,
   formatCount,
   formatsFor,
+  loadExportNamePattern,
   loadExportOptions,
   loadLastDir,
   multiLayout,
   safeFileBase,
+  saveExportNamePattern,
   saveExportOptions,
   saveLastDir,
   timestamp,
@@ -50,7 +65,9 @@ import {
   cancelExport,
   closeExport,
   currentExportSelection,
+  dismissTablesExportError,
   openExport,
+  retryRemainingTables,
   runExportTables,
   saveTablesExportDraft,
   useExportStore,
@@ -59,6 +76,8 @@ import {
   type TablesGroupLabel,
 } from "./store";
 import { useConnectionCharset } from "./useConnectionCharset";
+import { useExportButtonFocus } from "./useExportButtonFocus";
+import { editExportNamePattern } from "./patternWindow";
 import {
   databaseFileBase,
   databaseState,
@@ -76,6 +95,9 @@ import {
 type TablesSource = Extract<ExportSourceSpec, { kind: "tables" }>;
 /** A database of the list; null = the connection has no database level (SQLite). */
 type Db = string | null;
+const DATABASE_LIST = Symbol("database list");
+type InventoryTarget = Db | typeof DATABASE_LIST;
+type RefetchInventory = (options: { cancelRefetch: boolean }) => Promise<unknown>;
 
 /** What to check in a database once its tables are loaded. */
 type Pending =
@@ -89,6 +111,19 @@ const isView = (t: TableSummary) =>
 
 const NO_TABLES: TreeTable[] = [];
 
+/** Show enough of each saved path to distinguish files from different database folders. */
+function savedExportNames(paths: readonly string[]): string[] {
+  const parts = paths.map((path) => path.replaceAll("\\", "/").split("/"));
+  const first = parts[0] ?? [];
+  let shared = 0;
+  while (
+    shared < first.length - 1 &&
+    parts.every((path) => shared < path.length - 1 && path[shared] === first[shared])
+  )
+    shared++;
+  return parts.map((path) => path.slice(shared).join("/"));
+}
+
 /** Serializable form choices for this export session; never includes a destination picker. */
 export interface TablesExportDraft {
   options: ExportOptions;
@@ -97,9 +132,14 @@ export interface TablesExportDraft {
   batchText: string;
   search: string;
   expanded: Db[];
+  searchExpansion?: [Db, boolean][];
   opened: Db[];
   checked: string[];
   pending: [Db, Pending][];
+  namePattern: string;
+  /** The chosen file or folder for retrying the same export selection. */
+  fileDestination?: { choice: string; path: string };
+  scriptOverrides?: [string, TableScriptFlags][];
 }
 
 /** The part of each database's query the dialog uses (stable while nothing changes). */
@@ -107,28 +147,49 @@ function combineTables(results: ReadonlyArray<UseQueryResult<TableSummary[]>>) {
   return results.map((r) => ({
     data: r.data,
     isPending: r.isPending,
+    isFetching: r.isFetching,
     isError: r.isError,
     isSuccess: r.isSuccess,
     error: r.error,
+    refetch: r.refetch,
   }));
 }
 
-function pendingKeys(pending: Pending, tables: readonly TreeTable[]): string[] {
+function matchesRequestedTable(requested: TableRef, table: TableRef): boolean {
+  return (
+    requested.name === table.name &&
+    (requested.schema === null || requested.schema === table.schema)
+  );
+}
+
+function resolvePending(
+  pending: Pending,
+  tables: readonly TreeTable[],
+  defaultSchema: string | null,
+): { keys: string[]; remaining: Pending | null } {
   switch (pending.kind) {
     case "all":
-      return tables.map((t) => t.key);
-    case "schema":
-      return tables
-        .filter((t) => pending.schema === null || t.table.schema === pending.schema)
-        .map((t) => t.key);
-    case "tables":
-      return tables
-        .filter((t) =>
-          pending.tables.some(
-            (r) => r.name === t.table.name && (r.schema === null || r.schema === t.table.schema),
-          ),
-        )
-        .map((t) => t.key);
+      return { keys: tables.map((t) => t.key), remaining: null };
+    case "schema": {
+      const schema = pending.schema ?? defaultSchema;
+      return {
+        keys: tables.filter((t) => schema === null || t.table.schema === schema).map((t) => t.key),
+        remaining: null,
+      };
+    }
+    case "tables": {
+      const remaining = pending.tables.filter(
+        (requested) => !tables.some(({ table }) => matchesRequestedTable(requested, table)),
+      );
+      return {
+        keys: tables
+          .filter(({ table }) =>
+            pending.tables.some((requested) => matchesRequestedTable(requested, table)),
+          )
+          .map(({ key }) => key),
+        remaining: remaining.length > 0 ? { kind: "tables", tables: remaining } : null,
+      };
+    }
   }
 }
 
@@ -140,9 +201,16 @@ function pendingKeys(pending: Pending, tables: readonly TreeTable[]): string[] {
  * the single-table export of the one table checked.
  */
 export interface TablesExportActions {
-  run: (connectionId: string, reqs: ExportTablesRequest[], labels: TablesGroupLabel[]) => void;
-  cancel: () => void;
+  run: (
+    connectionId: string,
+    reqs: ExportTablesRequest[],
+    labels: TablesGroupLabel[],
+    review: string,
+  ) => void;
+  retry: (recoveryId: string) => void;
+  cancel: (jobId: string) => void;
   close: () => void;
+  dismissError: (error: string) => void;
   single: (connectionId: string, table: TableRef) => void;
 }
 
@@ -159,19 +227,28 @@ export function TablesExportForm({
   const { connectionId } = target;
   const run = useExportStore((s) => s.run);
   const error = useExportStore((s) => s.error);
+  const tablesRecovery = useExportStore((s) => s.tablesRecovery);
   const session = useExportStore((s) => s.session);
   const [draft] = useState(() => useExportStore.getState().tablesDraft);
   const driver = useConnectionsStore((s) => s.byId[connectionId]?.info.driver ?? null);
+  const connectionName = useConnectionsStore((s) => s.byId[connectionId]?.info.name ?? "");
+  const profileId = useConnectionsStore((s) => s.byId[connectionId]?.info.profileId ?? null);
+  const profiles = useProfiles();
+  const connectionTag =
+    profiles.data?.find((profile) => profile.id === profileId)?.options.tag ?? "";
   const sessionDb = useConnectionsStore(
     (s) => s.byId[connectionId]?.info.currentDatabase ?? s.byId[connectionId]?.info.name ?? null,
   );
   const currentSchema = useCurrentSchema(connectionId);
   const schema = source.schema ?? currentSchema;
-  const leveled = driver === "postgres" || driver === "mysql";
+  const hasSeparateSchemas = driver === "postgres";
+  const databaseIsSchema = driver === "mysql";
+  const leveled = hasSeparateSchemas || databaseIsSchema;
+  const defaultSchema = hasSeparateSchemas ? schema : null;
   // MySQL: a database is a schema; the current one is the sidebar's.
   const currentDb: Db = !leveled
     ? null
-    : driver === "mysql"
+    : databaseIsSchema
       ? (source.schema ?? source.tables[0]?.schema ?? currentSchema ?? sessionDb)
       : sessionDb;
   const dbList = useDatabases(leveled ? connectionId : null);
@@ -193,6 +270,22 @@ export function TablesExportForm({
   const caps = useCaps(connectionId);
   const formats = useMemo(() => formatsFor(caps), [caps]);
   useEffect(() => setOptions((o) => withOfferedFormat(o, formats)), [formats]);
+  // Each global script option changes its own flag for every table.
+  const [scriptOverrides, setScriptOverrides] = useState<Map<string, TableScriptFlags>>(
+    () => new Map(draft?.scriptOverrides),
+  );
+  const defaultFlags: TableScriptFlags = {
+    dropTable: options.sql.dropTable,
+    structure: options.sql.structure,
+    content: options.sql.content,
+  };
+  const flagsOf = (key: string): TableScriptFlags => scriptOverrides.get(key) ?? defaultFlags;
+  const setFlag = (key: string, patch: Partial<TableScriptFlags>) =>
+    setScriptOverrides((m) => new Map(m).set(key, { ...(m.get(key) ?? defaultFlags), ...patch }));
+  const setFlagForAllTables = (field: keyof TableScriptFlags, value: boolean) =>
+    setScriptOverrides((m) =>
+      m.size === 0 ? m : new Map([...m].map(([key, flags]) => [key, { ...flags, [field]: value }])),
+    );
   // Connection ▸ View Using Encoding: the files follow it until the encoding is chosen here (and
   // the remembered choice is not overwritten by it).
   const rememberedEncoding = useRef(draft?.rememberedEncoding ?? options.encoding);
@@ -209,23 +302,41 @@ export function TablesExportForm({
   );
   const [search, setSearch] = useState(draft?.search ?? "");
   const [expanded, setExpanded] = useState<Set<Db>>(() => new Set(draft?.expanded ?? [currentDb]));
+  const [searchExpansion, setSearchExpansion] = useState(() => new Map(draft?.searchExpansion));
   // Every database ever opened: their tables stay loaded (and checked) when they are closed.
   const [opened, setOpened] = useState<Db[]>(() => draft?.opened ?? [currentDb]);
-  const [checked, setChecked] = useState<Set<string>>(() => new Set(draft?.checked));
-  const [pending, setPending] = useState<Map<Db, Pending>>(
-    () =>
-      new Map(
-        draft?.pending ?? [
-          [
-            currentDb,
-            source.all
-              ? { kind: "schema", schema: driver === "postgres" ? schema : null }
-              : { kind: "tables", tables: source.tables },
-          ],
+  const [{ checked, pending }, setSelection] = useState(() => ({
+    checked: new Set(draft?.checked),
+    pending: new Map<Db, Pending>(
+      draft?.pending ?? [
+        [
+          currentDb,
+          source.all
+            ? { kind: "schema", schema: defaultSchema }
+            : { kind: "tables", tables: source.tables },
         ],
-      ),
-  );
+      ],
+    ),
+  }));
+  const waitingForSchema =
+    hasSeparateSchemas &&
+    defaultSchema === null &&
+    [...pending.values()].some((choice) => choice.kind === "schema" && choice.schema === null);
+  const schemaList = useSchemas(waitingForSchema ? connectionId : null);
+  const [namePattern, setNamePattern] = useState(draft?.namePattern ?? loadExportNamePattern());
+  const [patternOpen, setPatternOpen] = useState(false);
+  const patternButton = useRef<HTMLButtonElement>(null);
+  const [editingPattern, setEditingPattern] = useState(namePattern);
+  const [patternOpening, setPatternOpening] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [fileDestination, setFileDestination] = useState(draft?.fileDestination);
+  const [inventoryRetries, setInventoryRetries] = useState<InventoryTarget[]>([]);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const inventoryRetryFocus = useRef<{
+    target: InventoryTarget;
+    opener: HTMLButtonElement;
+    isCurrent: () => boolean;
+  }>(null);
 
   useLayoutEffect(() => {
     onDraftChange(session, {
@@ -235,9 +346,13 @@ export function TablesExportForm({
       batchText,
       search,
       expanded: [...expanded],
+      searchExpansion: [...searchExpansion],
       opened,
       checked: [...checked],
       pending: [...pending],
+      namePattern,
+      fileDestination,
+      scriptOverrides: [...scriptOverrides],
     });
   }, [
     onDraftChange,
@@ -247,15 +362,31 @@ export function TablesExportForm({
     batchText,
     search,
     expanded,
+    searchExpansion,
     opened,
     checked,
     pending,
+    namePattern,
+    fileDestination,
+    scriptOverrides,
   ]);
 
   const queries = useQueries({
     queries: opened.map((db) => ({
       queryKey: ["export", "databaseTables", connectionId, db] as const,
       queryFn: () => ipc.exports.databaseTables(connectionId, db),
+      refetchOnMount: (query: Query<TableSummary[]>) => {
+        const choice = pending.get(db);
+        const cached = query.state.data;
+        // A newly selected sidebar table may be newer than this previously opened inventory.
+        return choice?.kind === "tables" &&
+          cached !== undefined &&
+          choice.tables.some(
+            (requested) => !cached.some((table) => matchesRequestedTable(requested, table)),
+          )
+          ? "always"
+          : true;
+      },
       staleTime: 60_000,
       retry: false,
     })),
@@ -270,48 +401,62 @@ export function TablesExportForm({
     return map;
   }, [opened, queries]);
 
-  // Check what was asked for once a database's tables are in.
+  // An unresolved PostgreSQL schema still needs to be looked up before preselecting its tables.
+  const readySelections = useMemo(
+    () =>
+      [...pending].flatMap(([db, choice]) => {
+        const tables = loaded.get(db);
+        if (!tables || (waitingForSchema && choice.kind === "schema" && choice.schema === null))
+          return [];
+        const resolved = resolvePending(choice, tables, defaultSchema);
+        return resolved.remaining && resolved.keys.length === 0
+          ? []
+          : [{ db, choice, ...resolved }];
+      }),
+    [loaded, pending, waitingForSchema, defaultSchema],
+  );
   useEffect(() => {
-    if (pending.size === 0) return;
-    const ready = [...pending].filter(([db]) => loaded.has(db));
-    if (ready.length === 0) return;
-    setChecked((c) => {
-      const next = new Set(c);
-      for (const [db, p] of ready)
-        for (const k of pendingKeys(p, loaded.get(db) ?? [])) next.add(k);
-      return next;
+    if (readySelections.length === 0) return;
+    setSelection((previous) => {
+      const checked = new Set(previous.checked);
+      const pending = new Map(previous.pending);
+      let changed = false;
+      for (const { db, choice, keys, remaining } of readySelections) {
+        if (pending.get(db) !== choice) continue;
+        for (const key of keys) checked.add(key);
+        if (remaining) pending.set(db, remaining);
+        else pending.delete(db);
+        changed = true;
+      }
+      return changed ? { checked, pending } : previous;
     });
-    setPending((p) => {
-      const next = new Map(p);
-      for (const [db] of ready) next.delete(db);
-      return next;
-    });
-  }, [pending, loaded]);
+  }, [readySelections]);
 
-  const open = (db: Db) => {
-    setExpanded((e) => new Set(e).add(db));
-    setOpened((o) => (o.includes(db) ? o : [...o, db]));
-  };
-  const toggleOpen = (db: Db) =>
-    expanded.has(db)
-      ? setExpanded((e) => {
-          const next = new Set(e);
-          next.delete(db);
-          return next;
-        })
-      : open(db);
-
-  const searching = search.trim() !== "";
+  const searchQuery = search.trim().toLowerCase();
+  const searching = searchQuery !== "";
   const shownOf = (db: Db) => matchTables(loaded.get(db) ?? NO_TABLES, search);
+  // A search reveals matches by default. Explicit toggles stay with that search and its draft.
+  const isDatabaseOpen = (db: Db) =>
+    searching
+      ? (searchExpansion.get(db) ?? (expanded.has(db) || shownOf(db).length > 0))
+      : expanded.has(db);
+  const setDatabaseOpen = (db: Db, open: boolean) => {
+    if (searching) setSearchExpansion((previous) => new Map(previous).set(db, open));
+    else
+      setExpanded((previous) => {
+        const next = new Set(previous);
+        if (open) next.add(db);
+        else next.delete(db);
+        return next;
+      });
+    if (open) setOpened((previous) => (previous.includes(db) ? previous : [...previous, db]));
+  };
+  const toggleOpen = (db: Db) => setDatabaseOpen(db, !isDatabaseOpen(db));
+
   const shownDbs = databases.filter(
-    (db) =>
-      !searching ||
-      (db ?? "").toLowerCase().includes(search.trim().toLowerCase()) ||
-      shownOf(db).length > 0,
+    (db) => !searching || (db ?? "").toLowerCase().includes(searchQuery) || shownOf(db).length > 0,
   );
-  const shownTables = shownDbs.flatMap((db) =>
-    expanded.has(db) || searching ? shownOf(db) : NO_TABLES,
-  );
+  const shownTables = shownDbs.flatMap((db) => (isDatabaseOpen(db) ? shownOf(db) : NO_TABLES));
   const shownChecked = shownTables.filter((t) => checked.has(t.key)).length;
   const allState: boolean | "indeterminate" =
     shownTables.length > 0 && shownChecked === shownTables.length
@@ -320,31 +465,40 @@ export function TablesExportForm({
         ? "indeterminate"
         : false;
 
-  const setKeys = (keys: readonly string[], on: boolean) =>
-    setChecked((c) => {
-      const next = new Set(c);
-      for (const k of keys) {
-        if (on) next.add(k);
-        else next.delete(k);
+  const selectTables = (tables: readonly TreeTable[], on: boolean, wholeDatabase?: Db) =>
+    setSelection((previous) => {
+      const checked = new Set(previous.checked);
+      const pending = new Map(previous.pending);
+      if (wholeDatabase !== undefined) pending.delete(wholeDatabase);
+      for (const { database, key, table } of tables) {
+        // Explicit changes supersede an initial automatic preset. Keep other explicit choices.
+        const choice = pending.get(database);
+        if (choice?.kind === "tables") {
+          const remaining = choice.tables.filter(
+            (requested) => !matchesRequestedTable(requested, table),
+          );
+          if (remaining.length === 0) pending.delete(database);
+          else if (remaining.length < choice.tables.length)
+            pending.set(database, { kind: "tables", tables: remaining });
+        } else pending.delete(database);
+        if (on) checked.add(key);
+        else checked.delete(key);
       }
-      return next;
+      return { checked, pending };
     });
   const toggleDatabase = (db: Db, on: boolean) => {
     const tables = loaded.get(db);
     if (tables) {
-      setKeys(
-        tables.map((t) => t.key),
-        on,
-      );
+      selectTables(tables, on, db);
       return;
     }
-    setPending((p) => {
-      const next = new Map(p);
-      if (on) next.set(db, { kind: "all" });
-      else next.delete(db);
-      return next;
+    setSelection((previous) => {
+      const pending = new Map(previous.pending);
+      if (on) pending.set(db, { kind: "all" });
+      else pending.delete(db);
+      return { ...previous, pending };
     });
-    if (on) open(db);
+    if (on) setDatabaseOpen(db, true);
   };
 
   const groups = groupChosen(databases, loaded, checked, currentDb);
@@ -357,62 +511,220 @@ export function TablesExportForm({
     [...checked].filter((key) => !chosenKeys.has(key)).map(tableKeyDatabase),
   );
   const loadingSelection =
+    (waitingForSchema && (schemaList.isPending || schemaList.isFetching)) ||
     (missingDbs.size > 0 && leveled && dbList.isPending) ||
+    readySelections.length > 0 ||
     opened.some(
       (db, i) =>
-        (queries[i]?.isPending && (pending.has(db) || missingDbs.has(db))) ||
-        (pending.has(db) && loaded.has(db)),
+        (queries[i]?.isPending || queries[i]?.isFetching) &&
+        (pending.has(db) || missingDbs.has(db)),
     );
   const severalDbs = groups.length > 1;
   const loadedCount = [...loaded.values()].reduce((n, l) => n + l.length, 0);
 
   const running = run !== null;
   const layout = multiLayout(options);
+  const singleFileGroup = layout === "singleFile" && groups.length === 1 ? groups[0] : undefined;
+  const extension = fileExtension(options);
+  // Native snapshots may reorder JSON properties. Compare the selected values, preserving array order.
+  const destinationChoice = singleFileGroup
+    ? hashKey([options.format, extension, schema, singleFileGroup])
+    : hashKey([
+        options.format,
+        extension,
+        schema,
+        layout,
+        groups,
+        layout === "filePerTable" ? namePattern : null,
+      ]);
+  useEffect(() => {
+    if (!incompleteSelection && fileDestination && fileDestination.choice !== destinationChoice)
+      setFileDestination(undefined);
+  }, [incompleteSelection, fileDestination, destinationChoice]);
   const nothing =
     options.format === "sqlInsert" &&
-    !options.sql.content &&
-    !options.sql.structure &&
-    !options.sql.dropTable;
+    (scriptOverrides.size > 0
+      ? ![...chosenKeys].some((k) => {
+          const f = flagsOf(k);
+          return f.content || f.structure || f.dropTable;
+        })
+      : !options.sql.content && !options.sql.structure && !options.sql.dropTable);
   const csvIssue = options.format === "csv" ? csvProblem(options.csv) : null;
   const canSubmit =
     !running &&
-    !picking &&
+    !patternOpening &&
+    !patternOpen &&
     !incompleteSelection &&
     chosen.length > 0 &&
     !nothing &&
-    csvIssue === null;
+    csvIssue === null &&
+    (layout !== "filePerTable" || namePattern.trim().length > 0);
+  const batchSize = clampBatchSize(Number.parseInt(batchText, 10));
+  const review = canSubmit
+    ? hashKey([
+        destinationChoice,
+        options,
+        options.format === "sqlInsert" ? [batchSize, [...scriptOverrides]] : null,
+        layout === "filePerTable" ? [connectionName, connectionTag, currentDb] : null,
+      ])
+    : null;
+  const matchingRecovery = tablesRecovery?.review === review ? tablesRecovery : null;
+  const savedNames = tablesRecovery ? savedExportNames(tablesRecovery.paths) : [];
+  const currentReview = useRef(review);
+  useLayoutEffect(() => {
+    currentReview.current = review;
+  }, [review]);
+  const { exportButton, cancelExportButton } = useExportButtonFocus(canSubmit && !picking);
+  useLayoutEffect(() => {
+    const retry = inventoryRetryFocus.current;
+    if (!retry || retry.opener.isConnected || inventoryRetries.includes(retry.target)) return;
+    const databaseList = retry.target === DATABASE_LIST;
+    if (!databaseList && loadingSelection) return;
+    inventoryRetryFocus.current = null;
+    if (!retry.isCurrent() || running) return;
+    const next =
+      !databaseList && canSubmit && !picking ? exportButton.current : searchInput.current;
+    if (next) capturePickerFocus(next, next.closest('[role="dialog"]'))();
+  });
+
+  const retryInventory = async (
+    target: InventoryTarget,
+    refetch: RefetchInventory,
+    opener: HTMLButtonElement,
+  ) => {
+    if (opener.ownerDocument.activeElement === opener)
+      inventoryRetryFocus.current = { target, opener, isCurrent: currentExportSelection() };
+    setInventoryRetries((current) => [...current, target]);
+    try {
+      await refetch({ cancelRefetch: false });
+    } finally {
+      setInventoryRetries((current) => current.filter((entry) => entry !== target));
+    }
+  };
+
+  const inventoryRetryRow = (
+    target: InventoryTarget,
+    label: string,
+    query: { error: Error | null; isFetching: boolean; refetch: RefetchInventory },
+  ) => {
+    const waiting = inventoryRetries.includes(target) || query.isFetching;
+    return (
+      <li
+        className={cn(
+          "flex items-start justify-between gap-2 py-2 pr-3",
+          target !== DATABASE_LIST && leveled ? "pl-8" : "pl-3",
+        )}
+      >
+        {query.error && <FormError>{toIpcError(query.error).message}</FormError>}
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          aria-label={label}
+          aria-disabled={waiting || undefined}
+          className="aria-disabled:opacity-50"
+          onClick={(event) => {
+            if (!waiting) void retryInventory(target, query.refetch, event.currentTarget);
+          }}
+        >
+          Retry
+        </Button>
+      </li>
+    );
+  };
+
   // Another PostgreSQL database than the session's: read through a session of its own.
   const dbParam = (db: Db) => (db === currentDb ? null : db);
   const single = groups.length === 1 && groups[0]!.tables.length === 1 ? groups[0]! : null;
   const singleTable =
     !incompleteSelection && single && single.database === currentDb ? single.tables[0]! : null;
 
+  const nameContext = (
+    table: TableRef,
+    database: Db,
+  ): Parameters<typeof expandExportNamePattern>[1] => ({
+    connection: connectionName,
+    database: database ?? "",
+    schema: table.schema ?? "",
+    table: table.name,
+    tag: connectionTag,
+  });
+  const sampleTable = chosen[0] ?? source.tables[0] ?? { schema, name: "table" };
+  const sampleDatabase = groups[0]?.database ?? currentDb;
+  const patternPreview = expandExportNamePattern(
+    namePattern,
+    nameContext(sampleTable, sampleDatabase),
+    new Date(),
+  );
+  const editingPreview = expandExportNamePattern(
+    editingPattern,
+    nameContext(sampleTable, sampleDatabase),
+    new Date(),
+  );
+  const patternProblem = namePattern.trim() ? null : "Enter a file name pattern.";
+  const applyNamePattern = (pattern: string) => {
+    setNamePattern(pattern);
+    saveExportNamePattern(pattern);
+  };
+  const acceptNamePattern = () => {
+    if (!editingPattern.trim()) return;
+    applyNamePattern(editingPattern);
+    setPatternOpen(false);
+  };
+  const openNamePattern = async () => {
+    // Keep the opener focusable while the native child is open so Windows can return to it.
+    if (patternOpening) return;
+    const isCurrent = currentExportSelection();
+    if (!isCurrent()) return;
+    setEditingPattern(namePattern);
+    setPatternOpening(true);
+    try {
+      const result = await editExportNamePattern(
+        namePattern,
+        nameContext(sampleTable, sampleDatabase),
+      );
+      if (!isCurrent()) return;
+      if (result.kind === "applied") applyNamePattern(result.pattern);
+      else if (result.kind === "unavailable") setPatternOpen(true);
+    } finally {
+      setPatternOpening(false);
+    }
+  };
+
   const fileBase = (db: Db) =>
     db !== null && db !== currentDb
       ? databaseFileBase(db)
       : safeFileBase(schema && schema !== "public" ? schema : (currentDb ?? sessionDb ?? "export"));
 
-  const submit = async () => {
-    if (!canSubmit) return;
+  const submitNew = async () => {
+    if (picking || review === null) return;
     const isCurrent = currentExportSelection();
     if (!isCurrent()) return;
     const finalOptions: ExportOptions = {
       ...options,
-      sql: { ...options.sql, batchSize: clampBatchSize(Number.parseInt(batchText, 10)) },
+      sql: { ...options.sql, batchSize },
     };
-    const oneFile = multiLayout(finalOptions) === "singleFile";
-    const ext = fileExtension(finalOptions);
+    const oneFile = layout === "singleFile";
+    const retryPath = fileDestination?.choice === destinationChoice ? fileDestination.path : null;
+    const button = exportButton.current;
+    const restoreFocus = capturePickerFocus(button, button?.closest('[role="dialog"]'));
     setPicking(true);
     let destination: string | null;
     try {
-      destination =
-        oneFile && !severalDbs
-          ? await pickExportPath(
-              `${fileBase(groups[0]!.database)}_${timestamp(new Date())}.${ext}`,
-              fileFilter(finalOptions),
-              loadLastDir(),
-            )
-          : await pickExportFolder(loadLastDir());
+      destination = await pickExportDestination(
+        () =>
+          singleFileGroup
+            ? pickExportPath(
+                retryPath
+                  ? basename(retryPath)
+                  : `${fileBase(singleFileGroup.database)}_${timestamp(new Date())}.${extension}`,
+                fileFilter(finalOptions),
+                (retryPath && dirname(retryPath)) || loadLastDir(),
+              )
+            : pickExportFolder(retryPath ?? loadLastDir()),
+        isCurrent,
+        exportButton.current,
+      );
     } catch (e) {
       if (isCurrent())
         toast.error("Could not open the dialog", { description: toIpcError(e).message });
@@ -421,12 +733,22 @@ export function TablesExportForm({
       setPicking(false);
     }
     if (!destination || !isCurrent()) return;
+    if (currentReview.current !== review) {
+      useExportStore.setState({
+        error:
+          "The export changed while choosing a destination. Review the settings and choose again.",
+      });
+      restoreFocus();
+      return;
+    }
+    setFileDestination({ choice: destinationChoice, path: destination });
     saveExportOptions(
       following ? { ...finalOptions, encoding: rememberedEncoding.current } : finalOptions,
     );
-    const dir = oneFile && !severalDbs ? dirname(destination) : destination;
+    const dir = singleFileGroup ? dirname(destination) : destination;
     if (dir) saveLastDir(dir);
-    const stamp = timestamp(new Date());
+    const exportedAt = new Date();
+    const stamp = timestamp(exportedAt);
     // One distinct name per database: names that reduce to the same file name (`my db` / `my_db`,
     // `Sales` / `sales`) must not write over each other.
     const bases = uniqueDatabaseBases(groups.map((g) => g.database ?? "export"));
@@ -441,10 +763,24 @@ export function TablesExportForm({
           target: !severalDbs
             ? destination
             : oneFile
-              ? `${destination}/${bases[i]}_${stamp}.${ext}`
+              ? `${destination}/${bases[i]}_${stamp}.${extension}`
               : `${destination}/${bases[i]}`,
           database: dbParam(g.database),
           createFolder: severalDbs && !oneFile,
+          preserveExisting: !singleFileGroup,
+          tableScripts:
+            finalOptions.format === "sqlInsert" && scriptOverrides.size > 0
+              ? g.tables.map((table) => flagsOf(tableKey(g.database, table)))
+              : undefined,
+          fileNames: oneFile
+            ? undefined
+            : g.tables.map((table) =>
+                expandExportNamePattern(
+                  namePattern,
+                  nameContext(table, g.database ?? currentDb),
+                  exportedAt,
+                ),
+              ),
         }),
       );
     } catch (e) {
@@ -452,8 +788,18 @@ export function TablesExportForm({
       return;
     }
     const labels = groups.map((g) => ({ database: g.database }));
-    if (actions) actions.run(connectionId, reqs, labels);
-    else void runExportTables(connectionId, reqs, { labels });
+    if (actions) actions.run(connectionId, reqs, labels, review);
+    else void runExportTables(connectionId, reqs, { labels, review });
+  };
+
+  const submit = () => {
+    if (picking || review === null) return;
+    if (!matchingRecovery) {
+      void submitNew();
+    } else if (currentExportSelection()()) {
+      if (actions) actions.retry(matchingRecovery.id);
+      else void retryRemainingTables(matchingRecovery.id);
+    }
   };
 
   const onSubmit = (e: FormEvent) => {
@@ -470,16 +816,27 @@ export function TablesExportForm({
       hint={
         layout === "singleFile"
           ? options.format === "xlsx"
-            ? "One workbook with a sheet per table"
+            ? severalDbs
+              ? "One workbook per database, with a sheet per table"
+              : "One workbook with a sheet per table"
             : options.format === "html"
-              ? "One page with a table per table"
-              : "One script with every table, parents before the tables that reference them"
-          : `One .${fileExtension(options)} file per table in the folder you choose`
+              ? severalDbs
+                ? "One page per database, with an HTML table for each database table"
+                : "One page with a table per table"
+              : severalDbs
+                ? "One script per database, with referenced tables first"
+                : "One script with every table, parents before the tables that reference them"
+          : severalDbs
+            ? `One .${extension} file per table in a folder for each database`
+            : `One .${extension} file per table in the folder you choose`
       }
     >
       <Segmented<"one" | "each">
         id="export-layout"
         value={layout === "singleFile" ? "one" : "each"}
+        className={
+          severalDbs ? "h-auto min-h-7 max-w-full flex-wrap [&_button]:h-[22px]" : undefined
+        }
         onChange={(v) =>
           setOptions((o) => ({
             ...o,
@@ -492,7 +849,7 @@ export function TablesExportForm({
           }))
         }
         options={[
-          { value: "one", label: "One file" },
+          { value: "one", label: severalDbs ? "One file per database" : "One file" },
           { value: "each", label: "One file per table" },
         ]}
       />
@@ -503,30 +860,53 @@ export function TablesExportForm({
     const Icon = isView(t.summary) ? Eye : Table2;
     const label = tableLabel(t, multiSchema);
     return (
-      <li key={t.key}>
+      <li key={t.key} className="flex items-center">
         <label
           className={cn(
-            "hover:bg-row-hover flex h-7 cursor-default items-center gap-2 pr-2 text-xs",
+            "hover:bg-row-hover flex h-7 min-w-0 flex-1 cursor-default items-center gap-2 pr-2 text-xs",
             leveled ? "pl-8" : "pl-2",
           )}
         >
           <Checkbox
             checked={checked.has(t.key)}
-            onCheckedChange={(v) => setKeys([t.key], v === true)}
+            onCheckedChange={(v) => selectTables([t], v === true)}
           />
           <Icon aria-hidden className="text-muted-foreground size-3.5 shrink-0" />
           <span className="truncate font-mono" title={label}>
             {label}
           </span>
-          {t.summary.rowEstimate !== null && (
+          {t.summary.rowEstimate !== null && options.format !== "sqlInsert" && (
             <span className="text-muted-foreground ml-auto shrink-0 tabular-nums">
               ~{formatCount(t.summary.rowEstimate)}
             </span>
           )}
         </label>
+        {options.format === "sqlInsert" && (
+          <div role="group" aria-label={`Script parts of ${label}`} className="flex shrink-0 pr-1">
+            {SCRIPT_PARTS.map(([field, name]) => (
+              <span key={field} className="flex w-9 justify-center">
+                {checked.has(t.key) && !isView(t.summary) && (
+                  <Checkbox
+                    aria-label={`${name} of ${label}`}
+                    title={name}
+                    checked={flagsOf(t.key)[field]}
+                    onCheckedChange={(v) => setFlag(t.key, { [field]: v === true })}
+                  />
+                )}
+              </span>
+            ))}
+          </div>
+        )}
       </li>
     );
   };
+
+  /** The table tree's columns of a SQL script. */
+  const SCRIPT_PARTS = [
+    ["structure", "Structure"],
+    ["dropTable", "Drop"],
+    ["content", "Data"],
+  ] as const;
 
   const tablesOf = (db: Db) => {
     const i = opened.indexOf(db);
@@ -534,11 +914,24 @@ export function TablesExportForm({
     const all = loaded.get(db) ?? NO_TABLES;
     const shown = matchTables(all, search);
     const multiSchema = hasSeveralSchemas(all);
+    const shownCount = (list: readonly TreeTable[], q: string) => matchTables(list, q).length;
     return (
       <ul
         className={leveled ? undefined : "py-0.5"}
         aria-label={leveled ? `Tables of ${db}` : "Tables"}
       >
+        {options.format === "sqlInsert" && shownCount(all, search) > 0 && (
+          <li
+            aria-hidden
+            className="text-muted-foreground flex justify-end pr-3 pb-0.5 text-[10px] leading-none"
+          >
+            {SCRIPT_PARTS.map(([field, name]) => (
+              <span key={field} className="w-9 text-center">
+                {name}
+              </span>
+            ))}
+          </li>
+        )}
         {q?.isPending && (
           <li>
             <QuietStatus delay={400} className={cn("block", leveled ? "pl-8" : "pl-3")}>
@@ -546,11 +939,11 @@ export function TablesExportForm({
             </QuietStatus>
           </li>
         )}
-        {q?.isError && (
-          <li className={cn("text-error py-2 pr-3 text-xs", leveled ? "pl-8" : "pl-3")}>
-            {toIpcError(q.error).message}
-          </li>
-        )}
+        {q &&
+          (inventoryRetries.includes(db) ||
+            q.isError ||
+            (q.isSuccess && pending.get(db)?.kind === "tables")) &&
+          inventoryRetryRow(db, db === null ? "Retry tables" : `Retry tables for ${db}`, q)}
         {q?.isSuccess && shown.length === 0 && (
           <li className={cn("text-muted-foreground py-2 pr-3 text-xs", leveled ? "pl-8" : "pl-3")}>
             {all.length === 0 ? "No tables" : "No matches"}
@@ -571,9 +964,19 @@ export function TablesExportForm({
     <form
       onSubmit={onSubmit}
       onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+        if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+        if (
+          e.repeat &&
+          (e.target === cancelExportButton.current ||
+            e.target === exportButton.current ||
+            e.target === searchInput.current)
+        ) {
           e.preventDefault();
-          void submit();
+          return;
+        }
+        if (e.metaKey || e.ctrlKey) {
+          e.preventDefault();
+          if (!e.repeat) void submit();
         }
       }}
       className="flex min-h-0 flex-1 flex-col"
@@ -608,12 +1011,7 @@ export function TablesExportForm({
               <Checkbox
                 aria-label="Select all tables"
                 checked={allState}
-                onCheckedChange={(v) =>
-                  setKeys(
-                    shownTables.map((t) => t.key),
-                    v === true,
-                  )
-                }
+                onCheckedChange={(v) => selectTables(shownTables, v === true)}
               />
               <div className="relative min-w-0 flex-1">
                 <Search
@@ -621,9 +1019,14 @@ export function TablesExportForm({
                   className="text-muted-foreground pointer-events-none absolute top-1/2 left-1.5 size-3.5 -translate-y-1/2"
                 />
                 <Input
+                  ref={searchInput}
                   aria-label="Search tables"
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (next.trim().toLowerCase() !== searchQuery) setSearchExpansion(new Map());
+                    setSearch(next);
+                  }}
                   placeholder={leveled ? "Search tables and databases" : "Search tables"}
                   spellCheck={false}
                   className="focus-visible:ring-ring h-6 rounded-md border-0 bg-transparent pl-6 text-xs shadow-none focus-visible:ring-1 focus-visible:ring-inset md:text-xs"
@@ -633,13 +1036,10 @@ export function TablesExportForm({
             <div className="max-h-56 min-h-16 overflow-y-auto py-0.5 sm:max-h-none sm:flex-1">
               {leveled ? (
                 <ul aria-label="Databases">
-                  {dbList.isError && (
-                    <li className="text-error px-3 py-2 text-xs">
-                      {toIpcError(dbList.error).message}
-                    </li>
-                  )}
+                  {(dbList.isError || inventoryRetries.includes(DATABASE_LIST)) &&
+                    inventoryRetryRow(DATABASE_LIST, "Retry databases", dbList)}
                   {shownDbs.map((db) => {
-                    const isOpen = expanded.has(db) || (searching && shownOf(db).length > 0);
+                    const isOpen = isDatabaseOpen(db);
                     const tables = loaded.get(db);
                     const n = tables?.filter((t) => checked.has(t.key)).length ?? 0;
                     return (
@@ -703,19 +1103,57 @@ export function TablesExportForm({
           </div>
 
           <div className="flex min-w-0 flex-col gap-3 sm:min-h-0 sm:overflow-y-auto sm:pr-1">
-            <Row id="export-format" label="Format">
-              <Segmented<FormatKind>
-                id="export-format"
-                value={options.format}
-                onChange={(format) => setOptions((o) => ({ ...o, format }))}
-                options={formats}
-              />
-            </Row>
+            {layout === "filePerTable" && (
+              <Row
+                id="export-file-name-preview"
+                label="File name"
+                hint={patternProblem ?? `One file per table · .${fileExtension(options)} is added`}
+              >
+                <div className="flex w-full min-w-0 gap-2">
+                  <Input
+                    id="export-file-name-preview"
+                    aria-label="File name preview"
+                    readOnly
+                    value={patternPreview ? `${patternPreview}.${fileExtension(options)}` : ""}
+                    placeholder="Preview"
+                    className="h-7 min-w-0 flex-1 rounded-md font-mono text-xs md:text-xs"
+                  />
+                  <Button
+                    ref={patternButton}
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-disabled={patternOpening || undefined}
+                    className="aria-disabled:opacity-50"
+                    onClick={() => void openNamePattern()}
+                  >
+                    Customize
+                  </Button>
+                </div>
+              </Row>
+            )}
+            <span id="export-format-label" className="sr-only">
+              Format
+            </span>
+            <Segmented<FormatKind>
+              id="export-format"
+              value={options.format}
+              onChange={(format) => {
+                if (format === options.format) return;
+                setOptions((o) => ({ ...o, format }));
+                if (!error) return;
+                if (actions) actions.dismissError(error);
+                else dismissTablesExportError(session, error);
+              }}
+              options={formats}
+              variant="tabs"
+            />
             {layoutRow}
             <FormatOptions
               options={options}
               setOptions={setOptions}
               tableSource
+              onScriptFlagChange={setFlagForAllTables}
               encodingFollows={following ? `Follows View Using Encoding (${charset})` : undefined}
               onEncodingChange={() => setEncodingTouched(true)}
               sqlExtra={
@@ -747,6 +1185,35 @@ export function TablesExportForm({
         </fieldset>
       </div>
 
+      {!run && tablesRecovery && (
+        <section
+          aria-label="Files already saved"
+          className="border-border shrink-0 border-t px-4 py-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground text-xs">Files already saved</span>
+            {matchingRecovery && (
+              <Button
+                type="button"
+                variant="link"
+                size="xs"
+                className="h-auto p-0 aria-disabled:opacity-50"
+                aria-disabled={picking || undefined}
+                onClick={() => void submitNew()}
+              >
+                Start new export…
+              </Button>
+            )}
+          </div>
+          <ul className="mt-1 max-h-16 overflow-y-auto font-mono text-xs">
+            {tablesRecovery.paths.map((path, i) => (
+              <li key={path} className="truncate" title={path}>
+                {savedNames[i]}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       <DialogFooter className="m-0 shrink-0 flex-row items-center">
         <div className="min-w-0 flex-1">
           {run ? (
@@ -767,25 +1234,35 @@ export function TablesExportForm({
               <QuietStatus delay={400}>Loading selected tables</QuietStatus>
             ) : (
               <div className="flex flex-col items-start gap-0.5">
-                <FormError>Some selected tables are unavailable.</FormError>
+                <FormError>
+                  {waitingForSchema
+                    ? "Could not determine the current schema."
+                    : "Some selected tables are unavailable."}
+                </FormError>
+                {waitingForSchema && (
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="xs"
+                    className="h-auto px-0"
+                    onClick={() => void schemaList.refetch({ cancelRefetch: false })}
+                  >
+                    Retry schema lookup
+                  </Button>
+                )}
                 <Button
                   type="button"
                   variant="link"
                   size="xs"
                   className="h-auto px-0"
-                  onClick={() => {
-                    setChecked(chosenKeys);
-                    setPending(new Map());
-                  }}
+                  onClick={() => setSelection({ checked: chosenKeys, pending: new Map() })}
                 >
                   Clear unavailable selections
                 </Button>
               </div>
             )
           ) : error ? (
-            <FormError clamp title={error}>
-              {error}
-            </FormError>
+            <ExportRunError message={error} />
           ) : singleTable ? (
             <Button
               type="button"
@@ -815,10 +1292,13 @@ export function TablesExportForm({
         </div>
         {run ? (
           <Button
+            ref={cancelExportButton}
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => (actions ? actions.cancel() : void cancelExport())}
+            onClick={() =>
+              actions ? actions.cancel(run.jobId ?? run.exportId) : void cancelExport()
+            }
             disabled={run.cancelling}
           >
             Cancel Export
@@ -833,13 +1313,89 @@ export function TablesExportForm({
             >
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={!canSubmit}>
-              Export…
+            <Button
+              ref={exportButton}
+              type="submit"
+              size="sm"
+              disabled={!canSubmit}
+              aria-label={matchingRecovery ? "Retry remaining" : undefined}
+              aria-disabled={picking || undefined}
+              className="aria-disabled:opacity-50"
+            >
+              {matchingRecovery ? "Retry remaining" : "Export…"}
               <KbdHint combo="Mod+Enter" />
             </Button>
           </>
         )}
       </DialogFooter>
+      <Dialog modal={false} open={patternOpen} onOpenChange={setPatternOpen}>
+        <DialogContent
+          className="sm:max-w-xl"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (useExportStore.getState().open && document.activeElement === document.body)
+              patternButton.current?.focus({ preventScroll: true });
+          }}
+          onEscapeKeyDown={(event) => {
+            if (event.isComposing || event.repeat) event.preventDefault();
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
+            event.stopPropagation();
+            if (event.nativeEvent.isComposing) return;
+            event.preventDefault();
+            if (!event.repeat) acceptNamePattern();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Customize file name</DialogTitle>
+          </DialogHeader>
+          <div className="flex min-w-0 items-center gap-3 text-xs">
+            <span className="text-muted-foreground shrink-0">File name:</span>
+            <code
+              aria-label="File name preview"
+              className="bg-muted min-w-0 flex-1 truncate rounded px-2 py-1 font-mono"
+            >
+              {editingPreview || "—"}
+            </code>
+          </div>
+          <div className="flex min-h-0 flex-col gap-2">
+            <label htmlFor="export-file-name-pattern" className="text-xs font-medium">
+              Patterns
+            </label>
+            <textarea
+              id="export-file-name-pattern"
+              aria-label="Patterns"
+              value={editingPattern}
+              onChange={(event) => setEditingPattern(event.target.value)}
+              spellCheck={false}
+              rows={5}
+              className="border-input bg-background placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 min-h-28 w-full resize-none rounded-md border px-3 py-2 font-mono text-xs shadow-xs outline-none focus-visible:ring-3"
+            />
+          </div>
+          <div className="flex flex-col gap-2">
+            <h3 className="text-xs font-medium">Available patterns</h3>
+            <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+              {EXPORT_NAME_PATTERN_TOKENS.map((token) => (
+                <Button
+                  key={token.key}
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setEditingPattern((pattern) => `${pattern}{${token.key}}`)}
+                >
+                  {token.label}
+                </Button>
+              ))}
+            </div>
+          </div>
+          <DialogFooter className="justify-center">
+            <Button type="button" disabled={!editingPattern.trim()} onClick={acceptNamePattern}>
+              OK
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </form>
   );
 }

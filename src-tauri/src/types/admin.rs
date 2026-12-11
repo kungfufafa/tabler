@@ -220,6 +220,7 @@ pub struct ObjectPrivileges {
 
 /// Everything the User Management window edits for one account. Only the fields of the
 /// connection's driver are used; privilege names are upper case (`SELECT`, `SHOW DATABASES`).
+/// PostgreSQL carries the loaded role OID so the name can be checked before an edit.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -242,6 +243,9 @@ pub struct UserState {
     /// PG privileges held on some, not all, tables of a schema. Left alone unless the edit moves
     /// them to all (`table_privileges`) or none (dropped from here).
     pub partial_table_privileges: Vec<ObjectPrivileges>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub role_oid: Option<String>,
 }
 
 /// An account as loaded for editing, plus what its editor needs to list.

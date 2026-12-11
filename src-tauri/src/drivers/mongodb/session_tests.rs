@@ -335,6 +335,76 @@ async fn browses_by_page_counts_and_fetches_cells() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_pages_show_fields_added_after_the_collection_sample() {
+    let f = people();
+    let s = open(&f).await;
+    let meta = s.table_meta(&table("people")).await.unwrap();
+
+    let req = changes(
+        &meta,
+        json!([{
+            "op": "update",
+            "rowId": "r1",
+            "key": id_key(1),
+            "changes": {
+                "priority": Value::Int(7),
+                "note": Value::Text("added in the inspector".into()),
+            },
+        }]),
+    );
+    let plan = s.plan_changes(&meta, &req).unwrap();
+    assert!(s.apply_changes(&meta, &req, plan).await.success);
+
+    let page = s
+        .browse(&meta, &request("people", json!({})), CancelSlot::default())
+        .await
+        .unwrap();
+    assert_eq!(page.identity, RowIdentity::Pk);
+    assert_eq!(page.pk_columns, ["_id"]);
+    let known_count = meta.columns.len();
+    assert_eq!(
+        serde_json::to_value(&page.columns[..known_count]).unwrap(),
+        serde_json::to_value(&meta.columns).unwrap()
+    );
+    assert_eq!(
+        page.columns[known_count..]
+            .iter()
+            .map(|c| (c.name.as_str(), c.data_type.as_str(), c.ordinal, c.nullable))
+            .collect::<Vec<_>>(),
+        [
+            ("note", "string", known_count as u32 + 1, true),
+            ("priority", "int", known_count as u32 + 2, true),
+        ]
+    );
+    assert_eq!(
+        page.rows[0][known_count..],
+        [Value::Text("added in the inspector".into()), Value::Int(7)]
+    );
+    assert_eq!(page.rows[1][known_count], super::values::missing());
+
+    let projected = s
+        .browse(
+            &meta,
+            &request("people", json!({ "columns": ["name", "note"] })),
+            CancelSlot::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        projected
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["_id", "name"]
+    );
+    assert_eq!(
+        projected.rows[0],
+        [Value::Int(1), Value::Text("Ann".into())]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn values_keep_their_types_in_the_grid() {
     let f = FakeMongo::new();
     let oid = ::mongodb::bson::oid::ObjectId::parse_str("65f1a2b3c4d5e6f708192a3b").unwrap();

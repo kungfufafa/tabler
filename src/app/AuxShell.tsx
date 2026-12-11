@@ -3,7 +3,6 @@ import { AppearanceHost } from "@/features/appearance";
 import { LockHost } from "@/features/lock/LockHost";
 import { actions } from "@/features/palette/actions";
 import { useUiStoreFollowsOtherWindows } from "@/features/settings/crossWindow";
-import { PrefsLoader } from "@/features/settings/SettingsPanel";
 import { SettingsWindow } from "@/features/settings/SettingsWindow";
 import { checkForUpdates } from "@/features/updater/store";
 import { UpdateDialog } from "@/features/updater/UpdateDialog";
@@ -31,7 +30,6 @@ export function AuxShell() {
   useUiStoreFollowsOtherWindows();
   return (
     <>
-      <PrefsLoader />
       <SettingsWindow />
       {/* Settings ▸ Appearance: theme, fonts and colours, applied to this window too. */}
       <AppearanceHost />

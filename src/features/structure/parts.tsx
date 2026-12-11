@@ -181,8 +181,9 @@ export function CellInput({
     el.title = el.value !== "" && el.scrollWidth > el.clientWidth ? el.value : "";
   };
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
     const mod = e.metaKey || e.ctrlKey;
-    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+    if (e.key === "Enter") {
       e.preventDefault();
       commit(e.currentTarget);
     } else if (e.key === "Escape") {
@@ -199,7 +200,7 @@ export function CellInput({
       }
     } else if (mod && !e.shiftKey && e.key.toLowerCase() === "s") {
       e.preventDefault();
-      if (commit(e.currentTarget)) void actions.run("grid.commit");
+      if (!e.repeat && commit(e.currentTarget)) void actions.run("grid.commit");
     } else if (
       (e.key === "ArrowUp" || e.key === "ArrowDown") &&
       !list &&
@@ -355,7 +356,8 @@ export function RowContextMenu({
 /** MySQL index prefixes: which columns can take a length, and which cannot go without one. */
 export interface PrefixLengths {
   eligible: (column: string) => boolean;
-  required: (column: string) => boolean;
+  required: (column: string, columnCount: number) => boolean;
+  serverDefault?: (column: string, columnCount: number) => boolean;
 }
 
 /**
@@ -385,7 +387,9 @@ export function OrderedPicker({
     lengths ? value.findIndex((e) => entryBase(e) === name) : value.indexOf(name);
   const unsized = lengths
     ? value.flatMap((e) =>
-        lengths.required(entryBase(e)) && entryLength(e) === null ? [entryBase(e)] : [],
+        lengths.required(entryBase(e), value.length) && entryLength(e) === null
+          ? [entryBase(e)]
+          : [],
       )
     : [];
   return (
@@ -420,7 +424,11 @@ export function OrderedPicker({
               {chip}
               <input
                 aria-label={`${name} prefix length`}
-                title="Index prefix: the first N characters (empty: the whole column)"
+                title={
+                  lengths.serverDefault?.(name, value.length)
+                    ? "Index prefix: the first N characters (empty: server default)"
+                    : "Index prefix: the first N characters (empty: the whole column)"
+                }
                 inputMode="numeric"
                 placeholder="len"
                 value={length === null ? "" : String(length)}
@@ -437,7 +445,7 @@ export function OrderedPicker({
                 autoComplete="off"
                 className={cn(
                   "border-border bg-background placeholder:text-muted-foreground focus-visible:ring-ring/50 h-6 w-11 rounded-md border px-1 text-center font-mono text-xs outline-none focus-visible:ring-2",
-                  lengths.required(name) && length === null && "border-warning",
+                  lengths.required(name, value.length) && length === null && "border-warning",
                 )}
               />
             </span>

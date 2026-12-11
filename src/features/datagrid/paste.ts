@@ -20,6 +20,8 @@ export interface PastePlan {
   clippedRows: number;
   /** Block columns that fell past the last visible column. */
   clippedCols: number;
+  /** Individual clipboard values that fell outside a selected-cell range. */
+  skippedValues?: number;
 }
 
 const EMPTY: PastePlan = { targets: [], clippedRows: 0, clippedCols: 0 };
@@ -75,6 +77,49 @@ export function planPaste(
   });
   const clippedCols = Math.max(0, widest - Math.max(0, colCount - anchor.c));
   return { targets, clippedRows, clippedCols };
+}
+
+/**
+ * Where Paste to Selected Cells writes: start at the selection's top-left and stay inside it.
+ * A single clipboard value fills every selected cell; values outside the selected rectangle are
+ * skipped so the command never changes cells the user did not select.
+ */
+export function planPasteWithinRange(
+  block: readonly (readonly string[])[],
+  range: Rect,
+  rowCount: number,
+  colCount: number,
+): PastePlan {
+  if (block.length === 0 || rowCount <= 0 || colCount <= 0) return EMPTY;
+  const single = block.length === 1 && block[0]!.length === 1 ? block[0]![0]! : null;
+  if (single !== null) {
+    const plan = planPaste(block, [range], null, rowCount, colCount);
+    return { ...plan, skippedValues: 0 };
+  }
+
+  const targets: PasteTarget[] = [];
+  let skippedValues = 0;
+  block.forEach((fields, br) => {
+    fields.forEach((text, bc) => {
+      const r = range.r0 + br;
+      const c = range.c0 + bc;
+      if (
+        r < range.r0 ||
+        r > range.r1 ||
+        r < 0 ||
+        r >= rowCount ||
+        c < range.c0 ||
+        c > range.c1 ||
+        c < 0 ||
+        c >= colCount
+      ) {
+        skippedValues++;
+        return;
+      }
+      targets.push({ r, c, text, br, bc });
+    });
+  });
+  return { targets, clippedRows: 0, clippedCols: 0, skippedValues };
 }
 
 /**

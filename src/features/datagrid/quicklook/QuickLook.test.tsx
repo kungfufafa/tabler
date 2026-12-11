@@ -1,14 +1,26 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { EditorView } from "@codemirror/view";
+import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  holdRestoreEdits,
+  releaseRestoreEdits,
+  RESTORE_BUSY_REASON,
+} from "@/features/commit/store";
 import { actions } from "@/features/palette/actions";
 import type { Value } from "@/lib/ipc";
 import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { windowWork } from "@/stores/tabs";
 import type { GridColumn } from "../types";
+import { CellDraftTableContext } from "../useDraftWork";
 import { sortKeysStorageKey } from "./jsonPrefs";
 import { resetQuickLookPanelForTests } from "./floatPanel";
-import { QuickLook, type QuickLookProps } from "./QuickLook";
+import { QuickLook, type QuickLookProps, type QuickLookRestoreStatus } from "./QuickLook";
+
+// CodeMirror can measure the selection while an asynchronous modal action is pending.
+Range.prototype.getClientRects ??= () => [] as unknown as DOMRectList;
+Range.prototype.getBoundingClientRect ??= () => new DOMRect();
 
 const col = (
   name: string,
@@ -54,6 +66,19 @@ function editor(): EditorView {
   return view;
 }
 
+it("keeps Escape available and leaves the close button to the native frame", () => {
+  const { onClose } = mount({
+    column: col("email", "text"),
+    value: { t: "text", v: "alice@example.com" },
+    windowMode: true,
+  });
+
+  expect(screen.getByRole("heading", { name: /email/i })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Close Quick Look" })).not.toBeInTheDocument();
+  fireEvent.keyDown(editor().contentDOM, { key: "Escape" });
+  expect(onClose).toHaveBeenCalledOnce();
+});
+
 function typeText(text: string) {
   const view = editor();
   act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } }));
@@ -66,6 +91,177 @@ afterEach(() => {
 });
 
 describe("QuickLook", () => {
+  it("keeps the current text read-only after native release until the cell refreshes", () => {
+    const target = {
+      connectionId: "restoring-session",
+      database: "reports",
+      table: { schema: "public", name: "items" },
+    };
+    const reservation = crypto.randomUUID();
+    let waiting = false;
+    const onSave = vi.fn();
+    const onClose = vi.fn();
+    const view = (props: Pick<QuickLookProps, "restoreRefresh">) => (
+      <KeyboardProvider>
+        <CellDraftTableContext.Provider value={target}>
+          <QuickLook
+            column={col("notes", "text")}
+            value={{ t: "text", v: "Previous cell" }}
+            windowMode
+            onSave={onSave}
+            onClose={onClose}
+            isRestoreRefreshBlocked={() => waiting}
+            {...props}
+          />
+        </CellDraftTableContext.Provider>
+      </KeyboardProvider>
+    );
+    holdRestoreEdits(reservation, [target.connectionId]);
+    try {
+      const { rerender } = render(view({}));
+      expect(screen.getByText(RESTORE_BUSY_REASON)).toBeVisible();
+      act(() => {
+        waiting = true;
+        releaseRestoreEdits(reservation);
+        const current = editor();
+        current.dispatch({
+          changes: { from: 0, to: current.state.doc.length, insert: "late typed text" },
+        });
+        fireEvent.keyDown(current.contentDOM, { key: "Enter", ctrlKey: true });
+      });
+      expect(editor().state.doc.toString()).toBe("Previous cell");
+      expect(onSave).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      rerender(view({ restoreRefresh: "waiting" }));
+      expect(screen.getByText("Refreshing the cell after Restore…")).toBeVisible();
+      expect(screen.getByRole("button", { name: /Save/ })).toBeDisabled();
+
+      waiting = false;
+      rerender(view({ restoreRefresh: null }));
+      typeText("Edit after refresh");
+      fireEvent.click(screen.getByRole("button", { name: /Save/ }));
+      expect(onSave).toHaveBeenCalledExactlyOnceWith({ t: "text", v: "Edit after refresh" });
+    } finally {
+      act(() => releaseRestoreEdits(reservation));
+    }
+  });
+
+  it("preserves an unexpected draft until a user-authorized clean replacement", () => {
+    const onReplacementReady = vi.fn();
+    const onSave = vi.fn();
+    const props: QuickLookProps = {
+      column: col("notes", "text"),
+      value: { t: "text", v: "Previous cell" },
+      windowMode: true,
+      onSave,
+      onClose: vi.fn(),
+      onReplacementReady,
+    };
+    const { rerender } = render(<QuickLook {...props} />);
+    typeText("Keep this draft");
+    rerender(<QuickLook {...props} restoreRefresh="unavailable" replacementRequestId="first" />);
+
+    expect(
+      screen.getByText(
+        "The source row could not be refreshed. Open Quick Look from the grid to edit it.",
+      ),
+    ).toBeVisible();
+    expect(editor().state.doc.toString()).toBe("Keep this draft");
+    expect(onReplacementReady).toHaveBeenCalledExactlyOnceWith("first", false);
+    expect(onSave).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    rerender(<QuickLook {...props} restoreRefresh="unavailable" replacementRequestId="second" />);
+    expect(onReplacementReady).toHaveBeenLastCalledWith("second", true);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("reports live text and an in-flight save before the owner receives a dirty update", async () => {
+    const restoreStatusRef = createRef<() => QuickLookRestoreStatus>();
+    const dirty = vi.fn();
+    let finishSave!: (accepted: boolean) => void;
+    const onSave = vi.fn(() => new Promise<boolean>((resolve) => (finishSave = resolve)));
+    mount({
+      column: col("bio", "text"),
+      value: { t: "text", v: "before" },
+      restoreStatusRef,
+      onDirtyChange: dirty,
+      onSave,
+      windowMode: true,
+    });
+    const readRestoreStatus = () => restoreStatusRef.current!();
+    expect(readRestoreStatus()).toBe("clean");
+
+    act(() => {
+      const view = editor();
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "live draft" } });
+      expect(dirty).not.toHaveBeenCalledWith(true);
+      expect(readRestoreStatus()).toBe("dirty");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Save/ }));
+    expect(onSave).toHaveBeenCalledExactlyOnceWith({ t: "text", v: "live draft" });
+    expect(readRestoreStatus()).toBe("unavailable");
+    await act(() => finishSave(true));
+    expect(readRestoreStatus()).toBe("clean");
+  });
+
+  it.each([{ detached: false }, { detached: true }])(
+    "holds the same Quick Look draft against typing, formatting and Save during Restore ($detached)",
+    ({ detached }) => {
+      const connectionId = "restore-quick-look-fixture";
+      const reservationId = crypto.randomUUID();
+      const onSave = vi.fn();
+      render(
+        <KeyboardProvider>
+          <CellDraftTableContext.Provider
+            value={{
+              connectionId,
+              database: "reports",
+              table: { schema: "public", name: "events" },
+            }}
+          >
+            <QuickLook
+              column={col("doc", "json")}
+              value={{ t: "json", v: '{"b":1,"a":2}' }}
+              onSave={onSave}
+              onClose={vi.fn()}
+              detached={detached}
+            />
+          </CellDraftTableContext.Provider>
+        </KeyboardProvider>,
+      );
+      const draft = '{"b":4,"a":3}';
+      typeText(draft);
+      const save = screen.getByRole("button", { name: /Save/ });
+      const sort = screen.getByRole("button", { name: "Sort Keys" });
+
+      try {
+        act(() => {
+          holdRestoreEdits(reservationId, [connectionId]);
+          const view = editor();
+          view.dispatch({
+            changes: { from: 0, to: view.state.doc.length, insert: '{"new":true}' },
+          });
+          fireEvent.click(sort);
+          fireEvent.keyDown(view.contentDOM, { key: "Enter", ctrlKey: true });
+        });
+        expect(editor().state.doc.toString()).toBe(draft);
+        expect(onSave).not.toHaveBeenCalled();
+        expect(screen.getByText(RESTORE_BUSY_REASON)).toBeVisible();
+        expect(save).toBeDisabled();
+        expect(sort).toBeDisabled();
+
+        act(() => releaseRestoreEdits(reservationId));
+        expect(save).toBeEnabled();
+        fireEvent.click(save);
+        expect(onSave).toHaveBeenCalledExactlyOnceWith({ t: "json", v: draft });
+      } finally {
+        act(() => releaseRestoreEdits(reservationId));
+      }
+    },
+  );
+
   it("edits text in an editor and stages it with Save", () => {
     const { onSave, onClose } = mount({
       column: col("bio", "text"),
@@ -80,6 +276,284 @@ describe("QuickLook", () => {
     fireEvent.click(screen.getByRole("button", { name: /Save/ }));
     expect(onSave).toHaveBeenCalledWith({ t: "text", v: "hello\nworld" });
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("keeps a native draft when the owner refuses Save and can retry it", async () => {
+    const onSave = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    mount({
+      column: col("bio", "text"),
+      value: { t: "text", v: "before" },
+      onSave,
+      windowMode: true,
+    });
+    const draft = "keep this draft";
+    const pending = () => windowWork().find((work) => work.title === "Edit of bio");
+    typeText(draft);
+    const save = screen.getByRole("button", { name: /Save/ });
+    await act(async () => {
+      fireEvent.click(save);
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(/before this edit could be staged/);
+    expect(editor().state.doc.toString()).toBe(draft);
+    expect(pending()).toMatchObject({ count: 1 });
+    expect(save).toBeEnabled();
+
+    await act(async () => {
+      fireEvent.click(save);
+    });
+    expect(pending()).toBeUndefined();
+    expect(save).toBeDisabled();
+    expect(onSave.mock.calls).toEqual([[{ t: "text", v: draft }], [{ t: "text", v: draft }]]);
+  });
+
+  it.each(["native window", "floating panel"] as const)(
+    "returns keyboard focus to the value while Save waits in the %s",
+    async (mode) => {
+      let finish!: (ok: boolean) => void;
+      const staging = new Promise<boolean>((resolve) => (finish = resolve));
+      const onSave = vi.fn().mockReturnValue(staging);
+      mount({
+        column: col("bio", "text"),
+        value: { t: "text", v: "original" },
+        windowMode: mode === "native window",
+        detached: mode === "floating panel",
+        onSave,
+      });
+      typeText("submitted text");
+      const save = screen.getByRole("button", { name: /Save/ });
+      save.focus();
+      await userEvent.setup().keyboard("{Enter}");
+
+      expect(onSave).toHaveBeenCalledExactlyOnceWith({ t: "text", v: "submitted text" });
+      expect(save).toBeDisabled();
+      expect(editor().contentDOM).toHaveFocus();
+
+      typeText("continued editing");
+      const wrap = screen.getByRole("button", { name: "Wrap" });
+      wrap.focus();
+      await act(async () => finish(true));
+      expect(editor().state.doc.toString()).toBe("continued editing");
+      expect(save).toBeEnabled();
+      expect(wrap).toHaveFocus();
+    },
+  );
+
+  it("keeps typing that arrives while the native owner is staging the submitted value", async () => {
+    let finishSave!: (ok: boolean) => void;
+    const firstSave = new Promise<boolean>((resolve) => {
+      finishSave = resolve;
+    });
+    const onSave = vi.fn().mockReturnValueOnce(firstSave).mockResolvedValueOnce(true);
+    mount({
+      column: col("bio", "text"),
+      value: { t: "text", v: "before" },
+      onSave,
+      windowMode: true,
+    });
+    const draft = () => windowWork().find((work) => work.title === "Edit of bio");
+    const save = screen.getByRole("button", { name: /Save/ });
+    typeText("submitted edit");
+    fireEvent.click(save);
+    expect(onSave).toHaveBeenCalledExactlyOnceWith({ t: "text", v: "submitted edit" });
+    expect(save).toBeDisabled();
+    const discard = screen.getByRole("button", { name: "Discard" });
+    expect(discard).toBeDisabled();
+    typeText("submitted edit with more typing");
+
+    await act(async () => finishSave(true));
+
+    expect(editor().state.doc.toString()).toBe("submitted edit with more typing");
+    expect(draft()).toMatchObject({ count: 1 });
+    expect(save).toBeEnabled();
+    expect(discard).toBeEnabled();
+
+    await act(async () => fireEvent.click(save));
+    expect(onSave).toHaveBeenLastCalledWith({ t: "text", v: "submitted edit with more typing" });
+    expect(draft()).toBeUndefined();
+    expect(save).toBeDisabled();
+  });
+
+  it.each(["clean", "edited"] as const)(
+    "keeps later typing while opening an initially %s editor in a window and can retry",
+    async (initial) => {
+      let finishOpen!: (result: "opened") => void;
+      const opening = new Promise<"opened">((resolve) => (finishOpen = resolve));
+      const onOpenWindow = vi.fn().mockReturnValueOnce(opening).mockResolvedValueOnce("opened");
+      const { onClose, onSave } = mount({
+        column: col("bio", "text"),
+        value: { t: "text", v: "original" },
+        onOpenWindow,
+      });
+      if (initial === "edited") typeText("first draft");
+      const open = screen.getByRole("button", { name: "Open in Window" });
+      fireEvent.click(open);
+      expect(onOpenWindow).toHaveBeenCalledExactlyOnceWith(
+        { t: "text", v: initial === "edited" ? "first draft" : "original" },
+        expect.any(Function),
+      );
+      expect(open).toBeDisabled();
+      typeText("more recent draft");
+
+      await act(async () => finishOpen("opened"));
+
+      expect(onClose).not.toHaveBeenCalled();
+      expect(onSave).not.toHaveBeenCalled();
+      expect(editor().state.doc.toString()).toBe("more recent draft");
+      expect(screen.getByRole("alert")).toHaveTextContent("Your current text is still here");
+      expect(windowWork().find((work) => work.title === "Edit of bio")).toMatchObject({ count: 1 });
+      expect(open).toBeEnabled();
+
+      await act(async () => fireEvent.click(open));
+      expect(onOpenWindow).toHaveBeenLastCalledWith(
+        { t: "text", v: "more recent draft" },
+        expect.any(Function),
+      );
+      expect(onSave).toHaveBeenCalledExactlyOnceWith({ t: "text", v: "more recent draft" });
+      expect(onClose).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("keeps the inline cell open when the separate window refuses replacement", async () => {
+    const onOpenWindow = vi.fn().mockResolvedValueOnce("blocked").mockResolvedValueOnce("opened");
+    const onDetach = vi.fn();
+    const value = { t: "text", v: "second cell" } as const;
+    const { onClose } = mount({
+      column: col("bio", "text"),
+      rowNumber: 2,
+      value,
+      onDetach,
+      onOpenWindow,
+    });
+    const open = screen.getByRole("button", { name: "Open in Window" });
+
+    await act(async () => fireEvent.click(open));
+
+    expect(onOpenWindow).toHaveBeenCalledExactlyOnceWith(value, expect.any(Function));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onDetach).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: /^bio.*row 2$/i })).toBeVisible();
+    expect(editor().state.doc.toString()).toBe("second cell");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The separate Quick Look could not switch to this cell. Check that window and try again.",
+    );
+    expect(open).toBeEnabled();
+
+    await act(async () => fireEvent.click(open));
+
+    expect(onOpenWindow).toHaveBeenCalledTimes(2);
+    expect(onOpenWindow).toHaveBeenLastCalledWith(value, expect.any(Function));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onDetach).not.toHaveBeenCalled();
+  });
+
+  it("uses the floating panel when the separate window is unavailable", async () => {
+    const onDetach = vi.fn();
+    const { onClose } = mount({
+      column: col("bio", "text"),
+      value: { t: "text", v: "selected cell" },
+      onDetach,
+      onOpenWindow: vi.fn().mockResolvedValue("unavailable"),
+    });
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open in Window" })));
+
+    expect(onDetach).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("keeps more typing while Open in Window is staging the earlier text", async () => {
+    let finishSave!: (ok: boolean) => void;
+    const staging = new Promise<boolean>((resolve) => (finishSave = resolve));
+    const onSave = vi.fn().mockReturnValueOnce(staging).mockResolvedValueOnce(true);
+    const { onClose } = mount({
+      column: col("bio", "text"),
+      value: { t: "text", v: "original" },
+      onSave,
+      onOpenWindow: vi.fn().mockResolvedValue("opened"),
+    });
+    typeText("first draft");
+    fireEvent.click(screen.getByRole("button", { name: "Open in Window" }));
+    await waitFor(() =>
+      expect(onSave).toHaveBeenCalledExactlyOnceWith({ t: "text", v: "first draft" }),
+    );
+    typeText("more recent draft");
+
+    await act(async () => finishSave(true));
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(editor().state.doc.toString()).toBe("more recent draft");
+    expect(windowWork().find((work) => work.title === "Edit of bio")).toMatchObject({ count: 1 });
+    typeText("first draft");
+    expect(windowWork().find((work) => work.title === "Edit of bio")).toBeUndefined();
+  });
+
+  it("declines a native cell replacement when more typing arrives during its automatic stage", async () => {
+    let finishStage!: (ok: boolean) => void;
+    const firstStage = new Promise<boolean>((resolve) => {
+      finishStage = resolve;
+    });
+    const onSave = vi.fn().mockReturnValueOnce(firstStage).mockResolvedValueOnce(true);
+    const onReplacementReady = vi.fn();
+    const cell = {
+      column: col("bio", "text"),
+      value: { t: "text", v: "first cell" } as const,
+      rowNumber: 1,
+      onClose: vi.fn(),
+      onSave,
+      onReplacementReady,
+      windowMode: true,
+    };
+    const view = render(<QuickLook {...cell} />);
+    typeText("draft when replacement starts");
+    view.rerender(<QuickLook {...cell} replacementRequestId="next-cell" />);
+    expect(onSave).toHaveBeenCalledExactlyOnceWith({
+      t: "text",
+      v: "draft when replacement starts",
+    });
+    typeText("newer draft in the original cell");
+
+    await act(async () => finishStage(true));
+
+    expect(onReplacementReady).toHaveBeenCalledExactlyOnceWith("next-cell", false);
+    expect(screen.getByRole("heading", { name: /row 1/ })).toBeInTheDocument();
+    expect(editor().state.doc.toString()).toBe("newer draft in the original cell");
+    expect(windowWork().find((work) => work.title === "Edit of bio")).toMatchObject({ count: 1 });
+
+    view.rerender(<QuickLook {...cell} />);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Save/ })));
+    expect(onSave).toHaveBeenLastCalledWith({ t: "text", v: "newer draft in the original cell" });
+    expect(windowWork().find((work) => work.title === "Edit of bio")).toBeUndefined();
+
+    view.rerender(<QuickLook {...cell} replacementRequestId="retry-next-cell" />);
+    expect(onReplacementReady).toHaveBeenLastCalledWith("retry-next-cell", true);
+    expect(onSave).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears the old draft when staging succeeds but the owner leaves the same cell open", async () => {
+    const onSave = vi.fn().mockResolvedValue(true);
+    const onReplacementReady = vi.fn();
+    const cell = {
+      column: col("bio", "text"),
+      value: { t: "text", v: "first cell" } as const,
+      onClose: vi.fn(),
+      onSave,
+      onReplacementReady,
+      windowMode: true,
+    };
+    const view = render(<QuickLook {...cell} />);
+    typeText("staged before replacing");
+    view.rerender(<QuickLook {...cell} replacementRequestId="closed-target" />);
+    await waitFor(() =>
+      expect(onReplacementReady).toHaveBeenCalledExactlyOnceWith("closed-target", true),
+    );
+    view.rerender(<QuickLook {...cell} />);
+
+    expect(editor().state.doc.toString()).toBe("staged before replacing");
+    expect(screen.getByRole("button", { name: /^Save/ })).toBeDisabled();
+    expect(windowWork().find((work) => work.title === "Edit of bio")).toBeUndefined();
+    view.rerender(<QuickLook {...cell} replacementRequestId="valid-target" />);
+    expect(onReplacementReady).toHaveBeenLastCalledWith("valid-target", true);
+    expect(onSave).toHaveBeenCalledExactlyOnceWith({ t: "text", v: "staged before replacing" });
   });
 
   it("toggles wrapping", () => {
@@ -226,6 +700,109 @@ describe("QuickLook", () => {
     await waitFor(() => expect(editor().state.doc.toString()).toBe("01 02 03 04"));
     expect(screen.getByRole("button", { name: /Save/ })).toBeDisabled();
   });
+
+  it("keeps refreshed bytes for the same cell when an older full read completes", async () => {
+    let finish!: (value: Value) => void;
+    const loadFull = () => new Promise<Value>((resolve) => (finish = resolve));
+    const props = { column: col("data", "bytes"), onSave: vi.fn(), onClose: vi.fn(), loadFull };
+    const { rerender } = render(<QuickLook {...props} value={bytes([1, 2], true)} />);
+    fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ }));
+
+    rerender(<QuickLook {...props} value={bytes([7, 8, 9])} />);
+    expect(editor().state.doc.toString()).toBe("07 08 09");
+    await act(async () => finish(bytes([1, 2, 3, 4])));
+    expect(editor().state.doc.toString()).toBe("07 08 09");
+  });
+
+  it("loads a refreshed preview without waiting for an abandoned full read", async () => {
+    let failOld!: (error: Error) => void;
+    let finishLatest!: (value: Value) => void;
+    const loadFull = vi
+      .fn<(signal: AbortSignal) => Promise<Value>>()
+      .mockImplementationOnce(() => new Promise((_, reject) => (failOld = reject)))
+      .mockImplementationOnce(() => new Promise((resolve) => (finishLatest = resolve)));
+    const props = { column: col("data", "bytes"), onSave: vi.fn(), onClose: vi.fn(), loadFull };
+    const { rerender } = render(<QuickLook {...props} value={bytes([1, 2], true)} detached />);
+    const load = () => screen.getByRole("button", { name: /Load Full Value/ });
+    fireEvent.click(load());
+
+    rerender(<QuickLook {...props} value={bytes([7, 8], true)} detached />);
+    expect(load()).toBeEnabled();
+    expect(loadFull.mock.calls[0]?.[0].aborted).toBe(true);
+    fireEvent.click(load());
+
+    await act(async () => failOld(new Error("The older value could not be loaded")));
+    expect(load()).toBeDisabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await act(async () => finishLatest(bytes([7, 8, 9])));
+    expect(editor().state.doc.toString()).toBe("07 08 09");
+  });
+
+  it("bytes: Cancel stops the full load with no error, and closing stops it too", async () => {
+    let signal: AbortSignal | undefined;
+    const loadFull = vi.fn(
+      (s: AbortSignal) =>
+        new Promise<Value>((_, reject) => {
+          signal = s;
+          s.addEventListener("abort", () =>
+            reject(Object.assign(new Error("Load cancelled"), { code: "CANCELLED" })),
+          );
+        }),
+    );
+    mount({
+      column: col("data", "bytes"),
+      value: bytes([1, 2], true),
+      loadFull,
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(signal!.aborted).toBe(true);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Load Full Value/ })).toBeEnabled(),
+    );
+    expect(screen.queryByText(/Load cancelled/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ }));
+    const second = signal!;
+    cleanup();
+    expect(second.aborted).toBe(true);
+  });
+
+  it.each([false, true])(
+    "focuses BLOB retry after Cancel (separate window: %s)",
+    async (windowMode) => {
+      const user = userEvent.setup();
+      const loadFull = vi.fn(
+        (signal: AbortSignal) =>
+          new Promise<Value>((_, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("Canceled")), { once: true });
+          }),
+      );
+      const { onClose } = mount({
+        column: col("data", "bytes"),
+        value: bytes([1, 2], true),
+        onSave: undefined,
+        loadFull,
+        windowMode,
+      });
+      const load = screen.getByRole("button", { name: "Load Full Value" });
+      await user.click(load);
+      const cancel = screen.getByRole("button", { name: "Cancel" });
+      act(() => cancel.focus());
+      await user.keyboard("{Enter}");
+
+      expect(loadFull.mock.calls[0]?.[0].aborted).toBe(true);
+      expect(cancel).not.toBeInTheDocument();
+      expect(load).toBeEnabled();
+      expect(load).toHaveFocus();
+      expect(fireEvent.keyDown(load, { key: "Enter", repeat: true })).toBe(false);
+      expect(loadFull).toHaveBeenCalledOnce();
+
+      await user.keyboard("{Enter}");
+      expect(loadFull).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
 
   it("JSON: Sort keys reorders the Tree and the Json text; nothing is staged until saved", () => {
     const raw = '{"b":1,"a":{"d":2,"c":3}}';
@@ -437,7 +1014,7 @@ describe("QuickLook", () => {
     expect(last()).toBe(false);
   });
 
-  it("registers an unstaged edit with the window close guard until it is saved or discarded", () => {
+  it("registers an unstaged edit with the window close guard until it is saved or discarded", async () => {
     const view = render(
       <QuickLook
         column={col("bio", "text")}
@@ -452,17 +1029,17 @@ describe("QuickLook", () => {
     typeText("two");
     expect(draft()).toMatchObject({ count: 1 });
     fireEvent.click(screen.getByRole("button", { name: /Save/ }));
-    expect(draft()).toBeUndefined();
+    await waitFor(() => expect(draft()).toBeUndefined());
     typeText("three");
     expect(draft()).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
-    expect(draft()).toBeUndefined();
+    await waitFor(() => expect(draft()).toBeUndefined());
     typeText("four");
     view.unmount();
     expect(draft()).toBeUndefined();
   });
 
-  it("a detached panel stops being dirty once its edit is saved, and can discard it", () => {
+  it("a detached panel stops being dirty once its edit is saved, and can discard it", async () => {
     const onDirtyChange = vi.fn();
     const onSave = vi.fn();
     render(
@@ -482,15 +1059,17 @@ describe("QuickLook", () => {
     fireEvent.click(screen.getByRole("button", { name: /Save/ }));
     expect(onSave).toHaveBeenCalledWith({ t: "text", v: "two" });
     // The edit is staged: nothing is pending, the panel keeps showing it.
-    expect(last()).toBe(false);
-    expect(screen.queryByText("Edited — not staged yet")).not.toBeInTheDocument();
-    expect(editor().state.doc.toString()).toBe("two");
+    await waitFor(() => expect(last()).toBe(false));
+    await waitFor(() =>
+      expect(screen.queryByText("Edited — not staged yet")).not.toBeInTheDocument(),
+    );
+    await waitFor(() => expect(editor().state.doc.toString()).toBe("two"));
     // Discard drops what was typed.
     typeText("three");
     expect(last()).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
-    expect(last()).toBe(false);
-    expect(editor().state.doc.toString()).toBe("two");
+    await waitFor(() => expect(last()).toBe(false));
+    await waitFor(() => expect(editor().state.doc.toString()).toBe("two"));
     expect(screen.queryByRole("button", { name: "Discard" })).not.toBeInTheDocument();
   });
 
@@ -524,9 +1103,141 @@ describe("QuickLook", () => {
     expect(editor().state.doc.toString()).toBe("7");
   });
 
+  it.each([false, true])(
+    "retries a failed referenced-row read without reopening Quick Look (window: %s)",
+    async (windowMode) => {
+      const result = {
+        table: "public.users",
+        columns: [{ name: "name", dataType: "text" }],
+        rows: [[{ t: "text" as const, v: "Recovered row" }]],
+      };
+      let showRow!: (row: typeof result) => void;
+      const retryResult = new Promise<typeof result>((resolve) => (showRow = resolve));
+      const loadReferenced = vi
+        .fn<(value: Value) => Promise<typeof result>>()
+        .mockRejectedValueOnce(new Error("Connection timed out"))
+        .mockReturnValueOnce(retryResult);
+      const onOpenReferenced = vi.fn();
+      const value = { t: "int", v: 7 } as const;
+      const { onSave } = mount({
+        column: col("user_id", "int", { fk: { schema: "public", table: "users", column: "id" } }),
+        value,
+        loadReferenced,
+        onOpenReferenced,
+        windowMode,
+      });
+
+      await screen.findByText(/Connection timed out/);
+      const retry = screen.getByRole("button", { name: "Retry referenced row" });
+      expect(screen.getByRole("alert")).toHaveTextContent("Connection timed out");
+      act(() => retry.focus());
+      fireEvent.click(retry);
+      await waitFor(() => expect(loadReferenced).toHaveBeenCalledTimes(2));
+      expect(loadReferenced.mock.calls).toEqual([[value], [value]]);
+      expect(retry).toHaveAttribute("aria-disabled", "true");
+      expect(retry).toHaveFocus();
+      fireEvent.click(retry);
+      expect(fireEvent.keyDown(retry, { key: "Enter", repeat: true })).toBe(false);
+      expect(loadReferenced).toHaveBeenCalledTimes(2);
+
+      await act(async () => showRow(result));
+      expect(screen.getByRole("list", { name: "Referenced row" })).toHaveTextContent(
+        "Recovered row",
+      );
+      const open = screen.getByRole("button", { name: "Open public.users" });
+      expect(open).toHaveFocus();
+      expect(fireEvent.keyDown(open, { key: "Enter", repeat: true })).toBe(false);
+      expect(onOpenReferenced).not.toHaveBeenCalled();
+      fireEvent.click(open);
+      expect(onOpenReferenced).toHaveBeenCalledExactlyOnceWith(value);
+      expect(onSave).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refreshes the referenced row when a new foreign key is staged in the native window", async () => {
+    const reference = (name: string) => ({
+      table: "public.users",
+      columns: [{ name: "name", dataType: "text" }],
+      rows: [[{ t: "text" as const, v: name }]],
+    });
+    let showNew!: (row: ReturnType<typeof reference>) => void;
+    const next = new Promise<ReturnType<typeof reference>>((resolve) => (showNew = resolve));
+    const loadReferenced = vi
+      .fn<(value?: Value) => Promise<ReturnType<typeof reference>>>()
+      .mockResolvedValueOnce(reference("Original row"))
+      .mockResolvedValueOnce(reference("Original row"))
+      .mockReturnValueOnce(next);
+    const onOpenReferenced = vi.fn();
+    const { onSave } = mount({
+      column: col("user_id", "int", { fk: { schema: "public", table: "users", column: "id" } }),
+      value: { t: "int", v: 7 },
+      loadReferenced,
+      onOpenReferenced,
+      windowMode: true,
+    });
+
+    await screen.findByText("Original row");
+    fireEvent.click(screen.getByRole("radio", { name: "Value" }));
+    typeText("8");
+    fireEvent.click(screen.getByRole("radio", { name: "Referenced row" }));
+    await screen.findByText("Original row");
+    fireEvent.click(screen.getByRole("button", { name: /Save/ }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledExactlyOnceWith({ t: "int", v: 8 }));
+    await waitFor(() => expect(loadReferenced).toHaveBeenLastCalledWith({ t: "int", v: 8 }));
+    expect(screen.queryByText("Original row")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open public.users" })).not.toBeInTheDocument();
+
+    await act(async () => showNew(reference("New row")));
+    expect(await screen.findByText("New row")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open public.users" }));
+    expect(onOpenReferenced).toHaveBeenCalledExactlyOnceWith({ t: "int", v: 8 });
+  });
+
   it("⎋ closes", () => {
     const { onClose } = mount({ column: col("bio", "text"), value: { t: "text", v: "a" } });
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it.each([
+    { mode: "inline", props: {} },
+    { mode: "floating", props: { detached: true } },
+    { mode: "native", props: { windowMode: true } },
+  ])("dismisses Find before closing $mode Quick Look", ({ props }) => {
+    const { onClose } = mount({
+      column: col("bio", "text"),
+      value: { t: "text", v: "original" },
+      ...props,
+    });
+    typeText("draft with searchable text");
+    const { contentDOM } = editor();
+    act(() => editor().focus());
+    const openFind = () => {
+      fireEvent.keyDown(contentDOM, { key: "f", code: "KeyF", ctrlKey: true });
+      const find = screen.getByRole("textbox", { name: "Find" });
+      act(() => find.focus());
+      return find;
+    };
+    const search = openFind();
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: "Find" })).toBeNull();
+    expect(contentDOM).toHaveFocus();
+    expect(editor().state.doc.toString()).toBe("draft with searchable text");
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(contentDOM, { key: "Escape", repeat: true });
+    fireEvent.keyDown(contentDOM, { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+
+    const reopenedFind = openFind();
+    fireEvent.keyDown(reopenedFind, { key: "Escape", repeat: true });
+    fireEvent.keyDown(reopenedFind, { key: "Escape", isComposing: true });
+    expect(reopenedFind).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(reopenedFind, { key: "Escape" });
+    expect(contentDOM).toHaveFocus();
+
+    fireEvent.keyDown(contentDOM, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
   });
 });

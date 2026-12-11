@@ -30,9 +30,11 @@ interface SplitState {
   open: Readonly<Record<string, true>>;
   /** Tabs whose second pane had the focus last. */
   focused: Readonly<Record<string, true>>;
+  /** Tabs with SQL text in the second pane, which has no file or session draft of its own. */
+  drafts: Readonly<Record<string, true>>;
 }
 
-export const useSplitStore = create<SplitState>()(() => ({ open: {}, focused: {} }));
+export const useSplitStore = create<SplitState>()(() => ({ open: {}, focused: {}, drafts: {} }));
 
 function without(map: Readonly<Record<string, true>>, key: string): Record<string, true> {
   const next = { ...map };
@@ -46,6 +48,25 @@ export function isSplitOpen(tabId: string): boolean {
 
 export function useSplitOpen(tabId: string): boolean {
   return useSplitStore((s) => s.open[tabId] === true);
+}
+
+function splitHasDraft(state: SplitState, tabId: string): boolean {
+  return state.open[tabId] === true && state.drafts[tabId] === true;
+}
+
+export function hasSplitDraft(tabId: string): boolean {
+  return splitHasDraft(useSplitStore.getState(), tabId);
+}
+
+export function useSplitDraft(tabId: string): boolean {
+  return useSplitStore((state) => splitHasDraft(state, tabId));
+}
+
+export function setSplitDraft(tabId: string, hasText: boolean): void {
+  useSplitStore.setState((state) => {
+    if ((state.drafts[tabId] === true) === hasText) return state;
+    return { drafts: hasText ? { ...state.drafts, [tabId]: true } : without(state.drafts, tabId) };
+  });
 }
 
 /** The editor the tab's commands act on: the pane focused last. */
@@ -77,15 +98,18 @@ export function openSplit(tabId: string): void {
 
 /** Closes the second pane; `onClosed` frees its editor state. */
 export function closeSplit(tabId: string, onClosed?: (key: string) => void): void {
-  const s = useSplitStore.getState();
-  if (!s.open[tabId]) return;
-  useSplitStore.setState({ open: without(s.open, tabId), focused: without(s.focused, tabId) });
+  if (!isSplitOpen(tabId)) return;
+  dropSplit(tabId);
   onClosed?.(splitKey(tabId));
 }
 
 /** Forgets a tab's split state (it was closed for good). */
 export function dropSplit(tabId: string): void {
   const s = useSplitStore.getState();
-  if (s.open[tabId] || s.focused[tabId])
-    useSplitStore.setState({ open: without(s.open, tabId), focused: without(s.focused, tabId) });
+  if (s.open[tabId] || s.focused[tabId] || s.drafts[tabId])
+    useSplitStore.setState({
+      open: without(s.open, tabId),
+      focused: without(s.focused, tabId),
+      drafts: without(s.drafts, tabId),
+    });
 }

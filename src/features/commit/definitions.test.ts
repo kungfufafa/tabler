@@ -54,6 +54,11 @@ const CTX: ObjectContext = {
   pinScope: null,
 };
 
+function connectFixture(info: ConnectionInfo) {
+  useConnectionsStore.setState({ byId: {}, order: [], activeId: null, disconnecting: [] });
+  useConnectionsStore.getState().add(info);
+}
+
 function stub(
   over: {
     error?: string;
@@ -151,11 +156,18 @@ beforeEach(() => {
   resetCommitStore();
   guard.allow = true;
   guard.calls = [];
-  useConnectionsStore.setState({
-    byId: { [CONN]: { info: { connectionId: CONN, driver: "postgres" } as ConnectionInfo } },
-    order: [CONN],
-    activeId: CONN,
-  } as never);
+  connectFixture({
+    connectionId: CONN,
+    profileId: "p1",
+    name: "Local PostgreSQL",
+    color: null,
+    driver: "postgres",
+    serverVersion: "17.6",
+    currentDatabase: "tabler_dev",
+    currentUser: "tabler",
+    tunnel: null,
+    readOnly: false,
+  });
   useTabsStore.setState({
     tabs: [],
     activeId: null,
@@ -258,7 +270,7 @@ describe("⌘S in a routine's SQL tab drops and recreates it", () => {
     edit(id);
     expect(await saveAndCommit(id)).toBe(false);
     expect(useCommitStore.getState().sheet?.connectionId).toBe(CONN);
-    expect(useCommitStore.getState().failure).toMatchObject({
+    expect(useCommitStore.getState().failures[CONN]).toMatchObject({
       key: `def:${id}`,
       message: "syntax error at or near AS",
       restore: null,
@@ -281,7 +293,7 @@ describe("⌘S in a routine's SQL tab drops and recreates it", () => {
     const id = definitionTab();
     edit(id);
     expect(await saveAndCommit(id)).toBe(false);
-    expect(useCommitStore.getState().failure).toMatchObject({
+    expect(useCommitStore.getState().failures[CONN]).toMatchObject({
       message: "You have an error in your SQL syntax",
       restore,
     });
@@ -331,7 +343,7 @@ describe("⌘S in a routine's SQL tab drops and recreates it", () => {
     useTabsStore.getState().activate(id);
     edit(id);
     expect(await saveAndCommit(id)).toBe(false);
-    expect(useCommitStore.getState().failure).toMatchObject({
+    expect(useCommitStore.getState().failures[CONN]).toMatchObject({
       message: "You have an error in your SQL syntax",
       restore,
     });
@@ -415,12 +427,9 @@ describe("⌘S in a routine's SQL tab drops and recreates it", () => {
 describe("a MySQL routine opened from the sidebar saves as opened", () => {
   it("the DROP the opened text starts with is the save's own DROP, not a refusal", async () => {
     // The in-memory backend answers like the real one: the opened text is DROP … IF EXISTS, then CREATE.
-    const c = (await ipc.connections.connect("p-shop-mysql")).connectionId;
-    useConnectionsStore.setState({
-      byId: { [c]: { info: { connectionId: c, driver: "mysql" } as ConnectionInfo } },
-      order: [c],
-      activeId: c,
-    } as never);
+    const connection = await ipc.connections.connect("p-shop-mysql");
+    const c = connection.connectionId;
+    connectFixture(connection);
     await openRoutine(
       { ...CTX, connectionId: c, driver: "mysql", schema: "shop" },
       {

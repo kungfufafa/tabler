@@ -28,30 +28,44 @@ export interface ObjectRun {
   at: number | null;
 }
 
+export interface BoardScope {
+  boardId: string;
+  connectionId: string;
+  database: string | null;
+}
+
+interface RuntimeData {
+  runs: Record<string, ObjectRun>;
+  vars: Record<string, Value>;
+  texts: Record<string, string>;
+}
+
+interface ScopedRuntime extends RuntimeData {
+  scope: BoardScope;
+}
+
+const EMPTY_RUNTIME: RuntimeData = { runs: {}, vars: {}, texts: {} };
+
+export function boardScopeKey(scope: BoardScope): string {
+  return JSON.stringify([scope.boardId, scope.connectionId, scope.database]);
+}
+
 interface MetricsState {
   boards: Record<string, BoardDraft>;
   /** Board ids in list order. */
   order: string[];
   /** Board lists loaded per profile id: "ok", "loading" or the error. */
   loaded: Record<string, string>;
-  /** Object runs by `runKey(board, object)`. */
-  runs: Record<string, ObjectRun>;
-  /** Variables set by inputs and dropdowns, per board. */
-  vars: Record<string, Record<string, Value>>;
-  /** What each input field shows, by `runKey` (kept while the tab is away). */
-  texts: Record<string, string>;
+  /** Result and input state for each board, database, and connection. */
+  runtimes: Record<string, ScopedRuntime>;
 }
 
 export const useMetricsStore = create<MetricsState>()(() => ({
   boards: {},
   order: [],
   loaded: {},
-  runs: {},
-  vars: {},
-  texts: {},
+  runtimes: {},
 }));
-
-export const runKey = (boardId: string, objectId: string): string => `${boardId}:${objectId}`;
 
 /** Debounce of the automatic save after an edit (ms). */
 export const SAVE_DELAY = 600;
@@ -218,48 +232,74 @@ export async function deleteBoard(boardId: string): Promise<void> {
   useMetricsStore.setState((s) => {
     const boards = { ...s.boards };
     delete boards[boardId];
-    const prefix = `${boardId}:`;
-    const runs = Object.fromEntries(Object.entries(s.runs).filter(([k]) => !k.startsWith(prefix)));
-    const vars = { ...s.vars };
-    delete vars[boardId];
-    return { boards, order: s.order.filter((id) => id !== boardId), runs, vars };
+    const runtimes = Object.fromEntries(
+      Object.entries(s.runtimes).filter(([, runtime]) => runtime.scope.boardId !== boardId),
+    );
+    return { boards, order: s.order.filter((id) => id !== boardId), runtimes };
   });
 }
 
 // ---- runtime: variables and runs --------------------------------------------------------------
 
-export function setVariable(boardId: string, name: string, value: Value): void {
-  useMetricsStore.setState((s) => ({
-    vars: { ...s.vars, [boardId]: { ...s.vars[boardId], [name]: value } },
-  }));
+export function boardRuntime(
+  state: Pick<MetricsState, "runtimes">,
+  scope: BoardScope,
+): RuntimeData {
+  return state.runtimes[boardScopeKey(scope)] ?? EMPTY_RUNTIME;
+}
+
+function updateRuntime(scope: BoardScope, update: (runtime: RuntimeData) => RuntimeData): void {
+  const key = boardScopeKey(scope);
+  useMetricsStore.setState((s) => {
+    if (!s.boards[scope.boardId]) return s;
+    const previous = s.runtimes[key] ?? EMPTY_RUNTIME;
+    const next = update(previous);
+    if (next === previous) return s;
+    return { runtimes: { ...s.runtimes, [key]: { ...next, scope } } };
+  });
+}
+
+export function setVariable(scope: BoardScope, name: string, value: Value): void {
+  updateRuntime(scope, (runtime) => ({ ...runtime, vars: { ...runtime.vars, [name]: value } }));
 }
 
 /** Sets the variables that are not set yet (the board's inputs' defaults). */
-export function seedVariables(boardId: string, defaults: Readonly<Record<string, Value>>): void {
-  const current = useMetricsStore.getState().vars[boardId] ?? {};
-  const missing = Object.entries(defaults).filter(([name]) => !(name in current));
-  if (missing.length === 0) return;
-  useMetricsStore.setState((s) => ({
-    vars: { ...s.vars, [boardId]: { ...Object.fromEntries(missing), ...s.vars[boardId] } },
+export function seedVariables(scope: BoardScope, defaults: Readonly<Record<string, Value>>): void {
+  updateRuntime(scope, (runtime) => {
+    if (Object.keys(defaults).every((name) => name in runtime.vars)) return runtime;
+    return { ...runtime, vars: { ...defaults, ...runtime.vars } };
+  });
+}
+
+export function setInputText(
+  scope: BoardScope,
+  objectId: string,
+  text: string,
+  binding?: { name: string; value: Value },
+): void {
+  updateRuntime(scope, (runtime) => ({
+    ...runtime,
+    texts: { ...runtime.texts, [objectId]: text },
+    vars: binding ? { ...runtime.vars, [binding.name]: binding.value } : runtime.vars,
   }));
 }
 
-export function setInputText(boardId: string, objectId: string, text: string): void {
-  const key = runKey(boardId, objectId);
-  useMetricsStore.setState((s) => ({ texts: { ...s.texts, [key]: text } }));
+export function setRun(scope: BoardScope, objectId: string, run: ObjectRun | undefined): void {
+  updateRuntime(scope, (runtime) => {
+    const runs = { ...runtime.runs };
+    if (run) runs[objectId] = run;
+    else delete runs[objectId];
+    return { ...runtime, runs };
+  });
 }
 
-export function patchRun(boardId: string, objectId: string, patch: Partial<ObjectRun>): void {
-  const key = runKey(boardId, objectId);
+export function clearConnectionRuntime(connectionId: string): void {
   useMetricsStore.setState((s) => {
-    const prev: ObjectRun = s.runs[key] ?? {
-      status: "running",
-      result: null,
-      error: null,
-      previous: null,
-      at: null,
-    };
-    return { runs: { ...s.runs, [key]: { ...prev, ...patch } } };
+    const kept = Object.entries(s.runtimes).filter(
+      ([, r]) => r.scope.connectionId !== connectionId,
+    );
+    if (kept.length === Object.keys(s.runtimes).length) return s;
+    return { runtimes: Object.fromEntries(kept) };
   });
 }
 
@@ -268,5 +308,5 @@ export function resetMetricsStoreForTests(): void {
   for (const t of timers.values()) clearTimeout(t);
   timers.clear();
   saving.clear();
-  useMetricsStore.setState({ boards: {}, order: [], loaded: {}, runs: {}, vars: {}, texts: {} });
+  useMetricsStore.setState({ boards: {}, order: [], loaded: {}, runtimes: {} });
 }

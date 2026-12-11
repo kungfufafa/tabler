@@ -30,7 +30,7 @@ export function RunPanel({ run }: { run: BackupRun }) {
   useLayoutEffect(() => {
     const el = log.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [run.log.length]);
+  }, [run.command, run.log]);
 
   const title =
     run.mode === "backup"
@@ -42,7 +42,7 @@ export function RunPanel({ run }: { run: BackupRun }) {
       <div className="flex min-w-0 items-center gap-2 text-sm font-medium">
         {running ? null : run.status === "failed" ? (
           <CircleAlert aria-hidden className="text-error size-4 shrink-0" />
-        ) : run.errors > 0 ? (
+        ) : run.status === "canceled" || run.errors > 0 ? (
           <TriangleAlert aria-hidden className="text-warning size-4 shrink-0" />
         ) : (
           <CircleCheck aria-hidden className="text-success size-4 shrink-0" />
@@ -65,17 +65,18 @@ export function RunPanel({ run }: { run: BackupRun }) {
         role="log"
         aria-label="Output"
         aria-live="polite"
+        tabIndex={0}
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
         }}
         // Selectable (the app is user-select: none) so a failing line can go into a search.
-        className="selectable border-border bg-surface-2 min-h-0 flex-1 overflow-auto rounded-md border px-2 py-1.5 font-mono text-xs leading-4 whitespace-pre-wrap"
+        className="selectable border-border bg-surface-2 focus-visible:ring-ring min-h-0 flex-1 overflow-auto rounded-md border px-2 py-1.5 font-mono text-xs leading-4 whitespace-pre-wrap outline-none focus-visible:ring-2 focus-visible:ring-inset"
       >
         {run.command && <div className="text-muted-foreground break-all">$ {run.command}</div>}
         {run.log.map((line, i) => (
           <div
-            key={i}
+            key={run.logStartIndex + i}
             className={cn(
               "break-all",
               line.stream === "info" && "text-muted-foreground",
@@ -98,6 +99,12 @@ export function RunPanel({ run }: { run: BackupRun }) {
             </span>
             {run.errorHint && <span className="text-error/80">{run.errorHint}</span>}
           </span>
+        </div>
+      )}
+      {run.status === "canceled" && (
+        <div role="alert" className="flex items-start gap-1.5 text-xs">
+          <TriangleAlert aria-hidden className="text-warning mt-px size-3.5 shrink-0" />
+          <span>Restore canceled. {run.errorHint}</span>
         </div>
       )}
       {run.status === "done" && run.errors > 0 && (

@@ -39,7 +39,7 @@ export function keyFromEvent(e: Pick<KeyboardEvent, "code" | "key">): string {
   if (/^Key[A-Z]$/.test(code)) return code.slice(3);
   if (/^Digit[0-9]$/.test(code)) return code.slice(5);
   if (/^F[0-9]{1,2}$/.test(code)) return code;
-  const mapped = CODE_KEYS[code];
+  const mapped = CODE_KEYS[code] ?? CODE_KEYS[e.key];
   if (mapped) return mapped;
   if (e.key.length === 1) return e.key.toUpperCase();
   return e.key;

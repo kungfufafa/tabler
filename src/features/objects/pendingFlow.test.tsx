@@ -262,7 +262,9 @@ describe("pending item operations", () => {
     );
     expect(pendingObjectOps(c).map((o) => o.op)).toEqual([dropSeq]);
 
-    fireEvent.click(within(sheet).getByRole("button", { name: /^Commit/ }));
+    const commit = within(sheet).getByRole("button", { name: /^Commit/ });
+    await waitFor(() => expect(commit).toBeEnabled());
+    fireEvent.click(commit);
     await waitFor(() => expect(apply).toHaveBeenCalledOnce());
     expect(apply.mock.calls[0]![1]).toEqual([{ kind: "object", op: dropSeq }]);
     expect(guardExecution).toHaveBeenCalledWith(c, {
@@ -431,7 +433,9 @@ describe("pending item operations", () => {
     expect(pendingObjectOps(c)[0]!.error).toBe("cannot drop sequence");
     expect(toast.error).toHaveBeenCalledWith(
       "The commit stopped partway",
-      expect.objectContaining({ description: expect.stringContaining("1 change before it") }),
+      expect.objectContaining({
+        description: "Item operations: cannot drop sequence\n1 change was committed.",
+      }),
     );
   });
 
@@ -554,6 +558,7 @@ describe("pending item operations", () => {
         title: `Pending item operations on ${info.name}`,
         count: 1,
         connectionId: c,
+        operationIds: pendingObjectOps(c).map(({ id }) => id),
       },
     ]);
     act(() => useTabsStore.getState().cancelClose());

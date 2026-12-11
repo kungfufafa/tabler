@@ -55,11 +55,19 @@ export function valueText(v: Value): string | null {
   }
 }
 
-export function formatBytes(n: number): string {
+export function formatBytes(n: number, locale?: string): string {
+  const format = (value: number, digits: number) =>
+    locale
+      ? value.toLocaleString(locale, {
+          minimumFractionDigits: digits,
+          maximumFractionDigits: digits,
+          useGrouping: false,
+        })
+      : value.toFixed(digits);
   if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  if (n < 1024 * 1024) return `${format(n / 1024, 1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${format(n / 1024 / 1024, 1)} MB`;
+  return `${format(n / 1024 / 1024 / 1024, 2)} GB`;
 }
 
 const hex2 = (b: number) => b.toString(16).padStart(2, "0");

@@ -21,4 +21,8 @@ schema: string | null,
 /**
  * A moved tab, in the renderer's saved-session tab format (opaque here).
  */
-tab: unknown, };
+tab: unknown, 
+/**
+ * A tentative move that needs to be accepted by the source window before opening the tab.
+ */
+moveId?: string, };

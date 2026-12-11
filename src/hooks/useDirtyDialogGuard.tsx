@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { useCallback, useRef, useState } from "react";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -30,10 +31,14 @@ export interface DirtyDialogGuard {
 export function useDirtyDialogGuard({
   dirty,
   onClose,
+  onKeepEditing,
+  restoreFocusAfterKeepEditing,
   what = "your changes",
 }: {
   dirty: boolean;
   onClose: () => void;
+  onKeepEditing?: () => void;
+  restoreFocusAfterKeepEditing?: () => void;
   /** Named in the prompt: "Discard <what>?" body text. */
   what?: string;
 }): DirtyDialogGuard {
@@ -42,10 +47,23 @@ export function useDirtyDialogGuard({
   dirtyRef.current = dirty;
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  const keepRef = useRef(onKeepEditing);
+  keepRef.current = onKeepEditing;
+  const inlineKeepFocus = useRef<(() => void) | undefined>(undefined);
+  const keepEditing = () => {
+    setAsking(false);
+    keepRef.current?.();
+  };
+  const discard = () => {
+    setAsking(false);
+    closeRef.current();
+  };
 
   const requestClose = useCallback(() => {
-    if (dirtyRef.current) setAsking(true);
-    else closeRef.current();
+    if (dirtyRef.current) {
+      inlineKeepFocus.current = undefined;
+      setAsking(true);
+    } else closeRef.current();
   }, []);
 
   const onOpenChange = useCallback(
@@ -59,33 +77,71 @@ export function useDirtyDialogGuard({
     if (isEditorPopupEscape(e)) e.preventDefault();
   }, []);
 
-  const confirm = asking ? (
-    <AlertDialog open onOpenChange={(open) => !open && setAsking(false)}>
-      <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-        <AlertDialogHeader>
-          <AlertDialogTitle className="text-sm">Discard unsaved changes?</AlertDialogTitle>
-          <AlertDialogDescription className="text-xs">
-            Closing now throws away {what}.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel size="sm" autoFocus>
-            Keep Editing
-          </AlertDialogCancel>
-          <AlertDialogAction
-            size="sm"
-            variant="destructive"
-            onClick={() => {
-              setAsking(false);
-              closeRef.current();
-            }}
-          >
-            Discard
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  ) : null;
+  const confirm = (
+    <NativePromptGate
+      requestId={asking ? "dirty-dialog-close" : null}
+      spec={{
+        title: "Discard unsaved changes?",
+        message: `Closing now throws away ${what}.`,
+        defaultButtonId: "keep",
+        buttons: [
+          { id: "keep", label: "Keep Editing", variant: "outline" },
+          { id: "discard", label: "Discard", variant: "destructive" },
+        ],
+        width: 500,
+        height: 230,
+      }}
+      onResult={(result) => {
+        if (result?.buttonId === "discard") discard();
+        else {
+          keepEditing();
+          restoreFocusAfterKeepEditing?.();
+        }
+      }}
+    >
+      <AlertDialog
+        open={asking}
+        onOpenChange={(open) => {
+          if (open) return;
+          inlineKeepFocus.current = restoreFocusAfterKeepEditing;
+          keepEditing();
+        }}
+      >
+        <AlertDialogContent
+          className="data-[size=default]:sm:max-w-md"
+          onCloseAutoFocus={(event) => {
+            const restore = inlineKeepFocus.current;
+            inlineKeepFocus.current = undefined;
+            if (!restore) return;
+            event.preventDefault();
+            restore();
+          }}
+        >
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-sm">Discard unsaved changes?</AlertDialogTitle>
+            <AlertDialogDescription className="text-xs">
+              Closing now throws away {what}.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel size="sm" autoFocus>
+              Keep Editing
+            </AlertDialogCancel>
+            <AlertDialogAction
+              size="sm"
+              variant="destructive"
+              onClick={(event) => {
+                event.preventDefault();
+                discard();
+              }}
+            >
+              Discard
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </NativePromptGate>
+  );
 
   return { onOpenChange, requestClose, contentProps: { onEscapeKeyDown }, confirm };
 }

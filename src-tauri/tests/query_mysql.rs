@@ -851,10 +851,10 @@ async fn explain_refuses_a_delimiter_block_with_several_statements() {
     }
 }
 
-/// `KILL QUERY` only cuts a procedure's `SLEEP` short; the server completes the CALL and its
-/// INSERT is committed. The result must say so, not report a cancelled (failed) statement.
+/// Oracle MySQL cuts the procedure's `SLEEP` short and completes the CALL. MariaDB interrupts
+/// the CALL itself. Both keep the INSERT committed before cancellation.
 #[tokio::test]
-async fn a_call_that_completes_despite_a_cancel_keeps_its_outcome() {
+async fn a_cancelled_call_reports_the_servers_outcome() {
     let Some(session) = open().await else {
         return;
     };
@@ -898,12 +898,16 @@ async fn a_call_that_completes_despite_a_cancel_keeps_its_outcome() {
         session.cancel(handle).await.expect("cancel");
         let results = task.await.unwrap();
         let r = &results[0];
-        assert!(r.error.is_none(), "{r:?}");
-        assert!(
-            r.notices.iter().any(|n| n.contains("Cancel was requested")),
-            "{:?}",
-            r.notices
-        );
+        if session.is_mariadb() {
+            assert_eq!(r.error.as_ref().map(|e| e.code.as_str()), Some("CANCELLED"));
+        } else {
+            assert!(r.error.is_none(), "{r:?}");
+            assert!(
+                r.notices.iter().any(|n| n.contains("Cancel was requested")),
+                "{:?}",
+                r.notices
+            );
+        }
         let rows = single(session.as_ref(), &format!("SELECT COUNT(*) FROM {t}"))
             .await
             .unwrap();

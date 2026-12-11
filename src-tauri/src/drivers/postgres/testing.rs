@@ -221,6 +221,7 @@ enum Reply {
         code: String,
         message: String,
     },
+    StringMode(String),
 }
 
 /// A canned answer to the statements whose text contains `contains`, `uses` times (or always).
@@ -238,6 +239,7 @@ struct Script {
     params: Vec<(String, Vec<PgType>)>,
     /// Sent as the `server_version` parameter at startup.
     server_version: Option<String>,
+    standard_strings: Option<String>,
 }
 
 impl Script {
@@ -295,6 +297,16 @@ impl FakePg {
     pub(crate) fn server_version(self, version: &str) -> FakePg {
         self.script.lock().unwrap().server_version = Some(version.to_string());
         self
+    }
+
+    pub(crate) fn standard_strings(self, mode: &str) -> FakePg {
+        self.script.lock().unwrap().standard_strings = Some(mode.to_string());
+        self
+    }
+
+    /// Reports a session string-mode change when the matching SQL is executed.
+    pub(crate) fn change_standard_strings(self, contains: &str, mode: &str) -> FakePg {
+        self.rule(contains, Reply::StringMode(mode.to_string()), None)
     }
 
     /// Answers `SELECT version()` with `version`, and the driver's `server_info` query with it,
@@ -519,6 +531,13 @@ fn command_complete(tag: &str) -> Vec<u8> {
 
 const READY: [u8; 6] = [b'Z', 0, 0, 0, 5, b'I'];
 
+fn parameter_status(name: &str, value: &str) -> Vec<u8> {
+    let mut fields = Vec::new();
+    cstr(&mut fields, name);
+    cstr(&mut fields, value);
+    message(b'S', &fields)
+}
+
 /// The number of parameters a statement uses: its highest `$n`.
 fn parameter_count(sql: &str) -> usize {
     let bytes = sql.as_bytes();
@@ -588,12 +607,18 @@ async fn serve(mut socket: TcpStream, fake: FakePg, pid: i32) -> std::io::Result
         .push(String::from_utf8_lossy(password).into_owned());
     // AuthenticationOk, ParameterStatus, BackendKeyData, ReadyForQuery.
     let mut out = message(b'R', &0i32.to_be_bytes());
-    let server_version = fake.script.lock().unwrap().server_version.clone();
+    let (server_version, standard_strings) = {
+        let script = fake.script.lock().unwrap();
+        (
+            script.server_version.clone(),
+            script.standard_strings.clone(),
+        )
+    };
     if let Some(version) = server_version {
-        let mut status = Vec::new();
-        cstr(&mut status, "server_version");
-        cstr(&mut status, &version);
-        out.extend(message(b'S', &status));
+        out.extend(parameter_status("server_version", &version));
+    }
+    if let Some(mode) = standard_strings {
+        out.extend(parameter_status("standard_conforming_strings", &mode));
     }
     let mut key = pid.to_be_bytes().to_vec();
     key.extend(SECRET_KEY.to_be_bytes());
@@ -627,6 +652,10 @@ async fn serve(mut socket: TcpStream, fake: FakePg, pid: i32) -> std::io::Result
                     }
                     Some(Reply::Error { code, message }) => {
                         out.extend(error_response(&code, &message))
+                    }
+                    Some(Reply::StringMode(mode)) => {
+                        out.extend(command_complete("CALL"));
+                        out.extend(parameter_status("standard_conforming_strings", &mode));
                     }
                     // EmptyQueryResponse.
                     None => out.extend(message(b'I', &[])),
@@ -712,6 +741,10 @@ async fn serve(mut socket: TcpStream, fake: FakePg, pid: i32) -> std::io::Result
                     Some(Reply::Error { code, message }) => {
                         out.extend(error_response(code, message));
                         failed = true;
+                    }
+                    Some(Reply::StringMode(mode)) => {
+                        out.extend(command_complete("CALL"));
+                        out.extend(parameter_status("standard_conforming_strings", mode));
                     }
                     None => out.extend(command_complete("SELECT 0")),
                 }

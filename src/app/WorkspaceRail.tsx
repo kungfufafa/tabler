@@ -23,17 +23,23 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { cssColor } from "@/features/connections/colors";
 import { tagColorOf, tagLabel, tagShortLabel, useCustomTags } from "@/features/connections/tags";
 import { useDisconnect, useProfiles } from "@/features/connections/useConnections";
+import { keepCellEditorFocused } from "@/features/datagrid/useDraftWork";
 import { actions } from "@/features/palette/actions";
 import { disconnectGuarded } from "@/features/palette/commands";
 import { openProfileInNewWindow } from "@/features/tabs/windowHandoff";
-import { moveWorkspace, useRailOrder, workspaceInitials } from "@/features/tabs/workspaces";
+import {
+  moveWorkspace,
+  showWorkspace,
+  useRailOrder,
+  workspaceInitials,
+} from "@/features/tabs/workspaces";
 import { reconnectConnection, useReconnectInFlight } from "@/hooks/useConnectionEvents";
 import { shortcutFor, useKeymapVersion } from "@/lib/keys/keymap";
 import { accentColor } from "@/lib/theme";
 import { cn } from "@/lib/utils";
-import { useConnectionsStore } from "@/stores/connections";
+import { isConnectionTransitioning, useConnectionsStore } from "@/stores/connections";
 import { useUiStore } from "@/stores/ui";
-import { databaseLabel, serverLabel } from "./connectionLabels";
+import { databaseDisplay, serverLabel } from "./connectionLabels";
 import { ToolbarTip } from "./ToolbarButton";
 
 function RailItem({
@@ -46,12 +52,16 @@ function RailItem({
   onDisconnect: (connectionId: string) => void;
 }) {
   const conn = useConnectionsStore((s) => s.byId[connectionId]);
+  const disconnecting = useConnectionsStore((s) => s.disconnecting.includes(connectionId));
+  const switchingDatabase = conn?.switchingDatabase === true;
+  const transitioning = isConnectionTransitioning(conn, disconnecting);
   const profiles = useProfiles();
   const customTags = useCustomTags();
   const showDatabase = useUiStore((s) => s.railShowDatabase);
   const showConnection = useUiStore((s) => s.railShowConnection);
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: connectionId,
+    disabled: transitioning,
   });
   const qc = useQueryClient();
   const reconnecting = useReconnectInFlight(connectionId);
@@ -63,7 +73,14 @@ function RailItem({
   const { info } = conn;
   const accent = accentColor(info.color);
   const problem = conn.status === "lost" || conn.status === "reconnecting";
-  const database = databaseLabel(info);
+  const { label: database, path: databasePath } = databaseDisplay(info);
+  const databaseIdentity = databasePath || database;
+  const connectionLabel =
+    databasePath && database === info.name
+      ? databasePath
+      : databaseIdentity
+        ? `${databaseIdentity} (${info.name})`
+        : info.name;
   // The database's initials (TablePlus's database icons); the connection's without one.
   const initials = workspaceInitials(database || info.name);
   // The environment tag and read-only state on the icon itself: two workspaces of the same
@@ -71,9 +88,10 @@ function RailItem({
   const tag = profiles.data?.find((p) => p.id === info.profileId)?.options.tag ?? null;
   const tagShort = tagShortLabel(tag);
   const label = [
-    database ? `${database} (${info.name})` : info.name,
+    connectionLabel,
     tagShort && tag ? tagLabel(tag) : null,
     info.readOnly ? "read-only" : null,
+    switchingDatabase ? "switching database" : null,
   ]
     .filter(Boolean)
     .join(", ");
@@ -91,12 +109,11 @@ function RailItem({
               style={{ transform: CSS.Translate.toString(transform), transition }}
               {...attributes}
               {...listeners}
-              onClick={() => {
-                useConnectionsStore.getState().setActive(connectionId);
-                useUiStore.getState().setView("workspace");
-              }}
+              disabled={transitioning}
+              onMouseDown={keepCellEditorFocused}
+              onClick={() => showWorkspace(connectionId)}
               className={cn(
-                "group/rail focus-visible:ring-ring/50 flex w-12 flex-col items-center gap-0.5 rounded-md py-1 outline-none focus-visible:ring-2",
+                "group/rail focus-visible:ring-ring/50 flex w-12 flex-col items-center gap-0.5 rounded-md py-1 outline-none focus-visible:ring-2 disabled:opacity-50",
                 active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
                 isDragging && "z-10 opacity-80",
               )}
@@ -171,7 +188,10 @@ function RailItem({
         </ContextMenuTrigger>
         <TooltipContent side="right" className="flex flex-col items-start gap-0.5">
           <span className="font-medium">{database || info.name}</span>
-          {database && <span>{info.name}</span>}
+          {database && (!databasePath || database !== info.name) && <span>{info.name}</span>}
+          {databasePath && databasePath !== database && (
+            <span className="max-w-xs wrap-anywhere opacity-70">{databasePath}</span>
+          )}
           <span className="opacity-70">{serverLabel(info)}</span>
           {(tag || info.readOnly) && (
             <span className="opacity-70">
@@ -185,6 +205,7 @@ function RailItem({
               {conn.status === "lost" ? "Connection lost" : "Reconnecting…"}
             </span>
           )}
+          {switchingDatabase && <span className="opacity-70">Switching database…</span>}
           {(next || prev) && (
             <span data-slot="rail-switch-keys" className="flex items-center gap-1 opacity-70">
               Switch workspaces
@@ -215,6 +236,7 @@ function RailItem({
         </ContextMenuCheckboxItem>
         <ContextMenuSeparator />
         <ContextMenuItem
+          disabled={disconnecting}
           onSelect={() =>
             void openProfileInNewWindow(
               info.profileId,
@@ -233,7 +255,9 @@ function RailItem({
             {reconnecting ? "Reconnecting…" : "Reconnect"}
           </ContextMenuItem>
         )}
-        <ContextMenuItem onSelect={() => onDisconnect(connectionId)}>Disconnect</ContextMenuItem>
+        <ContextMenuItem disabled={disconnecting} onSelect={() => onDisconnect(connectionId)}>
+          Disconnect
+        </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>
   );
@@ -284,6 +308,7 @@ export function WorkspaceRail() {
             type="button"
             aria-label="Connection manager"
             aria-current={launcher ? "true" : undefined}
+            onMouseDown={keepCellEditorFocused}
             onClick={() => {
               if (!launcher) void actions.run("ui.launcher");
             }}

@@ -1,8 +1,17 @@
 import { FileDown } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import { FormError } from "@/components/FormError";
 import { KbdHint } from "@/components/KbdHint";
+import { QuietStatus } from "@/components/QuietLoading";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -13,25 +22,35 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Segmented } from "@/features/settings/controls";
+import { useProfiles } from "@/features/connections/useConnections";
+import { runSchemaOf } from "@/features/editor/runSchema";
 import { connectionCaps, useCaps } from "@/lib/caps";
 import { toIpcError } from "@/lib/ipc";
+import { capturePickerFocus } from "@/lib/pickerFocus";
 import { isReadOnlyStatement } from "@/lib/sql/statement";
-import { useConnectionsStore } from "@/stores/connections";
+import {
+  sameConnectionTarget,
+  useConnectionsStore,
+  type OpenConnection,
+} from "@/stores/connections";
 import { cn } from "@/lib/utils";
-import { allResultsFor, type RunResult } from "./allResults";
-import { pickExportFolder, pickExportPath } from "./destination";
-import { Check, FormatOptions, Row } from "./formParts";
+import type { RunResult } from "./allResults";
+import { pickExportDestination, pickExportFolder, pickExportPath } from "./destination";
+import { ExportRunError, FormatOptions, Row } from "./formParts";
 import {
   BATCH_SIZE_RANGE,
+  EXPORT_NAME_PATTERN_TOKENS,
   UNTITLED_TABLE,
+  basename,
   buildExportRequest,
   buildExportResultsRequest,
   clampBatchSize,
   csvProblem,
-  defaultFileName,
   dirname,
   encodingForCharset,
+  expandExportNamePattern,
   exportProblem,
   exportsQueries,
   fieldsProblem,
@@ -42,11 +61,15 @@ import {
   formatElapsed,
   formatsFor,
   hasCappedBytes,
+  loadExportNamePattern,
   loadExportOptions,
   loadLastDir,
   parseFieldList,
   resultsLayout,
   resultsProblem,
+  safeExportName,
+  safeFileBase,
+  saveExportNamePattern,
   saveExportOptions,
   saveLastDir,
   sqlWritesStructure,
@@ -72,7 +95,9 @@ import {
   type OpenExportArgs,
 } from "./store";
 import { TablesExportForm } from "./TablesExportForm";
+import { editExportNamePattern } from "./patternWindow";
 import { useConnectionCharset } from "./useConnectionCharset";
+import { useExportButtonFocus } from "./useExportButtonFocus";
 import { useExportSource, type ResolvedExportSource } from "./useExportSource";
 
 const problemHint = (problem: ExportProblem) =>
@@ -156,6 +181,20 @@ export function Progress({ run }: { run: ExportRun }) {
 /** A result shown in the SQL editor, as the dialog's source. */
 type HeldRows = Extract<OpenExportArgs["source"], { kind: "rows" }>;
 
+function canRerunIn(
+  scope: HeldRows["rerunScope"],
+  connection: OpenConnection | undefined,
+): boolean {
+  if (scope === undefined) return true;
+  return (
+    scope !== null &&
+    sameConnectionTarget(scope.connection, connection) &&
+    !connection.switchingDatabase &&
+    connection.info.currentDatabase === scope.databaseTarget.database &&
+    runSchemaOf(connection) === scope.schema
+  );
+}
+
 /**
  * Hint under a shown result's "Rows" choice: what the choice writes, or why the rows shown are
  * not the whole result (or can't be written).
@@ -216,9 +255,15 @@ function allResultsHint(format: FormatKind, ext: string, results: readonly RunRe
 function ExportForm({ target }: { target: OpenExportArgs }) {
   const run = useExportStore((s) => s.run);
   const error = useExportStore((s) => s.error);
-  const driver = useConnectionsStore((s) => s.byId[target.connectionId]?.info.driver);
+  const failedSave = useExportStore((s) => s.failedSave);
+  const connection = useConnectionsStore((s) => s.byId[target.connectionId]);
+  const driver = connection?.info.driver;
+  const profiles = useProfiles();
+  const profileTag =
+    profiles.data?.find((profile) => profile.id === connection?.info.profileId)?.options.tag ?? "";
   const isSql = target.source.kind === "sql";
   const held = target.source.kind === "rows" ? target.source : null;
+  const rerunScope = held?.rerunScope;
   const capped = useMemo(() => (held ? hasCappedBytes(held.rows) : false), [held]);
   const caps = useCaps(target.connectionId);
   // A shown result can also be exported by running its statement again: when the rows held are
@@ -228,6 +273,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
   // And only on a session that exports queries (a core one).
   const rerunSql =
     held?.sql &&
+    canRerunIn(rerunScope, connection) &&
     exportsQueries(caps) &&
     isReadOnlyStatement(held.sql) &&
     (held.truncated || held.stopped !== null || (capped && driver === "postgres"))
@@ -261,22 +307,82 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
     following ? { ...o, encoding: rememberedEncoding.current } : o;
   const [scope, setScope] = useState<RowScope>(draft?.scope ?? "all");
   // A shown result of a run holding several: this one, or all of them.
-  const runResults = useMemo(
-    () => (held ? allResultsFor(target.connectionId, held) : null),
-    [target.connectionId, held],
-  );
+  const runResults = held?.runResults ?? null;
   const [resultsScope, setResultsScope] = useState<ResultsScope>(draft?.resultsScope ?? "this");
   const allResults = runResults !== null && resultsScope === "all" ? runResults : null;
-  const [visibleOnly, setVisibleOnly] = useState(draft?.visibleOnly ?? true);
+  const [visibleOnly] = useState(draft?.visibleOnly ?? true);
   const [fieldsText, setFieldsText] = useState(draft?.fieldsText ?? "");
   const [tableName, setTableName] = useState(draft?.tableName ?? "");
   // The rows shown by default, unless they can't be written as they are.
   const [allRows, setAllRows] = useState(draft?.allRows ?? (capped && rerunSql !== null));
+  useEffect(() => {
+    if (rerunSql === null) setAllRows(false);
+  }, [rerunSql]);
   const [batchText, setBatchText] = useState(
     () => draft?.batchText ?? String(options.sql.batchSize),
   );
-  const [picking, setPicking] = useState(false);
-  const src = useExportSource(target, scope, visibleOnly);
+  const [submitPhase, setSubmitPhase] = useState<"picking" | "exporting" | null>(null);
+  const [retryingDetails, setRetryingDetails] = useState(false);
+  const detailsRetryOpener = useRef<HTMLButtonElement>(null);
+  const fileNameInput = useRef<HTMLInputElement>(null);
+  const currentPageExport = target.intent === "currentPage";
+  const src = useExportSource(target, currentPageExport ? "page" : scope, visibleOnly);
+  const resultDialog = currentPageExport || held !== null;
+  const resultsFiles = allResults !== null && resultsLayout(options.format) === "filePerTable";
+  // TablePlus starts table exports with the table name and query-result exports with the result
+  // name. Date/time tokens are available through the export name pattern when the user wants them.
+  const suggestedStem = safeFileBase(allResults ? "results" : src.fileBase);
+  const [fileNameText, setFileNameText] = useState(draft?.fileNameText ?? suggestedStem);
+  const [fileNameTouched, setFileNameTouched] = useState(draft?.fileNameTouched ?? false);
+  const [namePattern, setNamePattern] = useState(draft?.namePattern ?? loadExportNamePattern());
+  const [patternOpen, setPatternOpen] = useState(false);
+  const patternButton = useRef<HTMLButtonElement>(null);
+  const [editingPattern, setEditingPattern] = useState(namePattern);
+  const [patternOpening, setPatternOpening] = useState(false);
+  useEffect(() => {
+    if (!fileNameTouched) setFileNameText(suggestedStem);
+  }, [suggestedStem, fileNameTouched]);
+  const nameContext = {
+    connection: connection?.info.name ?? "",
+    database: connection?.info.currentDatabase ?? "",
+    schema: target.source.kind === "table" ? (target.source.table.schema ?? "") : "",
+    table:
+      target.source.kind === "table"
+        ? target.source.table.name
+        : allResults
+          ? "results"
+          : src.fileBase,
+    tag: profileTag,
+  };
+  const patternPreview = expandExportNamePattern(namePattern, nameContext, new Date());
+  const editingPreview = expandExportNamePattern(editingPattern, nameContext, new Date());
+  const applyNamePattern = (pattern: string) => {
+    const preview = expandExportNamePattern(pattern, nameContext, new Date());
+    setNamePattern(pattern);
+    saveExportNamePattern(pattern);
+    setFileNameText(safeExportName(preview || patternPreview));
+    setFileNameTouched(true);
+  };
+  const acceptNamePattern = () => {
+    if (!editingPattern.trim()) return;
+    applyNamePattern(editingPattern);
+    setPatternOpen(false);
+  };
+  const openNamePattern = async () => {
+    if (patternOpening) return;
+    const isCurrent = currentExportSelection();
+    if (!isCurrent()) return;
+    setEditingPattern(namePattern);
+    setPatternOpening(true);
+    try {
+      const result = await editExportNamePattern(namePattern, nameContext);
+      if (!isCurrent()) return;
+      if (result.kind === "applied") applyNamePattern(result.pattern);
+      else if (result.kind === "unavailable") setPatternOpen(true);
+    } finally {
+      setPatternOpening(false);
+    }
+  };
   const rerun = rerunSql !== null && allRows;
   // "Fields" narrows a table or a shown result; running a statement again writes what it returns.
   const offersFields = src.fieldNames !== null && !rerun && allResults === null;
@@ -287,9 +393,45 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
   const fieldsIssue =
     fields.length > 0 && src.fieldNames ? fieldsProblem(fields, src.fieldNames) : null;
   const input = useMemo<ExportInput | null>(() => {
-    if (rerun && rerunSql !== null) return { kind: "sql", sql: rerunSql };
+    if (rerun && rerunSql !== null)
+      return {
+        kind: "sql",
+        sql: rerunSql,
+        ...(rerunScope?.schema && !rerunScope.searchPath && { schema: rerunScope.schema }),
+        ...(rerunScope?.searchPath && { searchPath: rerunScope.searchPath }),
+        ...(rerunScope && { databaseTarget: rerunScope.databaseTarget }),
+      };
     return src.input && fieldsIssue === null ? withFields(src.input, fields) : src.input;
-  }, [rerun, rerunSql, src.input, fields, fieldsIssue]);
+  }, [rerun, rerunSql, rerunScope, src.input, fields, fieldsIssue]);
+  const jsonRenamesDuplicateColumns = useMemo(() => {
+    if (options.format !== "json") return false;
+    const columnsByResult =
+      allResults?.map((result) => result.columns) ??
+      (input?.kind === "rows" && fieldsIssue === null ? [input.columns] : []);
+    return columnsByResult.some(
+      (columns) => new Set(columns.map((column) => column.name)).size !== columns.length,
+    );
+  }, [allResults, fieldsIssue, input, options.format]);
+  const proposedStem = safeExportName(fileNameText.trim() || suggestedStem);
+  const extension = `.${fileExtension(options)}`;
+  const proposedName =
+    !resultsFiles && proposedStem.toLowerCase().endsWith(extension)
+      ? proposedStem
+      : `${proposedStem}${extension}`;
+  const rowSelection =
+    input?.kind === "table"
+      ? JSON.stringify([
+          input.filter,
+          input.sort,
+          input.columns,
+          input.scope === "page" ? input.page : null,
+        ])
+      : input?.kind;
+  const saveChoice = JSON.stringify([proposedName, rowSelection, resultsScope, fieldsText]);
+  useEffect(() => {
+    if (failedSave && failedSave.choice !== saveChoice)
+      useExportStore.setState((s) => (s.failedSave === failedSave ? { failedSave: null } : s));
+  }, [failedSave, saveChoice]);
   const statementText = target.source.kind === "sql" ? target.source.sql : (held?.sql ?? null);
   useEffect(
     () =>
@@ -298,6 +440,9 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
         scope,
         visibleOnly,
         fieldsText,
+        fileNameText,
+        fileNameTouched,
+        namePattern,
         tableName,
         batchText,
         allRows,
@@ -310,23 +455,15 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
       scope,
       visibleOnly,
       fieldsText,
+      fileNameText,
+      fileNameTouched,
+      namePattern,
       tableName,
       batchText,
       allRows,
       resultsScope,
       encodingTouched,
     ],
-  );
-
-  const resultsFiles = allResults !== null && resultsLayout(options.format) === "filePerTable";
-  const fileName = useMemo(
-    () =>
-      allResults
-        ? resultsFiles
-          ? `${allResults.length} .${fileExtension(options)} files into a folder`
-          : defaultFileName("results", options, new Date())
-        : defaultFileName(src.fileBase, options, new Date()),
-    [src.fileBase, options, allResults, resultsFiles],
   );
 
   const running = run !== null;
@@ -347,14 +484,67 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
   const csvIssue = options.format === "csv" ? csvProblem(options.csv) : null;
   const canSubmit =
     !running &&
-    !picking &&
+    !patternOpening &&
+    !patternOpen &&
+    !retryingDetails &&
+    src.error === null &&
     input !== null &&
     !emptySql &&
     !problem &&
     csvIssue === null &&
     fieldsIssue === null;
 
-  /** "All results": one file (Excel, HTML, SQL) or a folder with a file per result (CSV, JSON). */
+  const { exportButton, cancelExportButton } = useExportButtonFocus(
+    canSubmit && submitPhase === null,
+  );
+  useLayoutEffect(() => {
+    if (retryingDetails || src.loading) return;
+    const opener = detailsRetryOpener.current;
+    detailsRetryOpener.current = null;
+    // On failure Retry stays mounted. On success only replace focus that the dialog lost.
+    if (!opener || opener.isConnected || !useExportStore.getState().open) return;
+    const next = canSubmit ? exportButton.current : fileNameInput.current;
+    if (next) capturePickerFocus(next, next.closest('[role="dialog"]'))();
+  }, [retryingDetails, src.loading, canSubmit, exportButton]);
+
+  const retryTableDetails = async (opener: HTMLButtonElement) => {
+    if (retryingDetails || !src.retryDetails) return;
+    detailsRetryOpener.current = opener.ownerDocument.activeElement === opener ? opener : null;
+    setRetryingDetails(true);
+    try {
+      await src.retryDetails();
+    } finally {
+      setRetryingDetails(false);
+    }
+  };
+
+  const retryDestination = () => {
+    const retry = useExportStore.getState().failedSave;
+    return retry?.choice === saveChoice ? retry.path : null;
+  };
+
+  const pickSavePath = (finalOptions: ExportOptions) => {
+    const path = retryDestination();
+    return pickExportPath(
+      path ? basename(path) : proposedName,
+      fileFilter(finalOptions),
+      (path && dirname(path)) || loadLastDir(),
+    );
+  };
+
+  const runWithDestination = async (
+    path: string,
+    isCurrent: () => boolean,
+    start: () => Promise<unknown>,
+  ) => {
+    // A fresh selection replaces the previous attempt. Canceling the picker never reaches here.
+    useExportStore.setState({ error: null, failedSave: null });
+    const result = await start();
+    if (result === null && isCurrent() && useExportStore.getState().error !== null)
+      useExportStore.setState({ failedSave: { choice: saveChoice, path } });
+  };
+
+  /** "All results": one file (Excel, SQL) or a folder with a file per result (CSV, JSON). */
   const submitAllResults = async (
     results: readonly RunResult[],
     finalOptions: ExportOptions,
@@ -363,19 +553,18 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
     const oneFile = resultsLayout(finalOptions.format) === "singleFile";
     let destination: string | null;
     try {
-      destination = oneFile
-        ? await pickExportPath(
-            defaultFileName("results", finalOptions, new Date()),
-            fileFilter(finalOptions),
-            loadLastDir(),
-          )
-        : await pickExportFolder(loadLastDir());
+      destination = await pickExportDestination(
+        () =>
+          oneFile
+            ? pickSavePath(finalOptions)
+            : pickExportFolder(retryDestination() ?? loadLastDir(), "Export Results To"),
+        isCurrent,
+        exportButton.current,
+      );
     } catch (e) {
       if (isCurrent())
         toast.error("Could not open the dialog", { description: toIpcError(e).message });
       return;
-    } finally {
-      setPicking(false);
     }
     if (!destination || !isCurrent()) return;
     saveExportOptions(storedOptions(finalOptions));
@@ -388,66 +577,91 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
         items: results,
         options: finalOptions,
         target: destination,
-        name: "results",
+        name: proposedStem,
       });
     } catch (e) {
       useExportStore.setState({ error: toIpcError(e).message });
       return;
     }
-    void runExportResults(target.connectionId, req);
+    await runWithDestination(destination, isCurrent, () =>
+      runExportResults(target.connectionId, req),
+    );
   };
 
   const submit = async () => {
-    if (!canSubmit || !input) return;
+    if (submitPhase !== null || !canSubmit || !input) return;
     const isCurrent = currentExportSelection();
-    if (!isCurrent()) return;
+    if (!isCurrent() || src.isSourceAvailable?.() === false) return;
+    const isCurrentRerun = () => {
+      if (!isCurrent()) return false;
+      const live = useConnectionsStore.getState().byId[target.connectionId];
+      if (!rerun || canRerunIn(rerunScope, live)) return true;
+      useExportStore.setState({
+        error: "The result's source changed. Review the export and try again.",
+      });
+      return false;
+    };
     const finalOptions: ExportOptions = {
       ...options,
       sql: { ...options.sql, batchSize: clampBatchSize(Number.parseInt(batchText, 10)) },
     };
-    setPicking(true);
-    if (allResults) {
-      await submitAllResults(allResults, finalOptions, isCurrent);
-      return;
-    }
-    let path: string | null;
+    setSubmitPhase("picking");
     try {
-      const name = defaultFileName(src.fileBase, finalOptions, new Date());
-      path = await pickExportPath(name, fileFilter(finalOptions), loadLastDir());
-    } catch (e) {
-      if (isCurrent())
-        toast.error("Could not open the save dialog", { description: toIpcError(e).message });
-      return;
+      if (allResults) {
+        await submitAllResults(allResults, finalOptions, isCurrent);
+        return;
+      }
+      const button = exportButton.current;
+      const restoreFocus = capturePickerFocus(button, button?.closest('[role="dialog"]'));
+      let path: string | null;
+      try {
+        path = await pickExportDestination(() => pickSavePath(finalOptions), isCurrent, button);
+      } catch (e) {
+        if (isCurrent())
+          toast.error("Could not open the save dialog", { description: toIpcError(e).message });
+        return;
+      }
+      if (!path || !isCurrentRerun() || src.isSourceAvailable?.() === false) return;
+      if (src.isTableViewCurrent?.(visibleOnly && fields.length === 0) === false) {
+        useExportStore.setState({
+          error:
+            "The table view changed while choosing where to save. Review the export and try again.",
+        });
+        restoreFocus();
+        return;
+      }
+      setSubmitPhase("exporting");
+      saveExportOptions(storedOptions(finalOptions));
+      const dir = dirname(path);
+      if (dir) saveLastDir(dir);
+      let req;
+      try {
+        req = buildExportRequest({
+          exportId: crypto.randomUUID(),
+          path,
+          input,
+          options: finalOptions,
+          // Running the statement again exports a query, which has no table of its own.
+          sqlTableName: scriptsTable
+            ? ""
+            : tableName.trim() || (rerun ? (src.defaultTableName ?? "") : ""),
+        });
+      } catch (e) {
+        useExportStore.setState({ error: toIpcError(e).message });
+        return;
+      }
+      const expectedRows =
+        input.kind === "table" && input.scope === "page"
+          ? (src.page?.rows ?? null)
+          : rerun
+            ? null
+            : (src.count?.count ?? null);
+      await runWithDestination(path, isCurrent, () =>
+        runExport(target.connectionId, req, { expectedRows, isCurrent: isCurrentRerun }),
+      );
     } finally {
-      setPicking(false);
+      setSubmitPhase(null);
     }
-    if (!path || !isCurrent()) return;
-    saveExportOptions(storedOptions(finalOptions));
-    const dir = dirname(path);
-    if (dir) saveLastDir(dir);
-    let req;
-    try {
-      req = buildExportRequest({
-        exportId: crypto.randomUUID(),
-        path,
-        input,
-        options: finalOptions,
-        // Running the statement again exports a query, which has no table of its own.
-        sqlTableName: scriptsTable
-          ? ""
-          : tableName.trim() || (rerun ? (src.defaultTableName ?? "") : ""),
-      });
-    } catch (e) {
-      useExportStore.setState({ error: toIpcError(e).message });
-      return;
-    }
-    const expectedRows =
-      input.kind === "table" && input.scope === "page"
-        ? (src.page?.rows ?? null)
-        : rerun
-          ? null
-          : (src.count?.count ?? null);
-    void runExport(target.connectionId, req, { expectedRows });
   };
 
   const onSubmit = (e: FormEvent) => {
@@ -459,9 +673,18 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
     <form
       onSubmit={onSubmit}
       onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+        if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+        // Enter held on the outgoing control must not activate the replacement button.
+        if (
+          e.repeat &&
+          (e.target === cancelExportButton.current || e.target === exportButton.current)
+        ) {
           e.preventDefault();
-          void submit();
+          return;
+        }
+        if (e.metaKey || e.ctrlKey) {
+          e.preventDefault();
+          if (!e.repeat) void submit();
         }
       }}
       className="flex min-h-0 flex-1 flex-col"
@@ -469,22 +692,28 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
       <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
         <DialogTitle className="flex items-center gap-2 text-sm">
           <FileDown aria-hidden className="text-brand size-4 shrink-0" />
-          Export
+          {resultDialog ? "Export result" : "Export"}
         </DialogTitle>
-        <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">
-          <span
-            className={cn("text-foreground truncate", !isSql && !held && "font-mono")}
-            title={src.title}
-          >
-            {src.title}
-          </span>
-          {src.details.map((d) => (
-            <span key={d} className="shrink-0">
-              · {d}
+        {resultDialog ? (
+          <DialogDescription className="sr-only">
+            Export the current page of {src.title}.
+          </DialogDescription>
+        ) : (
+          <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">
+            <span
+              className={cn("text-foreground truncate", !isSql && !held && "font-mono")}
+              title={src.title}
+            >
+              {src.title}
             </span>
-          ))}
-        </DialogDescription>
-        {statementText !== null && (
+            {src.details.map((d) => (
+              <span key={d} className="shrink-0">
+                · {d}
+              </span>
+            ))}
+          </DialogDescription>
+        )}
+        {!resultDialog && statementText !== null && (
           <pre className="border-border bg-surface-2 text-muted-foreground mt-1 line-clamp-3 max-h-16 overflow-hidden rounded-md border px-2 py-1 font-mono text-[11.5px] leading-4 whitespace-pre-wrap">
             {statementText.trim() || <span className="text-null italic">(empty query)</span>}
           </pre>
@@ -494,7 +723,41 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
       {/* The wrapper scrolls: a fieldset does not clip its own overflow in every engine. */}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <fieldset disabled={running} className="flex min-w-0 flex-col gap-3 p-4">
-          {src.fromTab && (
+          <Row
+            id="export-file-name"
+            label={resultsFiles ? "File prefix" : "File name"}
+            hint={resultsFiles ? `${extension} will be added` : `${extension} is added if missing`}
+          >
+            <div className="flex w-full min-w-0 items-center gap-2">
+              <Input
+                ref={fileNameInput}
+                id="export-file-name"
+                value={fileNameText}
+                onChange={(e) => {
+                  const nextName = e.target.value;
+                  setNamePattern(nextName);
+                  setFileNameTouched(true);
+                  setFileNameText(nextName);
+                }}
+                placeholder={suggestedStem}
+                spellCheck={false}
+                autoComplete="off"
+                className="h-7 min-w-0 flex-1 rounded-md font-mono text-xs md:text-xs"
+              />
+              <Button
+                ref={patternButton}
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-disabled={patternOpening || undefined}
+                className="aria-disabled:opacity-50"
+                onClick={() => void openNamePattern()}
+              >
+                Customize
+              </Button>
+            </div>
+          </Row>
+          {src.fromTab && !currentPageExport && (
             <Row id="export-rows" label="Rows" hint={rowsHint(src, scope, problem)}>
               <Segmented<RowScope>
                 id="export-rows"
@@ -582,56 +845,48 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
               </Row>
             )}
           {offersFields && (
-            <Row
-              id="export-fields"
-              label="Fields"
-              hint={
-                fieldsIssue ? (
-                  <span className="text-warning">{fieldsIssue}</span>
-                ) : fields.length > 0 ? (
-                  `${fields.length} of ${src.fieldNames!.length} fields, in the order typed`
-                ) : (
-                  "Field names separated by commas, in the order to write them"
-                )
-              }
-            >
-              <Input
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <label htmlFor="export-fields" className="text-xs">
+                Select fields to export (separate by , and without space)
+              </label>
+              <Textarea
                 id="export-fields"
                 value={fieldsText}
                 onChange={(e) => setFieldsText(e.target.value)}
-                placeholder="All fields"
+                placeholder="Export all fields..."
+                rows={3}
                 autoFocus={target.focus === "fields"}
                 aria-invalid={fieldsIssue ? true : undefined}
+                aria-describedby={fieldsIssue ? "export-fields-issue" : undefined}
                 spellCheck={false}
                 autoComplete="off"
-                className="h-7 w-full rounded-md font-mono text-xs md:text-xs"
+                className="h-20 min-h-20 w-full resize-y rounded-md font-mono text-xs md:text-xs"
               />
-            </Row>
+              {fieldsIssue ? (
+                <span id="export-fields-issue" className="text-warning text-xs">
+                  {fieldsIssue}
+                </span>
+              ) : fields.length > 0 ? (
+                <span className="text-muted-foreground text-xs">
+                  {fields.length} of {src.fieldNames!.length} fields, in the order typed
+                </span>
+              ) : null}
+            </div>
           )}
-          {!isSql &&
-            !held &&
-            fields.length === 0 &&
-            (src.columns.hidden || src.columns.reordered) && (
-              <Row
-                id="export-columns"
-                label="Columns"
-                hint={problem?.field === "columns" ? problemHint(problem) : undefined}
-              >
-                <Check checked={visibleOnly} onChange={setVisibleOnly}>
-                  {src.columns.hidden
-                    ? `Only visible columns${src.columns.reordered ? ", in grid order" : ""} (${src.columns.visible} of ${src.columns.total})`
-                    : "Columns in grid order"}
-                </Check>
-              </Row>
-            )}
-          <Row id="export-format" label="Format">
-            <Segmented<FormatKind>
-              id="export-format"
-              value={options.format}
-              onChange={(format) => setOptions((o) => ({ ...o, format }))}
-              options={formats}
-            />
-          </Row>
+          <span id="export-format-label" className="sr-only">
+            Format
+          </span>
+          <Segmented<FormatKind>
+            id="export-format"
+            value={options.format}
+            onChange={(format) => {
+              if (format === options.format) return;
+              setOptions((o) => ({ ...o, format }));
+              useExportStore.setState({ error: null, failedSave: null });
+            }}
+            options={formats}
+            variant="tabs"
+          />
 
           <FormatOptions
             options={options}
@@ -685,6 +940,12 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
               )
             }
           />
+          {jsonRenamesDuplicateColumns && (
+            <p role="status" className="text-muted-foreground text-xs leading-4">
+              JSON keeps the first occurrence of each column name and adds suffixes such as _2 and
+              _3 to repeats.
+            </p>
+          )}
           {problem?.field === "options" && (
             <div className="text-warning text-xs leading-4">{problem.message}</div>
           )}
@@ -703,25 +964,35 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
               )}
               <Progress run={run} />
             </div>
+          ) : src.loading || src.error || retryingDetails ? (
+            <div className="flex flex-col items-start gap-0.5">
+              {src.loading || retryingDetails ? (
+                <QuietStatus delay={400}>Loading table details</QuietStatus>
+              ) : src.error ? (
+                <FormError clamp title={src.error}>
+                  {src.error}
+                </FormError>
+              ) : null}
+              {(src.retryDetails || retryingDetails) && (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="xs"
+                  aria-disabled={retryingDetails || undefined}
+                  className="h-auto px-0 aria-disabled:opacity-50"
+                  onClick={(e) => void retryTableDetails(e.currentTarget)}
+                >
+                  Retry Table Details
+                </Button>
+              )}
+            </div>
           ) : error ? (
-            <FormError clamp title={error}>
-              {error}
-            </FormError>
-          ) : src.error ? (
-            <FormError clamp title={src.error}>
-              {src.error}
-            </FormError>
-          ) : (
-            <span
-              className="text-muted-foreground block truncate font-mono text-xs"
-              title={fileName}
-            >
-              {fileName}
-            </span>
-          )}
+            <ExportRunError message={error} />
+          ) : null}
         </div>
         {run ? (
           <Button
+            ref={cancelExportButton}
             type="button"
             variant="outline"
             size="sm"
@@ -735,13 +1006,88 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
             <Button type="button" variant="outline" size="sm" onClick={closeExport}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={!canSubmit}>
+            <Button
+              ref={exportButton}
+              type="submit"
+              size="sm"
+              disabled={!canSubmit || submitPhase === "exporting"}
+              aria-disabled={submitPhase === "picking" || undefined}
+              className="aria-disabled:opacity-50"
+            >
               Export…
               <KbdHint combo="Mod+Enter" />
             </Button>
           </>
         )}
       </DialogFooter>
+      <Dialog modal={false} open={patternOpen} onOpenChange={setPatternOpen}>
+        <DialogContent
+          className="sm:max-w-xl"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (useExportStore.getState().open && document.activeElement === document.body)
+              patternButton.current?.focus({ preventScroll: true });
+          }}
+          onEscapeKeyDown={(event) => {
+            if (event.isComposing || event.repeat) event.preventDefault();
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || (!event.ctrlKey && !event.metaKey)) return;
+            event.stopPropagation();
+            if (event.nativeEvent.isComposing) return;
+            event.preventDefault();
+            if (!event.repeat) acceptNamePattern();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Customize file name</DialogTitle>
+          </DialogHeader>
+          <div className="flex min-w-0 items-center gap-3 text-xs">
+            <span className="text-muted-foreground shrink-0">File name:</span>
+            <code
+              aria-label="File name preview"
+              className="bg-surface-2 min-w-0 truncate rounded px-1.5 py-1 font-mono"
+            >
+              {editingPreview || "—"}
+            </code>
+          </div>
+          <div className="flex min-h-0 flex-col gap-2">
+            <label htmlFor="export-file-name-pattern" className="text-xs font-medium">
+              Patterns
+            </label>
+            <textarea
+              id="export-file-name-pattern"
+              aria-label="Patterns"
+              value={editingPattern}
+              onChange={(event) => setEditingPattern(event.target.value)}
+              spellCheck={false}
+              rows={5}
+              className="border-input bg-background placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 min-h-28 w-full resize-none rounded-md border px-3 py-2 font-mono text-xs shadow-xs outline-none focus-visible:ring-3"
+            />
+          </div>
+          <div className="flex flex-col gap-2">
+            <h3 className="text-xs font-medium">Available patterns</h3>
+            <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+              {EXPORT_NAME_PATTERN_TOKENS.map((token) => (
+                <Button
+                  key={token.key}
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setEditingPattern((pattern) => `${pattern}{${token.key}}`)}
+                >
+                  {token.label}
+                </Button>
+              ))}
+            </div>
+          </div>
+          <DialogFooter className="justify-center">
+            <Button type="button" disabled={!editingPattern.trim()} onClick={acceptNamePattern}>
+              OK
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </form>
   );
 }
@@ -751,20 +1097,49 @@ export function ExportDialog() {
   const open = useExportStore((s) => s.open);
   const target = useExportStore((s) => s.target);
   const session = useExportStore((s) => s.session);
+  const content = useRef<HTMLDivElement>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+
+  // Result actions open this dialog through the store, so Radix has no trigger to focus on close.
+  useEffect(
+    () =>
+      useExportStore.subscribe((next, previous) => {
+        if (!next.open || previous.open) return;
+        const focused = document.activeElement;
+        // Reopening during the closing animation can still leave focus within this dialog.
+        if (content.current?.contains(focused)) return;
+        returnFocus.current =
+          focused instanceof HTMLElement && focused !== document.body ? focused : null;
+      }),
+    [],
+  );
+
   return (
     <Dialog open={open} onOpenChange={(next) => !next && closeExport()}>
       <DialogContent
+        ref={content}
         // Capped to the window: the header and footer stay put, the options scroll (a short
         // window otherwise cut both off). Exporting tables lists them, like TablePlus's wide
         // Export window; one result is a form of options.
         className={cn(
           "flex max-h-[calc(100dvh-4rem)] flex-col gap-0 overflow-hidden p-0",
           target?.source.kind === "tables"
-            ? "sm:h-[min(34rem,calc(100dvh-4rem))] sm:max-w-[min(48rem,calc(100%-2rem))]"
-            : "sm:max-w-[34rem]",
+            ? "sm:h-[min(30rem,calc(100dvh-4rem))] sm:max-w-[min(50rem,calc(100%-2rem))]"
+            : "sm:h-[min(32rem,calc(100dvh-4rem))] sm:max-w-[min(25rem,calc(100%-2rem))]",
         )}
-        // Closed and animated out: the source (a shown result's rows) is no longer needed.
-        onCloseAutoFocus={releaseExportTarget}
+        onEscapeKeyDown={(event) => {
+          if (event.isComposing || event.repeat) event.preventDefault();
+        }}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (useExportStore.getState().open) return;
+          // Once the closed dialog animates out, its held results can be released.
+          releaseExportTarget();
+          const opener = returnFocus.current;
+          returnFocus.current = null;
+          if (opener?.isConnected && document.activeElement === document.body)
+            opener.focus({ preventScroll: true });
+        }}
       >
         {target?.source.kind === "tables" ? (
           <TablesExportForm key={session} target={target} />

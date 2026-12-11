@@ -1,6 +1,7 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useForm } from "react-hook-form";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { GRID } from "@/features/connections/rows/Row";
 import { DEFAULT_FORM, type ConnectionFormValues } from "@/features/connections/schema";
 import { ipc, type BrowsePage, type ColumnMeta, type TableMeta, type Value } from "@/lib/ipc";
@@ -12,6 +13,7 @@ import { dynamoUi } from "./form";
 import { tableFacts } from "./info";
 import { dynamoObjectMenu, indexChoices } from "./menu";
 import { formParams, dynamoFormOf } from "./params";
+import { IndexBrowserDialog } from "./TableDialogs";
 
 // The lane's views: the console, the item inspector, a table's menu with its info panel and
 // index browser, and the form's own rows.
@@ -87,7 +89,7 @@ describe("the inspector", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: /^Stage/ }));
     expect(onStage).toHaveBeenCalledWith({
-      zip: { t: "text", v: "02135" },
+      zip: { t: "other", v: { ty: "dynamodbAttribute", text: '{"S":"02135"}' } },
       tags: { t: "other", v: { ty: "missing", text: "" } },
     });
   });
@@ -114,6 +116,26 @@ describe("the inspector", () => {
     expect(screen.queryByRole("button", { name: /^Stage/ })).toBeNull();
     render(<DynamoInspector connectionId="c" table={table} columns={columns} row={null} />);
     expect(screen.getByTestId("dynamo-no-item")).toBeInTheDocument();
+  });
+
+  it("keeps a draft with an unsampled attribute and explains why Stage is blocked", () => {
+    const onStage = vi.fn();
+    render(
+      <DynamoInspector
+        connectionId="c"
+        table={table}
+        columns={columns}
+        row={row}
+        onStage={onStage}
+      />,
+    );
+    const area = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Item" });
+    const edited = JSON.stringify({ ...JSON.parse(area.value), unsampled: { S: "draft" } });
+    fireEvent.change(area, { target: { value: edited } });
+    expect(screen.getByRole("alert")).toHaveTextContent('Attribute "unsampled"');
+    expect(screen.getByRole("button", { name: /^Stage/ })).toBeDisabled();
+    expect(area).toHaveValue(edited);
+    expect(onStage).not.toHaveBeenCalled();
   });
 });
 
@@ -202,6 +224,18 @@ describe("a table's menu", () => {
       { name: "ByYear", method: "LSI", columns: ["Artist", "Year"] },
     ],
   } as unknown as TableMeta;
+  const indexPage = (name: string, nextCursor: string | null): BrowsePage =>
+    ({
+      columns: [{ name: "Genre" }],
+      rows: [[{ t: "text", v: name }]],
+      nextCursor,
+    }) as unknown as BrowsePage;
+
+  beforeAll(() => {
+    Element.prototype.hasPointerCapture ??= () => false;
+    Element.prototype.releasePointerCapture ??= () => {};
+    Element.prototype.scrollIntoView ??= () => {};
+  });
 
   beforeEach(() => {
     call.mockReset();
@@ -243,17 +277,11 @@ describe("a table's menu", () => {
   it("pages an index forward and back by its cursors, each page a read", async () => {
     vi.spyOn(ipc.schema, "table").mockResolvedValue(meta);
     const session = vi.spyOn(ipc, "sessionCall");
-    const page = (n: string, next: string | null): BrowsePage =>
-      ({
-        columns: [{ name: "Genre" }],
-        rows: [[{ t: "text", v: n }]],
-        nextCursor: next,
-      }) as unknown as BrowsePage;
     read.mockImplementation((_m: string, args: unknown) =>
       Promise.resolve(
         (args as { request: { cursor: string | null } }).request.cursor === "c2"
-          ? page("Jazz", null)
-          : page("Rock", "c2"),
+          ? indexPage("Jazz", null)
+          : indexPage("Rock", "c2"),
       ),
     );
     await dynamoObjectMenu(item, ctx)[1]!.run();
@@ -271,6 +299,53 @@ describe("a table's menu", () => {
     expect(call).not.toHaveBeenCalled();
     expect(session).not.toHaveBeenCalled();
   });
+
+  it.each(["page", "error"])(
+    "keeps the current index when the old index returns a late %s",
+    async (reply) => {
+      const user = userEvent.setup();
+      let resolveOld!: (page: BrowsePage) => void;
+      let rejectOld!: (error: Error) => void;
+      const old = new Promise<BrowsePage>((resolve, reject) => {
+        resolveOld = resolve;
+        rejectOld = reject;
+      });
+      read.mockImplementation((_method: string, { index }: { index: string }) =>
+        index === "ByGenre" ? old : Promise.resolve(indexPage("Current index item", null)),
+      );
+
+      const { unmount } = render(
+        <IndexBrowserDialog
+          table={item.table}
+          indexes={indexChoices(meta)}
+          read={ctx.read!}
+          close={vi.fn()}
+        />,
+      );
+      await waitFor(() =>
+        expect(read).toHaveBeenCalledWith(
+          "browseIndex",
+          expect.objectContaining({ index: "ByGenre" }),
+        ),
+      );
+      await user.click(screen.getByRole("combobox", { name: "Index" }));
+      await user.click(await screen.findByRole("option", { name: "ByYear" }));
+      expect(await screen.findByText("Current index item")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+
+      await act(async () => {
+        if (reply === "page") resolveOld(indexPage("Old index item", "old-cursor"));
+        else rejectOld(new Error("Old index failed"));
+      });
+
+      expect(screen.getByRole("combobox", { name: "Index" })).toHaveTextContent("ByYear");
+      expect(screen.getByText("Current index item")).toBeInTheDocument();
+      expect(screen.queryByText("Old index item")).not.toBeInTheDocument();
+      expect(screen.queryByText("Old index failed")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+      unmount();
+    },
+  );
 
   it("says when a table has no secondary index", async () => {
     vi.spyOn(ipc.schema, "table").mockResolvedValue({ indexes: [] } as unknown as TableMeta);

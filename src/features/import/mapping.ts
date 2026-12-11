@@ -15,7 +15,7 @@ export const INSERT_MODES: ReadonlyArray<{ value: InsertMode; label: string; tit
   {
     value: "stopOnError",
     label: "STOP ON ERROR",
-    title: "Insert the rows; the first error stops the import and rolls it back",
+    title: "Stop at the first error. Batches already committed stay imported.",
   },
   {
     value: "replace",
@@ -79,46 +79,82 @@ export const QUOTES: ReadonlyArray<{ value: string; label: string }> = [
   { value: " ", label: "Space" },
 ];
 
+const isPrintableAscii = (value: string) =>
+  value.length === 1 && value.charCodeAt(0) >= 0x20 && value.charCodeAt(0) <= 0x7e;
+
 /**
  * The table column each CSV column goes into (null = "Do not import"), by `strategy`:
- * - by name: the header's name equals the column's (case-insensitively for the "Case
- *   insensitive" strategies); without a header row nothing matches by name;
+ * - by name: exact header names first, then unambiguous folded names for "Case insensitive";
+ *   without a header row nothing matches by name;
  * - by name and order: by name first, then each column left over by its position;
  * - by order: the CSV's n-th column into the table's n-th column.
- * A table column takes at most one CSV column (the first that matches).
+ * Each destination is assigned once. A header with several folded matches needs a manual choice.
  */
 export function matchColumns(
   csv: readonly string[],
   table: readonly string[],
   strategy: MatchStrategy,
   header: boolean,
-): (string | null)[] {
-  const out: (string | null)[] = csv.map(() => null);
+): { targets: (string | null)[]; ambiguousIndexes: number[] } {
+  const headers = csv.map((name) => name.trim());
+  const targets: (string | null)[] = csv.map(() => null);
+  const ambiguous = new Set<number>();
   const taken = new Set<string>();
   const byName = strategy !== "order" && header;
   const ci = strategy === "nameCi" || strategy === "nameAndOrderCi";
   if (byName) {
-    csv.forEach((name, i) => {
-      const want = ci ? name.trim().toLowerCase() : name.trim();
-      const hit = table.find((t) => !taken.has(t) && (ci ? t.toLowerCase() : t) === want);
-      if (hit !== undefined) {
-        out[i] = hit;
-        taken.add(hit);
+    const columnNames = new Set(table);
+    for (const [index, name] of headers.entries()) {
+      if (columnNames.has(name) && !taken.has(name)) {
+        targets[index] = name;
+        taken.add(name);
       }
-    });
+    }
+    if (ci) {
+      const foldedNames = new Map<string, string | null>();
+      for (const name of columnNames) {
+        const key = name.toLowerCase();
+        foldedNames.set(key, foldedNames.has(key) ? null : name);
+      }
+      for (const [index, name] of headers.entries()) {
+        if (targets[index] !== null) continue;
+        const target = foldedNames.get(name.toLowerCase());
+        if (target === null) {
+          ambiguous.add(index);
+        } else if (target !== undefined && !taken.has(target)) {
+          targets[index] = target;
+          taken.add(target);
+        }
+      }
+    }
   }
   const byOrder =
     strategy === "order" || strategy === "nameAndOrder" || strategy === "nameAndOrderCi";
   if (byOrder) {
-    csv.forEach((_, i) => {
-      const t = table[i];
-      if (out[i] === null && t !== undefined && !taken.has(t)) {
-        out[i] = t;
-        taken.add(t);
+    for (const [index, name] of table.entries()) {
+      if (targets[index] === null && !ambiguous.has(index) && !taken.has(name)) {
+        targets[index] = name;
+        taken.add(name);
       }
-    });
+    }
   }
-  return out;
+  return { targets, ambiguousIndexes: [...ambiguous] };
+}
+
+/** A manually chosen target moves from its previous manual assignment to the new source. */
+export function assignColumnTarget(
+  overrides: Readonly<Record<number, string | null>>,
+  source: number,
+  target: string | null,
+): Record<number, string | null> {
+  const next = { ...overrides, [source]: target };
+  if (target !== null) {
+    for (const [key, assigned] of Object.entries(overrides)) {
+      const previousSource = Number(key);
+      if (previousSource !== source && assigned === target) next[previousSource] = null;
+    }
+  }
+  return next;
 }
 
 /**
@@ -217,7 +253,7 @@ export function loadCsvPrefs(s: StorageLike | null = storage()): CsvWizardPrefs 
     const r = raw as Record<string, unknown>;
     return {
       header: typeof r.header === "boolean" ? r.header : d.header,
-      quote: QUOTES.some((q) => q.value === r.quote) ? (r.quote as string) : d.quote,
+      quote: typeof r.quote === "string" && isPrintableAscii(r.quote) ? r.quote : d.quote,
       emptyAsNull: typeof r.emptyAsNull === "boolean" ? r.emptyAsNull : d.emptyAsNull,
       strategy: MATCH_STRATEGIES.some((m) => m.value === r.strategy)
         ? (r.strategy as MatchStrategy)

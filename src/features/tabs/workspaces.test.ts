@@ -9,6 +9,7 @@ import {
   moveWorkspace,
   railOrder,
   reorderWorkspaces,
+  showWorkspace,
   sortWorkspaces,
   stepWorkspace,
   workspaceEntries,
@@ -44,7 +45,7 @@ describe("stepWorkspace", () => {
 
 describe("workspaces", () => {
   beforeEach(() => {
-    useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: null, disconnecting: [] });
     const s = useConnectionsStore.getState();
     s.add(info("a", "Local Postgres", "tabler_dev"));
     s.add(info("b", "Shop MySQL", "shop"));
@@ -65,6 +66,21 @@ describe("workspaces", () => {
     expect(useUiStore.getState().view).toBe("workspace");
   });
 
+  it("cycles past a workspace while its Disconnect is pending", () => {
+    const connections = useConnectionsStore.getState();
+    connections.add(info("c", "Reporting", "warehouse"));
+    connections.setActive("a");
+    useConnectionsStore.setState({ disconnecting: ["b"] });
+
+    expect(railOrder()).toEqual(["a", "b", "c"]);
+    expect(showWorkspace("b")).toBe(false);
+    expect(useConnectionsStore.getState().activeId).toBe("a");
+    cycleWorkspace(1);
+    expect(useConnectionsStore.getState().activeId).toBe("c");
+    cycleWorkspace(-1);
+    expect(useConnectionsStore.getState().activeId).toBe("a");
+  });
+
   it("lists the open workspaces with their database and tab count, filtered", () => {
     const { order, byId } = useConnectionsStore.getState();
     const counts = new Map([["b", 3]]);
@@ -75,6 +91,8 @@ describe("workspaces", () => {
         color: null,
         driver: "postgres",
         database: "tabler_dev",
+        tag: null,
+        readOnly: false,
         tabCount: 0,
       },
       {
@@ -83,9 +101,15 @@ describe("workspaces", () => {
         color: null,
         driver: "postgres",
         database: "shop",
+        tag: null,
+        readOnly: false,
         tabCount: 3,
       },
     ]);
+    const tagged = workspaceEntries(order, byId, counts, "", (id) =>
+      id === "p-b" ? "production" : null,
+    );
+    expect(tagged.map((e) => e.tag)).toEqual([null, "production"]);
     expect(workspaceEntries(order, byId, counts, "SHOP").map((e) => e.connectionId)).toEqual(["b"]);
     expect(workspaceEntries(order, byId, counts, "local dev").map((e) => e.connectionId)).toEqual([
       "a",

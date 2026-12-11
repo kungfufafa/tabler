@@ -221,7 +221,12 @@ fn table(schema: Option<&str>, name: &str) -> ExportSource {
 }
 
 fn sql(text: &str) -> ExportSource {
-    ExportSource::Sql { sql: text.into() }
+    ExportSource::Sql {
+        sql: text.into(),
+        schema: None,
+        search_path: None,
+        database_target: None,
+    }
 }
 
 fn csv() -> ExportFormat {

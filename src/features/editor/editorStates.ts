@@ -19,7 +19,7 @@ import {
   type LanguageConfig,
 } from "./cmExtensions";
 import { dropAnchors, recordDocChanges } from "./docAnchors";
-import { isSplitKey } from "./split";
+import { baseTabId, isSplitKey, setSplitDraft } from "./split";
 
 /**
  * Each query tab keeps one CodeMirror `EditorState` for its whole life, so the document, the undo
@@ -83,11 +83,14 @@ function refreshActionKeymaps(): void {
 subscribeKeymap(refreshActionKeymaps);
 
 /**
- * Recomputes the tab's dirty flag from its document. A split pane (`splitKey`) is a scratch
- * editor: it never makes the tab dirty.
+ * Tracks the editor's unsaved work. The split pane's SQL is separate from the main editor's
+ * dirty flag, which controls saving the tab's file and autosaving its session draft.
  */
 export function syncDirty(tabId: string, doc: Text): void {
-  if (isSplitKey(tabId)) return;
+  if (isSplitKey(tabId)) {
+    setSplitDraft(baseTabId(tabId), doc.length > 0);
+    return;
+  }
   const saved = savedDocs.get(tabId) ?? Text.empty;
   useTabsStore.getState().setDirty(tabId, !doc.eq(saved));
 }
@@ -118,11 +121,17 @@ export function createEditorState(
   return EditorState.create({
     doc,
     selection: EditorSelection.cursor(0),
-    extensions: editorExtensions({
-      language: { ...languagePrefsOf(p), ...language },
-      prefs: editorPrefsOf(p),
-      onUpdate: onUpdate(tabId),
-    }),
+    extensions: [
+      editorExtensions({
+        language: { ...languagePrefsOf(p), ...language },
+        prefs: editorPrefsOf(p),
+        onUpdate: onUpdate(tabId),
+      }),
+      // The old view may still be mounted until React applies the move to the tab strip.
+      EditorState.changeFilter.of(
+        () => useTabsStore.getState().transferring?.tab.id !== baseTabId(tabId),
+      ),
+    ],
   });
 }
 
@@ -170,6 +179,7 @@ export function applyToEditor(
   tabId: string,
   make: (state: EditorState) => TransactionSpec | null,
 ): boolean {
+  if (useTabsStore.getState().transferring?.tab.id === baseTabId(tabId)) return false;
   const view = views.get(tabId);
   if (view) {
     const spec = make(view.state);
@@ -211,11 +221,27 @@ export function dropEditor(tabId: string): void {
   savedDocs.delete(tabId);
   views.delete(tabId);
   dropAnchors(tabId);
+  if (isSplitKey(tabId)) setSplitDraft(baseTabId(tabId), false);
 }
 
 /** Ids of every tab with editor state (for cleanup). */
 export function editorTabIds(): string[] {
   return [...new Set([...stored.keys(), ...views.keys(), ...savedDocs.keys()])];
+}
+
+let tabBarFocus: { tabId: string } | null = null;
+
+/** Leaves focus on the tab bar when keyboard navigation or closing a tab mounts a new editor. */
+export function keepTabBarFocusOnEditorMount(tabId: string): void {
+  const request = { tabId };
+  tabBarFocus = request;
+  requestAnimationFrame(() => {
+    if (tabBarFocus === request) tabBarFocus = null;
+  });
+}
+
+export function editorMountShouldFocus(editorKey: string): boolean {
+  return tabBarFocus?.tabId !== baseTabId(editorKey);
 }
 
 /** Focuses the tab's editor, optionally selecting a range and scrolling it into view. */

@@ -265,9 +265,14 @@ export function dropChange(state: UserState): UserChange {
   return { original: state, edited: null, password: null };
 }
 
-/** Databases the Database Privileges tab offers: the server's, plus any with grants. */
-export function privilegeDatabases(serverDatabases: readonly string[], state: UserState): string[] {
+/** Keep a grant-only database visible until its revocation is saved. */
+export function privilegeDatabases(
+  serverDatabases: readonly string[],
+  state: UserState,
+  original: UserState | null = null,
+): string[] {
   const names = new Set(serverDatabases);
   for (const p of state.databasePrivileges) names.add(p.object);
+  for (const p of original?.databasePrivileges ?? []) names.add(p.object);
   return [...names].sort((a, b) => a.localeCompare(b));
 }

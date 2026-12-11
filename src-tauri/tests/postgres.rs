@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
+use tabler_lib::commands::browse::browse_page;
 use tabler_lib::drivers::{ConnectTarget, DbSession, TxStatement, connect};
+use tabler_lib::types::browse::{BrowsePage, BrowseRequest, SortDir, SortSpec};
 use tabler_lib::types::profile::{ConnectionProfile, Driver, ProfileOptions, SslMode};
 use tabler_lib::types::schema::{TableKind, TableRef, ValueKind};
 use tabler_lib::types::value::Value;
@@ -511,6 +513,80 @@ async fn introspects_seeded_tables() {
     );
 
     session.close().await;
+}
+
+#[tokio::test]
+async fn grid_sorts_native_values_and_keeps_paged_ties_in_order() {
+    let Some(session) = open().await else {
+        return;
+    };
+    let name = format!(
+        "grid_order_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let table = TableRef::new(Some("public"), &name);
+    session
+        .execute(
+            &format!(
+                "CREATE TABLE public.{name} (id bigint PRIMARY KEY, bucket int, payload json, doc xml)"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let result = async {
+        session
+            .execute(
+                &format!(
+                    "INSERT INTO public.{name} VALUES \
+                     (13, 2, '{{\"z\":13}}', '<z/>'), (1, 2, '{{\"a\":1}}', '<a/>'), \
+                     (2, 1, '{{\"b\":2}}', '<b/>'), (10, 1, '{{\"c\":10}}', '<c/>'), \
+                     (11, 1, '{{\"d\":11}}', '<d/>'), (3, 2, '{{\"e\":3}}', '<e/>')"
+                ),
+                &[],
+            )
+            .await?;
+        let meta = session.table_meta(&table).await?;
+        let page = |column: &str, offset| BrowseRequest {
+            table: table.clone(),
+            columns: Some(vec!["id".into()]),
+            filter: None,
+            sort: vec![SortSpec {
+                column: column.into(),
+                dir: SortDir::Asc,
+                nulls: None,
+            }],
+            limit: 3,
+            offset,
+            cursor: None,
+        };
+        let ids = |page: BrowsePage| -> Vec<String> {
+            page.rows
+                .iter()
+                .map(|row| row[0].as_text().unwrap())
+                .collect()
+        };
+        Ok::<_, tabler_lib::error::AppError>((
+            ids(browse_page(session.as_ref(), &meta, &page("id", 0), None).await?),
+            ids(browse_page(session.as_ref(), &meta, &page("bucket", 0), None).await?),
+            ids(browse_page(session.as_ref(), &meta, &page("bucket", 3), None).await?),
+            ids(browse_page(session.as_ref(), &meta, &page("payload", 0), None).await?),
+            ids(browse_page(session.as_ref(), &meta, &page("doc", 0), None).await?),
+        ))
+    }
+    .await;
+    session
+        .execute(&format!("DROP TABLE public.{name}"), &[])
+        .await
+        .unwrap();
+    session.close().await;
+
+    let (numeric, first, next, json, xml) = result.unwrap();
+    assert_eq!(numeric, ["1", "2", "3"]);
+    assert_eq!(first, ["2", "10", "11"]);
+    assert_eq!(next, ["1", "3", "13"]);
+    assert_eq!(json, ["1", "2", "10"]);
+    assert_eq!(xml, ["1", "2", "10"]);
 }
 
 /// The inspector's "Load full value" on a view: views have no primary key and no `ctid`, so the

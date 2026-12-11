@@ -162,31 +162,31 @@ describe("SchemaTree", () => {
     });
   });
 
-  it("opens from the context menu: Open in New Tab, Open Structure", () => {
+  it("opens from the context menu: Open in new tab, Open structure", () => {
     renderTree({ scope: SCOPE, recent: ["public.tags"] });
     // The Recent row and the group row are both there.
     expect(screen.getAllByRole("button", { name: "tags" })).toHaveLength(2);
 
     fireEvent.click(row("users"));
     fireEvent.contextMenu(row("posts"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Open in New Tab" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in new tab" }));
     expect(opened()).toEqual([
       ["users", true],
       ["posts", false],
     ]);
 
     fireEvent.contextMenu(screen.getAllByRole("button", { name: "tags" })[0]!);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Open Structure" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open structure" }));
     expect(activeTab()).toMatchObject({ title: "tags", kind: "structure" });
     expect(activeTab()).not.toHaveProperty("preview");
     expect(recent()).toEqual(["public.tags", "public.posts", "public.users"]);
   });
 
-  it("Open in New Tab always opens another tab, so one table can sit in several tabs", () => {
+  it("Open in new tab always opens another tab, so one table can sit in several tabs", () => {
     renderTree({ scope: SCOPE });
     const openNew = (name: string) => {
       fireEvent.contextMenu(row(name));
-      fireEvent.click(screen.getByRole("menuitem", { name: "Open in New Tab" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Open in new tab" }));
     };
     openNew("posts");
     openNew("posts");

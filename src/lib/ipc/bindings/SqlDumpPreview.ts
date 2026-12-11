@@ -2,13 +2,21 @@
 import type { TextEncoding } from "./TextEncoding";
 
 /**
- * The start of a SQL dump, before "Continue".
+ * The start of a SQL dump, before "Import".
  */
 export type SqlDumpPreview = { path: string, fileName: string, 
 /**
  * Size of the file (compressed size for `.gz`).
  */
-size: number, compressed: boolean, encoding: TextEncoding, 
+size: number, compressed: boolean, 
+/**
+ * Revision checked when importing the previewed file.
+ */
+sourceRevision: string, encoding: TextEncoding, 
+/**
+ * The first 100,000 decoded characters, as plain SQL text.
+ */
+preview: string, 
 /**
  * The first statements, each cut to a few lines.
  */
@@ -17,6 +25,10 @@ statements: Array<string>,
  * The file has more statements than `statements`.
  */
 more: boolean, 
+/**
+ * The raw text preview ends at the 100,000 character limit.
+ */
+previewMore: boolean, 
 /**
  * Byte sequences of the previewed text that are not UTF-8 (decoded as Windows-1252).
  */

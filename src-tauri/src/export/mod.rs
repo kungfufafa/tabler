@@ -67,7 +67,9 @@ use crate::types::schema::{ColumnMeta, TableKind, TableMeta, ValueKind};
 use crate::types::value::{BYTES_PREVIEW_CAP, BytesValue, Value};
 
 use encoding::{Encoded, effective_encoding, html_charset};
-use file::{BlockingWrite, Compressed, CountingWriter, TempTarget, validate_target};
+use file::{
+    BlockingWrite, Compressed, CountingWriter, TempTarget, commit_targets, validate_target,
+};
 use structure::{ScriptTable, closing_text, context_for, script_layout};
 use writer::{FormatSpec, RowOut, RowWriter, SqlScript};
 
@@ -80,6 +82,9 @@ pub const PROGRESS_ROWS: u64 = 5000;
 /// that delivers nothing, or one the driver would otherwise drain to its end) is cancelled
 /// through its cancel handle.
 const CANCEL_GRACE: Duration = Duration::from_millis(300);
+/// A driver cancel can arrive too early or fail on its separate connection. Retry while the
+/// export still owns its worker statement and stop retrying as soon as that statement ends.
+const CANCEL_RETRY: Duration = Duration::from_secs(5);
 const FILE_BUFFER: usize = 256 * 1024;
 
 /// One column of the exported file and how a PostgreSQL text cell of it is decoded.
@@ -179,6 +184,10 @@ fn narrow_float(f: f64) -> f64 {
 pub struct ExportQuery {
     pub sql: String,
     pub params: Vec<Value>,
+    /// The schema from the editor run, if this query replays one.
+    schema: Option<String>,
+    /// Resolved namespace order when the editor script set its own path.
+    search_path: Option<Vec<String>>,
     /// Known output columns (table exports); `None` = take them from the result set.
     pub columns: Option<Vec<OutputColumn>>,
     /// For each extra column appended after the output columns: the output column whose large
@@ -194,9 +203,8 @@ pub struct ExportQuery {
 /// (`sql::export_select`). `skip_generated` leaves generated columns out when no explicit column
 /// list is given (INSERT exports cannot write them).
 ///
-/// A page (`offset` or `max_rows`) is ordered deterministically, so consecutive pages neither
-/// overlap nor miss rows: the sort, then the primary key; a table without a key by `rowid`
-/// (SQLite) or by every selected column.
+/// For a core dialect a page uses the browse order: the sort, then the primary key or the
+/// SQLite rowid, otherwise the source columns. The exported fields don't affect that order.
 #[allow(clippy::too_many_arguments)]
 pub fn table_query(
     dialect: impl Into<SqlDialect>,
@@ -246,9 +254,10 @@ pub fn table_query(
     };
     let limit = max_rows.map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX));
     let paged = offset > 0 || max_rows.is_some();
-    // The key breaks the ties of the sort (without a sort the select orders by it already).
+    // Core browse and export add key tie-breaks in the same builder. Extension exports supply
+    // their paged sort ties here (without a sort the select orders by the key already).
     let mut order: Vec<SortSpec> = sort.to_vec();
-    if paged && !sort.is_empty() {
+    if paged && !sort.is_empty() && matches!(dialect.resolve(), DialectRef::Ext(_)) {
         for key in &meta.primary_key {
             if !order.iter().any(|s| &s.column == key) {
                 order.push(SortSpec {
@@ -289,6 +298,8 @@ pub fn table_query(
     Ok(ExportQuery {
         sql: built.sql,
         params: built.params,
+        schema: None,
+        search_path: None,
         columns: Some(columns),
         blob_hex: built.blob_hex,
         identity_always,
@@ -311,6 +322,8 @@ pub fn sql_query(sql: &str, dialect: impl Into<SqlDialect>) -> Result<ExportQuer
             Ok(ExportQuery {
                 sql: one.sql.clone(),
                 params: Vec::new(),
+                schema: None,
+                search_path: None,
                 columns: None,
                 blob_hex: Vec::new(),
                 identity_always: false,
@@ -639,7 +652,23 @@ async fn stream_export(
     export_id: &str,
 ) -> Result<u64, AppError> {
     let slot = CancelSlot::default();
-    let stream = session.stream_query(&query.sql, &query.params, sink, slot.clone());
+    let stream = async {
+        use crate::sqlgen::search_path::ReplayNamespace;
+        let scope = query
+            .search_path
+            .as_deref()
+            .map(ReplayNamespace::SearchPath)
+            .or_else(|| query.schema.as_deref().map(ReplayNamespace::Schema));
+        if let Some(scope) = scope {
+            session
+                .stream_query_in_namespace(&query.sql, &query.params, scope, sink, slot.clone())
+                .await
+        } else {
+            session
+                .stream_query(&query.sql, &query.params, sink, slot.clone())
+                .await
+        }
+    };
     let watch = async {
         cancel.cancelled().await;
         // Usually the stream has ended by now: the sink stopped it and the driver cancelled a
@@ -647,16 +676,18 @@ async fn stream_export(
         // or the driver drains it because `cancel_safe_on_stop` refused it) is aborted on the
         // server: the user asked to stop, as in the SQL editor.
         tokio::time::sleep(CANCEL_GRACE).await;
-        if let Some(handle) = request_cancel(&slot)
-            && let Err(e) = session.cancel(handle).await
-        {
-            log::warn!("export {export_id}: cancel failed: {e}");
+        loop {
+            if let Some(handle) = request_cancel(&slot)
+                && let Err(e) = session.cancel(handle).await
+            {
+                log::warn!("export {export_id}: cancel failed: {e}");
+            }
+            tokio::time::sleep(CANCEL_RETRY).await;
         }
-        std::future::pending::<std::convert::Infallible>().await
     };
     tokio::select! {
         result = stream => result,
-        never = watch => match never {},
+        _ = watch => unreachable!("the cancel loop does not end"),
     }
 }
 
@@ -932,6 +963,9 @@ pub async fn run_export(
     mut progress: impl FnMut(ExportProgress) + Send,
     cancel: CancellationToken,
 ) -> Result<ExportResult, AppError> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
     let started = Instant::now();
     let dialect = export_dialect(session, &req.format)?;
     if let ExportSource::Sql { .. } = req.source {
@@ -968,7 +1002,17 @@ pub async fn run_export(
             )?;
             (Plan::Query(query), Some(table.name.as_str()))
         }
-        ExportSource::Sql { sql } => (Plan::Query(sql_query(sql, dialect)?), None),
+        ExportSource::Sql {
+            sql,
+            schema,
+            search_path,
+            ..
+        } => {
+            let mut query = sql_query(sql, dialect)?;
+            query.schema = schema.clone();
+            query.search_path = search_path.clone();
+            (Plan::Query(query), None)
+        }
         ExportSource::Rows {
             columns,
             rows,
@@ -1002,7 +1046,11 @@ pub async fn run_export(
             creates_table = true;
             Some(script_layout(
                 core,
-                &[ScriptTable { meta, context }],
+                &[ScriptTable {
+                    meta,
+                    context,
+                    flags: None,
+                }],
                 s,
                 true,
                 zone.as_deref(),
@@ -1068,11 +1116,12 @@ pub async fn run_export(
     // Every early return below drops `target`, which deletes the temporary file.
     let bytes = Arc::new(AtomicU64::new(0));
     let replaced = Arc::new(AtomicU64::new(0));
-    let mut out = Encoded::new(
+    let mut out = Encoded::for_export(
         Compressed::new(
             file_out(file, bytes.clone()),
             script.is_some_and(|s| s.gzip),
         ),
+        &req.format,
         text_encoding,
         replaced.clone(),
     );
@@ -1107,7 +1156,7 @@ pub async fn run_export(
             out.write_all(b"\n")?;
         }
         sync_file(out.finish()?.finish()?)?;
-        target.commit()
+        commit_targets([target], &cancel)
     })
     .await?;
 

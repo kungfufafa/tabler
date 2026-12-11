@@ -1,7 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAdminStore } from "@/features/admin/store";
+import { dropEditor, getEditorState, seedEditor } from "@/features/editor/editorStates";
 import { useDatabaseSwitchStore } from "@/features/sidebar/switchDatabase";
 import { ipc, type ConnectionInfo, type DatabaseInfo, type Driver } from "@/lib/ipc";
 import { profile } from "@/lib/ipc/mock/fixtures";
@@ -49,7 +51,9 @@ const databases: DatabaseInfo[] = ["app", "shop"].map((name) => ({
 function renderPalette(driver: Driver = "postgres", mode: PaletteMode = "databases") {
   useConnectionsStore.getState().add(info(driver));
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  qc.setQueryData(["profiles"], [profile({ id: "p1", name: "Local", driver })]);
+  const saved = profile({ id: "p1", name: "Local", driver });
+  qc.setQueryData(["profiles"], [saved]);
+  vi.spyOn(ipc.profiles, "get").mockResolvedValue(saved);
   qc.setQueryData(["databases", "c1"], databases);
   qc.setQueryData(
     ["schemas", "c1"],
@@ -117,6 +121,94 @@ describe("⌘K database list", () => {
     expect(useConnectionsStore.getState().byId.c1!.info.currentDatabase).toBe("app");
   });
 
+  it("opens an existing workspace from the database menu and keeps both query drafts", async () => {
+    const connect = vi.spyOn(ipc.connections, "connect");
+    const switchDatabase = vi.spyOn(ipc.connections, "switchDatabase");
+    renderPalette();
+
+    const opened = { ...info("postgres"), connectionId: "c2", currentDatabase: "shop" };
+    const { newQuery, activate } = useTabsStore.getState();
+    let sourceTab = "";
+    let destinationTab = "";
+    act(() => {
+      useConnectionsStore.getState().add(opened, { activate: false });
+      sourceTab = newQuery("c1");
+      destinationTab = newQuery("c2");
+      seedEditor(sourceTab, "select 'app draft';");
+      seedEditor(destinationTab, "select 'shop draft';");
+      activate(sourceTab);
+    });
+    cleanups.push(() => {
+      dropEditor(sourceTab);
+      dropEditor(destinationTab);
+    });
+
+    fireEvent.contextMenu(option("shop"));
+    expect(menuItems()).toEqual(["Open Existing Workspace", "Copy Name", "Rename…", "Drop…"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open Existing Workspace" }));
+
+    await waitFor(() => expect(useConnectionsStore.getState().activeId).toBe("c2"));
+    expect(useConnectionsStore.getState().byId.c1?.info.currentDatabase).toBe("app");
+    expect(useConnectionsStore.getState().byId.c2?.info.currentDatabase).toBe("shop");
+    expect(useTabsStore.getState().tabs).toEqual([
+      expect.objectContaining({ id: sourceTab, connectionId: "c1" }),
+      expect.objectContaining({ id: destinationTab, connectionId: "c2" }),
+    ]);
+    expect(getEditorState(sourceTab)?.doc.toString()).toBe("select 'app draft';");
+    expect(getEditorState(destinationTab)?.doc.toString()).toBe("select 'shop draft';");
+    expect(connect).not.toHaveBeenCalled();
+    expect(switchDatabase).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    "opens the requested database after its workspace finishes switching (success: %s)",
+    async (succeeds) => {
+      const shop = { ...info("postgres"), connectionId: "c2", currentDatabase: "shop" };
+      const replacement = { ...shop, connectionId: "c3" };
+      const reports = { ...shop, currentDatabase: "reports" };
+      const available = [...databases, { ...databases[1]!, name: "reports" }];
+      vi.spyOn(ipc.schema, "databases").mockResolvedValue(available);
+      const connect = vi.spyOn(ipc.connections, "connect").mockResolvedValue(replacement);
+      let finishSwitch!: (success: boolean) => void;
+      const changing = new Promise<ConnectionInfo>((resolve, reject) => {
+        finishSwitch = (success) =>
+          success ? resolve(reports) : reject(new Error("Database unavailable"));
+      });
+      const change = vi.spyOn(ipc.connections, "switchDatabase").mockReturnValue(changing);
+
+      renderPalette();
+      act(() => useConnectionsStore.getState().add(shop));
+      await waitFor(() => expect(option("reports")).toBeVisible());
+      fireEvent.contextMenu(option("reports"));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Open in Current Workspace" }));
+      await waitFor(() => expect(change).toHaveBeenCalledExactlyOnceWith("c2", "reports"));
+
+      try {
+        act(() => {
+          useConnectionsStore.getState().setActive("c1");
+          usePaletteStore.getState().toggle("databases");
+        });
+        fireEvent.doubleClick(option("shop"));
+
+        await waitFor(() => {
+          expect(useConnectionsStore.getState().activeId).toBe("c1");
+          expect(useDatabaseSwitchStore.getState().pending.c1).toBe("shop");
+        });
+        expect(connect).not.toHaveBeenCalled();
+      } finally {
+        await act(async () => finishSwitch(succeeds));
+      }
+
+      await waitFor(() =>
+        expect(useConnectionsStore.getState().activeId).toBe(succeeds ? "c3" : "c2"),
+      );
+      const { byId, activeId } = useConnectionsStore.getState();
+      expect(byId[activeId!]?.info.currentDatabase).toBe("shop");
+      if (succeeds) expect(connect).toHaveBeenCalledExactlyOnceWith("p1", null, "shop");
+      else expect(connect).not.toHaveBeenCalled();
+    },
+  );
+
   it("offers Open, Copy Name, Rename… and Drop… on right-click (PostgreSQL)", async () => {
     renderPalette();
     fireEvent.contextMenu(option("shop"));
@@ -181,6 +273,24 @@ describe("⌘K database list", () => {
         target: "shop",
       }),
     );
+  });
+
+  it.each([
+    ["New Database…", { panel: "createDatabase", connectionId: "c1" }],
+    ["Drop Database…", { panel: "dropDatabase", connectionId: "c1", target: "shop" }],
+  ])("activates the focused %s button with Enter", async (name, request) => {
+    const user = userEvent.setup();
+    const connect = vi.spyOn(ipc.connections, "connect").mockResolvedValue(info("postgres"));
+    const input = renderPalette();
+    await user.type(input, "shop");
+    await user.tab();
+    if (name === "Drop Database…") await user.tab();
+    expect(screen.getByRole("button", { name })).toHaveFocus();
+
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => expect(useAdminStore.getState().request).toEqual(request));
+    expect(connect).not.toHaveBeenCalled();
   });
 
   it("has no database admin for SQLite", () => {

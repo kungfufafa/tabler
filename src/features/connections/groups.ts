@@ -29,6 +29,7 @@ import {
 import { useMemo } from "react";
 import { toast } from "sonner";
 import { ipc, toIpcError, type ConnectionProfile } from "@/lib/ipc";
+import type { GroupDialogRequest } from "./ioStore";
 import { profileKeys } from "./useConnections";
 
 /**
@@ -189,6 +190,8 @@ export interface GroupRecord {
    */
   image: string | null;
 }
+
+export type GroupAppearanceChanges = Partial<Pick<GroupRecord, "icon" | "image">>;
 
 /**
  * The saved groups of a stored value: `{ path, icon, image }` records, or the plain names older
@@ -497,11 +500,47 @@ async function moveBack(ids: readonly string[], profiles: readonly ConnectionPro
   return ok;
 }
 
+/** Saves everything submitted by the group dialog with one settings write. */
+export async function saveGroup(
+  qc: QueryClient,
+  request: GroupDialogRequest,
+  path: string,
+  appearance: GroupAppearanceChanges,
+): Promise<void> {
+  if (appearance.image != null && !isGroupImage(appearance.image))
+    throw new Error("That is not an image Tabler can keep");
+  if (
+    request.kind !== "new" &&
+    request.group === path &&
+    appearance.icon === undefined &&
+    appearance.image === undefined
+  )
+    return;
+
+  const profiles = qc.getQueryData<ConnectionProfile[]>(profileKeys.all) ?? [];
+  const stored = await storedGroups(qc);
+  let plan: GroupPlan;
+  if (request.kind === "new") {
+    const groups = [...stored];
+    addGroup(groups, path);
+    plan = {
+      groups,
+      moves: request.moveIds.length > 0 ? [{ ids: request.moveIds, group: path }] : [],
+    };
+  } else {
+    plan = planRenameGroup(stored, profiles, request.group, path);
+  }
+  if (appearance.icon !== undefined) plan.groups = withIcon(plan.groups, path, appearance.icon);
+  if (appearance.image !== undefined) plan.groups = withImage(plan.groups, path, appearance.image);
+
+  try {
+    await applyGroupPlan(qc, plan, profiles);
+  } finally {
+    if (plan.moves.length > 0) void qc.invalidateQueries({ queryKey: profileKeys.all });
+  }
+}
+
 export interface GroupActions {
-  /** Saves the group `path` (subgroups: a path inside another group). */
-  create: (path: string, icon?: GroupIconId | null, image?: string | null) => Promise<boolean>;
-  /** Renames (or moves) the group to the path `to`; subgroups and connections follow. */
-  rename: (from: string, to: string) => Promise<boolean>;
   /** Moves the group into `newParent` ("" = top level). */
   move: (path: string, newParent: string) => Promise<boolean>;
   /**
@@ -509,9 +548,6 @@ export interface GroupActions {
    * that undoes it (the launcher's Undo toast), or null when it failed.
    */
   remove: (path: string) => Promise<(() => Promise<boolean>) | null>;
-  setIcon: (path: string, icon: GroupIconId | null) => Promise<boolean>;
-  /** Sets (or, with null, removes) the group's own image. */
-  setImage: (path: string, image: string | null) => Promise<boolean>;
   /** Moves profiles into `group` (null: no group). */
   moveTo: (ids: string[], group: string | null) => Promise<boolean>;
 }
@@ -544,13 +580,6 @@ export function useGroupActions(): GroupActions {
         await applyGroupPlan(qc, planRenameGroup(await storedGroups(qc), before, f, t), before);
       });
     return {
-      create: (path, icon = null, image = null) =>
-        attempt("Could not create the group", async () => {
-          const next = [...(await storedGroups(qc))];
-          addGroup(next, path, icon, isGroupImage(image) ? image : null);
-          await persistGroups(qc, next);
-        }),
-      rename,
       move: (path, newParent) => rename(path, childPath(newParent, leafName(path))),
       remove: async (path) => {
         const done: { undo?: GroupPlan } = {};
@@ -570,16 +599,6 @@ export function useGroupActions(): GroupActions {
             await applyGroupPlan(qc, undo, now);
           });
       },
-      setIcon: (path, icon) =>
-        attempt("Could not change the icon", async () => {
-          await persistGroups(qc, withIcon(await storedGroups(qc), path, icon));
-        }),
-      setImage: (path, image) =>
-        attempt("Could not change the image", async () => {
-          if (image !== null && !isGroupImage(image))
-            throw new Error("That is not an image Tabler can keep");
-          await persistGroups(qc, withImage(await storedGroups(qc), path, image));
-        }),
       moveTo: (ids, group) =>
         attempt("Could not move the connection", async () => {
           const g = normalizePath(group);

@@ -40,20 +40,20 @@ export function GroupCombobox({
   const [open, setOpen] = useState(false);
   /** What was typed since the list opened (null: nothing, so every group is listed). */
   const [query, setQuery] = useState<string | null>(null);
-  const [active, setActive] = useState(-1);
+  const [active, setActive] = useState<string | null>(null);
   const items = useMemo(() => groupSuggestions(groups, query), [groups, query]);
   const shown = open && items.length > 0;
-  const activeItem = shown && active >= 0 ? items[active] : undefined;
+  const activeIndex = shown && active !== null ? items.indexOf(active) : -1;
 
   const show = () => {
     setQuery(null);
-    setActive(-1);
+    setActive(null);
     setOpen(true);
   };
   const pick = (path: string) => {
     onChange(path);
     setOpen(false);
-    setActive(-1);
+    setActive(null);
   };
   const optionId = (i: number) => `${listId}-${i}`;
 
@@ -68,7 +68,7 @@ export function GroupCombobox({
             aria-expanded={shown}
             aria-controls={shown ? listId : undefined}
             aria-autocomplete="list"
-            aria-activedescendant={activeItem !== undefined ? optionId(active) : undefined}
+            aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}
             aria-invalid={invalid ? true : undefined}
             autoComplete="off"
             spellCheck={false}
@@ -78,7 +78,7 @@ export function GroupCombobox({
             onChange={(e) => {
               onChange(e.target.value);
               setQuery(e.target.value);
-              setActive(-1);
+              setActive(null);
               setOpen(true);
             }}
             onFocus={show}
@@ -88,6 +88,7 @@ export function GroupCombobox({
               onBlur?.();
             }}
             onKeyDown={(e) => {
+              if (e.defaultPrevented || e.nativeEvent.isComposing) return;
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
                 if (!shown) {
@@ -96,13 +97,17 @@ export function GroupCombobox({
                 }
                 const down = e.key === "ArrowDown";
                 const n = items.length;
-                setActive((i) => (down ? (i + 1) % n : i <= 0 ? n - 1 : i - 1));
+                setActive((path) => {
+                  const index = path === null ? -1 : items.indexOf(path);
+                  const next = down ? (index + 1) % n : index <= 0 ? n - 1 : index - 1;
+                  return items[next] ?? null;
+                });
                 return;
               }
-              if (e.key === "Enter" && activeItem !== undefined) {
-                // Picks the suggestion instead of submitting the form.
+              if (e.key === "Enter" && open && active !== null) {
+                // A refreshed list can remove the highlighted group. Wait for a new choice.
                 e.preventDefault();
-                pick(activeItem);
+                if (activeIndex >= 0) pick(active);
                 return;
               }
               if (e.key === "Escape" && shown) {
@@ -138,6 +143,9 @@ export function GroupCombobox({
         // Typing stays in the field.
         onOpenAutoFocus={(e) => e.preventDefault()}
         onCloseAutoFocus={(e) => e.preventDefault()}
+        onEscapeKeyDown={(e) => {
+          if (e.isComposing) e.preventDefault();
+        }}
         onInteractOutside={(e) => {
           if (e.target instanceof Node && input.current?.parentElement?.contains(e.target))
             e.preventDefault();
@@ -156,14 +164,14 @@ export function GroupCombobox({
                 key={path}
                 id={optionId(i)}
                 role="option"
-                aria-selected={i === active}
+                aria-selected={path === active}
                 title={path}
                 onMouseDown={(e) => e.preventDefault()}
-                onMouseEnter={() => setActive(i)}
+                onMouseEnter={() => setActive(path)}
                 onClick={() => pick(path)}
                 className={cn(
                   "flex h-7 min-w-0 cursor-default items-center gap-1.5 rounded-md px-2 text-xs",
-                  i === active && "bg-brand-soft",
+                  path === active && "bg-brand-soft",
                   path === value && "font-medium",
                 )}
                 // The whole tree is indented; filtered results show their full path instead.

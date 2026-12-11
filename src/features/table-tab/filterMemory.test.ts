@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { newFilterRow } from "@/stores/tableTabs";
 import {
   FILTER_MEMORY_KEY,
@@ -38,6 +38,45 @@ describe("filter memory", () => {
     // Nothing left to remember: forgotten.
     rememberFilters(key, { filters: [], conjunction: "and", visible: false });
     expect(recallFilters(key)).toBeNull();
+  });
+
+  it("reads and preserves filters written by another window after the first read", () => {
+    const first = {
+      filters: [newFilterRow("id", "eq", "1")],
+      conjunction: "and" as const,
+      visible: true,
+    };
+    const second = {
+      filters: [newFilterRow("id", "eq", "2")],
+      conjunction: "or" as const,
+      visible: false,
+    };
+    rememberFilters("first", first, 1);
+    expect(recallFilters("second")).toBeNull();
+    // A second window updated the shared settings while this window still had its first snapshot.
+    localStorage.setItem(FILTER_MEMORY_KEY, JSON.stringify({ second: { ...second, at: 2 } }));
+
+    expect(recallFilters("first")).toBeNull();
+    expect(recallFilters("second")).toEqual({ ...second, at: 2 });
+    rememberFilters("third", first, 3);
+    expect(JSON.parse(localStorage.getItem(FILTER_MEMORY_KEY)!)).toEqual({
+      second: { ...second, at: 2 },
+      third: { ...first, at: 3 },
+    });
+  });
+
+  it("keeps the current filters in memory when writing settings fails", () => {
+    rememberFilters("table", { filters: [], conjunction: "and", visible: true });
+    const filters = [newFilterRow("id", "eq", "7")];
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+      throw new Error("Storage full");
+    });
+    try {
+      rememberFilters("table", { filters, conjunction: "and", visible: true });
+      expect(recallFilters("table")?.filters).toEqual(filters);
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it("drops the oldest tables past the cap and ignores broken storage", () => {

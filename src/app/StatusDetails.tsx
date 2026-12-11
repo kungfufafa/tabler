@@ -7,12 +7,14 @@ import { TagPill } from "@/features/connections/badges";
 import { CustomColorSwatch } from "@/features/connections/CustomColorSwatch";
 import { profileKeys } from "@/features/connections/useConnections";
 import { openConnectionDialog } from "@/features/connections/store";
+import { DESCRIPTORS } from "@/features/drivers/catalog";
 import { actions } from "@/features/palette/actions";
 import { reconnectConnection, useReconnectInFlight } from "@/hooks/useConnectionEvents";
 import { toIpcError, type ConnectionProfile, type SessionDetails } from "@/lib/ipc";
+import { capturePickerFocus } from "@/lib/pickerFocus";
 import { ACCENT_PRESETS, accentColor, type AccentPreset } from "@/lib/theme";
 import { cn } from "@/lib/utils";
-import type { OpenConnection } from "@/stores/connections";
+import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
 import { connectedSince, sinceLabel } from "./connectedSince";
 import { databaseLabel } from "./connectionLabels";
 import { hostLabel, recolorConnection, tlsLabel, tunnelLabel } from "./statusDetailsModel";
@@ -121,8 +123,15 @@ export function StatusDetails({
   const at = connectedSince(info.connectionId);
   const tag = profile?.options.tag ?? null;
   const problem = conn.status === "lost" || conn.status === "reconnecting";
+  const file = DESCRIPTORS[info.driver].location === "file";
   return (
-    <div data-slot="status-details" className="flex flex-col gap-3 text-xs">
+    <div
+      data-slot="status-details"
+      role="group"
+      aria-label="Connection details"
+      tabIndex={-1}
+      className="focus-visible:outline-ring flex flex-col gap-3 rounded-sm text-xs outline-offset-2"
+    >
       <div className="flex min-w-0 items-center gap-2">
         <span
           aria-hidden
@@ -135,7 +144,7 @@ export function StatusDetails({
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
         <Row label="Server">{info.serverVersion || "—"}</Row>
         <Row label="User">{info.currentUser ?? "—"}</Row>
-        <Row label={info.driver === "sqlite" ? "File" : "Host"}>{hostLabel(profile) ?? "—"}</Row>
+        <Row label={file ? "File" : "Host"}>{hostLabel(profile) ?? "—"}</Row>
         {info.driver !== "sqlite" && <Row label="Database">{databaseLabel(info) || "—"}</Row>}
         <Row label="Schema">{conn.currentSchema ?? "—"}</Row>
         <Row label="Encoding">{details?.encoding ?? "…"}</Row>
@@ -181,8 +190,39 @@ export function StatusDetails({
 function ReconnectButton({ connectionId }: { connectionId: string }) {
   const qc = useQueryClient();
   const busy = useReconnectInFlight(connectionId);
+  const reconnect = (button: HTMLButtonElement) => {
+    const doc = button.ownerDocument;
+    const details = button.closest<HTMLElement>('[data-slot="status-details"]');
+    const initialReplacement = useConnectionsStore.getState().verifiedReplacement;
+    const restore =
+      doc.activeElement === button
+        ? capturePickerFocus(button, button.closest('[role="dialog"]'))
+        : null;
+    void reconnectConnection(connectionId, qc).then((outcome) => {
+      if (!restore) return;
+      doc.defaultView?.setTimeout(() => {
+        if (outcome === "failed" || outcome === "cancelled") {
+          if (!button.disabled) restore();
+          return;
+        }
+        // A successful reconnect removes the button while keeping the updated details open.
+        const { activeId, verifiedReplacement } = useConnectionsStore.getState();
+        const followed =
+          verifiedReplacement !== initialReplacement &&
+          verifiedReplacement?.previousId === connectionId &&
+          verifiedReplacement.connectionId === activeId;
+        if (
+          (activeId === connectionId || followed) &&
+          details?.isConnected &&
+          !button.isConnected &&
+          doc.activeElement === doc.body
+        )
+          details.focus({ preventScroll: true });
+      }, 0);
+    });
+  };
   return (
-    <Button size="xs" disabled={busy} onClick={() => void reconnectConnection(connectionId, qc)}>
+    <Button size="xs" disabled={busy} onClick={(event) => reconnect(event.currentTarget)}>
       {busy && <LoaderCircle className="animate-spin" aria-hidden />}
       {busy ? "Reconnecting…" : "Reconnect"}
     </Button>

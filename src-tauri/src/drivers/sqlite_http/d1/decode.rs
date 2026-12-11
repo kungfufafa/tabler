@@ -7,7 +7,9 @@
 //! comes back here as an exact `BigInt`.
 
 use crate::drivers::sqlite_http::catalog::Rows;
-use crate::drivers::sqlite_http::value::{bytes_value, inserts, result_column, text_value};
+use crate::drivers::sqlite_http::value::{
+    bytes_value, inserts, integer_value, result_column, text_value,
+};
 use crate::error::AppError;
 use crate::types::query::{ExecOutcome, ResultSet};
 use crate::types::schema::ValueKind;
@@ -92,10 +94,9 @@ pub fn decode_cell(v: &serde_json::Value, kind: ValueKind, full: bool) -> Value 
         J::Number(n) => {
             if let Some(i) = n.as_i64() {
                 match kind {
-                    ValueKind::Bool => Value::Bool(i != 0),
                     // A whole REAL, which JavaScript prints without a fraction.
                     ValueKind::Float => Value::Float(i as f64),
-                    _ => Value::from_i64(i),
+                    _ => integer_value(i, kind),
                 }
             } else if let Some(u) = n.as_u64() {
                 Value::from_u64(u)

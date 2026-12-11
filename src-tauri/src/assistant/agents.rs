@@ -1,5 +1,5 @@
-//! Agent CLIs as assistant providers, the way TablePlus drives them (not ACP: each CLI speaks
-//! its own protocol):
+//! Agent CLIs as assistant providers, the way TablePlus drives them: each uses its native process
+//! protocol:
 //!
 //! - **Claude Code**: one `claude -p --output-format stream-json` process per reply. Its built-in
 //!   tools are off (`--tools ""`), only Tabler's MCP tools are allowed (`--allowedTools`,
@@ -8,8 +8,11 @@
 //! - **Codex**: `codex app-server` (JSON-RPC 2.0 over stdio): `initialize`, `thread/start` with a
 //!   read-only sandbox, `turn/start`, streamed `item/agentMessage/delta`, `turn/completed`,
 //!   `turn/interrupt` on Stop; every shell command or file change it asks for is declined.
+//! - **GitHub Copilot**: `copilot --acp --stdio` (Agent Client Protocol over NDJSON): each reply
+//!   gets a new session and the request-scoped Tabler MCP endpoint; only Tabler's own approval
+//!   and Safe Mode gates can execute database operations.
 //!
-//! Both reach the database only through the request's MCP endpoint (`mcp_http`), whose calls go
+//! All CLI providers reach the database only through the request's MCP endpoint (`mcp_http`), whose calls go
 //! through the renderer's approval and the connection's safe mode.
 
 use std::path::{Path, PathBuf};
@@ -41,6 +44,26 @@ pub const CODEX_MODELS: &[&str] = &[
 ];
 /// Codex reasoning efforts.
 pub const CODEX_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+/// Models currently listed by GitHub Copilot CLI; arbitrary IDs remain accepted by the CLI.
+pub const COPILOT_MODELS: &[&str] = &[
+    "default",
+    "auto",
+    "claude-sonnet-5.5",
+    "claude-opus-5.5",
+    "claude-haiku-5.5",
+    "claude-haiku-4.5",
+    "gpt-5.4",
+    "gpt-5.3-codex",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6.2-astra",
+    "gpt-6-astra",
+    "gpt-6-luna",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+];
 /// The environment variable Codex reads the MCP bearer token from.
 const CODEX_TOKEN_ENV: &str = "TABLER_MCP_TOKEN";
 /// Codex's time limit for one MCP tool call: the user's approval plus the query, with room.
@@ -52,14 +75,18 @@ const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 fn program(provider: AssistantProvider) -> &'static str {
     match provider {
         AssistantProvider::Codex => "codex",
-        _ => "claude",
+        AssistantProvider::Copilot => "copilot",
+        AssistantProvider::ClaudeCode => "claude",
+        _ => unreachable!("only CLI providers have an executable"),
     }
 }
 
 pub fn label(provider: AssistantProvider) -> &'static str {
     match provider {
         AssistantProvider::Codex => "Codex",
-        _ => "Claude Code",
+        AssistantProvider::Copilot => "GitHub Copilot",
+        AssistantProvider::ClaudeCode => "Claude Code",
+        _ => unreachable!("only CLI providers have an agent label"),
     }
 }
 
@@ -133,23 +160,40 @@ fn extra_dirs() -> Vec<PathBuf> {
             dirs.extend(version_manager_dirs(&h));
         }
     }
-    if cfg!(windows) {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            dirs.push(PathBuf::from(appdata).join("npm"));
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(&local).join("Programs").join("claude"));
-            dirs.push(PathBuf::from(&local).join("Volta").join("bin"));
-            dirs.push(PathBuf::from(&local).join("Microsoft").join("WindowsApps"));
-        }
-        if let Some(pf) = std::env::var_os("ProgramFiles") {
-            dirs.push(PathBuf::from(pf).join("nodejs"));
-        }
-    } else {
+    #[cfg(windows)]
+    dirs.extend(windows_install_dirs(
+        std::env::var_os("APPDATA").as_deref().map(Path::new),
+        std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+        std::env::var_os("ProgramFiles").as_deref().map(Path::new),
+    ));
+    #[cfg(not(windows))]
+    {
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/usr/bin"));
         dirs.push(PathBuf::from("/snap/bin"));
+    }
+    dirs
+}
+
+#[cfg(windows)]
+fn windows_install_dirs(
+    appdata: Option<&Path>,
+    local_appdata: Option<&Path>,
+    program_files: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(appdata) = appdata {
+        dirs.push(appdata.join("npm"));
+    }
+    if let Some(local) = local_appdata {
+        dirs.push(local.join("Programs").join("claude"));
+        dirs.push(local.join("Volta").join("bin"));
+        dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+        dirs.push(local.join("Microsoft").join("WindowsApps"));
+    }
+    if let Some(pf) = program_files {
+        dirs.push(pf.join("nodejs"));
     }
     dirs
 }
@@ -351,14 +395,21 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub fn command(exe: &Path, args: &[String], dirs: &[PathBuf]) -> Command {
     let mut cmd = if cfg!(windows) && is_script(exe) {
         let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
-        let mut line = cmd_quote(&exe.to_string_lossy());
-        for a in args {
-            line.push(' ');
-            line.push_str(&cmd_quote(a));
-        }
         let mut c = Command::new(comspec);
+        // cmd expands environment references even inside quotes. It does not expand the `%`
+        // tokens in a value substituted this way. Store the quotes with the values so empty
+        // arguments survive too. `/v:off` also keeps literal exclamation marks.
+        c.env("TABLER_SHIM_EXE", cmd_quote(&exe.to_string_lossy()));
+        let mut line = "%TABLER_SHIM_EXE%".to_string();
+        for (index, arg) in args.iter().enumerate() {
+            let name = format!("TABLER_SHIM_ARG_{index}");
+            c.env(&name, cmd_quote(arg));
+            line.push_str(" %");
+            line.push_str(&name);
+            line.push('%');
+        }
         #[cfg(windows)]
-        c.raw_arg(format!("/d /s /c \"chcp 65001>nul & {line}\""));
+        c.raw_arg(format!("/d /s /v:off /c \"chcp 65001>nul & {line}\""));
         #[cfg(not(windows))]
         c.arg(line);
         c
@@ -403,35 +454,51 @@ pub async fn kill_tree(child: &mut Child) {
     let _ = child.wait().await;
 }
 
-/// Runs `exe args` to completion (status checks): whether it succeeded, and stdout + stderr.
-/// A run past the time limit is killed with everything it started.
-async fn run_short(exe: &Path, args: &[&str], dirs: &[PathBuf]) -> Option<(bool, String)> {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let mut cmd = command(exe, &args, dirs);
+/// Captures an invocation, returning `None` after killing a process that hits its deadline.
+pub(crate) async fn run_bounded(
+    exe: &Path,
+    args: &[String],
+    dirs: &[PathBuf],
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    let mut cmd = command(exe, args, dirs);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
+    let mut child = cmd.spawn()?;
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        kill_tree(&mut child).await;
+        return Err(std::io::Error::other("child process has no output pipes"));
+    };
     let read = async {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let _ = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
-        let status = child.wait().await;
-        (status, out, err)
+        let status = child.wait().await?;
+        Ok(Some(std::process::Output {
+            status,
+            stdout: out,
+            stderr: err,
+        }))
     };
-    let done = tokio::time::timeout(Duration::from_secs(15), read).await;
-    let (status, out, err) = match done {
-        Ok(r) => r,
+    match tokio::time::timeout(timeout, read).await {
+        Ok(result) => result,
         Err(_) => {
             kill_tree(&mut child).await;
-            return None;
+            Ok(None)
         }
-    };
-    let mut text = String::from_utf8_lossy(&out).into_owned();
-    text.push_str(&String::from_utf8_lossy(&err));
-    Some((status.ok()?.success(), text.trim().to_string()))
+    }
+}
+
+/// Runs `exe args` to completion (status checks): whether it succeeded, and stdout + stderr.
+async fn run_short(exe: &Path, args: &[&str], dirs: &[PathBuf]) -> Option<(bool, String)> {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let out = run_bounded(exe, &args, dirs, Duration::from_secs(15))
+        .await
+        .ok()??;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Some((out.status.success(), text.trim().to_string()))
 }
 
 /// Interprets the output of `claude auth status --text` / `codex login status`.
@@ -457,6 +524,7 @@ pub fn login_state(success: bool, output: &str) -> (Option<bool>, String) {
 pub async fn status(provider: AssistantProvider, chosen: Option<&str>) -> AssistantAgentStatus {
     let models: Vec<String> = match provider {
         AssistantProvider::Codex => CODEX_MODELS.iter().map(|s| s.to_string()).collect(),
+        AssistantProvider::Copilot => COPILOT_MODELS.iter().map(|s| s.to_string()).collect(),
         _ => CLAUDE_CODE_MODELS.iter().map(|s| s.to_string()).collect(),
     };
     let dirs = search_dirs().await;
@@ -468,6 +536,9 @@ pub async fn status(provider: AssistantProvider, chosen: Option<&str>) -> Assist
                 AssistantProvider::Codex => {
                     "Codex CLI not found. Install it (npm i -g @openai/codex) or choose its path."
                         .to_string()
+                }
+                AssistantProvider::Copilot => {
+                    "GitHub Copilot CLI not found. Install it or choose its path.".to_string()
                 }
                 _ => "Claude Code not found. Install it or choose its path.".to_string(),
             }
@@ -499,9 +570,11 @@ pub async fn status(provider: AssistantProvider, chosen: Option<&str>) -> Assist
     }
     let check: &[&str] = match provider {
         AssistantProvider::Codex => &["login", "status"],
+        AssistantProvider::Copilot => &["-p", "/user show", "--silent", "--no-auto-update"],
         _ => &["auth", "status", "--text"],
     };
     let (logged_in, message) = match run_short(&exe, check, &dirs).await {
+        Some((ok, out)) if provider == AssistantProvider::Copilot => copilot_login_state(ok, &out),
         Some((ok, out)) => login_state(ok, &out),
         None => (None, "Installed".into()),
     };
@@ -514,6 +587,26 @@ pub async fn status(provider: AssistantProvider, chosen: Option<&str>) -> Assist
         message,
         models,
     }
+}
+
+/// Copilot's read-only `/user show` command does not call a model; distinguish its signed-out
+/// response from an unavailable account/status check.
+fn copilot_login_state(success: bool, output: &str) -> (Option<bool>, String) {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("not logged in")
+        || lower.contains("no authentication information")
+        || lower.contains("no accounts are signed in")
+    {
+        return (Some(false), "Not signed in to GitHub Copilot".into());
+    }
+    if success && !output.trim().is_empty() {
+        let first = output.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        return (Some(true), first.trim().to_string());
+    }
+    (
+        None,
+        "Installed; sign-in is checked when you connect".into(),
+    )
 }
 
 /// The first `https://` URL in the CLI's output (the sign-in page it asks to open).
@@ -540,17 +633,18 @@ pub async fn login(
         .ok_or_else(|| format!("{} was not found", label(provider)))?;
     let args: Vec<String> = match provider {
         AssistantProvider::Codex => vec!["login".into()],
+        AssistantProvider::Copilot => vec!["login".into(), "--web-flow".into()],
         _ => vec!["auth".into(), "login".into()],
     };
     #[cfg(windows)]
     {
         // `start` opens a console with its own input and output; in it `cmd /k call` runs the
         // CLI (an .exe or an npm .cmd shim alike) and keeps the window open to read the outcome.
-        // The arguments are fixed words ("auth", "login"), passed unquoted so that no cmd.exe
-        // quote stripping applies to them.
+        // The arguments are fixed CLI words and flags, passed unquoted so no cmd.exe quote
+        // stripping applies to them.
         debug_assert!(
             args.iter()
-                .all(|a| a.chars().all(|c| c.is_ascii_alphanumeric()))
+                .all(|a| a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         );
         let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
         let mut line = format!(
@@ -581,7 +675,7 @@ pub async fn login(
         }
         Ok(AssistantAgentLogin {
             url: None,
-            message: "Finish signing in in the window that opened, close it, then press Refresh."
+            message: "Complete sign-in in the browser, close the CLI window, then press Refresh."
                 .into(),
         })
     }
@@ -771,7 +865,13 @@ pub async fn run(
         AssistantProvider::Codex => {
             run_codex(&exe, &dirs, &workdir, config, prompt, mcp, emit, cancel).await
         }
-        _ => run_claude(&exe, &dirs, &workdir, config, prompt, mcp, emit, cancel).await,
+        AssistantProvider::Copilot => {
+            run_copilot(&exe, &dirs, &workdir, config, prompt, mcp, emit, cancel).await
+        }
+        AssistantProvider::ClaudeCode => {
+            run_claude(&exe, &dirs, &workdir, config, prompt, mcp, emit, cancel).await
+        }
+        _ => unreachable!("HTTP providers are handled before the CLI runner"),
     }
 }
 
@@ -1415,6 +1515,301 @@ async fn run_codex(
     })
 }
 
+/// One reply from the GitHub Copilot CLI over ACP. Only the request-scoped Tabler MCP server is
+/// auto-allowed; it still waits for Tabler's own safe-mode and user-approval decisions before it
+/// can reach a database. Filesystem, shell, URL, memory, and sub-agent tools are denied.
+#[allow(clippy::too_many_arguments)]
+async fn run_copilot(
+    exe: &Path,
+    dirs: &[PathBuf],
+    workdir: &PrivateDir,
+    config: &AssistantProviderConfig,
+    prompt: &str,
+    mcp: Option<&McpHttp>,
+    emit: &(dyn Fn(AssistantEvent) + Send + Sync),
+    cancel: &CancellationToken,
+) -> AssistantChatResult {
+    let mut args: Vec<String> = [
+        "--acp",
+        "--stdio",
+        "--disable-builtin-mcps",
+        "--deny-tool=shell",
+        "--deny-tool=read",
+        "--deny-tool=write",
+        "--deny-tool=url",
+        "--deny-tool=memory",
+        "--deny-tool=task",
+        "--no-ask-user",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let model = config.model.trim();
+    if !model.is_empty() && model != "default" {
+        args.push("--model".into());
+        args.push(model.to_string());
+    }
+    if mcp.is_some() {
+        // The MCP endpoint's ToolRunner still performs every database permission check.
+        args.push("--allow-tool=tabler".into());
+    }
+
+    let mut cmd = command(exe, &args, dirs);
+    cmd.current_dir(&workdir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return spawn_failure(config.provider, e),
+    };
+    let stderr = child.stderr.take().map(|e| tokio::spawn(read_tail(e)));
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let mut rpc = Rpc {
+        stdin: child.stdin.take().expect("stdin is piped"),
+        next: 0,
+    };
+    emit(AssistantEvent::Thinking);
+
+    let init_id = match rpc
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {
+                    "name": "tabler",
+                    "title": "Tabler",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+            }),
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            kill_tree(&mut child).await;
+            return spawn_failure(config.provider, e);
+        }
+    };
+
+    #[derive(Clone, Copy)]
+    enum Phase {
+        Initialize(u64),
+        Session(u64),
+        Prompt(u64),
+    }
+    let mut phase = Phase::Initialize(init_id);
+    let mut session_id = String::new();
+    let mut result: Option<AssistantChatResult> = None;
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::new();
+
+    loop {
+        buf.clear();
+        let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64);
+        let read = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if !session_id.is_empty() {
+                    let _ = rpc.send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": session_id },
+                    })).await;
+                }
+                break;
+            }
+            r = limited.read_until(b'\n', &mut buf) => r,
+        };
+        let line = match read {
+            Ok(0) | Err(_) => break,
+            Ok(_) => String::from_utf8_lossy(&buf).into_owned(),
+        };
+        let Ok(msg) = serde_json::from_str::<Json>(line.trim()) else {
+            continue;
+        };
+
+        let method = msg.get("method").and_then(Json::as_str);
+        match (msg.get("id"), method) {
+            // ACP client requests are never approved here. Database tools are MCP calls handled
+            // by Tabler's server; any other permission request is refused.
+            (Some(id), Some("session/request_permission")) => {
+                let _ = rpc
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "outcome": { "outcome": "cancelled" } },
+                    }))
+                    .await;
+            }
+            (Some(id), Some(other)) => {
+                let _ = rpc
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("Unsupported ACP request: {other}") },
+                    }))
+                    .await;
+            }
+            // ACP streams assistant text before its prompt response.
+            (None, Some("session/update")) => {
+                let update = &msg["params"]["update"];
+                match update["sessionUpdate"].as_str().unwrap_or("") {
+                    "agent_message_chunk" if update["content"]["type"].as_str() == Some("text") => {
+                        if let Some(text) =
+                            update["content"]["text"].as_str().filter(|s| !s.is_empty())
+                        {
+                            emit(AssistantEvent::Delta {
+                                text: text.to_string(),
+                            });
+                        }
+                    }
+                    "agent_thought_chunk" => emit(AssistantEvent::Thinking),
+                    "notice" => {
+                        if let Some(message) = update["content"]["text"].as_str() {
+                            emit(AssistantEvent::Notice {
+                                message: message.to_string(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Responses to the requests we sent above.
+            (Some(id), None) if id.as_u64().is_some() => {
+                let id = id.as_u64().unwrap_or_default();
+                if let Some(error) = msg.get("error") {
+                    let message = error["message"]
+                        .as_str()
+                        .unwrap_or("GitHub Copilot CLI returned an ACP error")
+                        .to_string();
+                    result = Some(failure(classify_cli_error(&message), message));
+                    break;
+                }
+                let value = &msg["result"];
+                match phase {
+                    Phase::Initialize(want) if id == want => {
+                        let supports_http = value["agentCapabilities"]["mcpCapabilities"]["http"]
+                            .as_bool()
+                            == Some(true);
+                        if mcp.is_some() && !supports_http {
+                            result = Some(failure(
+                                AssistantFailureKind::Config,
+                                "This Copilot CLI ACP server does not support HTTP MCP tools. Update GitHub Copilot CLI and try again.",
+                            ));
+                            break;
+                        }
+                        let servers = mcp
+                            .map(|server| {
+                                vec![json!({
+                                    "type": "http",
+                                    "name": SERVER_NAME,
+                                    "url": server.url,
+                                    "headers": [{
+                                        "name": "Authorization",
+                                        "value": format!("Bearer {}", server.token),
+                                    }],
+                                })]
+                            })
+                            .unwrap_or_default();
+                        match rpc
+                            .request(
+                                "session/new",
+                                json!({ "cwd": workdir.0, "mcpServers": servers }),
+                            )
+                            .await
+                        {
+                            Ok(next) => phase = Phase::Session(next),
+                            Err(e) => {
+                                result = Some(spawn_failure(config.provider, e));
+                                break;
+                            }
+                        }
+                    }
+                    Phase::Session(want) if id == want => {
+                        session_id = value["sessionId"].as_str().unwrap_or("").to_string();
+                        if session_id.is_empty() {
+                            result = Some(failure(
+                                AssistantFailureKind::Other,
+                                "GitHub Copilot CLI did not return an ACP session ID.",
+                            ));
+                            break;
+                        }
+                        match rpc
+                            .request(
+                                "session/prompt",
+                                json!({
+                                    "sessionId": session_id,
+                                    "prompt": [{ "type": "text", "text": prompt }],
+                                }),
+                            )
+                            .await
+                        {
+                            Ok(next) => phase = Phase::Prompt(next),
+                            Err(e) => {
+                                result = Some(spawn_failure(config.provider, e));
+                                break;
+                            }
+                        }
+                    }
+                    Phase::Prompt(want) if id == want => {
+                        let stop = value["stopReason"].as_str().unwrap_or("end_turn");
+                        result = Some(if stop == "cancelled" {
+                            AssistantChatResult {
+                                stop_reason: Some(stop.to_string()),
+                                cancelled: true,
+                                error: None,
+                            }
+                        } else {
+                            AssistantChatResult {
+                                stop_reason: Some(stop.to_string()),
+                                cancelled: false,
+                                error: None,
+                            }
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let interrupted = cancel.is_cancelled();
+    drop(rpc);
+    if interrupted {
+        kill_tree(&mut child).await;
+        return AssistantChatResult {
+            stop_reason: None,
+            cancelled: true,
+            error: None,
+        };
+    }
+    if tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .is_err()
+    {
+        kill_tree(&mut child).await;
+    }
+    let tail = match stderr {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    result.unwrap_or_else(|| {
+        failure(
+            AssistantFailureKind::Other,
+            format!(
+                "GitHub Copilot CLI stopped before the reply finished. {}",
+                tail.trim()
+            )
+            .trim()
+            .to_string(),
+        )
+    })
+}
+
 /// A new folder only its owner can enter (0700 on unix), removed when dropped.
 pub struct PrivateDir(pub PathBuf);
 
@@ -1615,6 +2010,68 @@ mod tests {
             parts.iter().filter(|p| **p == bin).count(),
             1,
             "no duplicates"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cli_search_prefers_path_and_falls_back_to_install_locations() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path_dir = scratch.path().join("path tools");
+        let appdata = scratch.path().join("roaming data");
+        let local = scratch.path().join("local data");
+        let dirs = std::iter::once(path_dir.clone())
+            .chain(windows_install_dirs(Some(&appdata), Some(&local), None))
+            .collect::<Vec<_>>();
+        let preferred = path_dir.join("codex.exe");
+        let npm = appdata.join("npm").join("codex.cmd");
+        let winget = local
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Links")
+            .join("claude.exe");
+        for path in [&preferred, &npm, &winget] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        assert_eq!(
+            find_in(AssistantProvider::Codex, None, &dirs).as_ref(),
+            Some(&preferred)
+        );
+        assert_eq!(
+            find_in(AssistantProvider::ClaudeCode, None, &dirs),
+            Some(winget)
+        );
+        std::fs::remove_file(&preferred).unwrap();
+        assert_eq!(find_in(AssistantProvider::Codex, None, &dirs), Some(npm));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cli_shim_preserves_empty_quoted_and_unicode_arguments() {
+        let scratch = tempfile::tempdir().unwrap();
+        let shim = scratch.path().join("argument probe.cmd");
+        std::fs::write(
+            &shim,
+            b"@echo off\r\necho(empty=%1\r\necho(quote=%2\r\necho(unicode=%~3\r\n",
+        )
+        .unwrap();
+        let root = std::env::var_os("SystemRoot").expect("Windows system root");
+        let dirs = [Path::new(&root).join("System32")];
+        let args = ["", "\"value\"", "星"].map(str::to_owned);
+        let out = run_bounded(&shim, &args, &dirs, Duration::from_secs(15))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            [r#"empty="""#, r#"quote="""value""""#, "unicode=星"]
         );
     }
 

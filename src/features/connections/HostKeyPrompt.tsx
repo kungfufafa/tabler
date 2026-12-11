@@ -1,5 +1,6 @@
 import { Check, Copy, ShieldAlert, ShieldQuestion } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -79,9 +80,11 @@ function Fingerprint({
 function UnknownKey({
   request,
   onAnswer,
+  safeActionRef,
 }: {
   request: HostKeyPromptRequest;
   onAnswer: (id: number, decision: HostKeyDecision | null) => void;
+  safeActionRef: RefObject<HTMLButtonElement | null>;
 }) {
   const [persist, setPersist] = useState(false);
   const verb = request.purpose === "test" ? "Test" : "Connect";
@@ -111,7 +114,9 @@ function UnknownKey({
         Also add to <span className="font-mono">~/.ssh/known_hosts</span>
       </label>
       <AlertDialogFooter>
-        <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+        <AlertDialogCancel ref={safeActionRef} size="sm">
+          Cancel
+        </AlertDialogCancel>
         <AlertDialogAction size="sm" onClick={() => onAnswer(request.id, { persist })}>
           Trust and {verb}
         </AlertDialogAction>
@@ -120,7 +125,13 @@ function UnknownKey({
   );
 }
 
-function ChangedKey({ request }: { request: HostKeyPromptRequest }) {
+function ChangedKey({
+  request,
+  safeActionRef,
+}: {
+  request: HostKeyPromptRequest;
+  safeActionRef: RefObject<HTMLButtonElement | null>;
+}) {
   return (
     <>
       <AlertDialogHeader>
@@ -153,7 +164,9 @@ function ChangedKey({ request }: { request: HostKeyPromptRequest }) {
         </code>
       </div>
       <AlertDialogFooter>
-        <AlertDialogCancel size="sm">Close</AlertDialogCancel>
+        <AlertDialogCancel ref={safeActionRef} size="sm">
+          Close
+        </AlertDialogCancel>
       </AlertDialogFooter>
     </>
   );
@@ -174,28 +187,107 @@ export function HostKeyPrompt({
   const [last, setLast] = useState(request);
   if (request && request !== last) setLast(request);
   const shown = request ?? last;
+  const promptRequest = request;
+  const requestId = promptRequest?.id;
+  const previousRequestId = useRef(requestId);
+  const safeActionRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    // Radix focuses Cancel on open. A queued prompt can replace the content without opening again.
+    if (
+      requestId !== undefined &&
+      previousRequestId.current !== undefined &&
+      requestId !== previousRequestId.current
+    ) {
+      safeActionRef.current?.focus();
+    }
+    previousRequestId.current = requestId;
+  }, [requestId]);
+  const verb = shown?.purpose === "test" ? "Test" : "Connect";
   return (
-    <AlertDialog
-      open={request !== null}
-      onOpenChange={(open) => {
-        if (!open && request) onAnswer(request.id, null);
+    <NativePromptGate
+      requestId={promptRequest ? `host-key:${promptRequest.id}` : null}
+      spec={
+        promptRequest
+          ? {
+              title: promptRequest.changed ? "SSH host key has changed" : "Unknown SSH host",
+              message: promptRequest.changed
+                ? `The key presented by ${hostPort(promptRequest)} does not match the one trusted before. Someone could be eavesdropping on you, or the server's host key was replaced.${promptRequest.label ? ` ${promptRequest.label} was not opened.` : ""}`
+                : `The authenticity of host ${hostPort(promptRequest)} cannot be established${promptRequest.label ? ` (${promptRequest.label})` : ""}. Make sure the fingerprint matches the server's before you trust it.`,
+              details: [
+                {
+                  label: `${keyTypeLabel(promptRequest.keyType)} key fingerprint${promptRequest.changed ? " offered by the server" : ""}`,
+                  text: promptRequest.fingerprint,
+                  copy: true,
+                },
+                ...(promptRequest.changed
+                  ? [
+                      {
+                        label: "Remove the old known_hosts entry after verifying the new key",
+                        text: `ssh-keygen -R ${knownHostsName(promptRequest)}`,
+                      },
+                    ]
+                  : []),
+              ],
+              ...(promptRequest.changed
+                ? {}
+                : {
+                    fields: [
+                      {
+                        id: "persist",
+                        label: "Also add to ~/.ssh/known_hosts",
+                        type: "checkbox" as const,
+                        value: false,
+                      },
+                    ],
+                  }),
+              defaultButtonId: promptRequest.changed ? "close" : "cancel",
+              focusDefaultButton: !promptRequest.changed,
+              buttons: promptRequest.changed
+                ? [{ id: "close", label: "Close", variant: "outline" as const }]
+                : [
+                    { id: "cancel", label: "Cancel", variant: "outline" as const },
+                    { id: "trust", label: `Trust and ${verb}` },
+                  ],
+              width: 540,
+              height: promptRequest.changed ? 380 : 340,
+            }
+          : null
+      }
+      onResult={(result) => {
+        if (!promptRequest) return;
+        onAnswer(
+          promptRequest.id,
+          result?.buttonId === "trust" ? { persist: result.values.persist === true } : null,
+        );
       }}
     >
-      <AlertDialogContent
-        className={cn(
-          // One track that never grows past the dialog's width, whatever its content.
-          "grid-cols-1 data-[size=default]:sm:max-w-md",
-          shown?.changed && "ring-error/40",
-        )}
+      <AlertDialog
+        open={request !== null}
+        onOpenChange={(open) => {
+          if (!open && request) onAnswer(request.id, null);
+        }}
       >
-        {shown &&
-          (shown.changed ? (
-            <ChangedKey request={shown} />
-          ) : (
-            <UnknownKey key={shown.id} request={shown} onAnswer={onAnswer} />
-          ))}
-      </AlertDialogContent>
-    </AlertDialog>
+        <AlertDialogContent
+          className={cn(
+            // One track that never grows past the dialog's width, whatever its content.
+            "grid-cols-1 data-[size=default]:sm:max-w-md",
+            shown?.changed && "ring-error/40",
+          )}
+        >
+          {shown &&
+            (shown.changed ? (
+              <ChangedKey key={shown.id} request={shown} safeActionRef={safeActionRef} />
+            ) : (
+              <UnknownKey
+                key={shown.id}
+                request={shown}
+                onAnswer={onAnswer}
+                safeActionRef={safeActionRef}
+              />
+            ))}
+        </AlertDialogContent>
+      </AlertDialog>
+    </NativePromptGate>
   );
 }
 

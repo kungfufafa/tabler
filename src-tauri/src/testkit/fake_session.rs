@@ -23,6 +23,8 @@ pub struct FakeSession {
     caps: SessionCaps,
     dialect: SqlDialect,
     trace: SqlTrace,
+    table_meta: Option<TableMeta>,
+    editor_in_transaction: bool,
     /// Statements holding this text fail (`failing`).
     fail_on: Option<String>,
     /// Plugin runs holding this text are refused (`refusing_plugin_runs`).
@@ -37,9 +39,23 @@ impl FakeSession {
             caps,
             dialect,
             trace: SqlTrace::default(),
+            table_meta: None,
+            editor_in_transaction: false,
             fail_on: None,
             refuse_plugin: None,
         }
+    }
+
+    /// Provides the metadata a fresh read of this table should return.
+    pub fn with_table_meta(mut self, meta: TableMeta) -> FakeSession {
+        self.table_meta = Some(meta);
+        self
+    }
+
+    /// A session whose dedicated editor is tracking an open transaction.
+    pub fn with_open_editor_transaction(mut self) -> FakeSession {
+        self.editor_in_transaction = true;
+        self
     }
 
     /// The same session, which refuses a plugin's run holding `text` (`admit_plugin_run`).
@@ -136,7 +152,11 @@ impl DbSession for FakeSession {
 
     async fn table_meta(&self, table: &TableRef) -> Result<TableMeta, AppError> {
         self.touch(format!("table_meta {}", table.name));
-        Err(AppError::NotFound(table.name.clone()))
+        self.table_meta
+            .as_ref()
+            .filter(|meta| &meta.table == table)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(table.name.clone()))
     }
 
     async fn view_definition(&self, table: &TableRef) -> Result<Option<String>, AppError> {
@@ -201,7 +221,7 @@ impl DbSession for FakeSession {
     }
 
     fn in_transaction(&self) -> Option<bool> {
-        Some(false)
+        Some(self.editor_in_transaction)
     }
 
     fn sql_trace(&self) -> Option<&SqlTrace> {

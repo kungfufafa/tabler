@@ -2,12 +2,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{RwLock, watch};
 use uuid::Uuid;
 
 use super::conn_extras::{live_encoding, with_live_encoding};
-use crate::drivers::{self, ConnectTarget, Session};
+use crate::drivers::{self, ConnectTarget, DbSession, EditorRunGuard, Session};
 use crate::error::AppError;
 use crate::secrets::{self, SecretKind};
 use crate::state::{AppState, Connection};
@@ -23,6 +23,7 @@ use crate::types::profile::{
     DEFAULT_CONNECT_TIMEOUT_SECS, Driver, PasswordMode, ProfileOptions, SshAuth, SshConfig,
     SshPasswordMode, TunnelInfo,
 };
+use crate::windows::WindowRegistry;
 
 pub const EVENT_CONNECTION_STATUS: &str = "connection:status";
 const PING_TIMEOUT: Duration = Duration::from_secs(8);
@@ -336,6 +337,35 @@ async fn open_session(
     Ok((session, info))
 }
 
+/// Prevents the editor from starting a transaction between the check and session replacement.
+pub(super) async fn lock_idle_editor(
+    session: &dyn DbSession,
+) -> Result<Option<EditorRunGuard<'_>>, AppError> {
+    let editor = session
+        .editor_run_lock()
+        .map(|lock| lock.try_lock())
+        .transpose()
+        .map_err(|_| {
+            AppError::InvalidInput(
+                "A query is still running. Wait for it to finish or cancel it first.".into(),
+            )
+        })?;
+    let transaction =
+        tokio::time::timeout(PING_TIMEOUT, super::query::transaction_state(session, true))
+            .await
+            .unwrap_or_else(|_| session.in_transaction());
+    if transaction == Some(true) {
+        let mut message =
+            "The SQL editor has an open transaction. Commit or roll it back first.".to_owned();
+        if let Some(hint) = session.driver().descriptor().editor_transaction_hint {
+            message.push(' ');
+            message.push_str(hint);
+        }
+        return Err(AppError::InvalidInput(message));
+    }
+    Ok(editor)
+}
+
 /// Bound on closing a dead connection's driver session (MySQL waits for pooled connections).
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -450,31 +480,116 @@ fn watch_tunnel(
     });
 }
 
+/// Resolves the profile without running its script or contacting a server. A reconnect or tab
+/// move keeps the original session's destination and database after changes to its saved default.
+async fn profile_to_connect(
+    state: &AppState,
+    profile_id: Uuid,
+    database_override: Option<String>,
+    reconnect_from: Option<Uuid>,
+    tab_move_from: Option<Uuid>,
+) -> Result<ConnectionProfile, AppError> {
+    if let Some(source) = tab_move_from
+        && reconnect_from.is_some_and(|requested| requested != source)
+    {
+        return Err(AppError::ReconnectSourceChanged);
+    }
+    let mut profile = state
+        .appdb
+        .get_profile(profile_id)?
+        .ok_or_else(|| AppError::NotFound(format!("profile {profile_id}")))?;
+    let requested_database = database_override.filter(|database| !database.trim().is_empty());
+    let is_file = profile.driver.descriptor().location == Location::File;
+    if let Some(connection_id) = tab_move_from.or(reconnect_from) {
+        let old = state.connection(connection_id).await?;
+        if tab_move_from.is_some() && *old.status.borrow() != ConnStatus::Connected {
+            return Err(AppError::NotConnected);
+        }
+        let source = old.source_profile();
+        if !same_source_settings(source, &profile) {
+            return Err(AppError::ReconnectSourceChanged);
+        }
+        if !is_file && old.caps().await.namespaces.databases {
+            let selected = old.info().await.current_database;
+            if requested_database.is_some() && requested_database != selected {
+                let message = if tab_move_from.is_some() {
+                    "The active database changed. Start the tab move again."
+                } else {
+                    "The active database changed. Try reconnecting again."
+                };
+                return Err(AppError::InvalidInput(message.into()));
+            }
+            profile.database = selected;
+        } else if source.database != profile.database {
+            return Err(AppError::ReconnectSourceChanged);
+        }
+    } else if let Some(database) = requested_database
+        && !is_file
+    {
+        profile.database = Some(database);
+    }
+    Ok(profile)
+}
+
 /// Opens a saved profile. `password` is the DB password typed in the renderer's prompt (profiles
 /// whose password is asked on every connect); `None` uses the stored or remembered one.
 /// `database_override`: open this database instead of the profile's (another workspace on the same
 /// server, TablePlus ⌘K → open a database; PostgreSQL / MySQL only). The SSH server's questions
 /// go to the window that asked for the connect.
+/// `password_ticket`: native connection form's one-use credential for the owner page.
+#[allow(clippy::too_many_arguments)] // the command's own arguments, as the renderer sends them
 #[tauri::command]
 pub async fn connect(
     app: AppHandle,
-    window: tauri::Window,
+    webview: tauri::Webview,
     state: State<'_, AppState>,
     profile_id: Uuid,
     password: Option<String>,
     database_override: Option<String>,
+    reconnect_from: Option<Uuid>,
+    password_ticket: Option<Uuid>,
 ) -> Result<ConnectionInfo, AppError> {
-    let mut profile = state
-        .appdb
-        .get_profile(profile_id)?
-        .ok_or_else(|| AppError::NotFound(format!("profile {profile_id}")))?;
+    let origin = webview.label().to_string();
+    let registry = app.state::<WindowRegistry>();
+    let instance = crate::restore_workspace::instance_id(&webview);
+    let page = registry
+        .connection_page(&origin, instance)
+        .ok_or(AppError::Cancelled)?;
+    let tab_move_from = registry.tab_move_source_connection(&origin)?;
+    if password_ticket.is_some()
+        && (password.is_some()
+            || database_override.is_some()
+            || reconnect_from.is_some()
+            || tab_move_from.is_some())
+    {
+        return Err(AppError::InvalidInput(
+            "This password ticket only opens the original connection from its form.".into(),
+        ));
+    }
+    let _lifetime = state.profile_lifetime(profile_id).read_owned().await;
+    let profile = profile_to_connect(
+        &state,
+        profile_id,
+        database_override,
+        reconnect_from,
+        tab_move_from,
+    )
+    .await?;
+    let password = if let Some(ticket) = password_ticket {
+        let password = registry
+            .take_connection_form_password(&origin, page, ticket, profile.id, &profile.updated_at)
+            .filter(|_| profile.options.password_mode() == PasswordMode::Ask)
+            .ok_or_else(|| {
+                AppError::Auth(
+                    "The saved connection changed or this password expired. Connect again.".into(),
+                )
+            })?;
+        Some(password)
+    } else {
+        password
+    };
     // A driver this build lacks: refused before its script, password command or tunnel run.
     drivers::registry::ensure_built(&profile)?;
-    if let Some(database) = database_override.filter(|d| !d.trim().is_empty())
-        && profile.driver.descriptor().location != Location::File
-    {
-        profile.database = Some(database);
-    }
     // An engine that opens a file once per process: another workspace of the file shares the
     // open one's instance, which takes the same settings only.
     if let Some(holder) = state.file_holder(&profile).await
@@ -485,10 +600,16 @@ pub async fn connect(
             &holder.profile.name,
         ));
     }
+    if tab_move_from.is_some() && registry.tab_move_source_connection(&origin)? != tab_move_from {
+        return Err(AppError::Cancelled);
+    }
     // Before anything else: the "Bootstrap CLI script" may put the file in place or start a proxy.
     crate::bootstrap_script::run_for_profile(&profile).await?;
+    if registry.connection_page(&origin, instance) != Some(page) {
+        return Err(AppError::Cancelled);
+    }
     // SQLite over SSH: the remote file is downloaded first; the driver opens the local copy.
-    let origin = window.label().to_string();
+    let source_profile = crate::tunnel::sqlite_remote::applies(&profile).then(|| profile.clone());
     let (profile, sqlite_copy) = super::sqlite_ssh::localize(&app, profile, Some(&origin)).await?;
     if profile.driver == Driver::Sqlite {
         // Opening would create a missing file: a moved or mistyped path must not "connect".
@@ -555,18 +676,41 @@ pub async fn connect(
     let conn = Arc::new(Connection {
         id: connection_id,
         profile: profile.clone(),
+        source_profile,
+        session_change: Default::default(),
         session: RwLock::new(session),
         info: RwLock::new(info.clone()),
         schema_cache: RwLock::new(HashMap::new()),
         status: status_tx,
         tunnel,
     });
+    if let Some(source) = tab_move_from {
+        let validation = async {
+            check_tab_move_destination(&state, source, &conn).await?;
+            if registry.tab_move_source_connection(&origin)? != Some(source) {
+                return Err(AppError::Cancelled);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = validation {
+            close_session(&conn).await;
+            if let Some(tunnel) = &conn.tunnel {
+                tunnel.close().await;
+            }
+            return Err(error);
+        }
+    }
     if let (Some(t), Some(port)) = (&conn.tunnel, tunnel_port) {
         emit_tunnel_status(&app, connection_id, port, TunnelStatus::Up, None);
         watch_tunnel(app.clone(), Arc::downgrade(&conn), t.subscribe(), port);
     }
     state.insert_connection(conn, session_password).await;
     sqlite_copy.attach(connection_id);
+    if !registry.claim_connection(&origin, page, connection_id, tab_move_from) {
+        disconnect(app, state, connection_id).await?;
+        return Err(AppError::Cancelled);
+    }
     let _ = state.appdb.touch_last_connected(profile_id);
     emit_status(&app, connection_id, ConnStatus::Connected, None);
     log::info!(
@@ -587,10 +731,13 @@ pub async fn disconnect(
     state: State<'_, AppState>,
     connection_id: Uuid,
 ) -> Result<(), AppError> {
+    if let Some(registry) = app.try_state::<WindowRegistry>() {
+        registry.release_unreported_connection(connection_id);
+    }
     // The profile's last connection also forgets its "Ask every time" password.
     let conn = state.remove_connection(connection_id).await;
     if let Some(conn) = conn {
-        conn.any_session().await.close().await;
+        conn.close_session().await;
         // Marked before the tunnel closes so the tunnel watcher does not report a lost connection.
         conn.status.send_replace(ConnStatus::Disconnected);
         if let Some(t) = &conn.tunnel {
@@ -613,7 +760,7 @@ pub async fn list_connections(state: State<'_, AppState>) -> Result<Vec<Connecti
     Ok(out)
 }
 
-fn same_source_settings(a: &ConnectionProfile, b: &ConnectionProfile) -> bool {
+pub(crate) fn same_source_settings(a: &ConnectionProfile, b: &ConnectionProfile) -> bool {
     let source_options = |options: &ProfileOptions| ProfileOptions {
         tag: None,
         safe_mode: None,
@@ -643,12 +790,36 @@ pub async fn same_connection_source(
 ) -> Result<bool, AppError> {
     let old = state.connection(old_id).await?;
     let new = state.connection(new_id).await?;
-    if !same_source_settings(&old.profile, &new.profile) {
-        return Ok(false);
+    Ok(same_open_source(&old, &new).await)
+}
+
+async fn same_open_source(old: &Connection, new: &Connection) -> bool {
+    if !same_source_settings(old.source_profile(), new.source_profile()) {
+        return false;
     }
+    // A new download of the same configured SQLite file has its own temporary path.
+    let both_localized = old.source_profile.is_some() && new.source_profile.is_some();
     let old = old.info().await;
     let new = new.info().await;
-    Ok(old.current_database == new.current_database && old.current_user == new.current_user)
+    (both_localized || old.current_database == new.current_database)
+        && old.current_user == new.current_user
+}
+
+async fn check_tab_move_destination(
+    state: &AppState,
+    source: Uuid,
+    destination: &Connection,
+) -> Result<(), AppError> {
+    let source = state.connection(source).await?;
+    if *source.status.borrow() != ConnStatus::Connected {
+        return Err(AppError::NotConnected);
+    }
+    if !same_open_source(&source, destination).await {
+        return Err(AppError::InvalidInput(
+            "The new session opened a different source. Check the database and user, then try moving the tab again.".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -709,10 +880,16 @@ pub(crate) async fn switch_database_on(
     database: String,
 ) -> Result<ConnectionInfo, AppError> {
     let conn = state.connection(connection_id).await?;
+    let _change = state.lock_session_change(&conn).await?;
     // The new session opens before the old one closes: a driver whose engine opens a file once
     // per process grants this only when that second session shares the instance
     // (`drivers::sharing`).
-    conn.caps().await.require(Feature::SwitchDatabase)?;
+    let current = conn.any_session_for(Feature::SwitchDatabase).await?;
+    let current_sql = current.sql().ok();
+    let _editor = match current_sql.as_deref() {
+        Some(session) => lock_idle_editor(session).await?,
+        None => None,
+    };
     let mut profile = conn.profile.clone();
     profile.database = Some(database);
     let host_override = match &conn.tunnel {
@@ -729,9 +906,9 @@ pub(crate) async fn switch_database_on(
     };
     // View Using Encoding… changed the open session only: the new one keeps its encoding (a
     // session that cannot be asked keeps the profile's own; a native store has none).
-    let live = match conn.session().await {
-        Ok(current) => live_encoding(&*current).await,
-        Err(_) => None,
+    let live = match current_sql.as_deref() {
+        Some(session) => live_encoding(session).await,
+        None => None,
     };
     let profile = with_live_encoding(profile, live);
     let password = connect_password(state, &profile, None).await?;
@@ -743,17 +920,16 @@ pub(crate) async fn switch_database_on(
             Some(t) => t.explain_error(e, attempt),
             None => e,
         })?;
-    let capabilities = session.capabilities();
-    let old = std::mem::replace(&mut *conn.session.write().await, session);
+    let (old, info) = conn
+        .replace_session(
+            session,
+            server,
+            crate::conn_options::effective_read_only(&profile),
+        )
+        .await;
     old.close().await;
     conn.invalidate(None).await;
-    let mut info = conn.info.write().await;
-    info.server_version = server.version;
-    info.current_database = server.current_database;
-    info.current_user = server.current_user;
-    info.read_only = crate::conn_options::effective_read_only(&profile);
-    info.capabilities = Some(capabilities);
-    Ok(info.clone())
+    Ok(info)
 }
 
 /// Answers an SSH server's keyboard-interactive question (`ssh:prompt`): one answer per prompt,
@@ -801,7 +977,30 @@ pub async fn accept_host_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::appdb::AppDb;
+    use crate::drivers::DbSession;
+    use crate::secrets::{Backend, Secrets};
+    use crate::testkit::FakeSession;
+    use crate::types::caps::SessionCaps;
     use crate::types::profile::{ConnectionTag, SafeModeLevel, SslMode};
+
+    #[tokio::test]
+    async fn open_editor_transactions_use_the_drivers_close_guidance() {
+        let base = "The SQL editor has an open transaction. Commit or roll it back first.";
+        for (driver, expected) in [
+            (Driver::Sqlite, base.to_owned()),
+            (
+                Driver::Mysql,
+                format!("{base} If autocommit is disabled, turn it back on afterward."),
+            ),
+        ] {
+            let session =
+                FakeSession::new(SessionCaps::for_driver(driver)).with_open_editor_transaction();
+            let result = lock_idle_editor(&session).await;
+            assert!(matches!(result, Err(AppError::InvalidInput(message)) if message == expected));
+            assert!(session.calls().is_empty());
+        }
+    }
 
     fn mysql_over_ssh() -> ConnectionProfile {
         ConnectionProfile {
@@ -833,6 +1032,249 @@ mod tests {
             updated_at: String::new(),
             last_connected_at: None,
         }
+    }
+
+    fn reconnect_state() -> AppState {
+        let appdb = AppDb::open_in_memory().unwrap();
+        AppState::new(appdb.clone(), Secrets::new(Backend::File, appdb))
+    }
+
+    fn lost_session(
+        profile: ConnectionProfile,
+        source_profile: Option<ConnectionProfile>,
+        database: Option<&str>,
+    ) -> Arc<Connection> {
+        let id = Uuid::new_v4();
+        let capabilities = SessionCaps::base(
+            profile.driver,
+            profile.driver.descriptor().dialect.unwrap(),
+            None,
+        );
+        let info = ConnectionInfo {
+            connection_id: id,
+            profile_id: profile.id,
+            name: profile.name.clone(),
+            color: None,
+            driver: profile.driver,
+            server_version: "fixture".into(),
+            current_database: database.map(str::to_owned),
+            current_user: profile.user.clone(),
+            tunnel: None,
+            read_only: profile.options.read_only,
+            capabilities: Some(capabilities.clone()),
+        };
+        let session: Arc<dyn DbSession> = Arc::new(FakeSession::new(capabilities));
+        Arc::new(Connection {
+            id,
+            profile,
+            source_profile,
+            session_change: Default::default(),
+            session: RwLock::new(session.into()),
+            info: RwLock::new(info),
+            schema_cache: RwLock::new(HashMap::new()),
+            status: watch::channel(ConnStatus::Lost).0,
+            tunnel: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn reconnect_rejects_route_changes_and_an_absent_source_before_opening() {
+        let state = reconnect_state();
+        let original = mysql_over_ssh();
+        let old = lost_session(original.clone(), None, Some("shop"));
+        state.insert_connection(old.clone(), None).await;
+
+        let mut updated = original;
+        updated.host = Some("other.example.test".into());
+        state.appdb.upsert_profile(&updated).unwrap();
+        let mismatch = profile_to_connect(&state, updated.id, None, Some(old.id), None)
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch.code(), "RECONNECT_SOURCE_CHANGED");
+        let removed = profile_to_connect(&state, updated.id, None, Some(Uuid::new_v4()), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(removed, AppError::NotConnected));
+
+        // Opening the changed source as a separate connection remains an explicit action.
+        let standalone = profile_to_connect(&state, updated.id, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(standalone.host, updated.host);
+    }
+
+    #[tokio::test]
+    async fn reconnect_uses_the_lost_sessions_database_and_validates_an_explicit_override() {
+        let state = reconnect_state();
+        let original = mysql_over_ssh();
+        let old = lost_session(original.clone(), None, Some("reports"));
+        state.insert_connection(old.clone(), None).await;
+        let mut updated = original;
+        updated.name = "Another display name".into();
+        updated.database = Some("new_default".into());
+        state.appdb.upsert_profile(&updated).unwrap();
+
+        for requested in [None, Some("reports".into())] {
+            let resolved = profile_to_connect(&state, updated.id, requested, Some(old.id), None)
+                .await
+                .unwrap();
+            assert_eq!(resolved.database.as_deref(), Some("reports"));
+        }
+        let different =
+            profile_to_connect(&state, updated.id, updated.database, Some(old.id), None)
+                .await
+                .unwrap_err();
+        assert_eq!(different.code(), "INVALID_INPUT");
+        assert!(different.to_string().contains("active database changed"));
+
+        old.info.write().await.current_database = None;
+        let without_database = profile_to_connect(&state, updated.id, None, Some(old.id), None)
+            .await
+            .unwrap();
+        assert_eq!(without_database.database, None);
+    }
+
+    #[tokio::test]
+    async fn sqlite_ssh_reconnect_uses_the_configured_file_instead_of_its_temporary_copy() {
+        let state = reconnect_state();
+        let mut source = mysql_over_ssh();
+        source.driver = Driver::Sqlite;
+        source.database = None;
+        source.sqlite_path = Some("/data/reports.sqlite".into());
+        state.appdb.upsert_profile(&source).unwrap();
+        let mut cached = source.clone();
+        cached.sqlite_path = Some("cached-before/reports.sqlite".into());
+        cached.options.read_only = true;
+        let old = lost_session(
+            cached.clone(),
+            Some(source.clone()),
+            Some("cached-before/reports.sqlite"),
+        );
+        state.insert_connection(old.clone(), None).await;
+
+        let selected_file = old.info().await.current_database;
+        let resolved = profile_to_connect(&state, source.id, selected_file, Some(old.id), None)
+            .await
+            .unwrap();
+        assert_eq!(resolved.sqlite_path, source.sqlite_path);
+        assert_eq!(resolved.database, None);
+        cached.sqlite_path = Some("cached-after/reports.sqlite".into());
+        let replacement = lost_session(
+            cached,
+            Some(source.clone()),
+            Some("cached-after/reports.sqlite"),
+        );
+        assert!(same_open_source(&old, &replacement).await);
+
+        source.sqlite_path = Some("/data/another.sqlite".into());
+        state.appdb.upsert_profile(&source).unwrap();
+        let changed = profile_to_connect(&state, source.id, None, Some(old.id), None)
+            .await
+            .unwrap_err();
+        assert_eq!(changed.code(), "RECONNECT_SOURCE_CHANGED");
+    }
+
+    #[tokio::test]
+    async fn a_tab_move_refuses_a_redirected_file_or_server_before_opening() {
+        for driver in [Driver::Sqlite, Driver::Mysql] {
+            let state = reconnect_state();
+            let mut original = mysql_over_ssh();
+            if driver == Driver::Sqlite {
+                original.driver = driver;
+                original.sqlite_path = Some("old.sqlite".into());
+                original.database = None;
+                original.ssh = None;
+            }
+            let source = lost_session(original.clone(), None, original.database.as_deref());
+            source.status.send_replace(ConnStatus::Connected);
+            state.insert_connection(source.clone(), None).await;
+
+            let mut changed = original;
+            if driver == Driver::Sqlite {
+                changed.sqlite_path = Some("redirected.sqlite".into());
+            } else {
+                changed.host = Some("other.example.test".into());
+            }
+            state.appdb.upsert_profile(&changed).unwrap();
+
+            let err = profile_to_connect(&state, changed.id, None, None, Some(source.id))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "RECONNECT_SOURCE_CHANGED");
+            let ordinary = profile_to_connect(&state, changed.id, None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(ordinary.host, changed.host);
+            assert_eq!(ordinary.sqlite_path, changed.sqlite_path);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_move_keeps_the_source_database_and_refuses_a_conflicting_route() {
+        let state = reconnect_state();
+        let mut saved = mysql_over_ssh();
+        let source = lost_session(saved.clone(), None, Some("analytics"));
+        source.status.send_replace(ConnStatus::Connected);
+        state.insert_connection(source.clone(), None).await;
+        saved.name = "Renamed".into();
+        saved.database = Some("new_default".into());
+        state.appdb.upsert_profile(&saved).unwrap();
+
+        let profile = profile_to_connect(&state, saved.id, None, None, Some(source.id))
+            .await
+            .unwrap();
+        assert_eq!(profile.database.as_deref(), Some("analytics"));
+        let wrong_database =
+            profile_to_connect(&state, saved.id, saved.database, None, Some(source.id))
+                .await
+                .unwrap_err();
+        assert!(wrong_database.to_string().contains("tab move"));
+        let wrong_caller_source = profile_to_connect(
+            &state,
+            saved.id,
+            None,
+            Some(Uuid::new_v4()),
+            Some(source.id),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wrong_caller_source.code(), "RECONNECT_SOURCE_CHANGED");
+
+        source.status.send_replace(ConnStatus::Lost);
+        let lost = profile_to_connect(&state, saved.id, None, None, Some(source.id))
+            .await
+            .unwrap_err();
+        assert!(matches!(lost, AppError::NotConnected));
+        let reconnect = profile_to_connect(&state, saved.id, None, Some(source.id), None)
+            .await
+            .unwrap();
+        assert_eq!(reconnect.database.as_deref(), Some("analytics"));
+    }
+
+    #[tokio::test]
+    async fn a_tab_move_checks_the_database_and_user_reported_by_the_new_session() {
+        let state = reconnect_state();
+        let profile = mysql_over_ssh();
+        let source = lost_session(profile.clone(), None, Some("analytics"));
+        source.status.send_replace(ConnStatus::Connected);
+        state.insert_connection(source.clone(), None).await;
+        let dest = lost_session(profile, None, Some("wrong_database"));
+
+        assert!(
+            check_tab_move_destination(&state, source.id, &dest)
+                .await
+                .is_err()
+        );
+        dest.info.write().await.current_database = Some("analytics".into());
+        check_tab_move_destination(&state, source.id, &dest)
+            .await
+            .unwrap();
+        dest.info.write().await.current_user = Some("unexpected_user".into());
+        assert!(
+            check_tab_move_destination(&state, source.id, &dest)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

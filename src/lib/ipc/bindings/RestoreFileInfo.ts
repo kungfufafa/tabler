@@ -13,4 +13,8 @@ size: number, kind: RestoreFileKind,
 /**
  * The file is gzip-compressed (it is decompressed into the binary's stdin).
  */
-gzip: boolean, };
+gzip: boolean, 
+/**
+ * Full revision of the raw bytes read for an external Restore selection.
+ */
+revision?: string, };

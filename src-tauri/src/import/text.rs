@@ -9,7 +9,7 @@ use crate::types::import::TextEncoding;
 
 /// Windows-1252 at 0x80..=0x9F. Its five undefined bytes map to the C1 control of the same
 /// value, as browsers decode them.
-const CP1252_HIGH: [char; 32] = [
+pub(crate) const CP1252_HIGH: [char; 32] = [
     '\u{20AC}', '\u{81}', '\u{201A}', '\u{192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
     '\u{2C6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8D}', '\u{17D}', '\u{8F}',
     '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',

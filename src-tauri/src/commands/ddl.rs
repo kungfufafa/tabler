@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::admin::mysql_literal_mode;
 use crate::commands::browse::cached_meta;
-use crate::drivers::{DbSession, TxStatement};
+use crate::drivers::{DbSession, MysqlDdlWorker, TxStatement};
 use crate::error::{AppError, ErrorPayload};
 use crate::export::structure::pg_table_context;
 use crate::sqlgen::Dialect;
@@ -20,12 +20,14 @@ use crate::sqlgen::ddl::{
     plan_ddl_with, session_toggle,
 };
 use crate::sqlgen::dialect::{DialectRef, DialectSpec, ensure_built};
+use crate::sqlgen::quote::MysqlLiteralMode;
+use crate::sqlgen::sql;
 use crate::state::{AppState, Connection};
 use crate::types::caps::Feature;
 use crate::types::ddl::{DdlOp, DdlPlan, DdlResult};
 use crate::types::profile::{ConnectionProfile, Driver};
 use crate::types::query::ExecOutcome;
-use crate::types::schema::{TableKind, TableMeta, TableRef};
+use crate::types::schema::{DatabaseTarget, TableKind, TableMeta, TableRef};
 use crate::types::value::Value;
 
 /// Start of the error a foreign-key guard raises (see `fk_guard_sql`).
@@ -73,24 +75,32 @@ pub fn op_feature(op: &DdlOp) -> Feature {
 }
 
 /// Refuses `ops` when the session lacks a feature one of them needs.
-fn require_ops(session: &dyn DbSession, ops: &[DdlOp]) -> Result<(), AppError> {
+pub(crate) fn require_ops(session: &dyn DbSession, ops: &[DdlOp]) -> Result<(), AppError> {
     let features: Vec<Feature> = ops.iter().map(op_feature).collect();
-    session.capabilities().require_all(&features)
+    session.capabilities().require_all(&features)?;
+    session.require(Feature::StructureEdit)
 }
 
 /// Plans `ops` against fresh metadata of `table` (when given); refused before the table is read
 /// when the session lacks a feature the changes need.
 pub(crate) async fn plan_for(
     conn: &Connection,
+    session: &dyn DbSession,
     table: Option<&TableRef>,
     ops: &[DdlOp],
+    worker: Option<&dyn MysqlDdlWorker>,
 ) -> Result<DdlPlan, AppError> {
-    let session = conn.session().await?;
-    require_ops(session.as_ref(), ops)?;
+    require_ops(session, ops)?;
     let meta = match table {
         Some(t) => {
             conn.invalidate(Some(t)).await;
-            match cached_meta(conn, t).await {
+            // MySQL's SHOW CREATE text can contain literals. Read it on the worker whose
+            // mode will be used for planning, on the same connection as the requested change.
+            let metadata = match worker {
+                Some(worker) => worker.table_meta(t).await,
+                None => session.table_meta(t).await,
+            };
+            match metadata {
                 Ok(meta) => Some(meta),
                 // A table that does not exist yet (create flow): plan without metadata.
                 Err(AppError::NotFound(_)) => None,
@@ -99,9 +109,25 @@ pub(crate) async fn plan_for(
         }
         None => None,
     };
-    let mut plan = plan_on(session.as_ref(), meta.as_deref(), ops).await?;
+    let mysql_mode = worker.map(MysqlDdlWorker::literal_mode);
+    let mut plan = plan_on_with_mode(session, meta.as_ref(), ops, mysql_mode).await?;
     adapt_to_profile(&mut plan, &conn.profile);
     Ok(plan)
+}
+
+async fn require_target(
+    session: &dyn DbSession,
+    target: Option<&DatabaseTarget>,
+) -> Result<(), AppError> {
+    if let Some(target) = target
+        && session.server_info().await?.current_database != target.database
+    {
+        return Err(AppError::InvalidInput(
+            "The database changed. Reopen the table dialog in the database you want to change."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Plans `ops` against `meta`, after looking up on the server what `TableMeta` does not say
@@ -112,14 +138,27 @@ pub async fn plan_on(
     meta: Option<&TableMeta>,
     ops: &[DdlOp],
 ) -> Result<DdlPlan, AppError> {
+    plan_on_with_mode(session, meta, ops, None).await
+}
+
+async fn plan_on_with_mode(
+    session: &dyn DbSession,
+    meta: Option<&TableMeta>,
+    ops: &[DdlOp],
+    mysql_mode: Option<MysqlLiteralMode>,
+) -> Result<DdlPlan, AppError> {
     let dialect = match session.dialect().resolve() {
         DialectRef::Core(_) => session.core_dialect(Feature::StructureEdit)?,
         DialectRef::Ext(spec) => return plan_ext(session, spec, meta, ops),
     };
     let mut context = PlanContext::default();
     if dialect == Dialect::Mysql {
+        context.mysql_mariadb = session.is_mariadb();
         // comments and defaults are spelled for how this session reads backslashes
-        context.mysql_mode = mysql_literal_mode(session).await?;
+        context.mysql_mode = match mysql_mode {
+            Some(mode) => mode,
+            None => mysql_literal_mode(session).await?,
+        };
     }
     if dialect == Dialect::Postgres
         && let Some(meta) = meta
@@ -232,9 +271,39 @@ pub async fn preview_ddl(
     connection_id: Uuid,
     table: Option<TableRef>,
     ops: Vec<DdlOp>,
+    database_target: Option<DatabaseTarget>,
 ) -> Result<DdlPlan, AppError> {
     let conn = state.connection(connection_id).await?;
-    plan_for(&conn, table.as_ref(), &ops).await
+    preview_ddl_on(&conn, table.as_ref(), &ops, database_target.as_ref()).await
+}
+
+pub(crate) async fn preview_ddl_on(
+    conn: &Connection,
+    table: Option<&TableRef>,
+    ops: &[DdlOp],
+    database_target: Option<&DatabaseTarget>,
+) -> Result<DdlPlan, AppError> {
+    let session = conn.session().await?;
+    require_ops(session.as_ref(), ops)?;
+    require_target(session.as_ref(), database_target).await?;
+    let worker = mysql_worker_for_ops(session.as_ref(), ops).await?;
+    plan_for(conn, session.as_ref(), table, ops, worker.as_deref()).await
+}
+
+async fn mysql_worker_for_ops<'a>(
+    session: &'a dyn DbSession,
+    ops: &[DdlOp],
+) -> Result<Option<Box<dyn MysqlDdlWorker + 'a>>, AppError> {
+    if !ops.is_empty()
+        && matches!(
+            session.dialect().resolve(),
+            DialectRef::Core(Dialect::Mysql)
+        )
+    {
+        Ok(Some(session.mysql_ddl_worker().await?))
+    } else {
+        Ok(None)
+    }
 }
 
 #[tauri::command]
@@ -243,23 +312,54 @@ pub async fn apply_ddl(
     connection_id: Uuid,
     table: Option<TableRef>,
     ops: Vec<DdlOp>,
+    database_target: Option<DatabaseTarget>,
+    expected_plan: Option<DdlPlan>,
 ) -> Result<DdlResult, AppError> {
     let conn = state.connection(connection_id).await?;
+    apply_ddl_for(
+        &conn,
+        table.as_ref(),
+        &ops,
+        database_target.as_ref(),
+        expected_plan.as_ref(),
+    )
+    .await
+}
+
+async fn apply_ddl_for(
+    conn: &Connection,
+    table: Option<&TableRef>,
+    ops: &[DdlOp],
+    database_target: Option<&DatabaseTarget>,
+    expected_plan: Option<&DdlPlan>,
+) -> Result<DdlResult, AppError> {
     if conn.profile.options.read_only {
         return Err(AppError::Unsupported("this connection is read-only".into()));
     }
-    let plan = plan_for(&conn, table.as_ref(), &ops).await?;
-    let target = table
-        .as_ref()
-        .map(|t| t.name.as_str())
-        .unwrap_or("(no table)");
+    let _pinned_session = conn.hold_editor_session()?;
+    let session = conn.session().await?;
+    require_ops(session.as_ref(), ops)?;
+    require_target(session.as_ref(), database_target).await?;
+    let worker = mysql_worker_for_ops(session.as_ref(), ops).await?;
+    let plan = plan_for(conn, session.as_ref(), table, ops, worker.as_deref()).await?;
+    if expected_plan.is_some_and(|expected| expected != &plan) {
+        return Err(AppError::ObjectPlanChanged);
+    }
+    let target = table.map(|t| t.name.as_str()).unwrap_or("(no table)");
     log::info!(
         "apply_ddl {} statement(s) on {target} (transactional: {})",
         plan.statements.len(),
         plan.transactional
     );
-    let session = conn.session().await?;
-    let result = apply_plan(session.as_ref(), &plan).await;
+    let result = apply_plan_with_worker(session.as_ref(), &plan, worker.as_deref()).await;
+    if result.executed.is_empty()
+        && result
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == AppError::ObjectPlanChanged.code())
+    {
+        return Err(AppError::ObjectPlanChanged);
+    }
     conn.invalidate(None).await;
     match (&result.error, result.failed_index) {
         (Some(err), index) => log::info!(
@@ -288,6 +388,20 @@ pub async fn get_table_ddl(
 ) -> Result<String, AppError> {
     let conn = state.connection(connection_id).await?;
     table_ddl_on(&conn, &table).await
+}
+
+/// Builds the table's first 100 rows as a query without running it.
+#[tauri::command]
+pub async fn get_table_select_top_100(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    table: TableRef,
+) -> Result<String, AppError> {
+    let conn = state.connection(connection_id).await?;
+    let session = conn.session_for(Feature::StructureView).await?;
+    let dialect = session.core_dialect(Feature::StructureView)?;
+    cached_meta(&conn, &table).await?;
+    Ok(format!("{};", sql::select_top_100(dialect, &table)))
 }
 
 /// The body of [`get_table_ddl`] on an open connection.
@@ -659,7 +773,12 @@ fn transactional_batch(dialect: Dialect, statements: &[String]) -> (Vec<TxStatem
 /// Runs one statement of a sequential plan. MySQL runs it on one pooled connection after
 /// bounding its metadata-lock wait (the pool resets session variables when the connection is
 /// returned; DDL commits implicitly, so the surrounding transaction changes nothing else).
-async fn execute_one(session: &dyn DbSession, dialect: Dialect, sql: &str) -> Result<(), AppError> {
+async fn execute_one(
+    session: &dyn DbSession,
+    dialect: Dialect,
+    sql: &str,
+    worker: Option<&dyn MysqlDdlWorker>,
+) -> Result<(), AppError> {
     if dialect == Dialect::Mysql {
         let batch = vec![
             TxStatement::new(
@@ -668,10 +787,23 @@ async fn execute_one(session: &dyn DbSession, dialect: Dialect, sql: &str) -> Re
             ),
             TxStatement::new(sql, Vec::new()),
         ];
-        return session.transaction(batch).await.map(|_| ());
+        return transaction_on_worker(session, worker, batch)
+            .await
+            .map(|_| ());
     }
     let outcome = session.execute(sql, &[]).await?;
     check_outcome(sql, &outcome)
+}
+
+pub(crate) async fn transaction_on_worker(
+    session: &dyn DbSession,
+    worker: Option<&dyn MysqlDdlWorker>,
+    batch: Vec<TxStatement>,
+) -> Result<Vec<ExecOutcome>, AppError> {
+    match worker {
+        Some(worker) => worker.transaction(batch).await,
+        None => session.transaction(batch).await,
+    }
 }
 
 /// Explains a failure to get a lock in time: usually an open transaction, very often the SQL
@@ -718,6 +850,14 @@ pub(crate) fn explain_lock_wait(
 /// This is the structure editor's executor: the session needs `StructureEdit`. The core
 /// planners' other plans (object operations, definitions) run through `apply_core_plan`.
 pub async fn apply_plan(session: &dyn DbSession, plan: &DdlPlan) -> DdlResult {
+    apply_plan_with_worker(session, plan, None).await
+}
+
+async fn apply_plan_with_worker(
+    session: &dyn DbSession,
+    plan: &DdlPlan,
+    worker: Option<&dyn MysqlDdlWorker>,
+) -> DdlResult {
     let refused = |e: AppError| DdlResult {
         executed: Vec::new(),
         failed_index: None,
@@ -726,7 +866,7 @@ pub async fn apply_plan(session: &dyn DbSession, plan: &DdlPlan) -> DdlResult {
     };
     match session.dialect().resolve() {
         DialectRef::Core(_) => match session.core_dialect(Feature::StructureEdit) {
-            Ok(dialect) => apply_core_plan(session, dialect, plan).await,
+            Ok(dialect) => apply_core_plan_with_worker(session, dialect, plan, worker).await,
             Err(e) => refused(e),
         },
         // An extension dialect's plan comes from its lane's planner (`plan_ext`).
@@ -751,8 +891,17 @@ pub(crate) async fn apply_core_plan(
     dialect: Dialect,
     plan: &DdlPlan,
 ) -> DdlResult {
+    apply_core_plan_with_worker(session, dialect, plan, None).await
+}
+
+pub(crate) async fn apply_core_plan_with_worker(
+    session: &dyn DbSession,
+    dialect: Dialect,
+    plan: &DdlPlan,
+    worker: Option<&dyn MysqlDdlWorker>,
+) -> DdlResult {
     let started = Instant::now();
-    let mut result = run_plan(session, dialect, plan).await;
+    let mut result = run_plan(session, dialect, plan, worker).await;
     result.duration_ms = started.elapsed().as_millis() as u64;
     if let Some(payload) = result.error.as_mut() {
         explain_lock_wait(session, dialect, payload);
@@ -804,7 +953,12 @@ async fn run_ext_plan(session: &dyn DbSession, plan: &DdlPlan) -> DdlResult {
     done(executed, None, None)
 }
 
-async fn run_plan(session: &dyn DbSession, dialect: Dialect, plan: &DdlPlan) -> DdlResult {
+async fn run_plan(
+    session: &dyn DbSession,
+    dialect: Dialect,
+    plan: &DdlPlan,
+    worker: Option<&dyn MysqlDdlWorker>,
+) -> DdlResult {
     let done = |executed: Vec<String>, failed_index: Option<usize>, error| DdlResult {
         executed,
         failed_index,
@@ -817,7 +971,7 @@ async fn run_plan(session: &dyn DbSession, dialect: Dialect, plan: &DdlPlan) -> 
 
     if plan.transactional {
         let (batch, offset) = transactional_batch(dialect, &plan.statements);
-        return match session.transaction(batch).await {
+        return match transaction_on_worker(session, worker, batch).await {
             Ok(_) => done(plan.statements.clone(), None, None),
             Err(err) => {
                 let mut payload = err.to_payload();
@@ -874,7 +1028,7 @@ async fn run_plan(session: &dyn DbSession, dialect: Dialect, plan: &DdlPlan) -> 
             }
         }
         let sql = &plan.statements[index];
-        match execute_one(session, dialect, sql).await {
+        match execute_one(session, dialect, sql, worker).await {
             Ok(()) => {
                 if first_word_is(sql, "BEGIN") {
                     block_start = Some(executed.len());
@@ -886,7 +1040,11 @@ async fn run_plan(session: &dyn DbSession, dialect: Dialect, plan: &DdlPlan) -> 
             Err(err) => {
                 let payload = err.with_statement_index(index).to_payload();
                 if let Some(start) = block_start {
-                    if let Err(e) = session.execute("ROLLBACK", &[]).await {
+                    let rollback = match worker {
+                        Some(worker) => worker.execute("ROLLBACK", &[]).await,
+                        None => session.execute("ROLLBACK", &[]).await,
+                    };
+                    if let Err(e) = rollback {
                         log::warn!("rollback after failed DDL statement {index}: {e}");
                     }
                     executed.truncate(start);
@@ -932,6 +1090,121 @@ mod tests {
             updated_at: String::new(),
             last_connected_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn table_ddl_stays_bound_to_its_database_after_a_session_swap() {
+        use crate::drivers::{ConnectTarget, connect};
+        use crate::types::profile::{ConnStatus, ConnectionInfo};
+        use tokio::sync::{RwLock, watch};
+
+        async fn open_file(path: &std::path::Path) -> (ConnectionProfile, Arc<dyn DbSession>) {
+            let mut profile = profile(Driver::Sqlite, true);
+            profile.sqlite_path = Some(path.to_string_lossy().into_owned());
+            let session = connect(ConnectTarget {
+                profile: &profile,
+                password: None,
+                host_override: None,
+            })
+            .await
+            .unwrap();
+            session
+                .execute("CREATE TABLE widgets (id INTEGER PRIMARY KEY)", &[])
+                .await
+                .unwrap();
+            (profile, session)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (profile, original) = open_file(&dir.path().join("original.sqlite")).await;
+        let (_, active) = open_file(&dir.path().join("active.sqlite")).await;
+        let old_database = original.server_info().await.unwrap().current_database;
+        let new_database = active.server_info().await.unwrap().current_database;
+        assert_ne!(old_database, new_database);
+        let id = Uuid::new_v4();
+        let conn = Connection {
+            id,
+            info: RwLock::new(ConnectionInfo {
+                connection_id: id,
+                profile_id: profile.id,
+                name: profile.name.clone(),
+                color: None,
+                driver: profile.driver,
+                server_version: String::new(),
+                current_database: old_database.clone(),
+                current_user: None,
+                tunnel: None,
+                read_only: false,
+                capabilities: Some(active.capabilities()),
+            }),
+            profile,
+            source_profile: None,
+            // The switch publishes the new driver before it updates the advertised database.
+            session_change: Default::default(),
+            session: RwLock::new(active.clone().into()),
+            schema_cache: RwLock::default(),
+            status: watch::channel(ConnStatus::Connected).0,
+            tunnel: None,
+        };
+        let table = TableRef::new(Some("main"), "widgets");
+        let ops = [DdlOp::DropTable {
+            table: table.clone(),
+            if_exists: false,
+            cascade: false,
+        }];
+        let old_target = DatabaseTarget {
+            database: old_database,
+        };
+        assert!(matches!(
+            require_target(active.as_ref(), Some(&old_target)).await,
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            apply_ddl_for(&conn, Some(&table), &ops, Some(&old_target), None).await,
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(active.table_meta(&table).await.is_ok());
+
+        let new_target = DatabaseTarget {
+            database: new_database,
+        };
+        require_target(active.as_ref(), Some(&new_target))
+            .await
+            .unwrap();
+        let reviewed = plan_for(&conn, active.as_ref(), Some(&table), &ops, None)
+            .await
+            .unwrap();
+        let outdated = DdlPlan {
+            statements: vec!["SELECT 1".into()],
+            ..reviewed.clone()
+        };
+        assert!(matches!(
+            apply_ddl_for(
+                &conn,
+                Some(&table),
+                &ops,
+                Some(&new_target),
+                Some(&outdated)
+            )
+            .await,
+            Err(AppError::ObjectPlanChanged)
+        ));
+        assert!(active.table_meta(&table).await.is_ok());
+        let result = apply_ddl_for(
+            &conn,
+            Some(&table),
+            &ops,
+            Some(&new_target),
+            Some(&reviewed),
+        )
+        .await
+        .unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!(matches!(
+            active.table_meta(&table).await,
+            Err(AppError::NotFound(_))
+        ));
+        assert!(original.table_meta(&table).await.is_ok());
     }
 
     fn rebuild_plan() -> DdlPlan {

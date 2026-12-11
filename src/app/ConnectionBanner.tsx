@@ -1,13 +1,21 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { LoaderCircle, RotateCw, Unplug } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { keepCellEditorFocused } from "@/features/datagrid/useDraftWork";
+import { focusTabSurface } from "@/features/palette/focus";
 import {
   bannerState,
   reconnectConnection,
   useReconnectInFlight,
 } from "@/hooks/useConnectionEvents";
 import { cn } from "@/lib/utils";
-import { useActiveConnection } from "@/stores/connections";
+import {
+  sameConnectionDestination,
+  useActiveConnection,
+  useConnectionsStore,
+} from "@/stores/connections";
+import { useTabsStore } from "@/stores/tabs";
+import { useUiStore } from "@/stores/ui";
 import { ToolbarTip } from "./ToolbarButton";
 
 /**
@@ -29,7 +37,43 @@ export function ConnectionBanner() {
   const busy = useReconnectInFlight(connectionId);
   // ⇧⌘R (force reconnect) is registered by `useConnectionEvents`, which is always mounted.
   const state = bannerState(active, busy);
-  if (!state || !connectionId) return null;
+  if (!active || !state || !connectionId) return null;
+
+  const reconnect = (button: HTMLButtonElement) => {
+    const doc = button.ownerDocument;
+    const restoreFocus = doc.activeElement === button;
+    const tabId = useTabsStore.getState().activeId;
+    const view = useUiStore.getState().view;
+    const previousReplacement = useConnectionsStore.getState().verifiedReplacement;
+    const canRestore = () => {
+      const { activeId, byId, verifiedReplacement } = useConnectionsStore.getState();
+      const followed =
+        verifiedReplacement !== previousReplacement &&
+        verifiedReplacement?.previousId === connectionId &&
+        verifiedReplacement.connectionId === activeId;
+      return (
+        activeId !== null &&
+        (activeId === connectionId || followed) &&
+        sameConnectionDestination(active, byId[activeId]) &&
+        useTabsStore.getState().activeId === tabId &&
+        useUiStore.getState().view === view &&
+        (doc.activeElement === doc.body || doc.activeElement === button)
+      );
+    };
+    void reconnectConnection(connectionId, qc).then((outcome) => {
+      if (!restoreFocus || !canRestore()) return;
+      if (outcome === "alive" || outcome === "reconnected") {
+        // The reconnect button disappears. Wait for the selected table/editor to be ready.
+        focusTabSurface(canRestore);
+        return;
+      }
+      // Disabling a focused native button can drop focus. Once enabled, let Enter retry it.
+      doc.defaultView?.setTimeout(() => {
+        if (button.isConnected && !button.disabled && canRestore())
+          button.focus({ preventScroll: true });
+      }, 0);
+    });
+  };
 
   const Icon = state.spinning ? LoaderCircle : Unplug;
   return (
@@ -75,7 +119,8 @@ export function ConnectionBanner() {
             "hover:text-[color-mix(in_oklab,var(--warning)_40%,var(--foreground))] dark:hover:text-[color-mix(in_oklab,var(--warning)_65%,var(--foreground))]",
           )}
           disabled={!state.canReconnect}
-          onClick={() => void reconnectConnection(connectionId, qc)}
+          onPointerDown={keepCellEditorFocused}
+          onClick={(event) => reconnect(event.currentTarget)}
         >
           <RotateCw />
           {state.canReconnect ? "Reconnect" : "Reconnecting…"}

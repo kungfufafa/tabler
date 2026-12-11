@@ -36,7 +36,8 @@ export function createHostServices(env: HostEnv): HostServices {
       executeSql(inv.connectionId, bounded(sql), {
         userWait: wait,
         isStopped: env.stopped,
-        onStart: (queryId) => inv.connectionId && env.onQuery?.(inv.connectionId, queryId),
+        onStart: (queryId) =>
+          inv.connectionId ? env.onQuery?.(inv.connectionId, queryId) : undefined,
       }),
     alert: (title, message) => {
       const t = bounded(title);

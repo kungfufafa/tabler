@@ -6,7 +6,7 @@ import { usePrefsStore } from "@/stores/prefs";
 import { useUiStore } from "@/stores/ui";
 import { applyAppearanceStyle, computeAppearanceStyle } from "./appearanceVars";
 import { applyThemeName, resolveSelection } from "./selection";
-import { flushThemes, loadThemes, THEMES_LOCAL_KEY, useThemes } from "./themesStore";
+import { flushThemes, followThemeMirror, loadThemes, useThemes } from "./themesStore";
 
 /**
  * Applies Settings ▸ Appearance to the window: the theme's name (and a custom theme's colours),
@@ -47,21 +47,13 @@ export function AppearanceHost() {
   useEffect(() => {
     void loadThemes();
     const flush = () => void flushThemes();
-    const onStorage = (e: StorageEvent) => {
-      if (e.key !== THEMES_LOCAL_KEY || e.newValue === null) return;
-      try {
-        useThemes.getState().applyExternal(JSON.parse(e.newValue));
-      } catch {
-        // A half-written value: the next change brings a good one.
-      }
-    };
     window.addEventListener("pagehide", flush);
     window.addEventListener("beforeunload", flush);
-    window.addEventListener("storage", onStorage);
+    window.addEventListener("storage", followThemeMirror);
     return () => {
       window.removeEventListener("pagehide", flush);
       window.removeEventListener("beforeunload", flush);
-      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("storage", followThemeMirror);
     };
   }, []);
   return null;

@@ -1,4 +1,5 @@
 import type { TableRef, TableSummary } from "@/lib/ipc";
+import { safeExportName } from "./options";
 
 /**
  * The multi-table export's choice of tables across the databases of a connection: the keys of
@@ -96,14 +97,14 @@ export function databaseFileBase(database: string): string {
     .normalize("NFC")
     .replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, "_")
     .replace(/^[_.]+|_+$/g, "");
-  return cleaned || "database";
+  return safeExportName(cleaned || "database");
 }
 
 /**
  * `databaseFileBase` of every database, made distinct: two databases whose names reduce to the
- * same base (`my db` / `my_db`, `$$` / `@@`) or differ only in case (`Sales` / `sales`, one file on
- * a case-insensitive disk) would write the same file or folder, the second replacing the first.
- * Each later duplicate gets `_2`, `_3`… (the first free one, free of every other base too).
+ * same base (`my db` / `my_db`, `sales` / `sales.`) or differ only in case can reach the same
+ * file or folder. Each later duplicate gets `_2`, `_3`… (the first free one, free of every other
+ * base too).
  */
 export function uniqueDatabaseBases(databases: readonly string[]): string[] {
   const bases = databases.map(databaseFileBase);

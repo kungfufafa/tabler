@@ -283,14 +283,14 @@ export function filterValueError(kind: ValueKind | null, text: string): string |
 }
 
 /**
- * Why a condition on a column cannot be applied as typed (`filterValueError` of its value, its
- * second value or the items of its list), null when it can. Patterns, raw SQL and "Any column"
- * compare as text and never fail.
+ * Why a condition on a column cannot be applied. Its column must still exist, and its values
+ * must pass `filterValueError`. Raw SQL and "Any column" can be used without naming a column.
  */
 export function rowValueError(row: FilterRowSpec, columns: readonly ColumnMeta[]): string | null {
-  if (isRawSqlRow(row) || isAnyColumnRow(row) || TEXT_VALUE_OPS.has(row.op)) return null;
+  if (isRawSqlRow(row) || isAnyColumnRow(row)) return null;
   const col = columns.find((c) => c.name === row.column);
-  if (!col) return null;
+  if (!col) return "This column is no longer available.";
+  if (TEXT_VALUE_OPS.has(row.op)) return null;
   const { arity } = opDef(row.op);
   if (arity === 0) return null;
   const texts =

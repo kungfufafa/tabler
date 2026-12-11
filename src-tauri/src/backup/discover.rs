@@ -1,5 +1,4 @@
-//! Finds the dump / restore binaries installed on this Mac. Apps started from Finder get a minimal
-//! `PATH`, so the usual Homebrew, Postgres.app and /usr/local locations are searched too.
+//! Finds installed dump and restore tools on PATH and in known installation folders.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -48,7 +47,7 @@ pub fn tool_names(driver: Driver) -> &'static [(&'static str, DumpTool)] {
 
 /// A file name without the platform's executable suffix (`pg_dump.exe` on Windows, in any case);
 /// elsewhere the suffix is empty and the name is unchanged.
-fn without_exe_suffix(name: &str) -> &str {
+pub(super) fn without_exe_suffix(name: &str) -> &str {
     let suffix = std::env::consts::EXE_SUFFIX;
     let cut = name.len().saturating_sub(suffix.len());
     match name.get(cut..) {
@@ -145,6 +144,90 @@ pub fn search_dirs(root: &Path, path_env: Option<&OsStr>) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(windows)]
+fn installation_dir(root: &Path, parts: &[&str]) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let ordinary_dir = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        })
+    };
+    if !root.is_absolute() || !ordinary_dir(root) {
+        return None;
+    }
+    let mut path = root.to_path_buf();
+    for part in parts {
+        path.push(part);
+        if !ordinary_dir(&path) {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// Only an immediate version directory and its bin folder are candidates.
+#[cfg(windows)]
+fn versioned_bins(root: &Path, parts: &[&str], prefix: &str) -> impl Iterator<Item = PathBuf> {
+    let entries = installation_dir(root, parts).and_then(|p| std::fs::read_dir(p).ok());
+    entries.into_iter().flatten().filter_map(move |entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let version = name.to_str()?.strip_prefix(prefix)?;
+        if !version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        installation_dir(&entry.path(), &["bin"])
+    })
+}
+
+#[cfg(windows)]
+fn append_windows_installation_dirs(
+    dirs: &mut Vec<PathBuf>,
+    program_files: impl IntoIterator<Item = PathBuf>,
+    local_app_data: Option<&Path>,
+    driver: Driver,
+) {
+    let dbngin_engines: &[_] = match driver {
+        Driver::Postgres => &["postgresql"],
+        Driver::Mysql => &["mysql", "mariadb"],
+        _ => return,
+    };
+    let mut seen: HashSet<_> = dirs.iter().cloned().collect();
+    let mut seen_roots = HashSet::new();
+    for root in program_files
+        .into_iter()
+        .filter(|root| seen_roots.insert(root.clone()))
+    {
+        match driver {
+            Driver::Postgres => dirs.extend(
+                versioned_bins(&root, &["PostgreSQL"], "").filter(|dir| seen.insert(dir.clone())),
+            ),
+            Driver::Mysql => {
+                dirs.extend(
+                    versioned_bins(&root, &["MySQL"], "MySQL Server ")
+                        .chain(versioned_bins(&root, &[], "MariaDB "))
+                        .chain(installation_dir(&root, &["MariaDB", "bin"]))
+                        .filter(|dir| seen.insert(dir.clone())),
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+    if let Some(root) = local_app_data {
+        for engine in dbngin_engines {
+            dirs.extend(
+                versioned_bins(root, &["com.tinyapp.DBngin", "Binaries", engine], "")
+                    .filter(|dir| seen.insert(dir.clone())),
+            );
+        }
+    }
+}
+
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -231,6 +314,20 @@ pub fn sort_binaries(list: &mut [DumpBinary]) {
 /// Discovers the driver's binaries below `root` (with `PATH`) and reads their versions.
 pub async fn discover(root: &Path, path_env: Option<&OsStr>, driver: Driver) -> Vec<DumpBinary> {
     let dirs = search_dirs(root, path_env);
+    #[cfg(windows)]
+    let dirs = {
+        let mut dirs = dirs;
+        append_windows_installation_dirs(
+            &mut dirs,
+            ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from),
+            std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+            driver,
+        );
+        dirs
+    };
     let found = find_binaries(&dirs, driver);
     let probes = found.into_iter().map(|(tool, path)| async move {
         let output = version_output(&path).await?;
@@ -383,6 +480,108 @@ mod tests {
             tool_for_file(Driver::Postgres, Path::new(r"C:\x\.exe")),
             None
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finds_windows_postgres_tools_off_path_and_sorts_their_versions() {
+        let root = tempfile::tempdir().unwrap();
+        let path_tools = root.path().join("PATH tools");
+        let program_files = root.path().join("Program Files");
+        let program_files_x86 = root.path().join("Program Files (x86)");
+        let local = root.path().join("LocalAppData");
+        let pg17 = program_files.join("PostgreSQL/17/bin");
+        let pg9 = program_files_x86.join("PostgreSQL/9.6/bin");
+        let dbngin = local.join("com.tinyapp.DBngin/Binaries/postgresql");
+        let pg18 = dbngin.join("18.4/bin");
+        for (bin, version) in [
+            (&path_tools, "16.4"),
+            (&pg17, "17.6"),
+            (&pg9, "9.6.24"),
+            (&pg18, "18.4"),
+            (&dbngin.join("18.4-backup/bin"), "20.0"),
+            (&dbngin.join("18.4/nested/bin"), "21.0"),
+        ] {
+            std::fs::create_dir_all(bin).unwrap();
+            std::fs::write(
+                bin.join("pg_dump.exe"),
+                format!("pg_dump (PostgreSQL) {version}"),
+            )
+            .unwrap();
+        }
+        std::fs::write(pg18.join("pg_restore.exe"), "pg_restore (PostgreSQL) 18.4").unwrap();
+        std::fs::write(pg18.join("psql"), "psql (PostgreSQL) 18.4").unwrap();
+        let mut dirs = vec![path_tools.clone(), pg17.clone()];
+        append_windows_installation_dirs(
+            &mut dirs,
+            [program_files.clone(), program_files, program_files_x86],
+            Some(&local),
+            Driver::Postgres,
+        );
+        assert_eq!(
+            dirs,
+            [path_tools.clone(), pg17.clone(), pg9.clone(), pg18.clone()]
+        );
+
+        let mut found: Vec<_> = find_binaries(&dirs, Driver::Postgres)
+            .iter()
+            .map(|(tool, path)| describe(*tool, path, &std::fs::read_to_string(path).unwrap()))
+            .collect();
+        sort_binaries(&mut found);
+        let paths: Vec<_> = found
+            .iter()
+            .map(|binary| PathBuf::from(&binary.path))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                pg18.join("pg_dump.exe"),
+                pg17.join("pg_dump.exe"),
+                path_tools.join("pg_dump.exe"),
+                pg9.join("pg_dump.exe"),
+                pg18.join("pg_restore.exe"),
+            ],
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finds_only_known_windows_mysql_and_mariadb_installations() {
+        assert!(installation_dir(Path::new("."), &[]).is_none());
+        let root = tempfile::tempdir().unwrap();
+        let program_files = root.path().join("Program Files");
+        let local = root.path().join("LocalAppData");
+        let dbngin = local.join("com.tinyapp.DBngin/Binaries");
+        let expected = [
+            program_files.join("MySQL/MySQL Server 8.4/bin"),
+            program_files.join("MariaDB 11.8/bin"),
+            program_files.join("MariaDB/bin"),
+            dbngin.join("mysql/8.4.7/bin"),
+            dbngin.join("mariadb/11.8.5/bin"),
+        ];
+        let unrelated = [
+            program_files.join("MySQL/MySQL Installer for Windows/bin"),
+            program_files.join("MariaDB backup/bin"),
+            dbngin.join("postgresql/18.4/bin"),
+            local.join("other-app/Binaries/mysql/8.4.7/bin"),
+        ];
+        for bin in expected.iter().chain(&unrelated) {
+            std::fs::create_dir_all(bin).unwrap();
+            std::fs::write(bin.join("mysql.exe"), "").unwrap();
+        }
+        let mut dirs = Vec::new();
+        append_windows_installation_dirs(
+            &mut dirs,
+            [program_files.clone()],
+            Some(&local),
+            Driver::Mysql,
+        );
+        assert_eq!(dirs, expected);
+        assert_eq!(find_binaries(&dirs, Driver::Mysql).len(), expected.len());
+
+        let mut dirs = Vec::new();
+        append_windows_installation_dirs(&mut dirs, [program_files], Some(&local), Driver::Sqlite);
+        assert!(dirs.is_empty());
     }
 
     #[cfg(unix)]

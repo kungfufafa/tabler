@@ -1,13 +1,19 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render as rtlRender, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type ConnectionProfile, type SafeModeLevel } from "@/lib/ipc";
 import { getPrefs, resetPrefsForTests, setPref } from "@/stores/prefs";
 import { COPY_WITH_PASSWORD_TITLE, copyConnectionUrl } from "./copyUrl";
 import { SafetyHost } from "./SafetyHost";
+import * as safetyPrompts from "./store";
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }));
+vi.mock("@/lib/keys/combo", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/keys/combo")>()),
+  isMac: true,
+}));
 
 let clipboard: string | null = null;
 
@@ -113,7 +119,7 @@ describe("Copy as URL", () => {
     render(<SafetyHost />);
     const run = copyConnectionUrl(profile, true);
     const dialog = await screen.findByRole("alertdialog", {
-      name: "Enter the password of Local Postgres to continue",
+      name: /^Enter the password of Local Postgres : [^ ]+ to continue$/,
     });
     expect(dialog).toHaveTextContent("Copy as URL includes the connection's password.");
     expect(within(dialog).queryByRole("button", { name: "Use Touch ID" })).toBeNull();
@@ -126,6 +132,27 @@ describe("Copy as URL", () => {
     fireEvent.submit(field.closest("form")!);
     expect(await run).toBe(true);
     expect(withPassword(clipboard)).toBe(true);
+  });
+
+  it("copies nothing when the Safe Mode verifier status cannot be read", async () => {
+    setPref("copyUrlPasswordConfirmed", true);
+    const profile = await localPg("safe");
+    const status = vi
+      .spyOn(ipc.profiles, "secretStatus")
+      .mockResolvedValueOnce({ hasPassword: true, hasSshPassword: false, hasSshPassphrase: false })
+      .mockRejectedValueOnce(new Error("Credential store unavailable"));
+    const prompt = vi.spyOn(safetyPrompts, "requestSafetyPrompt").mockResolvedValue(false);
+    const reveal = vi.spyOn(ipc.security, "revealPassword");
+    render(<SafetyHost />);
+
+    await expect(copyConnectionUrl(profile, true)).resolves.toBe(false);
+
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(prompt).not.toHaveBeenCalled();
+    expect(reveal).not.toHaveBeenCalled();
+    expect(clipboard).toBeNull();
+    expect(toast.error).toHaveBeenLastCalledWith("Could not verify Safe Mode", expect.anything());
+    expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
   it("with Unlock Safe Mode with Touch ID, Touch ID is offered (once on its own) and enough", async () => {
@@ -148,7 +175,7 @@ describe("Copy as URL", () => {
     render(<SafetyHost />);
     const run = copyConnectionUrl(profile, true);
     const dialog = await screen.findByRole("alertdialog", {
-      name: "Enter the password of Local Postgres to continue",
+      name: /^Enter the password of Local Postgres : [^ ]+ to continue$/,
     });
     const touchId = await within(dialog).findByRole("button", { name: "Use Touch ID" });
     await waitFor(() => expect(touchId).toBeEnabled());

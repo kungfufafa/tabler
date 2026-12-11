@@ -21,10 +21,12 @@ import {
   ChevronRight,
   Copy,
   DatabaseBackup,
+  Download,
   Folder,
   FolderInput,
   FolderPlus,
   FolderUp,
+  History,
   Import,
   Link2,
   MoreHorizontal,
@@ -37,7 +39,15 @@ import {
   Trash2,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
 import appIcon from "../../../design/app-icon.svg";
@@ -63,12 +73,16 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { QuietLoading } from "@/components/QuietLoading";
-import { openBackup } from "@/features/backup/store";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import { openBackupWindow } from "@/features/backup/open";
+import { actions } from "@/features/palette/actions";
 import { kindOf } from "@/features/drivers/catalog";
 import { usePaletteStore } from "@/features/palette/store";
+import { downloadUpdate, openAvailableUpdate, useUpdaterStore } from "@/features/updater/store";
 import { copyConnectionUrl } from "@/features/safety/copyUrl";
 import { openProfileInNewWindow } from "@/features/tabs/windowHandoff";
 import { ipc, type ConnectionProfile } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { comboFromEvent, isMac } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
@@ -126,12 +140,14 @@ function WelcomeAction({
   icon: Icon,
   combo,
   variant = "ghost",
+  compactAtSmallWidths,
   onClick,
   children,
 }: {
   icon: LucideIcon;
   combo?: string;
   variant?: "default" | "outline" | "ghost";
+  compactAtSmallWidths: boolean;
   onClick: () => void;
   children: string;
 }) {
@@ -141,11 +157,21 @@ function WelcomeAction({
       variant={variant}
       title={children}
       onClick={onClick}
-      className="w-full justify-start gap-2 px-2 text-left transition-colors"
+      className={cn(
+        "w-full justify-start gap-2 px-2 text-left transition-colors",
+        compactAtSmallWidths && "max-[560px]:h-auto max-[560px]:min-h-8 max-[560px]:py-1",
+      )}
     >
       <Icon aria-hidden />
-      {/* No truncation: the welcome column is as wide as its longest action. */}
-      <span className="flex-1">{children}</span>
+      <span
+        className={cn(
+          "flex-1",
+          compactAtSmallWidths &&
+            "max-[560px]:min-w-0 max-[560px]:wrap-anywhere max-[560px]:whitespace-normal",
+        )}
+      >
+        {children}
+      </span>
       {combo &&
         (variant === "default" ? (
           <KbdHint combo={combo} className="shrink-0" />
@@ -280,23 +306,31 @@ const fileNameOf = (s: string) => s.replace(/[/\\:*?"<>|]+/g, "-").trim() || "Co
  * macOS a window with nothing open *is* the Welcome window (`stores/windowShape`): the list fills
  * it edge to edge, and its header is the window's toolbar (new connection, new group, search)
  * beside the traffic lights.
- * Left: app name, version and connection setup actions, with Backup… / Restore… at the bottom.
+ * On Windows, the app menu, connections, backups, and update button sit above the branding in
+ * the left column. The Welcome list toolbar holds the window controls at its right edge.
  * Right: the saved connections, the ungrouped ones first without a header, then the group tree
  * (nested, collapsible headers; empty groups too); click selects, Connect / double-click / ↩ opens,
  * ↑/↓ move, ←/→ close and open groups, ⌘I (F2 on Windows) edits, ⌘C copies as URL, ⌫ deletes,
- * ⌘F searches (matches listed flat, with their group path). New Connection
- * has no key (⌘N is New Window, ⇧⌘O New SQL Viewer): it is "Create a new connection…" here, the
- * context menu's New ▸ Connection… and File ▸ New Connection….
+ * ⌘F searches (matches listed flat, with their group path). New Connection has no key (⌘N / Ctrl+N
+ * is New Workspace, ⇧⌘O New SQL Viewer); it is "Create a new connection…" here, the context
+ * menu's New ▸ Connection… and Connection ▸ New….
  * Rows can be dragged onto a group header, headers onto another header (nesting) or the
  * top-level strip. Right-click (or "…") offers New ▸, Sort by ▸, Import / Export Connections,
  * Move to Group ▸ and the group actions. Nothing is selected on load: the list only rings its
  * keyboard target (the first row) while it has the focus.
  */
 export function Launcher() {
+  const t = useUiText();
+  const availableUpdate = useUpdaterStore((s) => s.availableUpdate);
+  const updateLabel = availableUpdate
+    ? t(availableUpdate.downloaded ? "Install update {version}" : "Download update {version}", {
+        version: availableUpdate.version,
+      })
+    : undefined;
   const profiles = useProfiles();
   const storedGroups = useStoredGroups();
   const groupActions = useGroupActions();
-  const openProfile = useOpenProfile();
+  const openProfile = useOpenProfile(true);
   // Shared with the palette: one connect per profile at a time, whoever started it.
   const connecting = usePaletteStore((s) => s.connecting);
   const remove = useDeleteProfile();
@@ -314,6 +348,7 @@ export function Launcher() {
 
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const lastKeyboardCollapse = useRef<ReturnType<typeof collapseStep>>(null);
   // A profile the form just saved (or an import added) becomes the list's selection.
   useEffect(() => {
     if (savedId) setSelectedId(savedId);
@@ -322,7 +357,13 @@ export function Launcher() {
   const [dragging, setDragging] = useState<Dragging | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const removedFocusedList = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const setListRef = useCallback((node: HTMLDivElement | null) => {
+    // During detach, focus is still on the old list before the browser moves it to the page.
+    removedFocusedList.current = !node && !!listRef.current?.contains(document.activeElement);
+    listRef.current = node;
+  }, []);
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
   const all = useMemo(() => profiles.data ?? [], [profiles.data]);
@@ -358,11 +399,18 @@ export function Launcher() {
     ? results.length > 0
     : tree.ungrouped.length > 0 || tree.groups.length > 0;
 
-  // ⌘F search — while the launcher (or nothing) has the focus. (⌘N is File ▸ New Window, handled
-  // before this listener by the shortcut layer; New Connection has no key.)
+  useLayoutEffect(() => {
+    const returnToSearch = removedFocusedList.current;
+    removedFocusedList.current = false;
+    if (returnToSearch && searching && !hasList && document.activeElement === document.body)
+      searchRef.current?.focus({ preventScroll: true });
+  }, [hasList, searching]);
+
+  // ⌘F search — while the launcher (or nothing) has the focus. Ctrl+N is File ▸ New Workspace,
+  // handled before this listener by the shortcut layer; New Connection has no key.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || e.isComposing) return;
       if (comboFromEvent(e) !== "Mod+F") return;
       const t = e.target instanceof Node ? e.target : null;
       const inLauncher =
@@ -392,6 +440,13 @@ export function Launcher() {
     setSelectedId(p.id);
     document.getElementById(connectionRowId(p.id))?.scrollIntoView?.({ block: "nearest" });
   };
+  const editProfile = (profile: ConnectionProfile) => {
+    setSelectedId(profile.id);
+    openConnectionDialog(profile, null, null, null, () => {
+      if (document.activeElement === document.body)
+        (listRef.current ?? searchRef.current)?.focus({ preventScroll: true });
+    });
+  };
 
   /**
    * Arrow / ↩ handling shared by the list and the search field. Returns whether it was handled.
@@ -411,7 +466,7 @@ export function Launcher() {
       }
       case "Enter": {
         const target = fromList ? current : selected;
-        if (target) openProfile(target.id);
+        if (target && !e.repeat) openProfile(target.id);
         break;
       }
       default:
@@ -422,10 +477,13 @@ export function Launcher() {
   };
 
   const onListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing) return;
     // Only keys aimed at the list (or a row): React bubbles keydown from the "…" button and from
     // the portaled menu items up to here.
     const t = e.target as HTMLElement;
     if (t !== e.currentTarget && t.getAttribute("role") !== "option") return;
+    const plain = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
+    if (!plain || e.key !== "ArrowRight" || searching) lastKeyboardCollapse.current = null;
     if (navigate(e, true)) return;
     // By combo, before the modifier check below: on Windows / Linux ⌘ is Ctrl.
     const combo = comboFromEvent(e.nativeEvent);
@@ -437,10 +495,9 @@ export function Launcher() {
     }
     if (combo === ROW_KEYS.edit && selected) {
       e.preventDefault();
-      openConnectionDialog(selected);
+      editProfile(selected);
       return;
     }
-    const plain = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
     if (plain && (e.key === "ArrowLeft" || e.key === "ArrowRight") && !searching) {
       e.preventDefault();
       if (e.key === "ArrowLeft") collapseCurrent();
@@ -463,22 +520,29 @@ export function Launcher() {
     if (!current) return;
     const step = collapseStep(tree, collapsed, current.id);
     if (!step) return;
+    lastKeyboardCollapse.current = step;
     toggleGroup(step.group);
     const next = step.select ? all.find((p) => p.id === step.select) : undefined;
     if (next) select(next);
     else setSelectedId(null);
   };
-  /** →: opens the closed group next to the current row (← then → gets back to where it was). */
+  /** →: reverses the last keyboard collapse, or opens a group next to the current row. */
   const expandNext = () => {
-    const group = expandStep(tree, collapsed, current?.id ?? null);
+    const currentId = current?.id ?? null;
+    const previous = lastKeyboardCollapse.current;
+    lastKeyboardCollapse.current = null;
+    const preferred = previous && previous.select === currentId ? previous.group : undefined;
+    const group = expandStep(tree, collapsed, currentId, preferred);
     if (group) toggleGroup(group);
   };
 
   const onSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing) return;
+    lastKeyboardCollapse.current = null;
     if (navigate(e, false)) return;
     if (e.key === "Escape" && query !== "") {
       e.preventDefault();
-      setQuery("");
+      if (!e.repeat) setQuery("");
     }
   };
 
@@ -535,7 +599,7 @@ export function Launcher() {
     run: () => void startImportConnections(),
   };
   const backup = (mode: "backup" | "restore") =>
-    openBackup({ mode, profileId: selected?.id ?? null, database: null });
+    void openBackupWindow({ mode, profileId: selected?.id ?? null, database: null });
   const backupItems: MenuEntry[] = [
     { kind: "item", label: "Backup…", icon: DatabaseBackup, run: () => backup("backup") },
     { kind: "item", label: "Restore…", icon: ArchiveRestore, run: () => backup("restore") },
@@ -646,7 +710,7 @@ export function Launcher() {
       label: "Edit…",
       icon: Pencil,
       shortcut: ROW_KEYS.edit,
-      run: () => openConnectionDialog(p),
+      run: () => editProfile(p),
     },
     {
       kind: "item",
@@ -873,6 +937,7 @@ export function Launcher() {
   /** The window itself is the Welcome window: nothing to centre, and the header is its toolbar. */
   const windowed = useIsWelcomeWindow();
   const flush = docked || windowed;
+  const compactSidebar = ownTitleBar && windowed;
 
   const searchField = (
     <div className="relative min-w-0 flex-1">
@@ -885,8 +950,8 @@ export function Launcher() {
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         onKeyDown={onSearchKeyDown}
-        aria-label="Search connections"
-        placeholder="Search connections"
+        aria-label={t("Search connections")}
+        placeholder={t("Search connections")}
         className={cn("pr-12 pl-8 text-sm", windowed && "h-7 rounded-full")}
         spellCheck={false}
         autoComplete="off"
@@ -902,8 +967,8 @@ export function Launcher() {
       type="button"
       variant="ghost"
       size={windowed ? "icon-sm" : "icon"}
-      aria-label="New group"
-      title="New group"
+      aria-label={t("New group")}
+      title={t("New group")}
       className="transition-colors"
       onClick={() => openGroupDialog({ kind: "new", parent: "", moveIds: [] })}
     >
@@ -917,8 +982,8 @@ export function Launcher() {
           type="button"
           variant="ghost"
           size={windowed ? "icon-sm" : "icon"}
-          aria-label="More connection actions"
-          title="More connection actions"
+          aria-label={t("More connection actions")}
+          title={t("More connection actions")}
           className="transition-colors"
         >
           <MoreHorizontal />
@@ -928,6 +993,56 @@ export function Launcher() {
         <DropdownMenuEntries entries={paneMenu} />
       </DropdownMenuContent>
     </DropdownMenu>
+  );
+  const launcherActions = ownTitleBar && (
+    <div
+      data-slot="launcher-actions"
+      data-tauri-drag-region={windowed || undefined}
+      className="flex h-12 shrink-0 items-center gap-0.5"
+    >
+      <AppMenuButton />
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        aria-label={t("Connections")}
+        aria-current="page"
+        title={t("Connections")}
+        className="bg-muted transition-colors"
+        onClick={() => {
+          setQuery("");
+          searchRef.current?.focus();
+        }}
+      >
+        <Plug />
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        aria-label={t("Backups")}
+        title={t("Backups and scheduled tasks")}
+        className="transition-colors"
+        onClick={() => void actions.run("sync.schedules")}
+      >
+        <History />
+      </Button>
+      {availableUpdate && (
+        <Button
+          type="button"
+          size="icon-sm"
+          aria-label={updateLabel}
+          title={updateLabel}
+          className="rounded-full bg-emerald-600 text-white transition-colors hover:bg-emerald-700 hover:text-white"
+          onClick={() => {
+            openAvailableUpdate();
+            if (!availableUpdate.downloaded) void downloadUpdate(availableUpdate.offerId);
+          }}
+        >
+          <Download />
+        </Button>
+      )}
+    </div>
   );
 
   return (
@@ -949,101 +1064,129 @@ export function Launcher() {
         )}
       >
         <aside
-          // The Welcome window: the traffic lights (macOS) or the ⋮ app menu (Windows, like
-          // TablePlus for Windows) sit above the app name, and the strip drags.
           data-tauri-drag-region={windowed || undefined}
           className={cn(
             "border-border bg-sidebar flex min-w-64 shrink-0 flex-col overflow-y-auto border-r px-4",
-            windowed ? (ownTitleBar ? "pt-0" : "pt-12") : "pt-4",
+            !ownTitleBar && (windowed ? "pt-12" : "pt-4"),
+            compactSidebar && "max-[560px]:w-[44%] max-[560px]:min-w-0",
           )}
         >
-          {windowed && ownTitleBar && (
-            <div data-tauri-drag-region className="-ml-1.5 flex h-12 shrink-0 items-center">
-              <AppMenuButton />
+          <header
+            className={cn("flex shrink-0 flex-col", ownTitleBar && "bg-sidebar sticky top-0 z-10")}
+          >
+            {launcherActions}
+            <div className="flex items-center gap-2">
+              <img src={appIcon} alt="" draggable={false} className="size-12 shrink-0" />
+              <div>
+                <h1 className="text-lg leading-6 font-semibold">Tabler</h1>
+                {version && (
+                  <p className="text-muted-foreground text-xs">
+                    {t("Version")} {version}
+                  </p>
+                )}
+              </div>
             </div>
-          )}
-          <div className="flex items-center gap-2">
-            <img src={appIcon} alt="" draggable={false} className="size-12 shrink-0" />
-            <div>
-              <h1 className="text-lg leading-6 font-semibold">Tabler</h1>
-              {version && <p className="text-muted-foreground text-xs">Version {version}</p>}
-            </div>
-          </div>
-          <nav aria-label="Connection setup" className="mt-6 flex flex-col gap-1">
+          </header>
+          <nav aria-label={t("Connection setup")} className="mt-6 flex flex-col gap-1">
             <WelcomeAction
               icon={Plus}
               combo={shortcutFor("connection.new")}
+              compactAtSmallWidths={compactSidebar}
               variant={
                 !profiles.isPending && !profiles.isError && all.length === 0 ? "default" : "outline"
               }
               onClick={() => openConnectionPicker()}
             >
-              Create a new connection…
+              {t("Create a new connection…")}
             </WelcomeAction>
-            <WelcomeAction icon={Link2} onClick={() => setUrlOpen(true)}>
-              New Connection from URL…
+            <WelcomeAction
+              icon={Link2}
+              compactAtSmallWidths={compactSidebar}
+              onClick={() => setUrlOpen(true)}
+            >
+              {t("New Connection from URL…")}
             </WelcomeAction>
-            <WelcomeAction icon={Import} onClick={() => void startImportConnections()}>
-              Import Connections…
+            <WelcomeAction
+              icon={Import}
+              compactAtSmallWidths={compactSidebar}
+              onClick={() => void startImportConnections()}
+            >
+              {t("Import Connections…")}
             </WelcomeAction>
           </nav>
           <nav
-            aria-label="Backup and restore"
-            className="border-border mt-auto grid grid-cols-2 gap-1 border-t py-3"
+            aria-label={t("Backup and restore")}
+            className={cn(
+              "border-border mt-auto grid grid-cols-2 gap-1 border-t py-3",
+              compactSidebar && "max-[560px]:grid-cols-1",
+            )}
           >
             <Button
               type="button"
               variant="ghost"
               className="justify-start gap-2 px-2 transition-colors"
               onClick={() => backup("backup")}
-              title="Back up a database with its native dump tool"
+              title={t("Back up a database with its native dump tool")}
             >
-              <DatabaseBackup /> Backup…
+              <DatabaseBackup /> {t("Backup…")}
             </Button>
             <Button
               type="button"
               variant="ghost"
               className="justify-start gap-2 px-2 transition-colors"
               onClick={() => backup("restore")}
-              title="Restore a database from a dump file"
+              title={t("Restore a database from a dump file")}
             >
-              <ArchiveRestore /> Restore…
+              <ArchiveRestore /> {t("Restore…")}
             </Button>
           </nav>
         </aside>
 
         <section className="group/pane bg-surface flex min-w-0 flex-1 flex-col">
           {windowed ? (
-            // The Welcome window's toolbar: it is the title bar, so its empty space drags.
             <header
               data-tauri-drag-region
               data-slot="welcome-toolbar"
               className={cn(
                 "border-border flex h-12 shrink-0 items-center gap-1 border-b pl-3",
-                ownTitleBar ? "pr-0" : "pr-3",
+                ownTitleBar
+                  ? "max-[704px]:grid max-[704px]:h-auto max-[704px]:grid-cols-[auto_auto_auto_minmax(0,1fr)] max-[704px]:grid-rows-[3rem_auto] max-[704px]:gap-y-0 max-[704px]:pb-2"
+                  : "pr-3",
               )}
             >
               <Button
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                aria-label="New connection"
-                title="Create a new connection"
+                aria-label={t("New connection")}
+                title={t("Create a new connection")}
                 className="transition-colors"
                 onClick={() => openConnectionPicker()}
               >
                 <Plus />
               </Button>
               {newGroupButton}
-              <div className="ml-1 flex min-w-0 flex-1">{searchField}</div>
+              <div
+                className={cn(
+                  "ml-1 flex min-w-0 flex-1",
+                  ownTitleBar &&
+                    "max-[704px]:col-span-full max-[704px]:row-start-2 max-[704px]:mr-3 max-[704px]:ml-0",
+                )}
+              >
+                {searchField}
+              </div>
               {moreButton}
-              {/* Windows: the window has no title bar, so its buttons are here. */}
-              {ownTitleBar && <WindowControls className="ml-2" maximizable={false} />}
+              {ownTitleBar && (
+                <WindowControls
+                  className="ml-2 max-[704px]:col-start-4 max-[704px]:row-start-1 max-[704px]:justify-self-end"
+                  maximizable={false}
+                />
+              )}
             </header>
           ) : (
             <header className="border-border flex shrink-0 flex-col gap-2 border-b px-4 pt-4 pb-3">
               <div className="flex min-h-8 items-center gap-2 pl-2">
-                <h2 className="min-w-0 flex-1 text-xl leading-7 font-medium">Connections</h2>
+                <h2 className="min-w-0 flex-1 text-xl leading-7 font-medium">{t("Connections")}</h2>
                 {newGroupButton}
                 {moreButton}
               </div>
@@ -1058,20 +1201,22 @@ export function Launcher() {
                 className="min-h-0 flex-1 overflow-y-auto px-4 py-2"
               >
                 {profiles.isPending ? (
-                  <QuietLoading aria-label="Loading connections" />
+                  <QuietLoading aria-label={t("Loading connections")} />
                 ) : profiles.isError ? (
                   <EmptyState
-                    title="Could not load connections"
+                    title={t("Could not load connections")}
                     description={profiles.error.message}
                   />
                 ) : !hasList ? (
                   <EmptyState
                     icon={searching ? Search : Plug}
-                    title={searching ? "No matches" : "No connections yet"}
+                    title={t(searching ? "No matches" : "No connections yet")}
                     description={
                       searching
-                        ? "Try another search term."
-                        : "Enter your database details, paste a connection URL, or import connections saved from Tabler or TablePlus."
+                        ? t("Try another search term.")
+                        : t(
+                            "Enter your database details, paste a connection URL, or import connections saved from Tabler or TablePlus.",
+                          )
                     }
                   />
                 ) : (
@@ -1084,12 +1229,15 @@ export function Launcher() {
                   >
                     {topLevelLabel && <TopLevelDropZone label={topLevelLabel} />}
                     <div
-                      ref={listRef}
+                      ref={setListRef}
                       role="listbox"
-                      aria-label="Connections"
+                      aria-label={t("Connections")}
                       tabIndex={0}
                       aria-activedescendant={current ? connectionRowId(current.id) : undefined}
                       onKeyDown={onListKeyDown}
+                      onPointerDownCapture={() => {
+                        lastKeyboardCollapse.current = null;
+                      }}
                       className="group/list flex flex-col outline-none"
                     >
                       {searching
@@ -1137,49 +1285,80 @@ export function Launcher() {
               className="text-muted-foreground min-w-0 flex-1 truncate pl-2 text-sm"
               title={selected?.name}
             >
-              {selected?.name ?? (current && "Select a connection")}
+              {selected?.name ?? (current && t("Select a connection"))}
             </p>
             <Button
               type="button"
-              className="min-w-24 gap-2 px-3 transition-colors"
-              disabled={!selected || selectedConnecting}
+              className="min-w-24 gap-2 px-3 transition-colors aria-disabled:cursor-wait aria-disabled:opacity-50"
+              disabled={!selected}
+              aria-disabled={selectedConnecting || undefined}
               aria-busy={selectedConnecting || undefined}
-              onClick={() => selected && openProfile(selected.id)}
+              onClick={() => {
+                if (selected && !selectedConnecting) openProfile(selected.id);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && e.repeat) e.preventDefault();
+              }}
             >
-              {selectedConnecting ? "Connecting…" : selectedOpen ? "Open Workspace" : "Connect"}
+              {t(selectedConnecting ? "Connecting…" : selectedOpen ? "Open Workspace" : "Connect")}
               <ArrowRight />
             </Button>
           </footer>
         </section>
       </div>
 
-      <AlertDialog
-        open={pendingDelete !== null}
-        onOpenChange={(open) => !open && setPendingDelete(null)}
+      <NativePromptGate
+        requestId={pendingDelete?.id ?? null}
+        spec={
+          pendingDelete
+            ? {
+                title: `Delete “${pendingDelete.name}”?`,
+                message:
+                  "The saved connection and its stored password are removed. The database itself is not touched.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "delete", label: "Delete", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const profile = pendingDelete;
+          setPendingDelete(null);
+          if (result?.buttonId === "delete" && profile) remove.mutate(profile.id);
+        }}
       >
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Delete “{pendingDelete?.name}”?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              The saved connection and its stored password are removed. The database itself is not
-              touched.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              size="sm"
-              variant="destructive"
-              onClick={() => {
-                if (pendingDelete) remove.mutate(pendingDelete.id);
-                setPendingDelete(null);
-              }}
-            >
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+        <AlertDialog
+          open={pendingDelete !== null}
+          onOpenChange={(open) => !open && setPendingDelete(null)}
+        >
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">
+                Delete “{pendingDelete?.name}”?
+              </AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                The saved connection and its stored password are removed. The database itself is not
+                touched.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                size="sm"
+                variant="destructive"
+                onClick={() => {
+                  if (pendingDelete) remove.mutate(pendingDelete.id);
+                  setPendingDelete(null);
+                }}
+              >
+                Delete
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </div>
   );
 }

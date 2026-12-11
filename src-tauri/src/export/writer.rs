@@ -2,6 +2,7 @@
 //! table or an Excel sheet, incrementally, into any `io::Write`. Nothing here buffers more than
 //! the current row.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::LazyLock;
 
@@ -514,9 +515,25 @@ pub struct JsonWriter<W: Write> {
 
 impl<W: Write> JsonWriter<W> {
     fn begin(&mut self, columns: &[String]) -> Result<(), AppError> {
+        // Keep the first occurrence of every original label, including labels with suffixes.
+        let original_names: HashSet<&str> = columns.iter().map(String::as_str).collect();
+        let mut suffixes = HashMap::new();
         self.keys = columns
             .iter()
-            .map(serde_json::to_string)
+            .map(|name| {
+                let suffix = suffixes.entry(name.as_str()).or_insert(1_usize);
+                if *suffix == 1 {
+                    *suffix = 2;
+                    return serde_json::to_string(name);
+                }
+                loop {
+                    let key = format!("{name}_{suffix}");
+                    *suffix += 1;
+                    if !original_names.contains(key.as_str()) {
+                        return serde_json::to_string(&key);
+                    }
+                }
+            })
             .collect::<Result<_, _>>()?;
         Ok(())
     }
@@ -811,6 +828,14 @@ impl<W: Write> InsertWriter<W> {
             return Err(AppError::InvalidInput(
                 "the result has no columns to write INSERT statements for".into(),
             ));
+        }
+        let mut names = HashSet::with_capacity(columns.len());
+        for name in columns {
+            if !names.insert(name) {
+                return Err(AppError::InvalidInput(format!(
+                    "more than one result column is named {name:?}; use unique column aliases in the query"
+                )));
+            }
         }
         let cols: Vec<String> = columns
             .iter()
@@ -1247,6 +1272,41 @@ mod tests {
         assert_eq!(parsed[0]["j"]["k"][2], "a b");
         assert_eq!(parsed[0]["t"], "line\r\n\"q\" 😀");
         assert_eq!(parsed[1]["n"][1], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn json_preserves_values_for_duplicate_column_names() {
+        let columns = [
+            "score", "score", "score_2", "score", "score_4", "score_2", "Score", "a\"値", "a\"値",
+        ];
+        let rows = vec![(1..=9).map(Value::Int).collect()];
+        let expected = serde_json::json!({
+            "score": 1,
+            "score_3": 2,
+            "score_2": 3,
+            "score_5": 4,
+            "score_4": 5,
+            "score_2_2": 6,
+            "Score": 7,
+            "a\"値": 8,
+            "a\"値_2": 9,
+        });
+        for (ndjson, pretty) in [(false, false), (false, true), (true, false)] {
+            let output = run(FormatSpec::Json { ndjson, pretty }, &columns, &rows);
+            let parsed: Vec<serde_json::Value> = if ndjson {
+                output
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect()
+            } else {
+                serde_json::from_str(&output).unwrap()
+            };
+            assert_eq!(
+                parsed.as_slice(),
+                std::slice::from_ref(&expected),
+                "ndjson={ndjson}, pretty={pretty}"
+            );
+        }
     }
 
     #[test]

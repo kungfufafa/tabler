@@ -21,15 +21,19 @@ use futures::FutureExt as _;
 use tauri::State;
 use uuid::Uuid;
 
-use crate::commands::ddl::{DDL_LOCK_TIMEOUT_SECS, apply_core_plan, explain_lock_wait, plan_for};
+use crate::commands::ddl::{
+    DDL_LOCK_TIMEOUT_SECS, apply_core_plan, apply_core_plan_with_worker, explain_lock_wait,
+    plan_for, require_ops, transaction_on_worker,
+};
 use crate::commands::mutate::{PlannedRows, plan_rows};
-use crate::drivers::{DbSession, TxStatement};
+use crate::drivers::{DbSession, MysqlDdlWorker, TxStatement};
 use crate::error::{AppError, ErrorPayload};
 use crate::objects;
 use crate::sqlgen::Dialect;
 use crate::sqlgen::definition::{
     create_statement, definition_plan, qualify_routine, without_definer,
 };
+use crate::sqlgen::dialect::DialectRef;
 use crate::state::{AppState, Connection};
 use crate::types::caps::Feature;
 use crate::types::ddl::{DdlPlan, DdlResult};
@@ -37,7 +41,7 @@ use crate::types::mutate::{
     ApplyRequest, DefinitionRestore, GroupPlan, GroupResult, GroupStatus, WorkspaceGroup,
     WorkspacePlan, WorkspaceResult,
 };
-use crate::types::objects::RoutineRef;
+use crate::types::objects::{ObjectOp, RoutineRef};
 
 /// A group ready to run.
 pub enum PlannedGroup {
@@ -70,6 +74,18 @@ impl PlannedGroup {
         match self {
             PlannedGroup::Rows { .. } => true,
             PlannedGroup::Plan { plan, .. } => plan.transactional,
+        }
+    }
+
+    fn preview(&self) -> GroupPlan {
+        GroupPlan {
+            statements: self.sql(),
+            warnings: match self {
+                Self::Plan { plan, .. } => plan.warnings.clone(),
+                Self::Rows { .. } => Vec::new(),
+            },
+            transactional: self.transactional(),
+            error: None,
         }
     }
 
@@ -122,6 +138,7 @@ async fn plan_group(
     conn: &Connection,
     session: &dyn DbSession,
     group: &WorkspaceGroup,
+    worker: Option<&dyn MysqlDdlWorker>,
 ) -> Result<PlannedGroup, AppError> {
     Ok(match group {
         WorkspaceGroup::Rows { request } => PlannedGroup::Rows {
@@ -129,13 +146,14 @@ async fn plan_group(
             req: request.clone(),
         },
         WorkspaceGroup::Ddl { table, ops } => PlannedGroup::Plan {
-            plan: plan_for(conn, table.as_ref(), ops).await?,
+            plan: plan_for(conn, session, table.as_ref(), ops, worker).await?,
             object: false,
             created: None,
             replaces: None,
         },
         WorkspaceGroup::Object { op } => PlannedGroup::Plan {
-            plan: objects::plan_op(session, op).await?,
+            plan: objects::plan_op_with_mode(session, op, worker.map(MysqlDdlWorker::literal_mode))
+                .await?,
             object: true,
             created: None,
             replaces: None,
@@ -218,6 +236,7 @@ async fn run_batch(
     groups: &[PlannedGroup],
     in_batch: &[usize],
     results: &mut [GroupResult],
+    worker: Option<&dyn MysqlDdlWorker>,
 ) -> Result<(), ErrorPayload> {
     let structure = in_batch
         .iter()
@@ -258,7 +277,7 @@ async fn run_batch(
         batch.push(TxStatement::new("BEGIN", Vec::new()));
         origins.extend([None, None]);
     }
-    match session.transaction(batch).await {
+    match transaction_on_worker(session, worker, batch).await {
         Ok(outcomes) => {
             for &g in in_batch {
                 let r = &mut results[g];
@@ -294,6 +313,14 @@ async fn run_batch(
 /// Runs planned groups (see the module docs). Never fails: the outcome says what happened. A
 /// session without the workspace commit runs none of them.
 pub async fn run_workspace(session: &dyn DbSession, groups: &[PlannedGroup]) -> WorkspaceResult {
+    run_workspace_with_worker(session, groups, None).await
+}
+
+async fn run_workspace_with_worker(
+    session: &dyn DbSession,
+    groups: &[PlannedGroup],
+    worker: Option<&dyn MysqlDdlWorker>,
+) -> WorkspaceResult {
     let started = Instant::now();
     let mut results: Vec<GroupResult> = groups
         .iter()
@@ -333,7 +360,7 @@ pub async fn run_workspace(session: &dyn DbSession, groups: &[PlannedGroup]) -> 
     };
 
     if atomic {
-        let error = run_batch(session, dialect, groups, &order, &mut results)
+        let error = run_batch(session, dialect, groups, &order, &mut results, worker)
             .await
             .err();
         return finish(results, error, true);
@@ -346,7 +373,7 @@ pub async fn run_workspace(session: &dyn DbSession, groups: &[PlannedGroup]) -> 
         .filter(|&g| matches!(groups[g], PlannedGroup::Rows { .. }))
         .collect();
     if !rows.is_empty()
-        && let Err(payload) = run_batch(session, dialect, groups, &rows, &mut results).await
+        && let Err(payload) = run_batch(session, dialect, groups, &rows, &mut results, worker).await
     {
         // The data transaction rolled back and the structure never ran: nothing stayed, which is
         // what "atomic" tells the renderer ("All changes were reverted").
@@ -367,12 +394,16 @@ pub async fn run_workspace(session: &dyn DbSession, groups: &[PlannedGroup]) -> 
             Some(routine) if dialect == Dialect::Mysql => {
                 run_mysql_replacement(session, plan, routine).await
             }
-            _ if *object && dialect == Dialect::Mysql => {
-                (objects::run_mysql_plan(session, plan).await, None)
-            }
+            _ if *object && dialect == Dialect::Mysql => (
+                objects::run_mysql_plan_with_worker(session, plan, worker).await,
+                None,
+            ),
             // Each group was refused at planning without its own feature (only structure
             // changes need StructureEdit).
-            _ => (apply_core_plan(session, dialect, plan).await, None),
+            _ => (
+                apply_core_plan_with_worker(session, dialect, plan, worker).await,
+                None,
+            ),
         };
         let r = &mut results[g];
         r.restore = restore;
@@ -572,10 +603,31 @@ where
 /// Plans every group; one that cannot be planned keeps its error.
 async fn plan_all(
     conn: &Connection,
+    session: &dyn DbSession,
     groups: &[WorkspaceGroup],
-) -> Result<Vec<Result<PlannedGroup, AppError>>, AppError> {
-    let session = conn.session().await?;
-    Ok(plan_each(groups, |g| plan_group(conn, session.as_ref(), g)).await)
+    worker: Option<&dyn MysqlDdlWorker>,
+) -> Vec<Result<PlannedGroup, AppError>> {
+    plan_each(groups, |g| plan_group(conn, session, g, worker)).await
+}
+
+async fn mysql_worker_for_groups<'a>(
+    session: &'a dyn DbSession,
+    groups: &[WorkspaceGroup],
+) -> Result<Option<Box<dyn MysqlDdlWorker + 'a>>, AppError> {
+    if matches!(
+        session.dialect().resolve(),
+        DialectRef::Core(Dialect::Mysql)
+    ) && groups.iter().any(|group| match group {
+        WorkspaceGroup::Ddl { ops, .. } => !ops.is_empty() && require_ops(session, ops).is_ok(),
+        WorkspaceGroup::Object {
+            op: op @ ObjectOp::SetComment { .. },
+        } => session.require(objects::op_feature(op)).is_ok(),
+        _ => false,
+    }) {
+        Ok(Some(session.mysql_ddl_worker().await?))
+    } else {
+        Ok(None)
+    }
 }
 
 #[tauri::command]
@@ -593,24 +645,16 @@ pub(crate) async fn preview_workspace_on(
     conn: &Connection,
     groups: &[WorkspaceGroup],
 ) -> Result<WorkspacePlan, AppError> {
-    let dialect = conn
-        .session()
-        .await?
-        .core_dialect(Feature::WorkspaceCommit)?;
-    let planned = plan_all(conn, groups).await?;
+    let _pinned_session = conn.hold_editor_session()?;
+    let session = conn.session().await?;
+    let dialect = session.core_dialect(Feature::WorkspaceCommit)?;
+    let worker = mysql_worker_for_groups(session.as_ref(), groups).await?;
+    let planned = plan_all(conn, session.as_ref(), groups, worker.as_deref()).await;
     let atomic = planned.iter().all(Result::is_ok) && atomic_for(dialect, planned.iter().flatten());
     let groups = planned
         .into_iter()
         .map(|p| match p {
-            Ok(g) => GroupPlan {
-                statements: g.sql(),
-                warnings: match &g {
-                    PlannedGroup::Plan { plan, .. } => plan.warnings.clone(),
-                    PlannedGroup::Rows { .. } => Vec::new(),
-                },
-                transactional: g.transactional(),
-                error: None,
-            },
+            Ok(g) => g.preview(),
             Err(e) => GroupPlan {
                 statements: Vec::new(),
                 warnings: Vec::new(),
@@ -626,24 +670,80 @@ pub(crate) async fn preview_workspace_on(
 pub async fn apply_workspace_changes(
     state: State<'_, AppState>,
     connection_id: Uuid,
+    request_id: Uuid,
     groups: Vec<WorkspaceGroup>,
+    expected_plan: Option<WorkspacePlan>,
 ) -> Result<WorkspaceResult, AppError> {
-    let conn = state.connection(connection_id).await?;
-    apply_workspace_on(&conn, &groups).await
+    apply_workspace_once(&state, connection_id, request_id, groups, expected_plan).await
 }
 
-/// The body of [`apply_workspace_changes`] on an open connection.
-pub(crate) async fn apply_workspace_on(
-    conn: &Connection,
-    groups: &[WorkspaceGroup],
+async fn apply_workspace_once(
+    state: &AppState,
+    connection_id: Uuid,
+    request_id: Uuid,
+    groups: Vec<WorkspaceGroup>,
+    expected_plan: Option<WorkspacePlan>,
 ) -> Result<WorkspaceResult, AppError> {
+    let payload = crate::workspace_commits::fingerprint(&groups, expected_plan.as_ref())?;
+    let reply = {
+        // Register while the connection is still open so a disconnect cannot clear the entry
+        // and race a second registration on the same connection.
+        let connections = state.connections.read().await;
+        let conn = connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or(AppError::NotConnected)?;
+        let revision = conn.session_revision();
+        state
+            .workspace_commits
+            .begin(connection_id, request_id, payload, || {
+                // Pin the selected database before spawning. A replay only reads the first result,
+                // even if this connection switches databases before that replay arrives.
+                let admission = writable_workspace(&conn).and_then(|()| {
+                    let lease = conn.hold_editor_session_owned()?;
+                    if conn.session_revision() != revision {
+                        return Err(AppError::WorkspacePlanChanged);
+                    }
+                    Ok(lease)
+                });
+                async move {
+                    let _admission = admission?;
+                    apply_workspace_pinned(&conn, &groups, expected_plan.as_ref()).await
+                }
+            })?
+    };
+    reply.wait().await
+}
+
+fn writable_workspace(conn: &Connection) -> Result<(), AppError> {
     if conn.profile.options.read_only {
         return Err(AppError::Unsupported("this connection is read-only".into()));
     }
+    Ok(())
+}
+
+/// Runs an apply directly on an open connection in tests.
+#[cfg(test)]
+pub(crate) async fn apply_workspace_on(
+    conn: &Connection,
+    groups: &[WorkspaceGroup],
+    expected_plan: Option<&WorkspacePlan>,
+) -> Result<WorkspaceResult, AppError> {
+    writable_workspace(conn)?;
+    let _pinned_session = conn.hold_editor_session()?;
+    apply_workspace_pinned(conn, groups, expected_plan).await
+}
+
+async fn apply_workspace_pinned(
+    conn: &Connection,
+    groups: &[WorkspaceGroup],
+    expected_plan: Option<&WorkspacePlan>,
+) -> Result<WorkspaceResult, AppError> {
     // Planning reads the tables' structure: refused before that.
-    conn.session_for(Feature::WorkspaceCommit).await?;
+    let session = conn.session_for(Feature::WorkspaceCommit).await?;
     let started = Instant::now();
-    let planned = plan_all(conn, groups).await?;
+    let worker = mysql_worker_for_groups(session.as_ref(), groups).await?;
+    let planned = plan_all(conn, session.as_ref(), groups, worker.as_deref()).await;
     // Nothing runs while a group cannot be planned.
     if let Some(bad) = planned.iter().position(Result::is_err) {
         let results = planned
@@ -675,13 +775,22 @@ pub(crate) async fn apply_workspace_on(
         });
     }
     let planned: Vec<PlannedGroup> = planned.into_iter().flatten().collect();
-    let session = conn.session().await?;
+    if let Some(expected) = expected_plan {
+        let dialect = session.core_dialect(Feature::WorkspaceCommit)?;
+        let current = WorkspacePlan {
+            groups: planned.iter().map(PlannedGroup::preview).collect(),
+            atomic: is_atomic(dialect, &planned),
+        };
+        if &current != expected {
+            return Err(AppError::WorkspacePlanChanged);
+        }
+    }
     log::info!(
         "apply_workspace_changes: {} group(s), {} statement(s)",
         planned.len(),
         planned.iter().map(|g| g.sql().len()).sum::<usize>()
     );
-    let mut result = run_workspace(session.as_ref(), &planned).await;
+    let mut result = run_workspace_with_worker(session.as_ref(), &planned, worker.as_deref()).await;
     if planned
         .iter()
         .any(|g| matches!(g, PlannedGroup::Plan { .. }))
@@ -702,14 +811,23 @@ pub(crate) async fn apply_workspace_on(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use tokio::sync::{RwLock, watch};
 
     use super::*;
+    use crate::appdb::AppDb;
+    use crate::commands::browse::cached_meta;
     use crate::drivers::sqlite::LiteSession;
+    use crate::secrets::{Backend, Secrets};
     use crate::sqlgen::mutate::{TableSpec, build_change, ordered};
     use crate::types::browse::RowKey;
+    use crate::types::ddl::DdlOp;
     use crate::types::mutate::StagedChange;
     use crate::types::objects::ObjectOp;
-    use crate::types::profile::{ConnectionProfile, Driver, ProfileOptions, SslMode};
+    use crate::types::profile::{
+        ConnStatus, ConnectionInfo, ConnectionProfile, Driver, ProfileOptions, SslMode,
+    };
     use crate::types::schema::TableRef;
     use crate::types::value::Value;
 
@@ -759,6 +877,39 @@ mod tests {
             .await
             .unwrap();
         (dir, s)
+    }
+
+    async fn workspace_fixture() -> (tempfile::TempDir, Connection, LiteSession) {
+        let (dir, sqlite) = session().await;
+        let path = dir.path().join("ws.sqlite");
+        let profile = profile(path.to_str().unwrap());
+        let external = LiteSession::open(&profile).await.unwrap();
+        let session: Arc<dyn DbSession> = Arc::new(sqlite);
+        let id = Uuid::new_v4();
+        let conn = Connection {
+            id,
+            info: RwLock::new(ConnectionInfo {
+                connection_id: id,
+                profile_id: profile.id,
+                name: profile.name.clone(),
+                color: None,
+                driver: profile.driver,
+                server_version: String::new(),
+                current_database: Some("main".into()),
+                current_user: None,
+                tunnel: None,
+                read_only: false,
+                capabilities: Some(session.capabilities()),
+            }),
+            profile,
+            source_profile: None,
+            session_change: Default::default(),
+            session: RwLock::new(session.into()),
+            schema_cache: RwLock::default(),
+            status: watch::channel(ConnStatus::Connected).0,
+            tunnel: None,
+        };
+        (dir, conn, external)
     }
 
     async fn rows(s: &LiteSession, changes: Vec<StagedChange>) -> PlannedGroup {
@@ -1062,6 +1213,264 @@ mod tests {
         assert_eq!(r.groups[1].rows[0].row_id, "r9");
         assert!(r.groups[1].rows[0].error.is_some());
         assert_eq!(names(&s).await, ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_workspace_apply_returns_the_saved_result_without_running_sql_again() {
+        let (_dir, conn, external) = workspace_fixture().await;
+        external
+            .execute("CREATE TABLE audit (name TEXT)", &[])
+            .await
+            .unwrap();
+        external
+            .execute(
+                "CREATE TRIGGER record_update AFTER UPDATE ON t\n\
+                 BEGIN INSERT INTO audit VALUES (NEW.name); END",
+                &[],
+            )
+            .await
+            .unwrap();
+        let appdb = AppDb::open_in_memory().unwrap();
+        let state = AppState::new(appdb.clone(), Secrets::new(Backend::File, appdb));
+        let conn = Arc::new(conn);
+        state.insert_connection(conn.clone(), None).await;
+        let groups = vec![WorkspaceGroup::Rows {
+            request: ApplyRequest {
+                table: TableRef::new(None, "t"),
+                changes: vec![rename("committed")],
+                returning: true,
+            },
+        }];
+        let plan = preview_workspace_on(&conn, &groups).await.unwrap();
+        let id = Uuid::new_v4();
+        let apply =
+            || apply_workspace_once(&state, conn.id, id, groups.clone(), Some(plan.clone()));
+        let applied = apply().await.unwrap();
+        assert!(applied.success, "{:?}", applied.error);
+        let replayed = apply().await.unwrap();
+        let saved = serde_json::to_value(&applied).unwrap();
+        assert_eq!(serde_json::to_value(replayed).unwrap(), saved);
+        let audit = external.query("SELECT name FROM audit", &[]).await.unwrap();
+        assert_eq!(audit.rows, [vec![Value::Text("committed".into())]]);
+
+        // Switch Database can keep the same connection ID. A late retry must not run there.
+        let (_next_dir, next) = session().await;
+        let next: Arc<dyn DbSession> = Arc::new(next);
+        let server = next.server_info().await.unwrap();
+        let change = state.lock_session_change(&conn).await.unwrap();
+        let (previous, _) = conn
+            .replace_session(next.clone().into(), server, false)
+            .await;
+        drop(change);
+        previous.close().await;
+        conn.invalidate(None).await;
+        let late = apply().await.unwrap();
+        assert_eq!(serde_json::to_value(late).unwrap(), saved);
+        let next_rows = next
+            .query("SELECT name FROM t ORDER BY id", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            next_rows.rows,
+            [vec![Value::Text("a".into())], vec![Value::Text("b".into())]]
+        );
+
+        external.close().await;
+        state.close_all_sessions().await;
+    }
+
+    #[tokio::test]
+    async fn external_primary_key_change_invalidates_workspace_row_plans() {
+        let (_dir, conn, external) = workspace_fixture().await;
+        let table = TableRef::new(None, "t");
+        let update = |column: &str, value| {
+            [WorkspaceGroup::Rows {
+                request: ApplyRequest {
+                    table: table.clone(),
+                    changes: vec![StagedChange::Update {
+                        row_id: "r1".into(),
+                        key: RowKey::Pk(BTreeMap::from([(column.into(), Value::Int(value))])),
+                        changes: BTreeMap::from([("name".into(), Value::Text("updated".into()))]),
+                        exprs: None,
+                    }],
+                    returning: true,
+                },
+            }]
+        };
+
+        assert_eq!(
+            cached_meta(&conn, &table).await.unwrap().primary_key,
+            ["id"]
+        );
+        let old_rows = update("id", 1);
+        let before = preview_workspace_on(&conn, &old_rows).await.unwrap();
+        assert!(
+            before.groups[0].error.is_none(),
+            "{:?}",
+            before.groups[0].error
+        );
+        assert_eq!(before.groups[0].statements.len(), 1);
+
+        // This connection does not invalidate the application's cached table metadata.
+        external
+            .transaction(
+                [
+                    "ALTER TABLE t RENAME TO t_before_rekey",
+                    "CREATE TABLE t (id INTEGER NOT NULL, token INTEGER PRIMARY KEY, name TEXT NOT NULL, seen TEXT)",
+                    "INSERT INTO t (id, token, name, seen) SELECT 3 - id, 10 * id, name, seen FROM t_before_rekey",
+                    "DROP TABLE t_before_rekey",
+                ]
+                .into_iter()
+                .map(|sql| TxStatement::new(sql, vec![]))
+                .collect(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            external.table_meta(&table).await.unwrap().primary_key,
+            ["token"]
+        );
+        assert_eq!(conn.schema_cache.read().await[&table].primary_key, ["id"]);
+        // The stale predicate still matches exactly one row, but that row is now b.
+        let matched = external
+            .query("SELECT name FROM t WHERE id = 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(matched.rows, [vec![Value::Text("b".into())]]);
+
+        let after = preview_workspace_on(&conn, &old_rows).await.unwrap();
+        let rejected = apply_workspace_on(&conn, &old_rows, Some(&before))
+            .await
+            .unwrap();
+        let error = after.groups[0]
+            .error
+            .as_ref()
+            .expect("stale preview must fail");
+        assert!(error.message.contains("primary key"), "{}", error.message);
+        assert!(after.groups[0].statements.is_empty());
+        assert!(!rejected.success);
+        assert_eq!(rejected.failed_group, Some(0));
+        assert_eq!(rejected.groups[0].status, GroupStatus::Failed);
+        assert_eq!(
+            rejected.groups[0].error.as_ref().unwrap().message,
+            error.message
+        );
+        assert!(rejected.groups[0].executed.is_empty());
+        assert_eq!(names(&external).await, ["b", "a"]);
+
+        let fresh = apply_workspace_on(&conn, &update("token", 10), None)
+            .await
+            .unwrap();
+        assert!(fresh.success, "{:?}", fresh.error);
+        assert_eq!(names(&external).await, ["b", "updated"]);
+        external.close().await;
+        conn.close_session().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_requires_a_fresh_approval_after_the_rebuild_plan_changes() {
+        let (_dir, conn, external) = workspace_fixture().await;
+        let table = TableRef::new(None, "t");
+        let groups = [
+            WorkspaceGroup::Rows {
+                request: ApplyRequest {
+                    table: table.clone(),
+                    changes: vec![rename("updated")],
+                    returning: true,
+                },
+            },
+            WorkspaceGroup::Ddl {
+                table: Some(table.clone()),
+                ops: vec![DdlOp::AlterColumnType {
+                    table: table.clone(),
+                    name: "name".into(),
+                    new_type: "VARCHAR(30)".into(),
+                    using: None,
+                }],
+            },
+        ];
+        let approved = preview_workspace_on(&conn, &groups).await.unwrap();
+        assert!(
+            approved.groups.iter().all(|g| g.error.is_none()),
+            "{approved:?}"
+        );
+
+        external
+            .execute("ALTER TABLE t ADD COLUMN note TEXT DEFAULT 'kept'", &[])
+            .await
+            .unwrap();
+        let revised = preview_workspace_on(&conn, &groups).await.unwrap();
+        assert!(
+            revised.groups.iter().all(|g| g.error.is_none()),
+            "{revised:?}"
+        );
+        assert_ne!(approved.groups[1].statements, revised.groups[1].statements);
+        assert!(
+            revised.groups[1]
+                .statements
+                .iter()
+                .any(|sql| sql.contains("\"note\""))
+        );
+
+        let mut changed_warnings = revised.clone();
+        changed_warnings.groups[1]
+            .warnings
+            .push("A warning from the previous preview.".into());
+        let mut changed_atomic = revised.clone();
+        changed_atomic.atomic = !changed_atomic.atomic;
+        let mut changed_transactional = revised.clone();
+        changed_transactional.groups[1].transactional =
+            !changed_transactional.groups[1].transactional;
+        for expected in [
+            &approved,
+            &changed_warnings,
+            &changed_atomic,
+            &changed_transactional,
+        ] {
+            let rejected = apply_workspace_on(&conn, &groups, Some(expected))
+                .await
+                .unwrap_err();
+            assert!(matches!(&rejected, AppError::WorkspacePlanChanged));
+            assert_eq!(rejected.code(), "WORKSPACE_PLAN_CHANGED");
+            assert_eq!(names(&external).await, ["a", "b"]);
+        }
+        let meta = external.table_meta(&table).await.unwrap();
+        assert_eq!(
+            meta.columns
+                .iter()
+                .find(|c| c.name == "name")
+                .unwrap()
+                .data_type,
+            "TEXT"
+        );
+
+        let fresh = apply_workspace_on(&conn, &groups, Some(&revised))
+            .await
+            .unwrap();
+        assert!(fresh.success, "{:?}", fresh.error);
+        assert_eq!(names(&external).await, ["updated", "b"]);
+        let actual = external
+            .query("SELECT note FROM t ORDER BY id", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            actual.rows,
+            [
+                vec![Value::Text("kept".into())],
+                vec![Value::Text("kept".into())]
+            ]
+        );
+        let meta = external.table_meta(&table).await.unwrap();
+        assert_eq!(
+            meta.columns
+                .iter()
+                .find(|c| c.name == "name")
+                .unwrap()
+                .data_type,
+            "VARCHAR(30)"
+        );
+        external.close().await;
+        conn.close_session().await;
     }
 
     #[tokio::test]

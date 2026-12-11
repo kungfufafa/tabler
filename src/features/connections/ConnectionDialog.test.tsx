@@ -9,17 +9,22 @@ import { usePaletteStore } from "@/features/palette/store";
 import { SafetyHost } from "@/features/safety/SafetyHost";
 import { UnsavedChangesDialog } from "@/features/tabs/UnsavedChangesDialog";
 import { ipc, type ConnectionProfile } from "@/lib/ipc";
+import * as events from "@/lib/ipc/events";
 import { SEED_PROFILES } from "@/lib/ipc/mock/fixtures";
+import { mockProfiles, writeMockProfile } from "@/lib/ipc/mock/handlers";
+import { mockEmit } from "@/lib/ipc/mock/transport";
 import { useConnectionsStore } from "@/stores/connections";
 import { resetPrefsForTests, setPref } from "@/stores/prefs";
 import { useTabsStore, windowWork } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { ConnectionDialog } from "./ConnectionDialog";
+import { groupKeys, type GroupRecord } from "./groups";
+import { HostKeyPromptHost } from "./HostKeyPrompt";
 import { PasswordPromptHost } from "./PasswordPrompt";
-import { usePasswordPromptStore } from "./passwordPromptStore";
-import { useConnectionDialog, useLauncherPrefs } from "./store";
+import { answerPasswordPrompt, usePasswordPromptStore } from "./passwordPromptStore";
+import { useConnectionDialog, useConnectionPickerPrefs } from "./store";
 import { parseConnectionUrl, type ParsedConnectionUrl } from "./url";
-import { resetCustomTags } from "./tags";
+import { resetCustomTags, TAGS_SETTING } from "./tags";
 import { profileKeys } from "./useConnections";
 
 vi.mock("sonner", () => ({
@@ -28,35 +33,65 @@ vi.mock("sonner", () => ({
 
 vi.mock("@/lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform")>()),
+  isWindows: true,
   SECRET_STORE: "Windows Credential Manager",
 }));
 
 const SQLITE = SEED_PROFILES.find((p) => p.id === "p-sample-sqlite")!;
 const STAGING = SEED_PROFILES.find((p) => p.id === "p-staging-ssh")!;
+const originalProfiles = new Map<string, ConnectionProfile | undefined>();
+
+function seedExistingProfile(profile: ConnectionProfile): ConnectionProfile {
+  if (!originalProfiles.has(profile.id))
+    originalProfiles.set(profile.id, mockProfiles.get(profile.id));
+  mockProfiles.set(profile.id, profile);
+  return profile;
+}
 
 function renderDialog({
   profile = null,
   prefill = null,
-}: { profile?: ConnectionProfile | null; prefill?: ParsedConnectionUrl | null } = {}) {
+  windowMode = false,
+  hostKeys = false,
+  onConnect,
+  storedGroups,
+}: {
+  profile?: ConnectionProfile | null;
+  prefill?: ParsedConnectionUrl | null;
+  windowMode?: boolean;
+  hostKeys?: boolean;
+  onConnect?: (profile: ConnectionProfile) => Promise<void>;
+  storedGroups?: GroupRecord[];
+} = {}) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   qc.setQueryData(profileKeys.all, SEED_PROFILES);
+  if (storedGroups) qc.setQueryData(groupKeys.all, storedGroups);
   const onOpenChange = vi.fn();
   const onSaved = vi.fn();
-  render(
+  const tree = (selected: ConnectionProfile | null) => (
     <QueryClientProvider client={qc}>
       <ConnectionDialog
         open
-        profile={profile}
+        profile={selected}
         prefill={prefill}
+        windowMode={windowMode}
         onOpenChange={onOpenChange}
         onSaved={onSaved}
+        onConnect={onConnect}
       />
       <PasswordPromptHost />
-    </QueryClientProvider>,
+      {hostKeys && <HostKeyPromptHost />}
+    </QueryClientProvider>
   );
-  return { onOpenChange, onSaved };
+  const { rerender } = render(tree(profile));
+  return {
+    qc,
+    onOpenChange,
+    onSaved,
+    replaceProfile: (next: ConnectionProfile) => rerender(tree(next)),
+  };
 }
 
 beforeAll(async () => {
@@ -80,17 +115,32 @@ async function choose(
   await user.click(await screen.findByRole("option", { name: option }));
 }
 
+async function expectSelectedTag(user: ReturnType<typeof userEvent.setup>, name: string) {
+  screen.getByRole("combobox", { name: "Tag" }).focus();
+  await user.keyboard("{Enter}");
+  const option = await screen.findByRole("option", { name });
+  expect(option).toHaveAttribute("data-state", "checked");
+  await user.keyboard("{Escape}");
+}
+
 beforeEach(() => {
+  for (const profile of SEED_PROFILES) writeMockProfile(profile);
   resetPrefsForTests();
   usePasswordPromptStore.setState({ queue: [] });
   useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
   usePaletteStore.setState({ connecting: [] });
   useUiStore.setState({ view: "launcher" });
-  useLauncherPrefs.setState({ lastKind: null });
+  useConnectionPickerPrefs.setState({ lastKind: null });
 });
 afterEach(() => {
+  for (const [id, profile] of originalProfiles) {
+    if (profile) mockProfiles.set(id, profile);
+    else mockProfiles.delete(id);
+  }
+  originalProfiles.clear();
   vi.restoreAllMocks();
   vi.mocked(toast.success).mockReset();
+  vi.mocked(toast.message).mockReset();
 });
 
 describe("ConnectionDialog — new connection", () => {
@@ -99,11 +149,11 @@ describe("ConnectionDialog — new connection", () => {
     renderDialog();
     const picker = await screen.findByRole("dialog", { name: "New Connection" });
     const tiles = within(picker).getAllByRole("radio");
-    expect(tiles.map((t) => t.textContent)).toEqual([
-      "MsMySQL",
-      "MaMariaDB",
-      "SlSQLite",
-      "PgPostgreSQL",
+    expect(tiles.map((t) => t.lastElementChild?.textContent)).toEqual([
+      "MySQL",
+      "MariaDB",
+      "SQLite",
+      "PostgreSQL",
     ]);
     expect(tiles[0]).toHaveAttribute("aria-checked", "true");
     await user.dblClick(within(picker).getByRole("radio", { name: "MySQL" }));
@@ -148,9 +198,9 @@ describe("ConnectionDialog — new connection", () => {
     const save = vi.spyOn(ipc.profiles, "save");
     const user = userEvent.setup();
     const { onOpenChange, onSaved } = renderDialog();
-    await user.dblClick(
-      within(await screen.findByRole("dialog")).getByRole("radio", { name: "PostgreSQL" }),
-    );
+    const picker = await screen.findByRole("dialog", { name: "New Connection" });
+    await user.click(within(picker).getByRole("radio", { name: "PostgreSQL" }));
+    await user.click(within(picker).getByRole("button", { name: "Create" }));
     const form = await screen.findByRole("dialog", { name: "New PostgreSQL Connection" });
     // The usual user is a real value, not a placeholder that only looks like one.
     expect(within(form).getByLabelText("User")).toHaveValue("postgres");
@@ -186,9 +236,9 @@ describe("ConnectionDialog — new connection", () => {
     const save = vi.spyOn(ipc.profiles, "save");
     const user = userEvent.setup();
     renderDialog();
-    await user.dblClick(
-      within(await screen.findByRole("dialog")).getByRole("radio", { name: "PostgreSQL" }),
-    );
+    const picker = await screen.findByRole("dialog", { name: "New Connection" });
+    await user.click(within(picker).getByRole("radio", { name: "PostgreSQL" }));
+    await user.click(within(picker).getByRole("button", { name: "Create" }));
     const form = await screen.findByRole("dialog", { name: "New PostgreSQL Connection" });
     await user.type(within(form).getByLabelText("Database"), "shop");
     await user.click(within(form).getByRole("button", { name: "Test" }));
@@ -201,19 +251,20 @@ describe("ConnectionDialog — new connection", () => {
     const user = userEvent.setup();
     renderDialog();
     let picker = await screen.findByRole("dialog", { name: "New Connection" });
-    await user.dblClick(within(picker).getByRole("radio", { name: "SQLite" }));
-    await screen.findByRole("dialog", { name: "New SQLite Connection" });
-    expect(useLauncherPrefs.getState().lastKind).toBe("sqlite");
+    await user.dblClick(within(picker).getByRole("radio", { name: "MySQL" }));
+    const form = await screen.findByRole("dialog", { name: "New MySQL Connection" });
+    expect(within(form).getByLabelText("User")).toHaveValue("root");
+    expect(useConnectionPickerPrefs.getState().lastKind).toBe("mysql");
     cleanup();
     renderDialog();
     picker = await screen.findByRole("dialog", { name: "New Connection" });
-    expect(within(picker).getByRole("radio", { name: "SQLite" })).toHaveAttribute(
+    expect(within(picker).getByRole("radio", { name: "MySQL" })).toHaveAttribute(
       "aria-checked",
       "true",
     );
-    // A kind this build does not have falls back to the first tile, MySQL (TablePlus's order).
+    // A kind this build does not have falls back to the first tile, MySQL.
     cleanup();
-    useLauncherPrefs.setState({ lastKind: "snowflake" });
+    useConnectionPickerPrefs.setState({ lastKind: "snowflake" });
     renderDialog();
     picker = await screen.findByRole("dialog", { name: "New Connection" });
     expect(within(picker).getByRole("radio", { name: "MySQL" })).toHaveAttribute(
@@ -267,6 +318,69 @@ describe("ConnectionDialog — unsaved changes", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
+  it.each<[string, KeyboardEventInit]>([
+    ["composing", { isComposing: true }],
+    ["repeated", { repeat: true }],
+  ])("keeps the inline form draft and focus on %s Escape", async (_, flags) => {
+    const user = userEvent.setup();
+    const { onOpenChange } = renderDialog({ profile: SEED_PROFILES[0]! });
+    const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
+    const name = within(form).getByLabelText("Name");
+    await user.clear(name);
+    if (flags.isComposing) fireEvent.compositionStart(name);
+    fireEvent.change(name, { target: { value: "京都 QA" } });
+
+    fireEvent.keyDown(name, { key: "Escape", code: "Escape", ...flags });
+
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(name).toHaveValue("京都 QA");
+    expect(name).toHaveFocus();
+
+    if (flags.isComposing) fireEvent.compositionEnd(name, { data: "京都" });
+    await user.keyboard("{Escape}");
+    expect(
+      await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }),
+    ).toBeInTheDocument();
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it("closes the clean native form on Escape when focus is on the document", async () => {
+    const { onOpenChange } = renderDialog({ profile: SEED_PROFILES[0]!, windowMode: true });
+    const database = await screen.findByLabelText("Database");
+    database.focus();
+    database.blur();
+    expect(document.body).toHaveFocus();
+
+    fireEvent.keyDown(document.body, { key: "Escape", isComposing: true });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it("asks before closing a dirty native form from body focus and lets editing resume", async () => {
+    const user = userEvent.setup();
+    const { onOpenChange } = renderDialog({ profile: SEED_PROFILES[0]!, windowMode: true });
+    const database = await screen.findByLabelText("Database");
+    await user.type(database, "_draft");
+    database.blur();
+    expect(document.body).toHaveFocus();
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    const ask = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    expect(onOpenChange).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    expect(ask).not.toBeInTheDocument();
+    expect(database).toHaveValue("tabler_dev_draft");
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Discard" }),
+    );
+    expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
   it("Save with typed input shows Saving… and closes without asking", async () => {
     let finish: (() => void) | undefined;
     const real = ipc.profiles.save.bind(ipc.profiles);
@@ -288,6 +402,77 @@ describe("ConnectionDialog — unsaved changes", () => {
     act(() => finish!());
     await vi.waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it.each(["new", "existing"] as const)(
+    "keeps newer edits and saves them to the same %s profile",
+    async (mode) => {
+      const profile = mode === "existing" ? SEED_PROFILES[0]! : null;
+      let finish!: () => void;
+      const save = vi
+        .spyOn(ipc.profiles, "save")
+        .mockImplementationOnce(
+          ({ profile }) =>
+            new Promise((resolve) => {
+              finish = () => resolve(profile);
+            }),
+        )
+        .mockImplementationOnce(async ({ profile }) => profile);
+      const { onOpenChange, onSaved } = renderDialog({
+        profile,
+        prefill: profile ? null : parseConnectionUrl("postgres://me@localhost/app?name=Draft"),
+        windowMode: true,
+      });
+      const database = await screen.findByLabelText("Database");
+      fireEvent.change(database, { target: { value: "submitted_db" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
+      const id = save.mock.calls[0]![0].profile.id;
+      fireEvent.change(database, { target: { value: "newer_draft" } });
+      await act(async () => finish());
+      await waitFor(() =>
+        expect(onSaved).toHaveBeenCalledWith(
+          expect.objectContaining({ id, database: "submitted_db" }),
+        ),
+      );
+
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(database).toHaveValue("newer_draft");
+      fireEvent.keyDown(database, { key: "Escape" });
+      const guard = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+      fireEvent.click(within(guard).getByRole("button", { name: "Keep Editing" }));
+
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false));
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(save.mock.calls[1]![0].profile).toMatchObject({ id, database: "newer_draft" });
+    },
+  );
+
+  it("keeps newer edits when the native Connect acknowledgement arrives", async () => {
+    const profile = SEED_PROFILES[0]!;
+    vi.spyOn(ipc.profiles, "save").mockImplementationOnce(async ({ profile }) => profile);
+    let acknowledge!: () => void;
+    const reply = new Promise<void>((resolve) => (acknowledge = resolve));
+    const onConnect = vi.fn(() => reply);
+    const { onOpenChange } = renderDialog({ profile, windowMode: true, onConnect });
+    const database = await screen.findByLabelText("Database");
+    fireEvent.change(database, { target: { value: "submitted_db" } });
+    const connect = screen.getByRole("button", { name: "Connect" });
+    fireEvent.click(connect);
+    await waitFor(() =>
+      expect(onConnect).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ database: "submitted_db" }),
+      ),
+    );
+    const busyWhileAcknowledging = connect.getAttribute("aria-busy");
+
+    fireEvent.change(database, { target: { value: "newer_draft" } });
+    await act(async () => acknowledge());
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(busyWhileAcknowledging).toBe("true");
+    expect(connect).toBeEnabled();
+    expect(database).toHaveValue("newer_draft");
   });
 
   it("the driver picker counts as untouched, and a successful Test clears the unsaved state", async () => {
@@ -329,6 +514,7 @@ describe("ConnectionDialog — unsaved changes", () => {
     );
     const merged = await screen.findByRole("dialog", { name: "New MySQL Connection" });
     expect(within(merged).getByLabelText("Name")).toHaveValue("Mine");
+    await waitFor(() => expect(within(merged).getByLabelText("Name")).toHaveFocus());
     expect(within(merged).getByLabelText("Group")).toHaveValue("Clients");
     expect(within(merged).getByLabelText("Host")).toHaveValue("db.example.com");
     expect(within(merged).getByLabelText("User")).toHaveValue("app");
@@ -336,6 +522,37 @@ describe("ConnectionDialog — unsaved changes", () => {
     await user.keyboard("{Escape}");
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
   });
+
+  it.each(["Escape", "Cancel"])(
+    "returns to the URL opener after %s without losing the connection draft",
+    async (dismiss) => {
+      const user = userEvent.setup();
+      const { onOpenChange } = renderDialog({
+        prefill: parseConnectionUrl("mysql://root@fixture.example/shop"),
+      });
+      const form = await screen.findByRole("dialog", { name: "New MySQL Connection" });
+      const name = within(form).getByLabelText("Name");
+      await user.clear(name);
+      await user.type(name, "My connection draft");
+      const opener = within(form).getByRole("button", { name: "Import from URL…" });
+      act(() => opener.focus());
+      await user.keyboard("{Enter}");
+      const prompt = await screen.findByRole("dialog", { name: "New Connection from URL" });
+      await user.type(within(prompt).getByRole("textbox", { name: "Connection URL" }), "mysql://");
+
+      if (dismiss === "Escape") await user.keyboard("{Escape}");
+      else await user.click(within(prompt).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(opener).toHaveFocus());
+      expect(prompt).not.toBeInTheDocument();
+      expect(name).toHaveValue("My connection draft");
+      expect(onOpenChange).not.toHaveBeenCalled();
+
+      await user.keyboard("{Enter}");
+      const next = await screen.findByRole("textbox", { name: "Connection URL" });
+      expect(next).toHaveValue("");
+      expect(next).toHaveFocus();
+    },
+  );
 
   it("the Bootstrap commands editor asks before throwing away edits", async () => {
     const user = userEvent.setup();
@@ -356,6 +573,160 @@ describe("ConnectionDialog — unsaved changes", () => {
 });
 
 describe("ConnectionDialog — Test feedback", () => {
+  const pg = SEED_PROFILES[0]!;
+
+  it.each(["Test", "page", "Host"])(
+    "keeps the focused control available for Test retry after focus was on %s",
+    async (focused) => {
+      const user = userEvent.setup();
+      const failed = {
+        ok: false,
+        message: "The server refused the connection",
+        serverVersion: null,
+        latencyMs: 0,
+        tunnelUsed: false,
+      };
+      let release!: () => void;
+      const firstResult = new Promise<typeof failed>((resolve) => {
+        release = () => resolve(failed);
+      });
+      const save = vi
+        .spyOn(ipc.profiles, "save")
+        .mockImplementation(async ({ profile }) => profile);
+      const test = vi
+        .spyOn(ipc.profiles, "test")
+        .mockImplementationOnce(() => firstResult)
+        .mockResolvedValueOnce({
+          ...failed,
+          ok: true,
+          message: "Connected",
+          serverVersion: "PostgreSQL 18.4",
+          latencyMs: 12,
+        });
+      const { onOpenChange } = renderDialog({ profile: pg, windowMode: true });
+      const host = await screen.findByLabelText("Host");
+      const button = screen.getByRole("button", { name: "Test" });
+
+      await user.click(button);
+      await waitFor(() => expect(test).toHaveBeenCalledOnce());
+      expect(button).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(test).toHaveBeenCalledOnce();
+      expect(save).toHaveBeenCalledOnce();
+
+      if (focused === "Host") await user.click(host);
+      else if (focused === "page") {
+        document.body.tabIndex = -1;
+        document.body.focus();
+        document.body.removeAttribute("tabindex");
+        expect(document.body).toHaveFocus();
+      }
+      await act(async () => release());
+      expect(await screen.findByText(failed.message)).toBeVisible();
+      expect(focused === "Host" ? host : button).toHaveFocus();
+
+      if (focused === "Host") await user.click(button);
+      else {
+        expect(fireEvent.keyDown(button, { key: "Enter", repeat: true })).toBe(false);
+        await user.keyboard("{Enter}");
+      }
+      expect(await screen.findByText("PostgreSQL 18.4 · 12 ms")).toBeVisible();
+      expect(test).toHaveBeenCalledTimes(2);
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(onOpenChange).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    "clears the previous Test failure when a retry cannot save (window mode: %s)",
+    async (windowMode) => {
+      const previousFailure = "The first connection was refused";
+      const save = vi
+        .spyOn(ipc.profiles, "save")
+        .mockImplementation(async ({ profile }) => profile)
+        .mockImplementationOnce(async ({ profile }) => profile)
+        .mockRejectedValueOnce(new Error("Profile storage is unavailable"));
+      const test = vi
+        .spyOn(ipc.profiles, "test")
+        .mockResolvedValueOnce({
+          ok: false,
+          message: previousFailure,
+          serverVersion: null,
+          latencyMs: 0,
+          tunnelUsed: false,
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          message: "Connected",
+          serverVersion: "PostgreSQL 18.4",
+          latencyMs: 12,
+          tunnelUsed: false,
+        });
+      const { onOpenChange } = renderDialog({ profile: pg, windowMode });
+      const button = screen.getByRole("button", { name: "Test" });
+
+      fireEvent.click(button);
+      expect(await screen.findByText(previousFailure)).toBeVisible();
+
+      fireEvent.click(button);
+      expect(await screen.findByText("Profile storage is unavailable")).toBeVisible();
+      await waitFor(() => expect(button).toBeEnabled());
+      expect(test).toHaveBeenCalledOnce();
+      expect(screen.queryByText(previousFailure)).not.toBeInTheDocument();
+
+      fireEvent.click(button);
+      expect(await screen.findByText("PostgreSQL 18.4 · 12 ms")).toBeVisible();
+      expect(test).toHaveBeenCalledTimes(2);
+      expect(save).toHaveBeenCalledTimes(3);
+      expect(onOpenChange).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps Save and Connect from racing the write that starts Test", async () => {
+    let finish!: () => void;
+    const save = vi
+      .spyOn(ipc.profiles, "save")
+      .mockImplementationOnce(
+        ({ profile }) =>
+          new Promise((resolve) => {
+            finish = () => resolve(profile);
+          }),
+      )
+      .mockImplementation(async ({ profile }) => profile);
+    const test = vi.spyOn(ipc.profiles, "test");
+    const { onOpenChange, onSaved } = renderDialog({ profile: pg, windowMode: true });
+    const host = await screen.findByLabelText("Host");
+    const saveButton = screen.getByRole("button", { name: "Save" });
+    const connectButton = screen.getByRole("button", { name: "Connect" });
+    const nativeForm = host.closest("form")!;
+
+    fireEvent.change(host, { target: { value: "first.example.test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    fireEvent.change(host, { target: { value: "updated.example.test" } });
+    await act(async () => {
+      fireEvent.click(saveButton);
+      fireEvent.submit(nativeForm);
+    });
+
+    expect(save).toHaveBeenCalledOnce();
+    expect(saveButton).toBeDisabled();
+    expect(connectButton).toBeDisabled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    await act(async () => finish());
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    expect(connectButton).toBeEnabled();
+    expect(test).not.toHaveBeenCalled();
+    expect(host).toHaveValue("updated.example.test");
+
+    fireEvent.click(saveButton);
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false));
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(onSaved).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: pg.id, host: "updated.example.test" }),
+    );
+  });
+
   it("shows Testing… while it runs and clears a result once a connection field changes", async () => {
     let finish: (() => void) | undefined;
     const real = ipc.profiles.test.bind(ipc.profiles);
@@ -380,6 +751,99 @@ describe("ConnectionDialog — Test feedback", () => {
     expect(within(form).getByRole("status")).toHaveTextContent(/ · 12 ms$/);
     await user.type(within(form).getByLabelText("Host"), "1");
     expect(within(form).queryByRole("status")).toBeNull();
+  });
+
+  it("asks for a fresh Test password when the target host changes", async () => {
+    const user = userEvent.setup();
+    const test = vi.spyOn(ipc.profiles, "test").mockResolvedValue({
+      ok: true,
+      message: "Connected",
+      serverVersion: "PostgreSQL 18.4",
+      latencyMs: 12,
+      tunnelUsed: false,
+    });
+    renderDialog({
+      profile: seedExistingProfile({
+        ...pg,
+        id: "p-test-host-scope",
+        options: { ...pg.options, passwordMode: "ask" },
+      }),
+    });
+    const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
+    const startTest = () => user.click(within(form).getByRole("button", { name: "Test" }));
+    const answer = async (password: string) => {
+      const prompt = await screen.findByRole("dialog", { name: "Password for Local Postgres" });
+      await user.type(within(prompt).getByLabelText("Password"), `${password}{Enter}`);
+    };
+
+    await startTest();
+    await answer("first-password");
+    await waitFor(() => expect(within(form).getByRole("status")).toHaveTextContent(/PostgreSQL/));
+    const host = within(form).getByLabelText("Host");
+    await user.clear(host);
+    await user.type(host, "next.example.test");
+    await startTest();
+    await answer("second-password");
+
+    await waitFor(() => expect(test).toHaveBeenCalledTimes(2));
+    expect(test.mock.calls[1]![0]).toMatchObject({
+      profile: { host: "next.example.test" },
+      password: "second-password",
+    });
+  });
+
+  it("ignores a Test password that arrives after another connection opens in the form", async () => {
+    const user = userEvent.setup();
+    const test = vi.spyOn(ipc.profiles, "test");
+    const options = { ...pg.options, passwordMode: "ask" as const };
+    const { replaceProfile } = renderDialog({
+      profile: seedExistingProfile({ ...pg, id: "p-test-password-opening", options }),
+    });
+    const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
+    await user.click(within(form).getByRole("button", { name: "Test" }));
+    await screen.findByRole("dialog", { name: "Password for Local Postgres" });
+    const id = usePasswordPromptStore.getState().queue[0]!.id;
+
+    replaceProfile(
+      seedExistingProfile({ ...pg, id: "p-replacement", name: "Replacement", options }),
+    );
+    await act(async () => answerPasswordPrompt(id, "previous-opening-password"));
+
+    expect(test).not.toHaveBeenCalled();
+    const replacement = await screen.findByRole("dialog", { name: "Edit Replacement" });
+    await user.click(within(replacement).getByRole("button", { name: "Test" }));
+    expect(await screen.findByRole("dialog", { name: "Password for Replacement" })).toBeVisible();
+  });
+
+  it("does not accept a host key from a Test after the form changes profiles", async () => {
+    const user = userEvent.setup();
+    const accept = vi.spyOn(ipc.connections, "acceptHostKey");
+    const test = vi.spyOn(ipc.profiles, "test").mockRejectedValueOnce({
+      code: "SSH_HOST_KEY_UNKNOWN",
+      message: "Unknown fixture host key",
+      data: {
+        host: "bastion.example.test",
+        port: 22,
+        keyType: "ssh-ed25519",
+        fingerprint: "SHA256:fixture",
+      },
+    });
+    const { replaceProfile } = renderDialog({
+      profile: seedExistingProfile({ ...STAGING, id: "p-test-host-key-opening" }),
+      hostKeys: true,
+    });
+    const form = await screen.findByRole("dialog", { name: `Edit ${STAGING.name}` });
+    await user.click(within(form).getByRole("button", { name: "Test" }));
+    const prompt = await screen.findByRole("alertdialog");
+
+    replaceProfile(pg);
+    await user.click(within(prompt).getByRole("button", { name: "Trust and Test" }));
+
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(accept).not.toHaveBeenCalled();
+    expect(test).toHaveBeenCalledOnce();
+    const current = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
+    expect(within(current).getByRole("button", { name: "Test" })).toBeEnabled();
   });
 
   it("a failure is a full, selectable alert above the footer with Copy", async () => {
@@ -422,8 +886,9 @@ describe("ConnectionDialog — form", () => {
     expect(toast.success).not.toHaveBeenCalled();
   });
 
-  it("Connect on an edited profile that is already open switches to it and says how to apply", async () => {
+  it("keeps an open workspace on Connect after a host edit and explains how to use the new source", async () => {
     const connect = vi.spyOn(ipc.connections, "connect");
+    const save = vi.spyOn(ipc.profiles, "save").mockImplementation(async ({ profile }) => profile);
     useConnectionsStore.getState().add({
       connectionId: "c1",
       profileId: "p-local-pg",
@@ -440,11 +905,21 @@ describe("ConnectionDialog — form", () => {
     const user = userEvent.setup();
     renderDialog({ profile: SEED_PROFILES[0]! });
     const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
+    await user.clear(within(form).getByLabelText("Host"));
+    await user.type(within(form).getByLabelText("Host"), "revised.example.test");
     await user.click(within(form).getByRole("button", { name: "Connect" }));
     await vi.waitFor(() => expect(useConnectionsStore.getState().activeId).toBe("c1"));
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        profile: expect.objectContaining({ host: "revised.example.test" }),
+      }),
+      true,
+    );
     expect(connect).not.toHaveBeenCalled();
     expect(toast.message).toHaveBeenCalledWith("Connection updated", {
-      description: expect.stringMatching(/^Reconnect \(.+\) to apply/),
+      description: expect.stringContaining(
+        "Create a separate connection to use a different source",
+      ),
     });
   });
 
@@ -551,7 +1026,7 @@ describe("ConnectionDialog — form", () => {
     await user.click(within(form).getByLabelText("Read-only"));
     await user.click(within(form).getByRole("button", { name: "Save" }));
     let prompt = await screen.findByRole("alertdialog", {
-      name: "Enter the password of Local Postgres to continue",
+      name: /^Enter the password of Local Postgres( : [^ ]+)? to continue$/,
     });
     expect(prompt).toHaveTextContent("Turning off Read-only.");
     fireEvent.keyDown(prompt, { key: "Escape" });
@@ -614,12 +1089,20 @@ describe("ConnectionDialog — TablePlus parity", () => {
     expect(save.mock.calls[1]![0].profile.id).toBe(saved.id);
   });
 
-  it("Ask every time: no password is stored; Test asks for it and Connect reuses it", async () => {
+  it("reuses the Test password for Connect after reviewing unchanged Bootstrap commands", async () => {
     const save = vi.spyOn(ipc.profiles, "save");
     const test = vi.spyOn(ipc.profiles, "test");
     const connect = vi.spyOn(ipc.connections, "connect");
     const user = userEvent.setup();
-    renderDialog({ profile: { ...PG, id: "p-ask-pg", name: "Ask PG" } });
+    const startupSql = "SET jit = off;\r\nSET application_name = 'QA';";
+    renderDialog({
+      profile: seedExistingProfile({
+        ...PG,
+        id: "p-ask-pg",
+        name: "Ask PG",
+        options: { ...PG.options, startupSql },
+      }),
+    });
     const form = await screen.findByRole("dialog", { name: "Edit Ask PG" });
     await user.type(within(form).getByLabelText("Password"), "typed");
     await choose(user, form, "Password storage", "Ask every time");
@@ -632,7 +1115,7 @@ describe("ConnectionDialog — TablePlus parity", () => {
     expect(save).toHaveBeenCalledTimes(1);
     expect(save.mock.calls[0]![0]).toMatchObject({
       password: null,
-      profile: { options: { passwordMode: "ask" } },
+      profile: { options: { passwordMode: "ask", startupSql } },
     });
     await user.type(within(prompt).getByLabelText("Password"), "s3cret{Enter}");
     await vi.waitFor(() =>
@@ -640,8 +1123,16 @@ describe("ConnectionDialog — TablePlus parity", () => {
     );
     expect(test.mock.calls[0]![0].password).toBe("s3cret");
 
+    await user.click(within(form).getByRole("button", { name: /Bootstrap commands/ }));
+    const commands = await screen.findByRole("dialog", { name: "Bootstrap commands" });
+    await user.click(within(commands).getByRole("button", { name: /^Save/ }));
+    expect(within(form).getByRole("status")).toHaveTextContent(/PostgreSQL/);
+    expect(test).toHaveBeenCalledOnce();
+
     // Connect does not ask again in this dialog session.
     await user.click(within(form).getByRole("button", { name: "Connect" }));
+    await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    expect(save.mock.calls[1]![0].profile.options.startupSql).toBe(startupSql);
     await vi.waitFor(() => expect(connect).toHaveBeenCalledWith("p-ask-pg", "s3cret"));
     expect(screen.queryByRole("dialog", { name: "Password for Ask PG" })).toBeNull();
   });
@@ -650,7 +1141,11 @@ describe("ConnectionDialog — TablePlus parity", () => {
     const test = vi.spyOn(ipc.profiles, "test");
     const user = userEvent.setup();
     renderDialog({
-      profile: { ...PG, id: "p-ask-2", options: { ...PG.options, passwordMode: "ask" } },
+      profile: seedExistingProfile({
+        ...PG,
+        id: "p-ask-2",
+        options: { ...PG.options, passwordMode: "ask" },
+      }),
     });
     const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
     expect(within(form).getByLabelText("Password storage")).toHaveTextContent("Ask every time");
@@ -760,11 +1255,13 @@ describe("ConnectionDialog — TablePlus parity", () => {
       "Silent Mode · No confirmation",
       "Alert Mode 1 · Confirm every query",
       "Alert Mode 2 · Confirm queries that change data",
-      "Safe Mode 1 · Password for every query",
-      "Safe Mode 2 · Password for queries that change data",
+      "Safe Mode 1 · Verify before every query",
+      "Safe Mode 2 · Verify before queries that change data",
     ]);
     await user.click(screen.getByRole("option", { name: /^Safe Mode 1/ }));
-    expect(within(form).getByText(/Prompt for password before sending/)).toBeInTheDocument();
+    expect(
+      within(form).getByText("Require verification before sending queries to the server"),
+    ).toBeInTheDocument();
     await user.click(within(form).getByRole("button", { name: "Save" }));
     await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(save.mock.calls[0]![0].profile.options.safeMode).toBe("safe");
@@ -790,6 +1287,11 @@ describe("ConnectionDialog — IAM command and MySQL socket", () => {
       "From the command",
     );
     const command = within(form).getByLabelText("Command");
+    expect(
+      within(form).getByText(
+        "Uses cmd.exe by default (one line), or the shell configured in SHELL. The command has 30 seconds and its output is used as the password.",
+      ),
+    ).toBeInTheDocument();
     expect(command).toHaveAttribute(
       "placeholder",
       expect.stringContaining("aws rds generate-db-auth-token"),
@@ -924,6 +1426,74 @@ describe("ConnectionDialog — groups", () => {
     await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(save.mock.calls[0]![0].profile.group).toBe("Clients / Acme / Prod");
   });
+
+  it.each([
+    { refresh: "moves the selected group", keep: true },
+    { refresh: "removes the selected group", keep: false },
+  ])("keeps the Group field safe when a refresh $refresh", async ({ keep }) => {
+    const user = userEvent.setup();
+    const save = vi.spyOn(ipc.profiles, "save");
+    const reviewed = { path: "Beta QA", icon: null, image: null };
+    const inserted = { path: "Alpha QA", icon: null, image: null };
+    const { qc } = renderDialog({
+      profile: SEED_PROFILES[0]!,
+      windowMode: true,
+      storedGroups: [reviewed],
+    });
+    await user.click(screen.getByRole("button", { name: "Advanced" }));
+    const group = await screen.findByRole("combobox", { name: "Group" });
+    await user.clear(group);
+    const previous = await screen.findByRole("option", { name: reviewed.path });
+    await user.keyboard("{ArrowDown}");
+    expect(previous).toHaveAttribute("aria-selected", "true");
+
+    act(() => qc.setQueryData(groupKeys.all, keep ? [inserted, reviewed] : [inserted]));
+    await screen.findByRole("option", { name: inserted.path });
+    await user.keyboard("{Enter}");
+    expect(group).toHaveValue(keep ? reviewed.path : "");
+    expect(group).toHaveFocus();
+    expect(save).not.toHaveBeenCalled();
+
+    if (!keep) {
+      await user.keyboard("{ArrowDown}{Enter}");
+      expect(group).toHaveValue(inserted.path);
+    }
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it.each(["ArrowDown", "Enter", "Escape"])(
+    "keeps the Group draft and suggestions intact on composing %s",
+    async (key) => {
+      const user = userEvent.setup();
+      const save = vi.spyOn(ipc.profiles, "save");
+      renderDialog({
+        profile: SEED_PROFILES[0]!,
+        windowMode: true,
+        storedGroups: ["京都 QA", "京都 Team"].map((path) => ({ path, icon: null, image: null })),
+      });
+      await user.click(screen.getByRole("button", { name: "Advanced" }));
+      const group = await screen.findByRole("combobox", { name: "Group" });
+      await user.clear(group);
+      fireEvent.change(group, { target: { value: "京都" } });
+      const list = await screen.findByRole("listbox", { name: "Groups" });
+      await user.keyboard("{ArrowDown}");
+      const selected = within(list).getByRole("option", { selected: true });
+
+      fireEvent.compositionStart(group);
+      fireEvent.keyDown(group, { key, code: key, isComposing: true });
+      expect(group).toHaveValue("京都");
+      expect(group).toHaveFocus();
+      expect(list).toBeInTheDocument();
+      expect(selected).toHaveAttribute("aria-selected", "true");
+      expect(save).not.toHaveBeenCalled();
+
+      fireEvent.compositionEnd(group, { data: "京都" });
+      await user.keyboard(key === "Escape" ? "{Escape}" : "{Enter}");
+      expect(group).toHaveValue(key === "Escape" ? "京都" : selected.getAttribute("title"));
+      expect(list).not.toBeInTheDocument();
+      expect(save).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("ConnectionDialog — conn3a options", () => {
@@ -963,6 +1533,43 @@ describe("ConnectionDialog — conn3a options", () => {
     await vi.waitFor(() => expect(create).toHaveBeenCalledWith("/tmp/vault.sqlite", "k", null));
     expect(within(form).getByLabelText("Database file")).toHaveValue("/tmp/vault.sqlite");
     prompt.mockRestore();
+  });
+
+  it("SQLite: keeps a newer remote path when local database creation finishes", async () => {
+    const user = userEvent.setup();
+    let finish!: () => void;
+    const create = vi
+      .spyOn(ipc.profiles, "createSqliteFile")
+      .mockReturnValueOnce(new Promise<void>((resolve) => (finish = resolve)));
+    vi.spyOn(window, "prompt").mockReturnValue("C:\\scratch\\local.sqlite");
+    renderDialog({ profile: SQLITE });
+    const form = await screen.findByRole("dialog", { name: "Edit Tabler Sample" });
+    await user.click(within(form).getByRole("button", { name: "New…" }));
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+
+    await user.click(within(form).getByRole("button", { name: "Over SSH" }));
+    const remote = within(form).getByLabelText("Remote path");
+    fireEvent.change(remote, { target: { value: "/srv/data/remote.sqlite" } });
+    await act(async () => finish());
+
+    expect(remote).toHaveValue("/srv/data/remote.sqlite");
+  });
+
+  it("SQLite: ignores the New… encryption key after the form changes profiles", async () => {
+    const user = userEvent.setup();
+    const create = vi.spyOn(ipc.profiles, "createSqliteFile").mockResolvedValue(undefined);
+    vi.spyOn(window, "prompt").mockReturnValue("C:\\scratch\\abandoned.sqlite");
+    const options = { ...SQLITE.options, passwordMode: "ask" as const };
+    const { replaceProfile } = renderDialog({ profile: { ...SQLITE, options } });
+    const form = await screen.findByRole("dialog", { name: "Edit Tabler Sample" });
+    await user.click(within(form).getByRole("button", { name: "New…" }));
+    await screen.findByRole("dialog", { name: "Encryption key of the new database" });
+    const id = usePasswordPromptStore.getState().queue[0]!.id;
+
+    replaceProfile({ ...SQLITE, id: "p-replacement", name: "Replacement", options });
+    await act(async () => answerPasswordPrompt(id, "fixture-only-key"));
+
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("SQLite over SSH: a remote path and the upload switch, no local port", async () => {
@@ -1096,9 +1703,39 @@ describe("ConnectionDialog — conn3a options", () => {
     expect(save.mock.calls[0]![0].profile.color).toBe("#12ab34");
   });
 
-  it("custom tags: the Tag menu lists them and Edit Tags… adds one", async () => {
+  it("returns focus to Tag when Escape closes Edit Tags from an existing connection", async () => {
     resetCustomTags([{ name: "QA", color: "teal" }], true);
-    const set = vi.spyOn(ipc.settings, "set");
+    const user = userEvent.setup();
+    const { onOpenChange } = renderDialog({ profile: PG, windowMode: true });
+    const name = await screen.findByRole("textbox", { name: "Name" });
+    await user.clear(name);
+    await user.type(name, "Still editing this connection");
+    await choose(user, document.body, "Tag", "QA");
+    await choose(user, document.body, "Tag", "Edit Tags…");
+    await screen.findByRole("dialog", { name: "Edit Tags" });
+
+    await user.keyboard("{Escape}");
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit Tags" })).toBeNull());
+    const tag = screen.getByRole("combobox", { name: "Tag" });
+    await waitFor(() => expect(tag).toHaveFocus());
+    expect(tag).toHaveTextContent("QA");
+    expect(name).toHaveValue("Still editing this connection");
+    expect(onOpenChange).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("option", { name: "Edit Tags…" })).toBeVisible();
+  });
+
+  it("custom tags: the Tag menu lists them and Edit Tags… adds one", async () => {
+    const initial = [{ name: "QA", color: "teal" }];
+    resetCustomTags(initial, true);
+    const readSettings = vi.spyOn(ipc.settings, "get");
+    const saveTags = vi
+      .spyOn(ipc.settings, "saveConnectionTags")
+      .mockImplementation(async (_expected, tags) => {
+        readSettings.mockResolvedValue({ [TAGS_SETTING]: tags });
+        return true;
+      });
     const user = userEvent.setup();
     renderDialog({ profile: PG });
     const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
@@ -1114,14 +1751,195 @@ describe("ConnectionDialog — conn3a options", () => {
     await user.type(names[names.length - 1]!, "Demo");
     await user.click(within(tags).getByRole("button", { name: "Save" }));
     await vi.waitFor(() =>
-      expect(set).toHaveBeenCalledWith("connectionTags", [
-        { name: "QA", color: "teal" },
-        expect.objectContaining({ name: "Demo" }),
-      ]),
+      expect(saveTags).toHaveBeenCalledExactlyOnceWith(
+        initial,
+        [...initial, expect.objectContaining({ name: "Demo" })],
+        [],
+      ),
     );
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit Tags" })).toBeNull());
-    // The form kept its tag.
-    expect(within(form).getByRole("combobox", { name: "Tag" })).toHaveTextContent("QA");
+    const tag = within(form).getByRole("combobox", { name: "Tag" });
+    await waitFor(() => expect(tag).toHaveFocus());
+    expect(tag).toHaveTextContent("QA");
+  });
+
+  it("keeps the connection and tag drafts while retrying a failed tag save", async () => {
+    const initial = [{ name: "QA", color: "teal" }];
+    resetCustomTags(initial, true);
+    const readSettings = vi.spyOn(ipc.settings, "get");
+    const saveTags = vi
+      .spyOn(ipc.settings, "saveConnectionTags")
+      .mockRejectedValueOnce(new Error("Temporary settings failure"))
+      .mockImplementationOnce(async (_expected, tags) => {
+        readSettings.mockResolvedValue({ [TAGS_SETTING]: tags });
+        return true;
+      });
+    const saveProfile = vi.spyOn(ipc.profiles, "save");
+    const user = userEvent.setup();
+    const { onOpenChange } = renderDialog({ profile: PG });
+    const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
+    const profileName = within(form).getByRole("textbox", { name: "Name" });
+    await user.clear(profileName);
+    await user.type(profileName, "Connection draft");
+    await choose(user, form, "Tag", "QA");
+    const selectedTag = within(form).getByRole("combobox", { name: "Tag" });
+    await choose(user, form, "Tag", "Edit Tags…");
+    const tags = await screen.findByRole("dialog", { name: "Edit Tags" });
+    const tagName = within(tags).getByRole("textbox", { name: "Tag name" });
+    await user.clear(tagName);
+    await user.type(tagName, "QA Review");
+    const save = within(tags).getByRole("button", { name: "Save" });
+
+    await user.click(save);
+    await waitFor(() => expect(saveTags).toHaveBeenCalledOnce());
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(tagName).toHaveValue("QA Review");
+    expect(profileName).toHaveValue("Connection draft");
+    expect(selectedTag).toHaveTextContent("QA");
+
+    await user.click(save);
+    await waitFor(() => expect(tags).not.toBeInTheDocument());
+    const expected = [initial, [{ name: "QA Review", color: "teal" }], [["QA", "QA Review"]]];
+    expect(saveTags.mock.calls).toEqual([expected, expected]);
+    expect(selectedTag).toHaveTextContent("QA Review");
+    await waitFor(() => expect(selectedTag).toHaveFocus());
+    expect(profileName).toHaveValue("Connection draft");
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(saveProfile).not.toHaveBeenCalled();
+  });
+
+  it("uses the latest saved tag without losing edits made while saving an untouched tag", async () => {
+    resetCustomTags(
+      [
+        { name: "QA", color: "teal" },
+        { name: "QA Renamed", color: "teal" },
+      ],
+      true,
+    );
+    const profile = { ...PG, options: { ...PG.options, tag: "QA" } };
+    const read = vi.spyOn(ipc.profiles, "get").mockResolvedValue(profile);
+    let finish: (() => void) | undefined;
+    const save = vi
+      .spyOn(ipc.profiles, "save")
+      .mockImplementationOnce(
+        ({ profile: submitted }) =>
+          new Promise((resolve) => {
+            finish = () => {
+              const saved = { ...submitted, options: { ...submitted.options, tag: "QA Renamed" } };
+              read.mockResolvedValue(saved);
+              resolve(saved);
+            };
+          }),
+      )
+      .mockImplementationOnce(async ({ profile: submitted }) => submitted);
+    const { onOpenChange, onSaved } = renderDialog({ profile, windowMode: true });
+    const name = await screen.findByRole("textbox", { name: "Name" });
+    const database = screen.getByLabelText("Database");
+    const tag = screen.getByRole("combobox", { name: "Tag" });
+    await waitFor(() => expect(tag).toHaveTextContent(/^QA$/));
+    fireEvent.change(name, { target: { value: "Submitted name" } });
+
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      const submitted = expect.objectContaining({
+        profile: expect.objectContaining({
+          id: profile.id,
+          name: "Submitted name",
+          options: expect.objectContaining({ tag: "QA" }),
+        }),
+      });
+      await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith(submitted, true));
+      fireEvent.change(name, { target: { value: "Newer name" } });
+      fireEvent.change(database, { target: { value: "newer_database" } });
+      await act(async () => finish?.());
+
+      expect(onSaved).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          id: profile.id,
+          name: "Submitted name",
+          options: expect.objectContaining({ tag: "QA Renamed" }),
+        }),
+      );
+      await waitFor(() => expect(tag).toHaveTextContent(/^QA Renamed$/));
+      expect(name).toHaveValue("Newer name");
+      expect(database).toHaveValue("newer_database");
+      expect(onOpenChange).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false));
+      expect(save).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          profile: expect.objectContaining({
+            name: "Newer name",
+            database: "newer_database",
+            options: expect.objectContaining({ tag: "QA Renamed" }),
+          }),
+        }),
+        true,
+      );
+    } finally {
+      await act(async () => finish?.());
+    }
+  });
+
+  it("refreshes only an untouched tag on an external profile change and saves an explicit choice", async () => {
+    resetCustomTags(
+      [
+        { name: "QA", color: "teal" },
+        { name: "QA Renamed", color: "teal" },
+      ],
+      true,
+    );
+    const profile = { ...PG, options: { ...PG.options, tag: "QA" } };
+    const read = vi.spyOn(ipc.profiles, "get").mockResolvedValue(profile);
+    const save = vi.spyOn(ipc.profiles, "save").mockImplementation(async ({ profile }) => profile);
+    const listen = vi.spyOn(events, "listenEvent");
+    const user = userEvent.setup();
+    renderDialog({ profile, windowMode: true });
+    const name = await screen.findByRole("textbox", { name: "Name" });
+    const database = screen.getByLabelText("Database");
+    const subscription = listen.mock.calls.findIndex(([event]) => event === "profile:changed");
+    await listen.mock.results[subscription]?.value;
+    await act(async () => {
+      fireEvent.change(name, { target: { value: "Local name" } });
+      fireEvent.change(database, { target: { value: "local_database" } });
+    });
+    const external = {
+      ...profile,
+      name: "Remote name",
+      database: "remote_database",
+      options: { ...profile.options, tag: "QA Renamed" },
+    };
+    read.mockResolvedValue(external);
+    const readsBefore = read.mock.calls.length;
+    await act(async () => mockEmit("profile:changed", "some-other-profile"));
+    expect(read).toHaveBeenCalledTimes(readsBefore);
+
+    await act(async () => mockEmit("profile:changed", profile.id));
+    await expectSelectedTag(user, "QA Renamed");
+    expect(name).toHaveValue("Local name");
+    expect(database).toHaveValue("local_database");
+
+    await choose(user, document.body, "Tag", "Testing");
+    read.mockResolvedValue({ ...external, options: { ...external.options, tag: "Renamed again" } });
+    await act(async () => mockEmit("profile:changed", profile.id));
+    await expectSelectedTag(user, "Testing");
+    expect(name).toHaveValue("Local name");
+    expect(database).toHaveValue("local_database");
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          profile: expect.objectContaining({
+            name: "Local name",
+            database: "local_database",
+            options: expect.objectContaining({ tag: "testing" }),
+          }),
+        }),
+      ),
+    );
   });
 });
 

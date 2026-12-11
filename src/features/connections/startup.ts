@@ -1,21 +1,27 @@
 import type { QueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import { MAIN_WINDOW, windowLabel } from "@/features/tabs/windowHandoff";
-import { ipc, type ConnectionProfile } from "@/lib/ipc";
+import { resolveUiLocale } from "@/lib/i18n/languages";
+import { uiText } from "@/lib/i18n/messages";
+import { ipc, toIpcError } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
 import { getPrefs, loadPrefs } from "@/stores/prefs";
+import { waitForProfileConnection } from "@/stores/sessionRestore";
 import { startupOpening } from "@/stores/windowShape";
+import { hasOpeningConnection } from "./openProfile";
 import { openConnectionDialog } from "./store";
 import { profileKeys } from "./useConnections";
 
 /**
  * Opens the explicitly chosen startup connection, optionally showing its connection form first.
- * The session host has already loaded remembered tabs when this runs.
+ * The session host reads remembered tabs before this runs.
  */
 
 export type StartupOutcome =
   | "welcome"
   | "restored"
   | "missing"
+  | "load-failed"
   | "opened"
   | "form"
   /** Not the main window: nothing opens by itself. */
@@ -38,14 +44,33 @@ export async function openStartupConnection(deps: StartupDeps): Promise<StartupO
   started = true;
   if ((await (deps.windowLabel ?? windowLabel)()) !== MAIN_WINDOW) return "other-window";
   await (deps.prefsLoaded ?? loadPrefs)().catch(() => undefined);
+  const initial = getPrefs();
+  if (initial.startupAction !== "connection" || initial.startupProfileId === "") return "welcome";
+  const fetchProfiles = () =>
+    deps.qc.fetchQuery({
+      queryKey: profileKeys.all,
+      queryFn: ipc.profiles.list,
+      staleTime: 60_000,
+      retry: false,
+    });
+  // The window can still be hidden. Retry now rather than waiting for query retry focus.
+  const load = await fetchProfiles()
+    .catch(fetchProfiles)
+    .then(
+      (profiles) => ({ profiles }),
+      (error: unknown) => ({ error }),
+    );
+  // An explicit open takes priority even if it is still waiting for a connection.
+  if (useConnectionsStore.getState().order.length > 0 || hasOpeningConnection()) return "restored";
   const prefs = getPrefs();
   if (prefs.startupAction !== "connection" || prefs.startupProfileId === "") return "welcome";
-  const profiles = await deps.qc
-    .fetchQuery({ queryKey: profileKeys.all, queryFn: ipc.profiles.list, staleTime: 60_000 })
-    .catch(() => [] as ConnectionProfile[]);
-  // Something was opened already (a deep link, the user was faster).
-  if (useConnectionsStore.getState().order.length > 0) return "restored";
-  const profile = profiles.find((p) => p.id === prefs.startupProfileId);
+  if ("error" in load) {
+    toast.error(uiText("Could not load saved connections.", resolveUiLocale(prefs.uiLanguage)), {
+      description: toIpcError(load.error).message,
+    });
+    return "load-failed";
+  }
+  const profile = load.profiles.find((p) => p.id === prefs.startupProfileId);
   if (!profile) return "missing";
   if (prefs.startupPromptForm) {
     openConnectionDialog(profile);
@@ -54,6 +79,7 @@ export async function openStartupConnection(deps: StartupDeps): Promise<StartupO
   // A workspace window while it connects, not a Welcome window that grows a moment later.
   startupOpening();
   deps.openProfile(profile.id);
+  await waitForProfileConnection(profile.id);
   return "opened";
 }
 

@@ -3,6 +3,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// The database that supplied a dialog or preview's context, including no selected database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DatabaseTarget {
+    pub database: Option<String>,
+}
+
 /// A table/view reference. `schema` is the PG schema, the MySQL database, or the SQLite attached
 /// database name (`main`); `None` means "the connection's default".
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]

@@ -262,22 +262,15 @@ describe("SchemaTree objects", () => {
     );
   });
 
-  it("F2 renames a table, as the menu's Rename… does; not a view", async () => {
+  it("does not bind F2 to sidebar table rename", async () => {
     renderTree();
     await screen.findByRole("button", { name: /^Tables/ });
     fireEvent.keyDown(row("user_stats"), { key: "F2" });
     expect(useObjectsStore.getState().dialog).toBeNull();
     fireEvent.keyDown(row("posts"), { key: "F2" });
-    expect(useObjectsStore.getState().dialog?.dialog).toEqual(
-      expect.objectContaining({
-        kind: "renameTable",
-        table: expect.objectContaining({ name: "posts" }),
-      }),
-    );
-    act(() => closeObjectDialog());
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(useObjectsStore.getState().dialog).toBeNull();
     fireEvent.contextMenu(row("posts"));
-    expect(screen.getByRole("menuitem", { name: /^Rename…/ })).toHaveTextContent("F2");
+    expect(screen.queryByRole("menuitem", { name: /^Rename/ })).not.toBeInTheDocument();
   });
 
   it("shows the full name of a table on hover, before its comment", async () => {
@@ -331,7 +324,8 @@ describe("SchemaTree objects", () => {
 
     // The menu of a selected row acts on the whole selection (tables and views here).
     fireEvent.contextMenu(row("tags"));
-    expect(screen.getByRole("menuitem", { name: /^Copy 4 Names/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Add to Group" })).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /^Copy 4 names/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /^Delete 4 Items…/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /^Truncate 3 Items…/ })).toBeInTheDocument();
   });
@@ -613,7 +607,7 @@ describe("SchemaTree objects", () => {
     expect(row("posts")).toHaveAttribute("aria-expanded", "false");
     expect(meta).not.toHaveBeenCalled();
     // → expands, the chevron toggles.
-    fireEvent.keyDown(row("posts"), { key: "ArrowRight" });
+    fireEvent.keyDown(row("posts"), { key: "ArrowRight", code: "ArrowRight" });
     expect(row("posts")).toHaveAttribute("aria-expanded", "true");
     const title = await screen.findByRole("button", { name: "titletext" });
     expect(meta).toHaveBeenCalledWith("c1", { schema: "public", name: "posts" });
@@ -624,7 +618,7 @@ describe("SchemaTree objects", () => {
     expect(useTabsStore.getState().tabs).toEqual([
       expect.objectContaining({ title: "posts", preview: true }),
     ]);
-    fireEvent.keyDown(row("posts"), { key: "ArrowLeft" });
+    fireEvent.keyDown(row("posts"), { key: "ArrowLeft", code: "ArrowLeft" });
     expect(screen.queryByRole("button", { name: "titletext" })).toBeNull();
     const chevron = row("posts").querySelector<HTMLElement>("[data-slot=disclosure]")!;
     fireEvent.click(chevron);
@@ -728,7 +722,7 @@ describe("SchemaTree objects", () => {
     fireEvent.click(row("users"));
     fireEvent.click(row("tags"), MOD);
     fireEvent.contextMenu(row("tags"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Generate Diagram…" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Show diagram" }));
     expect(useDiagramStore.getState().request).toEqual({
       connectionId: "c1",
       schema: "public",
@@ -780,7 +774,7 @@ describe("SchemaTree objects", () => {
     renderTree();
     await screen.findByRole("button", { name: /^Functions/ });
     expect(ipc.objects.routines).toHaveBeenCalledTimes(1);
-    // ⌘R, the toolbar's Refresh and View ▸ Refresh all dispatch the action; nothing needs to
+    // ⌘R, the toolbar's Refresh and Connection ▸ Reload Current Tab all dispatch the action; nothing needs to
     // handle it for the sidebar to reload.
     await actions.run("view.refresh");
     await waitFor(() => expect(ipc.objects.routines).toHaveBeenCalledTimes(2));
@@ -876,12 +870,12 @@ describe("SchemaTree objects", () => {
     });
   });
 
-  it("offers New ▸ Group… in the item menu", async () => {
+  it("offers New ▸ New group in the item menu", async () => {
     renderTree();
     await screen.findByRole("button", { name: /^Tables/ });
     fireEvent.contextMenu(row("users"));
     fireEvent.click(screen.getByRole("menuitem", { name: /^New/ }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Group…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "New group" }));
     expect(useGroupDialogStore.getState().request).toMatchObject({ scope: SCOPE });
   });
 

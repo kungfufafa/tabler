@@ -1,8 +1,7 @@
 import type { DatabaseKind } from "@/lib/ipc";
-import { KIND_DESCRIPTORS } from "./catalog";
 
-/** The new-connection picker's tile order: TablePlus's. */
-const PICKER_ORDER: readonly DatabaseKind[] = [
+/** The new-connection picker's tile order and badges (TablePlus's list). */
+export const TABLEPLUS_PICKER_ORDER: readonly DatabaseKind[] = [
   "mysql",
   "mariadb",
   "sqlite",
@@ -25,14 +24,9 @@ const PICKER_ORDER: readonly DatabaseKind[] = [
   "d1",
 ];
 
-/** A picker tile's round badge (TablePlus's two letters on the database's colour) and caption. */
-export interface PickerBadge {
-  text: string;
-  color: string;
-  label: string;
-}
-
-const PICKER_BADGE: Readonly<Record<DatabaseKind, PickerBadge>> = {
+export const PICKER_BADGE: Readonly<
+  Record<DatabaseKind, { text: string; color: string; label: string }>
+> = {
   postgres: { text: "Pg", color: "#1599d4", label: "PostgreSQL" },
   cockroachdb: { text: "Cr", color: "#55b800", label: "Cockroach" },
   greenplum: { text: "Gp", color: "#87c700", label: "Greenplum" },
@@ -54,23 +48,3 @@ const PICKER_BADGE: Readonly<Record<DatabaseKind, PickerBadge>> = {
   elasticsearch: { text: "Es", color: "#08aaa8", label: "Elasticsearch" },
   dynamodb: { text: "Dn", color: "#1764a5", label: "DynamoDB" },
 };
-
-/** Where `kind` sits in the picker (a database the list does not know goes last). */
-export function pickerOrder(kind: DatabaseKind): number {
-  const index = PICKER_ORDER.indexOf(kind);
-  return index < 0 ? PICKER_ORDER.length : index;
-}
-
-export function pickerBadge(kind: DatabaseKind): PickerBadge {
-  return PICKER_BADGE[kind];
-}
-
-/** The databases whose name contains `query` (all of them for a blank one), in the picker's order. */
-export function matchingKinds(kinds: readonly DatabaseKind[], query: string): DatabaseKind[] {
-  const q = query.trim().toLowerCase();
-  const ordered = [...kinds].sort((a, b) => pickerOrder(a) - pickerOrder(b));
-  if (q === "") return ordered;
-  return ordered.filter(
-    (k) => KIND_DESCRIPTORS[k].label.toLowerCase().includes(q) || k.toLowerCase().includes(q),
-  );
-}

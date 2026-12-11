@@ -5,6 +5,7 @@ use tauri::State;
 use uuid::Uuid;
 
 use crate::commands::ddl::apply_core_plan;
+use crate::drivers::DbSession;
 use crate::error::AppError;
 use crate::objects;
 use crate::sqlgen::Dialect;
@@ -13,7 +14,7 @@ use crate::types::ddl::{DdlPlan, DdlResult};
 use crate::types::objects::{
     DatabaseItems, ObjectOp, OverviewItem, RoutineRef, RoutineSummary, SequenceSummary,
 };
-use crate::types::schema::{SchemaInfo, TableRef};
+use crate::types::schema::{DatabaseTarget, SchemaInfo, TableRef};
 
 #[tauri::command]
 pub async fn list_routines(
@@ -91,22 +92,52 @@ pub async fn preview_object_op(
     state: State<'_, AppState>,
     connection_id: Uuid,
     op: ObjectOp,
+    database_target: Option<DatabaseTarget>,
 ) -> Result<DdlPlan, AppError> {
     let session = state.session(connection_id).await?;
-    objects::plan_op(session.as_ref(), &op).await
+    preview_object_op_on(session.as_ref(), &op, database_target.as_ref()).await
+}
+
+pub(crate) async fn preview_object_op_on(
+    session: &dyn DbSession,
+    op: &ObjectOp,
+    target: Option<&DatabaseTarget>,
+) -> Result<DdlPlan, AppError> {
+    session.core_dialect(objects::op_feature(op))?;
+    require_object_database(session, target).await?;
+    objects::plan_op(session, op).await
+}
+
+async fn require_object_database(
+    session: &dyn DbSession,
+    target: Option<&DatabaseTarget>,
+) -> Result<(), AppError> {
+    // The advertised connection info can lag a session replacement during a database switch.
+    if let Some(target) = target
+        && session.server_info().await?.current_database != target.database
+    {
+        return Err(AppError::InvalidInput(
+            "The database changed. Reopen the object operation in the database you want to change."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Plans and runs an operation. PG and SQLite plans are transactional (`commands::ddl`'s
-/// executor, with its lock timeouts); MySQL plans run on one session (`run_mysql_plan`). A
+/// executor, with its lock timeouts); MySQL plans run on one session (`run_mysql_plan`). If an
+/// approved preview is provided, a changed plan is rejected before execution. An execution
 /// failure comes back in `DdlResult.error`.
 #[tauri::command]
 pub async fn apply_object_op(
     state: State<'_, AppState>,
     connection_id: Uuid,
     op: ObjectOp,
+    database_target: Option<DatabaseTarget>,
+    expected_plan: Option<DdlPlan>,
 ) -> Result<DdlResult, AppError> {
     let conn = state.connection(connection_id).await?;
-    apply_object_op_on(&conn, &op).await
+    apply_object_op_on(&conn, &op, database_target.as_ref(), expected_plan.as_ref()).await
 }
 
 /// The body of [`apply_object_op`] on an open connection. The operation needs its own feature
@@ -114,15 +145,34 @@ pub async fn apply_object_op(
 pub(crate) async fn apply_object_op_on(
     conn: &Connection,
     op: &ObjectOp,
+    target: Option<&DatabaseTarget>,
+    expected_plan: Option<&DdlPlan>,
 ) -> Result<DdlResult, AppError> {
     if conn.profile.options.read_only {
         return Err(AppError::Unsupported("this connection is read-only".into()));
     }
+    let _pinned_session = conn.hold_editor_session()?;
     let session = conn.session().await?;
-    let plan = objects::plan_op(session.as_ref(), op).await?;
+    let dialect = session.core_dialect(objects::op_feature(op))?;
+    require_object_database(session.as_ref(), target).await?;
+    let worker = if dialect == Dialect::Mysql && matches!(op, ObjectOp::SetComment { .. }) {
+        Some(session.mysql_ddl_worker().await?)
+    } else {
+        None
+    };
+    let mode = worker.as_deref().map(|worker| worker.literal_mode());
+    let plan = objects::plan_op_with_mode(session.as_ref(), op, mode).await?;
+    if expected_plan.is_some_and(|expected| expected != &plan) {
+        return Err(AppError::ObjectPlanChanged);
+    }
     log::info!("apply_object_op {} statement(s)", plan.statements.len());
-    let result = match session.core_dialect(objects::op_feature(op))? {
-        Dialect::Mysql => objects::run_mysql_plan(session.as_ref(), &plan).await,
+    let result = match dialect {
+        Dialect::Mysql => match worker.as_deref() {
+            Some(worker) => {
+                objects::run_mysql_plan_with_worker(session.as_ref(), &plan, Some(worker)).await
+            }
+            None => objects::run_mysql_plan(session.as_ref(), &plan).await,
+        },
         d @ (Dialect::Postgres | Dialect::Sqlite) => {
             apply_core_plan(session.as_ref(), d, &plan).await
         }

@@ -34,9 +34,9 @@ import {
   stashViewerState,
   takeViewerState,
 } from "./buffers";
-import { loadViewerFile, pickViewerFile, saveViewer } from "./files";
+import { cancelPendingViewerOpen, loadViewerFile, pickViewerFile, saveViewer } from "./files";
 import { DIALECT_LABELS, DIALECTS, viewerTitle } from "./labels";
-import { getDoc, patchDoc, useSqlViewerStore } from "./store";
+import { currentViewerDoc, getDoc, patchDoc, useSqlViewerStore } from "./store";
 
 function Tip({
   label,
@@ -92,7 +92,7 @@ export interface SqlViewerProps {
    * File ▸ Open (⌘O) with a file picked: where it goes. Default: into this viewer, after the user
    * discarded its unsaved changes.
    */
-  onOpenPath?: (path: string) => void;
+  onOpenPath?: (path: string) => Promise<boolean> | void;
   /** Shown above the editor (the standalone viewer's close confirmation). */
   notice?: ReactNode;
 }
@@ -105,6 +105,9 @@ export interface SqlViewerProps {
 export function SqlViewer({ viewerKey, active, onOpenPath, notice }: SqlViewerProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const doc = useSqlViewerStore((s) => s.docs[viewerKey]);
+  const instanceId = doc?.instanceId;
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const dialect = doc?.dialect ?? "postgres";
   const dialectRef = useRef(dialect);
   dialectRef.current = dialect;
@@ -112,7 +115,7 @@ export function SqlViewer({ viewerKey, active, onOpenPath, notice }: SqlViewerPr
   // One EditorView per mount; the buffer (text, undo history) outlives it.
   useLayoutEffect(() => {
     const host = hostRef.current;
-    if (!host) return;
+    if (!host || !instanceId) return;
     const view = new EditorView({
       state: takeViewerState(viewerKey, dialectRef.current),
       parent: host,
@@ -123,34 +126,62 @@ export function SqlViewer({ viewerKey, active, onOpenPath, notice }: SqlViewerPr
     view.focus();
     return () => {
       // A viewer that was closed for good (its doc is gone) keeps nothing.
-      if (getDoc(viewerKey)) stashViewerState(viewerKey, view.state);
+      if (getDoc(viewerKey)?.instanceId === instanceId) stashViewerState(viewerKey, view.state);
       unregister();
       view.destroy();
     };
-  }, [viewerKey]);
+  }, [instanceId, viewerKey]);
 
   const prefs = usePrefsStore(useShallow((s) => editorPrefsOf(s.prefs)));
   useEffect(() => {
     getViewerView(viewerKey)?.dispatch({ effects: prefsConf.reconfigure(prefsExtension(prefs)) });
   }, [viewerKey, prefs]);
 
+  const refocus = useCallback(
+    (view: EditorView | null, origin: Element | null) => {
+      const focused = document.activeElement;
+      if (
+        view &&
+        activeRef.current &&
+        getViewerView(viewerKey) === view &&
+        (focused === origin || focused === document.body)
+      )
+        view.focus();
+    },
+    [viewerKey],
+  );
   const open = useCallback(async () => {
+    const original = getDoc(viewerKey);
+    const view = getViewerView(viewerKey);
+    const origin = document.activeElement;
     const path = await pickViewerFile();
-    if (!path) return;
-    if (onOpenPath) return onOpenPath(path);
-    const current = useSqlViewerStore.getState().docs[viewerKey];
-    if (current?.dirty) patchDoc(viewerKey, { pendingPath: path });
+    if (path === undefined) return;
+    const current = original && currentViewerDoc(viewerKey, original);
+    if (!current || !activeRef.current || getViewerView(viewerKey) !== view) return;
+    if (!path) return refocus(view, origin);
+    if (onOpenPath) {
+      const reading = onOpenPath(path);
+      if (reading) {
+        await reading;
+        refocus(view, origin);
+      }
+      return;
+    }
+    if (current.dirty) patchDoc(viewerKey, { pendingPath: path });
     else await loadViewerFile(viewerKey, path);
-    focusViewer(viewerKey);
-  }, [viewerKey, onOpenPath]);
-  const save = useCallback(async () => {
-    await saveViewer(viewerKey);
-    focusViewer(viewerKey);
-  }, [viewerKey]);
-  const saveAs = useCallback(async () => {
-    await saveViewer(viewerKey, { saveAs: true });
-    focusViewer(viewerKey);
-  }, [viewerKey]);
+    refocus(view, origin);
+  }, [viewerKey, onOpenPath, refocus]);
+  const saveFile = useCallback(
+    async (saveAs: boolean) => {
+      const view = getViewerView(viewerKey);
+      const origin = document.activeElement;
+      await saveViewer(viewerKey, { saveAs });
+      refocus(view, origin);
+    },
+    [viewerKey, refocus],
+  );
+  const save = useCallback(() => saveFile(false), [saveFile]);
+  const saveAs = useCallback(() => saveFile(true), [saveFile]);
   const comment = useCallback(
     (kind: "line" | "block") => () => {
       const view = getViewerView(viewerKey);
@@ -166,7 +197,7 @@ export function SqlViewer({ viewerKey, active, onOpenPath, notice }: SqlViewerPr
   const fontBigger = useCallback(() => changeEditorFontSize(getPrefs().editorFontSize, 1), []);
   const fontSmaller = useCallback(() => changeEditorFontSize(getPrefs().editorFontSize, -1), []);
 
-  // File ▸ Open SQL File… / Save… and the SQL editor's keys act on the viewer while it shows.
+  // File ▸ Open… / Save… and the SQL editor's keys act on the viewer while it shows.
   useAction("query.open", active ? open : null);
   useAction("query.save", active ? save : null);
   useAction("query.save-as", active ? saveAs : null);
@@ -240,6 +271,7 @@ export function SqlViewer({ viewerKey, active, onOpenPath, notice }: SqlViewerPr
             variant="ghost"
             className="hover:bg-accent dark:hover:bg-accent px-1.5"
             onClick={() => void save()}
+            disabled={doc?.loading}
           >
             <Save />
             Save
@@ -250,6 +282,7 @@ export function SqlViewer({ viewerKey, active, onOpenPath, notice }: SqlViewerPr
           variant="ghost"
           className="hover:bg-accent dark:hover:bg-accent px-1.5"
           onClick={() => void saveAs()}
+          disabled={doc?.loading}
         >
           Save As…
         </Button>
@@ -265,11 +298,11 @@ export function SqlViewer({ viewerKey, active, onOpenPath, notice }: SqlViewerPr
           <span className="min-w-0 truncate">{doc.headNotice}</span>
         </div>
       )}
-      {pending && (
+      {!notice && pending && (
         <ViewerNotice
           message={`Discard the unsaved changes to ${viewerTitle(doc)} and open ${baseName(pending)}?`}
           actions={[
-            { label: "Cancel", run: () => patchDoc(viewerKey, { pendingPath: null }) },
+            { label: "Cancel", run: () => cancelPendingViewerOpen(viewerKey) },
             { label: "Discard and Open", run: discardAndOpen, primary: true },
           ]}
         />

@@ -1,9 +1,17 @@
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import { profileKeys } from "@/features/connections/useConnections";
-import { reconcileTablesExportReconnect, useExportStore } from "@/features/export/store";
+import { blockWhileCommitting, isCommitting } from "@/features/commit/store";
+import { useConnectionSessionChanges } from "@/features/connections/sessionChange";
+import { profileKeys, useProfileChanges } from "@/features/connections/useConnections";
+import { followDiagramReconnect } from "@/features/diagram/store";
+import { DESCRIPTORS } from "@/features/drivers/catalog";
+import { prepareQueryTabForReconnect } from "@/features/editor/lifecycle";
+import { reconcileTablesExportReconnect } from "@/features/export/store";
+import { followImportReconnect } from "@/features/import/store";
 import { useAction } from "@/features/palette/actions";
+import { verifyStagedResultsAfterReconnect } from "@/features/results/reconnect";
+import { useDatabaseSwitchStore } from "@/features/sidebar/switchDatabase";
 import {
   IpcError,
   ipc,
@@ -16,9 +24,14 @@ import {
 } from "@/lib/ipc";
 import { capsOf } from "@/lib/caps";
 import { listenEvent } from "@/lib/ipc/events";
-import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
+import {
+  sameConnectionDestination,
+  sameConnectionTarget,
+  useConnectionsStore,
+  type OpenConnection,
+} from "@/stores/connections";
 import { getQueryTab, isBusy } from "@/stores/queryTabs";
-import { useTabsStore } from "@/stores/tabs";
+import { retainedTabs, stageTabDrafts, useTabsStore } from "@/stores/tabs";
 
 export const KEEPALIVE_INTERVAL_MS = 60_000;
 /**
@@ -209,6 +222,44 @@ function onPingResult(
   applyStatus(connectionId, next, message, qc);
 }
 
+/** Checks the dialog's original session in its owning workspace without opening a replacement. */
+export async function checkPinnedConnection(
+  target: OpenConnection,
+  qc: QueryClient,
+): Promise<boolean> {
+  const { connectionId } = target.info;
+  const current = () => {
+    const { byId, disconnecting } = useConnectionsStore.getState();
+    const live = byId[connectionId];
+    return sameConnectionTarget(target, live) &&
+      !live.switchingDatabase &&
+      !disconnecting.includes(connectionId)
+      ? live
+      : null;
+  };
+  const before = current();
+  if (before?.status !== "lost") return before?.status === "connected";
+
+  let targetChanged = false;
+  const stop = useConnectionsStore.subscribe(() => {
+    // Even a switch away and back replaces the server session being checked.
+    if (!current()) targetChanged = true;
+  });
+  try {
+    const status = await pingWithDeadline(ipc.connections.ping(connectionId));
+    if (targetChanged) return false;
+    const after = current();
+    if (after?.status === "connected") return true;
+    if (status !== "connected" || after?.status !== "lost") return false;
+
+    // A ping can succeed while the backend already says connected and therefore emits no event.
+    applyStatus(connectionId, status, null, qc);
+    return true;
+  } finally {
+    stop();
+  }
+}
+
 type VisibilityDoc = Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener">;
 
 export interface KeepaliveOptions {
@@ -372,8 +423,8 @@ export function bannerState(conn: OpenConnection | null, busy: boolean): BannerS
 
 /**
  * Swaps a dead connection for a freshly opened one: the new connection takes the old one's slot,
- * focus and schema, open tabs follow it, and caches keyed by the old id are dropped. Returns false
- * (and changes nothing) when the old connection is no longer open.
+ * focus and schema, open tabs follow it, and caches keyed by the old id are dropped. A pending
+ * commit or invalid cell draft keeps the old session and its tabs in place.
  */
 export function migrateConnection(
   oldId: string,
@@ -382,39 +433,67 @@ export function migrateConnection(
   sameSource = false,
 ): boolean {
   const old = useConnectionsStore.getState().byId[oldId];
-  if (!old) return false;
+  if (!old || blockWhileCommitting(oldId)) return false;
+  const tabs = retainedTabs(useTabsStore.getState()).filter((tab) => tab.connectionId === oldId);
+  if (!stageTabDrafts(tabs.map((tab) => tab.id))) {
+    toast.message("Finish editing the cell before reconnecting", {
+      id: `reconnect-draft:${oldId}`,
+    });
+    return false;
+  }
   const newId = info.connectionId;
+  const replacement: OpenConnection = {
+    info,
+    status: "connected",
+    message: null,
+    currentSchema: old.currentSchema,
+  };
+  const verifiedReplacement =
+    newId !== oldId && sameSource && sameConnectionDestination(old, replacement)
+      ? { previousId: oldId, connectionId: newId }
+      : null;
 
+  if (newId !== oldId) {
+    const verified = verifiedReplacement ? { previous: old, replacement } : undefined;
+    for (const tab of tabs) if (tab.kind === "query") prepareQueryTabForReconnect(tab.id, verified);
+  }
   // Tabs first, then one store update: the active-tab sync never sees the new connection active
   // without its tabs (it would clear the visible tab) nor focus jumping through it.
   useTabsStore.getState().retargetConnection(oldId, newId);
   useConnectionsStore.setState((s) => {
     const byId = { ...s.byId };
     delete byId[oldId];
-    byId[newId] = { info, status: "connected", message: null, currentSchema: old.currentSchema };
+    byId[newId] = replacement;
     const order = s.order.filter((id) => id !== newId);
     const position = order.indexOf(oldId);
     if (position < 0) order.push(newId);
     else order.splice(position, 1, newId);
-    return { byId, order, activeId: s.activeId === oldId ? newId : s.activeId };
+    return {
+      byId,
+      order,
+      activeId: s.activeId === oldId ? newId : s.activeId,
+      verifiedReplacement,
+    };
   });
+  if (verifiedReplacement) {
+    followImportReconnect(old, replacement);
+    followDiagramReconnect(old, replacement);
+    verifyStagedResultsAfterReconnect(qc, replacement);
+  }
   if (newId !== oldId) {
-    const keepDraft =
-      sameSource &&
-      info.profileId === old.info.profileId &&
-      info.currentDatabase === old.info.currentDatabase &&
-      info.currentUser === old.info.currentUser;
+    // The backend has compared the effective database or the configured remote SQLite file.
+    const keepDraft = sameSource && info.profileId === old.info.profileId;
     reconcileTablesExportReconnect(oldId, keepDraft ? newId : null);
   }
 
   qc.removeQueries({ predicate: (q) => q.queryKey.includes(oldId) });
   void qc.invalidateQueries({ queryKey: profileKeys.all });
   // Best effort: release whatever the backend still holds for the dead session.
-  ipc.connections.disconnect(oldId).catch(() => undefined);
+  if (newId !== oldId) ipc.connections.disconnect(oldId).catch(() => undefined);
   return true;
 }
 
-export type ReconnectOutcome = "alive" | "reconnected" | "failed";
+export type ReconnectOutcome = "alive" | "reconnected" | "failed" | "cancelled";
 
 /** Reconnects in flight, by the id of the connection being recovered. */
 const reconnects = new Map<string, Promise<ReconnectOutcome>>();
@@ -439,39 +518,32 @@ export function useReconnectInFlight(connectionId: string | null): boolean {
 }
 
 const openConnection = (id: string) => useConnectionsStore.getState().byId[id];
+const switchingDatabase = (id: string) =>
+  useDatabaseSwitchStore.getState().pending[id] !== undefined;
+const changingEncoding = (id: string) =>
+  useConnectionSessionChanges.getState().pending.get(id) === "encoding";
 
 /** Best effort: closes a session we opened but will not use. */
 function release(connectionId: string): void {
   ipc.connections.disconnect(connectionId).catch(() => undefined);
 }
 
-/**
- * A new session starts on the profile's default database; put it back on the one the user had
- * switched to, so retargeted tabs and staged edits keep pointing at the same tables.
- */
-async function restoreDatabase(
-  info: ConnectionInfo,
-  wanted: string | null,
-): Promise<ConnectionInfo> {
-  if (info.driver === "sqlite" || !wanted || wanted === info.currentDatabase) return info;
-  try {
-    return await ipc.connections.switchDatabase(info.connectionId, wanted);
-  } catch (err) {
-    const e = toIpcError(err);
-    throw new IpcError({
-      ...e.payload,
-      message: `Could not reopen database “${wanted}”: ${e.message}`,
-    });
-  }
+const DIFFERENT_SOURCE = "RECONNECT_SOURCE_CHANGED";
+const UNKNOWN_SOURCE = "RECONNECT_SOURCE_UNVERIFIED";
+
+function reconnectErrorMessage(error: IpcError): string {
+  if (error.code === DIFFERENT_SOURCE)
+    return "The connection settings changed. Create a separate connection to use the new settings while keeping this workspace open.";
+  if (error.code === UNKNOWN_SOURCE || error.code === "NOT_CONNECTED")
+    return "Tabler could not verify the original connection. Review this workspace before closing it and opening the profile again.";
+  return error.message;
 }
 
 /** How many SQL editor tabs of the connection are executing a statement or an explain right now. */
 function runningQueryCount(connectionId: string): number {
-  return useTabsStore
-    .getState()
-    .tabs.filter(
-      (t) => t.kind === "query" && t.connectionId === connectionId && isBusy(getQueryTab(t.id)),
-    ).length;
+  return retainedTabs(useTabsStore.getState()).filter(
+    (t) => t.kind === "query" && t.connectionId === connectionId && isBusy(getQueryTab(t.id)),
+  ).length;
 }
 
 async function runReconnect(
@@ -480,12 +552,66 @@ async function runReconnect(
   force: boolean,
 ): Promise<ReconnectOutcome> {
   const conn = openConnection(connectionId);
-  if (!conn) return "failed";
+  if (!conn || useConnectionsStore.getState().disconnecting.includes(connectionId)) return "failed";
+  if (blockWhileCommitting(connectionId)) return "failed";
   const { name, profileId } = conn.info;
   const id = statusToastId(profileId);
+  if (switchingDatabase(connectionId) || conn.switchingDatabase) {
+    if (force) toast.message("Wait for the database switch to finish", { id });
+    return "failed";
+  }
+  if (changingEncoding(connectionId)) {
+    if (force) toast.message("Wait for the encoding change to finish", { id });
+    return "failed";
+  }
   // A forced reconnect of a healthy session leaves its status alone until the new one is open
   // (the status pill shows the attempt): a failure then keeps the old session exactly as it was.
   const changedStatus = !(force && conn.status === "connected");
+  const restoreStatus = (status = conn.status, message = conn.message) => {
+    if (changedStatus && openConnection(connectionId)?.status === "reconnecting")
+      useConnectionsStore.getState().setStatus(connectionId, status, message);
+  };
+  let targetChanged = false;
+  const stopWatching = useConnectionsStore.subscribe(({ byId, disconnecting }) => {
+    const live = byId[connectionId];
+    if (
+      !sameConnectionTarget(conn, live) ||
+      live.switchingDatabase ||
+      disconnecting.includes(connectionId)
+    ) {
+      targetChanged = true;
+    }
+  });
+  let encodingChangeStarted = false;
+  const stopWatchingEncoding = useConnectionSessionChanges.subscribe(({ pending }) => {
+    // Encoding can replace the session without changing its ID or database.
+    if (pending.get(connectionId) === "encoding") encodingChangeStarted = true;
+  });
+  const stillCurrent = () => {
+    const latest = openConnection(connectionId);
+    if (!latest || useConnectionsStore.getState().disconnecting.includes(connectionId))
+      return false;
+    const destinationChanged = !sameConnectionTarget(conn, latest);
+    if (
+      !targetChanged &&
+      !destinationChanged &&
+      !latest.switchingDatabase &&
+      !switchingDatabase(connectionId) &&
+      !encodingChangeStarted
+    )
+      return true;
+    if (destinationChanged) restoreStatus("connected", null);
+    else restoreStatus();
+    if (force) {
+      toast.message(
+        encodingChangeStarted
+          ? "Reconnect stopped for an encoding change"
+          : "Reconnect stopped for a database switch",
+        { id },
+      );
+    }
+    return false;
+  };
   if (changedStatus) {
     useConnectionsStore.getState().setStatus(connectionId, "reconnecting", conn.message);
   }
@@ -496,8 +622,7 @@ async function runReconnect(
       const status = await pingWithDeadline(ipc.connections.ping(connectionId)).catch(
         (): ConnStatus => "lost",
       );
-      // Disconnected by the user meanwhile: nothing to recover.
-      if (!openConnection(connectionId)) return "failed";
+      if (!stillCurrent()) return "failed";
       if (status === "connected") {
         useConnectionsStore.getState().setStatus(connectionId, "connected", null);
         refetchFailed(qc, connectionId);
@@ -505,21 +630,35 @@ async function runReconnect(
         return "alive";
       }
     }
-    const fresh = await ipc.connections.connect(profileId);
+    if (!stillCurrent()) return "failed";
+    const database = conn.info.currentDatabase;
+    // The backend checks the captured source before sending credentials or running startup SQL.
+    const fresh = await ipc.connections.connect(profileId, undefined, database, connectionId);
     opened = fresh.connectionId;
-    const current = openConnection(connectionId) ?? conn;
-    const info = await restoreDatabase(fresh, current.info.currentDatabase);
-    const { open, target, run } = useExportStore.getState();
-    const sameSource =
-      open &&
-      !run &&
-      target?.source.kind === "tables" &&
-      target.connectionId === connectionId &&
-      (await ipc.connections.sameSource(connectionId, info.connectionId).catch(() => false));
-    // Counted just before the old session is released (that is what stops them).
-    const stopped = force ? runningQueryCount(connectionId) : 0;
+    const sameSource = await ipc.connections.sameSource(connectionId, opened).catch(() => null);
+    if (!stillCurrent()) {
+      release(opened);
+      return "failed";
+    }
+    if (sameSource !== true) {
+      throw new IpcError({
+        code: sameSource === false ? DIFFERENT_SOURCE : UNKNOWN_SOURCE,
+        message: "The replacement session could not be verified against this workspace",
+      });
+    }
+    // A server-only workspace stays unselected after a maintenance login. A file session
+    // opens the catalog of its configured file, including when an earlier UI left it unselected.
+    const info =
+      database === null &&
+      DESCRIPTORS[fresh.driver].location !== "file" &&
+      capsOf(fresh).namespaces.databases
+        ? { ...fresh, currentDatabase: null }
+        : fresh;
+    // Only replacing the session stops the old queries. A successful ping keeps them running.
+    const stopped = info.connectionId === connectionId ? 0 : runningQueryCount(connectionId);
     // `migrateConnection` also releases the old session on the server.
-    if (!migrateConnection(connectionId, info, qc, sameSource)) {
+    if (!migrateConnection(connectionId, info, qc, true)) {
+      restoreStatus();
       release(fresh.connectionId);
       return "failed";
     }
@@ -535,29 +674,37 @@ async function runReconnect(
     return "reconnected";
   } catch (err) {
     if (opened) release(opened);
-    if (!openConnection(connectionId)) return "failed";
-    const message = toIpcError(err).message;
+    if (!stillCurrent()) return "failed";
+    const error = toIpcError(err);
+    if (error.code === "CANCELLED") {
+      restoreStatus();
+      return "cancelled";
+    }
+    const message = reconnectErrorMessage(error);
     // A forced reconnect of a healthy session never touched its status: the old session stays as
     // it was (whatever the keepalive made of it meanwhile) and only the toast reports the failure.
     if (changedStatus) useConnectionsStore.getState().setStatus(connectionId, "lost", message);
     toast.error(`Could not reconnect to ${name}`, { id, description: message });
     return "failed";
+  } finally {
+    stopWatchingEncoding();
+    stopWatching();
   }
 }
 
 export interface ReconnectOptions {
   /**
    * Force reconnect (⇧⌘R, Connection ▸ Reconnect): skip the ping and the "still alive" shortcut,
-   * always open a fresh session from the profile and move the tabs onto it. A failed forced
-   * reconnect leaves the old session as it was.
+   * attempt to open a replacement for the current source and move the tabs onto it. A failed
+   * forced reconnect leaves the old session as it was.
    */
   force?: boolean;
 }
 
 /**
  * Banner "Reconnect": a ping first (the server may simply be back), otherwise a fresh connection
- * from the same profile, switched to the database the old one was on, that the open tabs are moved
- * onto. With `force` the ping is skipped and a new session is always opened (see
+ * from the same verified source directly on the current database, where the open tabs can follow.
+ * With `force` the ping is skipped and a replacement session is attempted (see
  * `ReconnectOptions`). Calls for a connection that is already reconnecting share the attempt in
  * flight.
  */
@@ -577,6 +724,28 @@ export function reconnectConnection(
   return attempt;
 }
 
+/** The dialog asks its workspace to recover this exact session or verify a replacement for it. */
+export async function reconnectPinnedConnection(
+  target: OpenConnection,
+  qc: QueryClient,
+  checkOnly = false,
+): Promise<boolean> {
+  if (checkOnly) return checkPinnedConnection(target, qc);
+  const { connectionId } = target.info;
+  const { byId, disconnecting } = useConnectionsStore.getState();
+  const live = byId[connectionId];
+  if (
+    !sameConnectionTarget(target, live) ||
+    live.switchingDatabase ||
+    disconnecting.includes(connectionId)
+  )
+    return false;
+  if (live.status === "connected") return true;
+  if (live.status !== "lost" && live.status !== "reconnecting") return false;
+  const outcome = await reconnectConnection(connectionId, qc);
+  return outcome === "alive" || outcome === "reconnected";
+}
+
 // ---- auto-reconnect when the app becomes active ------------------------------------------------
 
 /** A connection is checked / reconnected automatically at most this often. */
@@ -592,6 +761,8 @@ export interface AutoReconnectOptions {
   reconnect: (connectionId: string) => Promise<unknown>;
   /** Whether a reconnect of this connection is already running. */
   busy?: (connectionId: string) => boolean;
+  /** An existing reconnect started outside the automatic check. */
+  pendingReconnect?: (connectionId: string) => Promise<unknown> | undefined;
   target?: ActivationTarget;
   doc?: VisibilityDoc;
   intervalMs?: number;
@@ -602,8 +773,8 @@ export interface AutoReconnectOptions {
  * TablePlus b308: lost connections reconnect by themselves when the app becomes active (the
  * window gains focus or becomes visible) and when the network comes back (`online`). Connected
  * ones are pinged then, and reconnected right away when the ping fails (a Mac back from sleep).
- * Each connection is handled at most once per `intervalMs`. The reconnect keeps tabs and staged
- * work (`reconnectConnection`). Returns a stop function.
+ * Focus and visibility events are throttled per connection. Network return gives lost sessions
+ * another chance even if they were checked just before. Returns a stop function.
  */
 export function startAutoReconnect(opts: AutoReconnectOptions): () => void {
   const target = opts.target ?? window;
@@ -611,6 +782,8 @@ export function startAutoReconnect(opts: AutoReconnectOptions): () => void {
   const intervalMs = opts.intervalMs ?? AUTO_RECONNECT_INTERVAL_MS;
   const now = opts.now ?? Date.now;
   const last = new Map<string, number>();
+  const checking = new Set<string>();
+  const retryAfterNetworkReturn = new Set<string>();
   let stopped = false;
 
   const due = (id: string) => {
@@ -621,33 +794,69 @@ export function startAutoReconnect(opts: AutoReconnectOptions): () => void {
   };
   const reconnect = (id: string) => {
     if (stopped || opts.busy?.(id)) return;
-    opts.reconnect(id).catch(() => undefined);
+    return opts.reconnect(id).catch(() => undefined);
+  };
+  const watch = (id: string, attempt: Promise<unknown> | undefined) => {
+    const settled = (outcome: unknown) => {
+      checking.delete(id);
+      if (!retryAfterNetworkReturn.delete(id) || stopped || outcome === "cancelled") return;
+      const live = opts.connections().find((connection) => connection.id === id);
+      if (live?.status === "lost") {
+        last.delete(id);
+        check(id, live.status);
+      }
+    };
+    void Promise.resolve(attempt).then(settled, () => settled(undefined));
+  };
+  const check = (id: string, status: ConnStatus) => {
+    if (
+      stopped ||
+      (status !== "lost" && status !== "connected") ||
+      checking.has(id) ||
+      opts.busy?.(id) ||
+      !due(id)
+    )
+      return;
+    checking.add(id);
+    const attempt =
+      status === "lost"
+        ? reconnect(id)
+        : opts.ping(id).then(
+            (result) => (result !== "connected" ? reconnect(id) : undefined),
+            () => reconnect(id),
+          );
+    watch(id, attempt);
   };
   const activate = () => {
-    if (stopped) return;
+    for (const { id, status } of opts.connections()) check(id, status);
+  };
+  const onOnline = () => {
     for (const { id, status } of opts.connections()) {
-      if (status === "lost") {
-        if (due(id)) reconnect(id);
-      } else if (status === "connected" && due(id)) {
-        opts.ping(id).then(
-          (result) => {
-            if (result !== "connected") reconnect(id);
-          },
-          () => reconnect(id),
-        );
+      if (checking.has(id)) {
+        retryAfterNetworkReturn.add(id);
+        continue;
       }
+      const pending = opts.pendingReconnect?.(id);
+      if (pending) {
+        checking.add(id);
+        retryAfterNetworkReturn.add(id);
+        watch(id, pending);
+        continue;
+      }
+      last.delete(id);
+      check(id, status);
     }
   };
   const onVisibility = () => {
     if (doc.visibilityState === "visible") activate();
   };
   target.addEventListener("focus", activate);
-  target.addEventListener("online", activate);
+  target.addEventListener("online", onOnline);
   doc.addEventListener("visibilitychange", onVisibility);
   return () => {
     stopped = true;
     target.removeEventListener("focus", activate);
-    target.removeEventListener("online", activate);
+    target.removeEventListener("online", onOnline);
     doc.removeEventListener("visibilitychange", onVisibility);
   };
 }
@@ -678,6 +887,8 @@ export function useConnectionEvents(): void {
       unlisten?.();
     };
   }, [qc]);
+
+  useProfileChanges();
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -723,12 +934,15 @@ export function useConnectionEvents(): void {
     () =>
       startAutoReconnect({
         connections: () => {
-          const { order, byId } = useConnectionsStore.getState();
-          return order.map((id) => ({ id, status: byId[id]?.status ?? "disconnected" }));
+          const { order, byId, disconnecting } = useConnectionsStore.getState();
+          return order
+            .filter((id) => !disconnecting.includes(id))
+            .map((id) => ({ id, status: byId[id]?.status ?? "disconnected" }));
         },
         ping: (id) => pingWithDeadline(ipc.connections.ping(id)),
         reconnect: (id) => reconnectConnection(id, qc),
-        busy: isReconnecting,
+        busy: (id) => isReconnecting(id) || isCommitting(id),
+        pendingReconnect: (id) => reconnects.get(id),
       }),
     [qc],
   );

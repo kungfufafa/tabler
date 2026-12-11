@@ -17,6 +17,15 @@ export interface PendingFile {
   since: number;
 }
 
+/** The files assigned by one deliberate connection choice. */
+export interface PendingFileConnectionChoice {
+  readonly files: readonly PendingFile[];
+  finish: () => void;
+}
+
+export const PENDING_FILE_TTL_MS = 5 * 60_000;
+export const PENDING_SQL_FILES_NOTICE = "pending-sql-files";
+
 /**
  * A link's raw SQL condition waiting for the user's yes (`FilterConfirmDialog`): the table opened
  * with it unchecked in the filter bar; "Apply Filter" checks it.
@@ -32,14 +41,19 @@ export interface FilterRequest {
 
 interface DeepLinkState {
   temporary: Record<string, TemporaryConnection>;
-  pendingFile: PendingFile | null;
+  pendingFiles: readonly PendingFile[];
+  /** A rejected connection choice returned these files to the picker. */
+  pendingFileRetry: boolean;
+  fileConnectionChoices: readonly PendingFileConnectionChoice[];
   /** Raw conditions to confirm, oldest first (the dialog shows the first). */
   filterRequests: FilterRequest[];
 }
 
 export const useDeepLinkStore = create<DeepLinkState>()(() => ({
   temporary: {},
-  pendingFile: null,
+  pendingFiles: [],
+  pendingFileRetry: false,
+  fileConnectionChoices: [],
   filterRequests: [],
 }));
 
@@ -85,6 +99,77 @@ export function forgetTemporary(profileId: string): void {
   });
 }
 
-export function setPendingFile(file: PendingFile | null): void {
-  useDeepLinkStore.setState({ pendingFile: file });
+export function enqueuePendingFile(path: string): readonly PendingFile[] {
+  const since = Date.now();
+  const state = useDeepLinkStore.getState();
+  const pendingFiles = unexpiredFiles(state.pendingFiles, since);
+  const pendingFileRetry = state.pendingFileRetry && pendingFiles.length > 0;
+  if (!pendingFiles.some((file) => file.path === path)) pendingFiles.push({ path, since });
+  useDeepLinkStore.setState({ pendingFiles, pendingFileRetry });
+  return pendingFiles;
+}
+
+function unexpiredFiles(files: readonly PendingFile[], now: number): PendingFile[] {
+  return files.filter((file) => now - file.since < PENDING_FILE_TTL_MS);
+}
+
+/** Assigns the waiting files before the picker closes. Later requests get their own choice. */
+export function claimPendingFileConnection(): PendingFileConnectionChoice | null {
+  const { pendingFiles, fileConnectionChoices } = useDeepLinkStore.getState();
+  if (pendingFiles.length === 0) return null;
+  const now = Date.now();
+  const files = unexpiredFiles(pendingFiles, now);
+  if (files.length === 0) {
+    clearPendingFiles();
+    return null;
+  }
+  const choice: PendingFileConnectionChoice = {
+    files,
+    finish: () => {
+      const state = useDeepLinkStore.getState();
+      if (state.fileConnectionChoices.includes(choice))
+        useDeepLinkStore.setState({
+          fileConnectionChoices: state.fileConnectionChoices.filter((active) => active !== choice),
+        });
+    },
+  };
+  useDeepLinkStore.setState({
+    pendingFiles: [],
+    pendingFileRetry: false,
+    fileConnectionChoices: [...fileConnectionChoices, choice],
+  });
+  return choice;
+}
+
+/** Returns a rejected choice so the same scripts can still be opened in a ready workspace. */
+export function releasePendingFileConnection(choice: PendingFileConnectionChoice): void {
+  const now = Date.now();
+  useDeepLinkStore.setState((s) => {
+    if (!s.fileConnectionChoices.includes(choice)) return s;
+    const released = unexpiredFiles(choice.files, now);
+    const files = new Map<string, PendingFile>();
+    for (const file of [...released, ...unexpiredFiles(s.pendingFiles, now)])
+      files.set(file.path, file);
+    return {
+      pendingFiles: [...files.values()],
+      pendingFileRetry: files.size > 0 && (s.pendingFileRetry || released.length > 0),
+      fileConnectionChoices: s.fileConnectionChoices.filter((active) => active !== choice),
+    };
+  });
+}
+
+export function expirePendingFiles(): void {
+  const now = Date.now();
+  useDeepLinkStore.setState((s) => {
+    const pendingFiles = unexpiredFiles(s.pendingFiles, now);
+    return pendingFiles.length === s.pendingFiles.length
+      ? s
+      : { pendingFiles, pendingFileRetry: s.pendingFileRetry && pendingFiles.length > 0 };
+  });
+}
+
+export function clearPendingFiles(): void {
+  useDeepLinkStore.setState((s) =>
+    s.pendingFiles.length || s.pendingFileRetry ? { pendingFiles: [], pendingFileRetry: false } : s,
+  );
 }

@@ -7,49 +7,35 @@ describe("history search", () => {
   const sql = ["SELECT * FROM users", "select * from users_archive", "update Users set x = 1"];
   const run = (term: string, o: Partial<typeof NO_SEARCH_OPTIONS>) => {
     const m = historyMatcher(term, { ...NO_SEARCH_OPTIONS, ...o });
-    return m === null || m === "invalid" ? m : sql.filter(m);
+    return typeof m === "function" ? sql.filter(m) : m;
   };
 
-  it("matches case-insensitively by default, with Match Case / Whole Word / Regex", () => {
+  it("matches literal text immediately, with Match Case and Whole Word", () => {
     expect(run("", {})).toBeNull();
     expect(run("USERS", {})).toHaveLength(3);
     expect(run("Users", { matchCase: true })).toEqual(["update Users set x = 1"]);
     expect(run("users", { wholeWord: true })).toEqual([sql[0], sql[2]]);
     expect(run("users", { wholeWord: true, matchCase: true })).toEqual([sql[0]]);
-    expect(run("^select .* users_\\w+$", { regex: true })).toEqual([sql[1]]);
     expect(run("users.", { wholeWord: false })).toEqual([]);
-    expect(run("(", { regex: true })).toBe("invalid");
   });
 
-  it("does not run a catastrophic pattern in the renderer", () => {
-    // Doubles per extra character in V8 (38 s on this statement): it must not be run at all.
-    const slow = "SELECT customer_identifier_xxxxx, count(*) FROM orders";
-    const pattern = "select\\s+(\\w+,?\\s*)+from";
-    for (const options of [{}, { matchCase: true }, { wholeWord: true }]) {
-      const matcher = historyMatcher(pattern, { ...NO_SEARCH_OPTIONS, regex: true, ...options });
-      expect(typeof matcher).toBe("function");
-      const started = performance.now();
-      // The backend (a linear-time engine) does the filtering: the pane shows everything.
-      expect((matcher as (sql: string) => boolean)(slow)).toBe(true);
-      expect((matcher as (sql: string) => boolean)("update t set a = 1")).toBe(true);
-      expect(performance.now() - started).toBeLessThan(50);
-    }
-    // Nested repetition in other shapes, and a pattern over the length limit.
-    for (const risky of ["(a+)+$", "(?:x{2,})*y", "(\\d*)*", `a${"b".repeat(MAX_REGEX_LENGTH)}`]) {
-      const matcher = historyMatcher(risky, { ...NO_SEARCH_OPTIONS, regex: true });
-      expect(typeof matcher).toBe("function");
-      expect((matcher as (sql: string) => boolean)("select 1")).toBe(true);
-    }
-  });
-
-  it("still filters with a safe regex, and a pattern that does not compile stays invalid", () => {
+  it("delegates every nonempty regex to the backend, including syntax JavaScript treats differently", () => {
     const regex = { ...NO_SEARCH_OPTIONS, regex: true };
-    const safe = historyMatcher("select\\s+\\w+,\\s*count", regex) as (sql: string) => boolean;
-    expect(safe("SELECT a, count(*) FROM t")).toBe(true);
-    expect(safe("update t set a = 1")).toBe(false);
-    expect((historyMatcher("(a+)+(", regex) as unknown) === "invalid").toBe(true);
-    expect(historyMatcher("[", regex)).toBe("invalid");
-    // The nested-quantifier guard is for regex mode: plain text is escaped, so it is safe.
+    expect(historyMatcher("", regex)).toBeNull();
+    for (const pattern of [
+      "^select .* users_\\w+$",
+      "(?i)^SELECT",
+      "^select(?=\\s)",
+      "(",
+      "(a+)+$",
+      `a${"b".repeat(MAX_REGEX_LENGTH)}`,
+    ]) {
+      expect(historyMatcher(pattern, regex)).toBe("backend");
+    }
+    expect(historyMatcher("users", { ...regex, wholeWord: true, matchCase: true })).toBe("backend");
+  });
+
+  it("treats regex punctuation as literal text when Regex is off", () => {
     const text = historyMatcher("(a+)+", NO_SEARCH_OPTIONS) as (sql: string) => boolean;
     expect(text("select (a+)+ from t")).toBe(true);
     expect(text("select 1")).toBe(false);

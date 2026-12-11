@@ -1,27 +1,48 @@
 //! Process-wide state managed by Tauri.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
 
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{
+    Mutex, MutexGuard, OwnedRwLockReadGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, watch,
+};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::appdb::AppDb;
-use crate::drivers::{CancelSlot, DbSession, Session};
+use crate::drivers::{CancelSlot, DbSession, ServerInfo, Session};
 use crate::error::AppError;
 use crate::secrets::Secrets;
+use crate::transfer_cancel::EarlyCancels;
 use crate::types::caps::{Feature, SessionCaps};
 use crate::types::profile::{ConnStatus, ConnectionInfo, ConnectionProfile};
 use crate::types::schema::{TableMeta, TableRef};
+
+/// Query ids are scoped to their connection. Registrations and early cancellations are
+/// guarded together so a query cannot start between lookup and recording a cancel.
+#[derive(Default)]
+pub(crate) struct ActiveQueries {
+    pub running: HashMap<(Uuid, String), CancelSlot>,
+    pub early_cancels: HashMap<(Uuid, String), Instant>,
+}
+
+#[derive(Default)]
+pub(crate) struct ActiveExports {
+    pub running: HashMap<String, CancellationToken>,
+    pub early_cancels: EarlyCancels,
+}
 
 pub struct AppState {
     pub appdb: AppDb,
     pub secrets: Secrets,
     pub connections: RwLock<HashMap<Uuid, Arc<Connection>>>,
-    /// Running editor queries, keyed by (connection id, query id from the renderer).
-    pub active_queries: std::sync::Mutex<HashMap<(Uuid, String), CancelSlot>>,
-    /// Running exports, keyed by export id.
-    pub exports: std::sync::Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    profile_lifetimes: std::sync::Mutex<HashMap<Uuid, Weak<RwLock<()>>>>,
+    pub(crate) active_queries: std::sync::Mutex<ActiveQueries>,
+    pub(crate) exports: std::sync::Mutex<ActiveExports>,
+    pub(crate) restore_targets: crate::restore_targets::RestoreTargets,
+    pub(crate) workspace_commits: crate::workspace_commits::WorkspaceCommits,
     /// Host keys awaiting the user's decision, keyed by profile id.
     pub pending_host_keys: std::sync::Mutex<HashMap<Uuid, crate::tunnel::PendingHostKey>>,
     /// DB passwords of "Ask every time" profiles, typed at connect: kept in memory only, for the
@@ -33,10 +54,27 @@ pub struct AppState {
     pub ssh_prompts: Arc<crate::tunnel::PendingPrompts>,
 }
 
+/// Session changes wait for earlier changes. Editor runs share a separate lease so disconnect can
+/// still cancel a running statement immediately.
+#[derive(Default)]
+pub struct SessionChange {
+    replacement: Mutex<()>,
+    revision: AtomicU64,
+    editors: Arc<RwLock<()>>,
+}
+
+pub(crate) struct SessionChangeGuard<'a> {
+    _editors: RwLockWriteGuard<'a, ()>,
+    _replacement: MutexGuard<'a, ()>,
+}
+
 /// One open connection: the driver session plus caches and status.
 pub struct Connection {
     pub id: Uuid,
     pub profile: ConnectionProfile,
+    /// Configured identity of a SQLite-over-SSH session whose driver uses a local copy.
+    pub source_profile: Option<ConnectionProfile>,
+    pub session_change: SessionChange,
     /// SQL or native; replaced in place by a database switch or an encoding change.
     pub session: RwLock<Session>,
     pub info: RwLock<ConnectionInfo>,
@@ -47,6 +85,10 @@ pub struct Connection {
 }
 
 impl Connection {
+    pub(crate) fn source_profile(&self) -> &ConnectionProfile {
+        self.source_profile.as_ref().unwrap_or(&self.profile)
+    }
+
     /// The SQL session: a command that builds SQL asks for it this way, so a store that speaks
     /// no SQL is refused (`Unsupported`) before anything is sent.
     pub async fn session(&self) -> Result<Arc<dyn DbSession>, AppError> {
@@ -56,6 +98,74 @@ impl Connection {
     /// The session whatever its kind, for what every session does (ping, close, introspection).
     pub async fn any_session(&self) -> Session {
         self.session.read().await.clone()
+    }
+
+    pub(crate) async fn close_session(&self) {
+        let _change = self.session_change.replacement.lock().await;
+        self.any_session().await.close().await;
+    }
+
+    pub(crate) fn hold_editor_session(&self) -> Result<RwLockReadGuard<'_, ()>, AppError> {
+        self.session_change
+            .editors
+            .try_read()
+            .map_err(|_| Self::session_change_in_progress())
+    }
+
+    pub(crate) fn hold_editor_session_owned(&self) -> Result<OwnedRwLockReadGuard<()>, AppError> {
+        self.session_change
+            .editors
+            .clone()
+            .try_read_owned()
+            .map_err(|_| Self::session_change_in_progress())
+    }
+
+    fn session_change_in_progress() -> AppError {
+        AppError::InvalidInput("Wait for the connection change to finish, then run again.".into())
+    }
+
+    pub(crate) fn session_revision(&self) -> u64 {
+        self.session_change.revision.load(Ordering::Acquire)
+    }
+
+    /// Pins the session revision while admitting a Restore. Fail immediately if a replacement
+    /// is already under way, even if that operation will keep the same connection ID.
+    pub(crate) fn hold_restore_session(&self) -> Result<(u64, MutexGuard<'_, ()>), AppError> {
+        let guard = self.session_change.replacement.try_lock().map_err(|_| {
+            AppError::InvalidInput(
+                "Wait for the target workspace's connection change to finish, then start Restore again."
+                    .into(),
+            )
+        })?;
+        Ok((self.session_revision(), guard))
+    }
+
+    /// Pins the session and its published workspace identity together for an editor operation.
+    pub(crate) async fn query_snapshot(&self) -> (Session, ConnectionInfo) {
+        let session = self.session.read().await;
+        let info = self.info.read().await;
+        (session.clone(), info.clone())
+    }
+
+    /// Publishes a replacement session and its identity together. The caller closes the old
+    /// session and invalidates caches after these guards are dropped.
+    pub(crate) async fn replace_session(
+        &self,
+        session: Session,
+        server: ServerInfo,
+        read_only: bool,
+    ) -> (Session, ConnectionInfo) {
+        let capabilities = session.capabilities();
+        let mut active = self.session.write().await;
+        let mut info = self.info.write().await;
+        let previous = std::mem::replace(&mut *active, session);
+        info.server_version = server.version;
+        info.current_database = server.current_database;
+        info.current_user = server.current_user;
+        info.read_only = read_only;
+        info.capabilities = Some(capabilities);
+        self.session_change.revision.fetch_add(1, Ordering::Release);
+        (previous, info.clone())
     }
 
     /// What the connection's session can do now.
@@ -101,12 +211,31 @@ impl AppState {
             appdb,
             secrets,
             connections: RwLock::new(HashMap::new()),
-            active_queries: std::sync::Mutex::new(HashMap::new()),
-            exports: std::sync::Mutex::new(HashMap::new()),
+            profile_lifetimes: std::sync::Mutex::default(),
+            active_queries: std::sync::Mutex::default(),
+            exports: std::sync::Mutex::default(),
+            restore_targets: crate::restore_targets::RestoreTargets::default(),
+            workspace_commits: crate::workspace_commits::WorkspaceCommits::default(),
             pending_host_keys: std::sync::Mutex::new(HashMap::new()),
             session_passwords: std::sync::Mutex::new(HashMap::new()),
             ssh_prompts: Arc::new(crate::tunnel::PendingPrompts::default()),
         }
+    }
+
+    /// Opens and explicit saves share a lease. Temporary retirement takes it exclusively
+    /// through credential cleanup so a new connection or save cannot race the deletion.
+    pub(crate) fn profile_lifetime(&self, id: Uuid) -> Arc<RwLock<()>> {
+        let mut lifetimes = self
+            .profile_lifetimes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(lifetime) = lifetimes.get(&id).and_then(Weak::upgrade) {
+            return lifetime;
+        }
+        lifetimes.retain(|_, lifetime| lifetime.strong_count() > 0);
+        let lifetime = Arc::new(RwLock::new(()));
+        lifetimes.insert(id, Arc::downgrade(&lifetime));
+        lifetime
     }
 
     /// The in-memory password of an "Ask every time" profile, if one was typed this session.
@@ -150,6 +279,7 @@ impl AppState {
     pub async fn remove_connection(&self, id: Uuid) -> Option<Arc<Connection>> {
         let mut conns = self.connections.write().await;
         let conn = conns.remove(&id)?;
+        self.workspace_commits.forget_connection(id);
         crate::assistant::context_cache::forget(id);
         if !conns.values().any(|c| c.profile.id == conn.profile.id) {
             self.set_session_password(conn.profile.id, None);
@@ -165,15 +295,17 @@ impl AppState {
     pub async fn close_all_sessions(&self) {
         let conns: Vec<Arc<Connection>> = {
             let mut map = self.connections.write().await;
-            map.drain().map(|(_, c)| c).collect()
+            map.drain()
+                .map(|(id, connection)| {
+                    self.workspace_commits.forget_connection(id);
+                    connection
+                })
+                .collect()
         };
         for conn in &conns {
             crate::assistant::context_cache::forget(conn.id);
         }
-        futures::future::join_all(conns.iter().map(|c| async move {
-            c.any_session().await.close().await;
-        }))
-        .await;
+        futures::future::join_all(conns.iter().map(|c| c.close_session())).await;
         self.session_passwords
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -187,6 +319,26 @@ impl AppState {
             .get(&id)
             .cloned()
             .ok_or(AppError::NotConnected)
+    }
+
+    pub(crate) async fn lock_session_change<'a>(
+        &self,
+        conn: &'a Connection,
+    ) -> Result<SessionChangeGuard<'a>, AppError> {
+        let replacement = conn.session_change.replacement.lock().await;
+        // A disconnect removes the connection before waiting to close its current session.
+        if !self.connections.read().await.contains_key(&conn.id) {
+            return Err(AppError::NotConnected);
+        }
+        let editors = conn.session_change.editors.try_write().map_err(|_| {
+            AppError::InvalidInput(
+                "A query is still running. Wait for it to finish or cancel it first.".into(),
+            )
+        })?;
+        Ok(SessionChangeGuard {
+            _editors: editors,
+            _replacement: replacement,
+        })
     }
 
     pub async fn session(&self, id: Uuid) -> Result<Arc<dyn DbSession>, AppError> {
@@ -285,12 +437,84 @@ mod tests {
         Arc::new(Connection {
             id,
             profile: profile.clone(),
+            source_profile: None,
+            session_change: Default::default(),
             session: RwLock::new(session.into()),
             info: RwLock::new(info),
             schema_cache: RwLock::new(HashMap::new()),
             status: watch::channel(ConnStatus::Connected).0,
             tunnel: None,
         })
+    }
+
+    #[tokio::test]
+    async fn restore_detects_a_replacement_that_keeps_the_connection_id() {
+        let appdb = AppDb::open_in_memory().unwrap();
+        let state = AppState::new(appdb.clone(), Secrets::new(Backend::File, appdb));
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let conn = open(&sqlite_profile(
+            id,
+            &dir.path().join("old.sqlite").to_string_lossy(),
+        ))
+        .await;
+        let next = open(&sqlite_profile(
+            id,
+            &dir.path().join("new.sqlite").to_string_lossy(),
+        ))
+        .await;
+        state.insert_connection(conn.clone(), None).await;
+
+        let (before, hold) = conn.hold_restore_session().unwrap();
+        let pending = state.lock_session_change(&conn);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(hold);
+        let replacement = pending.await.unwrap();
+        assert!(conn.hold_restore_session().is_err());
+        let (previous, info) = conn
+            .replace_session(
+                next.any_session().await,
+                ServerInfo {
+                    version: String::new(),
+                    current_database: Some("new".into()),
+                    current_user: None,
+                },
+                false,
+            )
+            .await;
+        drop(replacement);
+
+        let (after, hold) = conn.hold_restore_session().unwrap();
+        assert_eq!(info.connection_id, conn.id);
+        assert_eq!(info.current_database.as_deref(), Some("new"));
+        assert_ne!(before, after);
+        drop(hold);
+        previous.close().await;
+        conn.close_session().await;
+    }
+
+    #[tokio::test]
+    async fn a_waiting_session_change_stops_after_disconnect() {
+        let appdb = AppDb::open_in_memory().unwrap();
+        let state = AppState::new(appdb.clone(), Secrets::new(Backend::File, appdb));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disconnect.sqlite");
+        let conn = open(&sqlite_profile(Uuid::new_v4(), &path.to_string_lossy())).await;
+        state.insert_connection(conn.clone(), None).await;
+
+        let active = state.lock_session_change(&conn).await.unwrap();
+        let pending = state.lock_session_change(&conn);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        let removed = state.remove_connection(conn.id).await.unwrap();
+        drop(active);
+
+        assert!(matches!(pending.await, Err(AppError::NotConnected)));
+        let _admitted_editor = removed.hold_editor_session().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), removed.close_session())
+            .await
+            .expect("disconnect can close the session while an editor still holds it");
     }
 
     #[tokio::test]

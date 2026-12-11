@@ -15,6 +15,8 @@ export function useAssistantSettings(): AssistantSettings {
   const assistantCodexModel = usePrefs((p) => p.assistantCodexModel);
   const assistantCodexPath = usePrefs((p) => p.assistantCodexPath);
   const assistantCodexEffort = usePrefs((p) => p.assistantCodexEffort);
+  const assistantCopilotModel = usePrefs((p) => p.assistantCopilotModel);
+  const assistantCopilotPath = usePrefs((p) => p.assistantCopilotPath);
   return useMemo(
     () => ({
       assistantProvider,
@@ -28,6 +30,8 @@ export function useAssistantSettings(): AssistantSettings {
       assistantCodexModel,
       assistantCodexPath,
       assistantCodexEffort,
+      assistantCopilotModel,
+      assistantCopilotPath,
     }),
     [
       assistantProvider,
@@ -41,6 +45,8 @@ export function useAssistantSettings(): AssistantSettings {
       assistantCodexModel,
       assistantCodexPath,
       assistantCodexEffort,
+      assistantCopilotModel,
+      assistantCopilotPath,
     ],
   );
 }

@@ -6,12 +6,12 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use rusqlite::Connection;
 use rusqlite::types::ToSqlOutput;
+use rusqlite::{Connection, InterruptHandle};
 use tokio::sync::mpsc;
 
 use super::actor::Actor;
-use super::decode::{cell_value, columns_of, to_sql};
+use super::decode::{cell_value, check_statement_cancel, columns_of, to_sql};
 use crate::drivers::{
     CANCEL_SETTLE_LIMIT, CancelHandle, CancelSlot, RowChunker, RowSink, StatementOutcome, TxState,
     arm_cancel, cancel_requested, is_dml, settle_cancels_blocking,
@@ -22,9 +22,12 @@ use crate::types::query::{ResultColumn, StatementKind};
 use crate::types::schema::ValueKind;
 use crate::types::value::Value;
 
-/// How often (in rows) the actor looks for a pending cancel request between steps; a single long
-/// step is stopped by `sqlite3_interrupt` instead.
+/// How often (in rows) the actor checks for cancellation while building or sending chunks.
 const CANCEL_CHECK_EVERY: u64 = 256;
+
+/// How often (in VM instructions) SQLite checks for a cancel whose interrupt arrived when no
+/// statement was stepping. An interrupt delivered during a step can still stop it sooner.
+const CANCEL_PROGRESS_OPS: i32 = 1024;
 
 /// Chunks in flight between the actor thread and the async side.
 const CHANNEL_DEPTH: usize = 4;
@@ -32,6 +35,41 @@ const CHANNEL_DEPTH: usize = 4;
 pub(crate) enum LiteMsg {
     Columns(Vec<ResultColumn>),
     Rows(Vec<Vec<Value>>),
+}
+
+struct CancelProgress<'a>(&'a Connection);
+
+impl Drop for CancelProgress<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.progress_handler(0, None::<fn() -> bool>) {
+            log::warn!("sqlite: could not clear the cancel progress handler: {error}");
+        }
+    }
+}
+
+/// Arms cancellation only for the actor job that owns this connection. Preserve the request
+/// across prepare and step, then wait for any issued interrupt before reusing the connection.
+pub(super) fn with_statement_cancel<T>(
+    conn: &Connection,
+    interrupt: Arc<InterruptHandle>,
+    cancel: &CancelSlot,
+    run: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let armed = arm_cancel(cancel, CancelHandle::Sqlite(interrupt))?;
+    let slot = cancel.clone();
+    let result = conn
+        .progress_handler(CANCEL_PROGRESS_OPS, Some(move || cancel_requested(&slot)))
+        .map_err(AppError::from)
+        .and_then(|()| {
+            let _progress = CancelProgress(conn);
+            check_statement_cancel(Some(cancel))?;
+            run()
+        });
+    drop(armed);
+    if !settle_cancels_blocking(cancel, CANCEL_SETTLE_LIMIT) {
+        log::warn!("sqlite: a cancel request did not finish in time");
+    }
+    result
 }
 
 /// Actor-side sink: forwards to the async side, `Break` once the receiver is gone.
@@ -80,9 +118,7 @@ pub(crate) fn execute_streaming(
     sink: &mut dyn RowSink,
     cancel: &CancelSlot,
 ) -> Result<StatementOutcome, AppError> {
-    if cancel_requested(cancel) {
-        return Err(AppError::Cancelled);
-    }
+    check_statement_cancel(Some(cancel))?;
     let mut stmt = conn
         .prepare(sql)
         .map_err(|e| with_char_offset(e.into(), sql))?;
@@ -101,6 +137,7 @@ pub(crate) fn execute_streaming(
             let mut rows = stmt
                 .query(rusqlite::params_from_iter(bound.iter()))
                 .map_err(|e| with_char_offset(e.into(), sql))?;
+            check_statement_cancel(Some(cancel))?;
             loop {
                 let row = match rows.next() {
                     Ok(Some(row)) => row,
@@ -138,6 +175,7 @@ pub(crate) fn execute_streaming(
             outcome.affected = Some(conn.changes());
         }
     } else {
+        check_statement_cancel(Some(cancel))?;
         stmt.execute(rusqlite::params_from_iter(bound.iter()))
             .map_err(|e| with_char_offset(e.into(), sql))?;
         // `changes()` is stale after DDL; only trust it when the total moved.
@@ -183,17 +221,9 @@ pub(crate) async fn run_on_actor(
     let interrupt = actor.interrupt_handle();
     let job = actor.run(move |conn| {
         let mut chan = ChannelSink { tx };
-        let result = match arm_cancel(&cancel, CancelHandle::Sqlite(interrupt)) {
-            Ok(armed) => {
-                let result = execute_streaming(conn, &sql, &params, max_rows, &mut chan, &cancel);
-                drop(armed);
-                if !settle_cancels_blocking(&cancel, CANCEL_SETTLE_LIMIT) {
-                    log::warn!("sqlite: a cancel request did not finish in time");
-                }
-                result
-            }
-            Err(e) => Err(e),
-        };
+        let result = with_statement_cancel(conn, interrupt, &cancel, || {
+            execute_streaming(conn, &sql, &params, max_rows, &mut chan, &cancel)
+        });
         if let Some(state) = tx_state {
             state.set(Some(!conn.is_autocommit()));
         }
@@ -336,5 +366,78 @@ mod tests {
             execute_streaming(&conn, "select 1", &[], None, &mut sink, &slot),
             Err(AppError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn cancel_after_columns_does_not_step_returning_insert() {
+        struct CancelOnColumns<'a> {
+            slot: &'a CancelSlot,
+        }
+
+        impl RowSink for CancelOnColumns<'_> {
+            fn begin_set(&mut self, _: Vec<ResultColumn>) {
+                let (handle, _ticket) = crate::drivers::request_cancel(self.slot)
+                    .expect("the statement is armed")
+                    .into_parts();
+                let CancelHandle::Sqlite(interrupt) = handle else {
+                    panic!("expected a SQLite interrupt handle");
+                };
+                interrupt.interrupt();
+            }
+
+            fn rows(&mut self, _: Vec<Vec<Value>>) -> ControlFlow<()> {
+                ControlFlow::Continue(())
+            }
+        }
+
+        let conn = conn();
+        let slot = CancelSlot::default();
+        let _armed = arm_cancel(
+            &slot,
+            CancelHandle::Sqlite(Arc::new(conn.get_interrupt_handle())),
+        )
+        .unwrap();
+        let result = execute_streaming(
+            &conn,
+            "INSERT INTO t (name) VALUES ('cancelled') RETURNING id",
+            &[],
+            None,
+            &mut CancelOnColumns { slot: &slot },
+            &slot,
+        );
+
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
+        assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+    }
+
+    #[test]
+    fn progress_handler_stops_only_the_job_that_owns_the_slot() {
+        let conn = conn();
+        let slot = CancelSlot::default();
+        let sql = "WITH RECURSIVE n(x) AS (
+                       VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 8192
+                   ) SELECT sum(x) FROM n";
+        let sum = || conn.query_row(sql, [], |row| row.get::<_, i64>(0));
+
+        let result =
+            with_statement_cancel(&conn, Arc::new(conn.get_interrupt_handle()), &slot, || {
+                // The interrupt is issued while no statement is stepping. This operation
+                // bypasses the pre-step check so SQLite must observe the slot via the hook.
+                let (handle, _ticket) = crate::drivers::request_cancel(&slot)
+                    .expect("the statement is armed")
+                    .into_parts();
+                let CancelHandle::Sqlite(interrupt) = handle else {
+                    panic!("expected a SQLite interrupt handle");
+                };
+                interrupt.interrupt();
+                sum().map_err(AppError::from)
+            });
+
+        assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+        assert!(!slot.is_armed());
+        assert_eq!(sum().unwrap(), 8192 * 8193 / 2);
     }
 }

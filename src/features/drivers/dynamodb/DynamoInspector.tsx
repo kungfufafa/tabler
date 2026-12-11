@@ -29,6 +29,12 @@ export function DynamoInspector({ row, columns, onStage }: InspectorSlotProps) {
       document={row as DocumentFields}
       formats={FORMATS}
       readOnlyFields={keys}
+      validateChanges={(changes) => {
+        const unsampled = Object.keys(changes).find((name) => !Object.hasOwn(row, name));
+        return unsampled === undefined
+          ? undefined
+          : `Attribute ${JSON.stringify(unsampled)} is outside the table's loaded columns.`;
+      }}
       canRemoveFields
       readOnly={!onStage}
       label="Item"

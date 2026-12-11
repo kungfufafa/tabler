@@ -30,6 +30,10 @@ pub mod process;
 pub mod profiles_io;
 pub mod query_files;
 pub mod recent;
+mod restore_reservation;
+mod restore_sources;
+mod restore_targets;
+mod restore_workspace;
 pub mod secrets;
 pub mod sqlgen;
 pub mod state;
@@ -40,13 +44,15 @@ pub mod testkit;
 #[cfg(feature = "common-tls")]
 pub mod tls_client;
 pub mod tls_files;
+mod transfer_cancel;
 pub mod tunnel;
 pub mod types;
 pub mod updater;
 pub mod version;
 pub mod windows;
+mod workspace_commits;
 
-use tauri::{Emitter, Manager, RunEvent};
+use tauri::{Manager, RunEvent};
 
 /// The native menu bar and quitting: menu items route into the renderer's action registry, and
 /// quitting goes through the renderer's unsaved-changes guard first.
@@ -56,8 +62,6 @@ pub mod shell {
     use std::time::{Duration, Instant};
 
     #[cfg(desktop)]
-    use tauri::Emitter;
-    #[cfg(desktop)]
     use tauri::menu::{
         AboutMetadata, AboutMetadataBuilder, Menu, MenuBuilder, MenuItem, MenuItemBuilder,
         PredefinedMenuItem, SubmenuBuilder,
@@ -66,7 +70,7 @@ pub mod shell {
 
     /// Payload: the action id (`src/features/palette/actions.ts`) of the chosen menu item.
     pub const EVENT_MENU_ACTION: &str = "menu:action";
-    /// Asks the renderer to quit once nothing unsaved is left (it then calls `quit_app`).
+    /// Asks the renderer to consider a quit. Payload: the active attempt's UUID.
     pub const EVENT_QUIT_REQUESTED: &str = "app:quit-requested";
     /// The app menu's custom Quit item (the predefined one would exit unguarded).
     pub const QUIT_ITEM_ID: &str = "app.quit";
@@ -87,37 +91,31 @@ pub mod shell {
     /// Menu items that run a renderer action: (action id = menu item id, label, accelerator).
     const MENU_ACTIONS: &[(&str, &str, &str)] = &[
         ("settings.open", "Settings…", "CmdOrCtrl+,"),
-        // File ▸ New Window (TablePlus ⌘N; New Connection… has no key).
-        ("window.new", "New Window", "CmdOrCtrl+N"),
-        ("tab.new-query", "New Query Tab", "CmdOrCtrl+T"),
-        ("query.open", "Open SQL File…", "CmdOrCtrl+O"),
+        // File ▸ New Workspace (TablePlus ⌘N / Ctrl+N).
+        ("window.new", "New Workspace", "CmdOrCtrl+N"),
+        ("tab.new-query", "New Tab", "CmdOrCtrl+T"),
+        ("query.open", "Open…", "CmdOrCtrl+O"),
         // Ctrl+W with no tab left closes the window on macOS only (TablePlus for Windows keeps it).
-        (
-            "tab.close",
-            mac_or("Close Tab / Window", "Close Tab"),
-            "CmdOrCtrl+W",
-        ),
-        ("tab.close-all", "Close All Tabs", "CmdOrCtrl+Shift+W"),
-        ("tab.reopen", "Reopen Closed Tab", "CmdOrCtrl+Shift+T"),
+        ("tab.close", "Close", "CmdOrCtrl+W"),
         ("export.open", "Export…", "CmdOrCtrl+Shift+E"),
         // File ▸ New SQL Viewer (TablePlus ⇧⌘O); the connection manager has no key.
         ("sqlviewer.new", "New SQL Viewer", "CmdOrCtrl+Shift+O"),
         ("palette.open", "Open Anything…", "CmdOrCtrl+P"),
-        ("palette.databases", "Switch Database…", "CmdOrCtrl+K"),
+        ("palette.databases", "Open a Database…", "CmdOrCtrl+K"),
         (
             "palette.connections",
-            "Switch Connection…",
+            "Open a Connection…",
             "CmdOrCtrl+Shift+K",
         ),
         (
             "view.data",
             "Data",
-            mac_or("CmdOrCtrl+Ctrl+[", "CmdOrCtrl+Alt+["),
+            mac_or("CmdOrCtrl+Ctrl+[", "CmdOrCtrl+Alt+Shift+["),
         ),
         (
             "view.structure",
             "Structure",
-            mac_or("CmdOrCtrl+Ctrl+]", "CmdOrCtrl+Alt+]"),
+            mac_or("CmdOrCtrl+Ctrl+]", "CmdOrCtrl+Alt+Shift+]"),
         ),
         ("ui.toggle-sidebar", "Toggle Sidebar", "CmdOrCtrl+0"),
         (
@@ -128,22 +126,26 @@ pub mod shell {
         (
             "ui.toggle-console",
             "Toggle Console Log",
-            "CmdOrCtrl+Shift+C",
+            mac_or("CmdOrCtrl+Ctrl+C", "CmdOrCtrl+Shift+C"),
         ),
         ("workspace.reload", "Reload Workspace", "CmdOrCtrl+R"),
-        ("view.refresh", "Refresh", "CmdOrCtrl+Alt+R"),
+        ("view.refresh", "Reload Current Tab", "CmdOrCtrl+Alt+R"),
         ("connection.reconnect", "Reconnect", "CmdOrCtrl+Shift+R"),
+        ("connection.disconnect", "Disconnect", "CmdOrCtrl+Alt+."),
+        ("grid.commit", "Commit", "CmdOrCtrl+S"),
+        ("grid.preview", "Preview", "CmdOrCtrl+Shift+P"),
+        ("grid.discard", "Discard", "CmdOrCtrl+Shift+Backspace"),
         ("admin.process-list", "Process List…", "CmdOrCtrl+."),
         ("workspace.show", "Show Workspaces", "CmdOrCtrl+Shift+\\"),
         (
             "workspace.next",
             "Select Next Workspace",
-            mac_or("CmdOrCtrl+Ctrl+Right", "CmdOrCtrl+Alt+Right"),
+            "CmdOrCtrl+Shift+]",
         ),
         (
             "workspace.prev",
             "Select Previous Workspace",
-            mac_or("CmdOrCtrl+Ctrl+Left", "CmdOrCtrl+Alt+Left"),
+            "CmdOrCtrl+Shift+[",
         ),
         // File: the SQL editor's save items.
         (
@@ -163,18 +165,21 @@ pub mod shell {
         ),
         ("query.split", "Split Pane", "CmdOrCtrl+Shift+D"),
         // Edit: the data grid's items with keys of their own.
-        ("grid.delete-rows", "Delete Rows", "CmdOrCtrl+Backspace"),
+        ("grid.delete-rows", "Delete", mac_or("Backspace", "Delete")),
         ("grid.set-null", "NULL", "CmdOrCtrl+Shift+N"),
-        ("grid.copy-as", "Copy Rows As…", "CmdOrCtrl+Alt+C"),
-        ("grid.quick-look", "Quick Look", "CmdOrCtrl+Enter"),
         // View.
         ("grid.columns", "Columns", "CmdOrCtrl+Alt+F"),
         ("grid.filter", "Filters", "CmdOrCtrl+F"),
+        (
+            "query.toggle-results",
+            "Toggle Query Results Pane",
+            mac_or("Ctrl+`", "CmdOrCtrl+`"),
+        ),
         // Navigate.
-        ("tab.back", "Back", mac_or("Ctrl+-", "Alt+Left")),
+        ("tab.back", "Go Back", mac_or("Ctrl+-", "Alt+Left")),
         (
             "tab.forward",
-            "Forward",
+            "Go Forward",
             mac_or("Ctrl+Shift+-", "Alt+Right"),
         ),
         ("tab.next", "Select Next Tab", "CmdOrCtrl+]"),
@@ -188,53 +193,148 @@ pub mod shell {
         ("tab.goto-7", "Tab 7", "CmdOrCtrl+7"),
         ("tab.goto-8", "Tab 8", "CmdOrCtrl+8"),
         ("tab.goto-9", "Last Tab", "CmdOrCtrl+9"),
-        ("ui.next-pane", "Select Next Pane", "CmdOrCtrl+Shift+]"),
-        ("ui.prev-pane", "Select Previous Pane", "CmdOrCtrl+Shift+["),
+        ("ui.next-pane", "Select Next Pane", "CmdOrCtrl+Alt+]"),
+        ("ui.prev-pane", "Select Previous Pane", "CmdOrCtrl+Alt+["),
         // Window: the app lock (Settings ▸ Security ▸ Passcode).
         (
             "app.lock",
             "Lock Tabler",
             mac_or("CmdOrCtrl+Ctrl+L", "CmdOrCtrl+Alt+L"),
         ),
-        // Plugins ▸ Manage Plugins… (TablePlus ⌘L).
+        // Tools ▸ Manage Plugins… (TablePlus ⌘L).
         ("plugins.manage", "Manage Plugins…", "CmdOrCtrl+L"),
+        ("query.run-current", "Run Current Query", "CmdOrCtrl+Enter"),
+        ("query.run", "Run All Queries", "CmdOrCtrl+Shift+Enter"),
     ];
 
-    /// Menu items without a keyboard shortcut (TablePlus gives them none): (action id, label).
+    /// Menu items without a native accelerator: (action id, label).
     /// Also the items whose keys are context-dependent and belong to another menu item here
-    /// (⌘I Beautify / Insert Row, ⇧⌘D Split Pane / Split Right, ⇧⌘C Copy Cell Value / the console
-    /// log, ⌘D the editor's next occurrence): the page resolves those keys by focus
+    /// (⌘I Beautify / Insert Row, ⇧⌘D Split Pane / Split Right, Windows' ⇧⌘C selected-cell copy /
+    /// the console log, ⌘D the editor's next occurrence): the page resolves those keys by focus
     /// (`MENU_UNBOUND_ACTIONS` in useNativeMenu.ts).
     const PLAIN_MENU_ACTIONS: &[(&str, &str)] = &[
         // The app menu (Help elsewhere): looks for a newer build (`crate::updater`).
         ("app.check-updates", "Check for Updates…"),
-        ("connection.new", "New Connection…"),
-        // File ▸ New Workspace (the connection picker); File ▸ Connection Manager.
-        ("workspace.new", "New Workspace"),
+        // The renderer resolves Ctrl/Cmd+L by focus (Jump in a grid, Manage Plugins elsewhere).
+        ("grid.jump-column", "Jump…"),
+        // Tools ▸ Search in database… (TablePlus Windows 27.2): no default key.
+        ("palette.search-database", "Search in Database…"),
+        // View ▸ font size (TablePlus Windows 27.2): the keys belong to the SQL editor's scope.
+        ("query.font-bigger", "Increase Font Size"),
+        ("query.font-smaller", "Decrease Font Size"),
+        ("connection.new", "New…"),
+        ("connection.import", "Import Connection"),
+        ("connection.edit", "Edit…"),
+        // File ▸ Connection Manager.
         ("ui.launcher", "Connection Manager"),
-        // Edit ▸ Copy Cell Value: ⇧⌘C in a grid (the page decides by focus; the console log has
-        // the menu's ⇧⌘C everywhere else).
-        ("grid.copy-cell", "Copy Cell Value"),
+        (
+            "workspace.reopen-last-closed",
+            "Reopen last closed workspace…",
+        ),
+        // Selected-cell copy/paste use renderer-scoped shortcuts; Copy Selected Cells also
+        // conflicts with the console key on Windows.
+        ("grid.copy-selected-cells", "Copy Selected Cells"),
+        ("grid.paste-selected", "Paste to Selected Cells"),
         ("window.move-tab", "Move Tab to New Window"),
         // ⇧⌘D outside the SQL editor (inside it the same key is Split Pane); no accelerator here
         // because Split Pane has it.
-        ("workspace.split-right", "Split Right"),
+        ("workspace.split-right", "Split Pane Right"),
         ("backup.open", "Backup…"),
         ("restore.open", "Restore…"),
+        ("sync.open", "Sync Database…"),
+        ("sync.task-history", "Schedule Task History…"),
+        ("mcp.activity", "MCP Activity…"),
+        ("language.auto", "Auto"),
+        ("language.en-US", "English (United States)"),
+        ("language.id", "Bahasa Indonesia"),
+        ("language.vi", "Tiếng Việt"),
+        ("language.zh-CN", "Chinese (Simplified)"),
+        ("language.ja", "Japanese"),
+        ("language.fr", "French"),
+        ("language.de", "German"),
+        ("diagram.open", "Show Diagram"),
         ("admin.users", "User Management…"),
         ("metrics.open", "Metrics Board"),
-        ("connection.disconnect", "Disconnect"),
         ("connection.encoding", "View Using Encoding…"),
         ("import.csv", "From CSV…"),
         ("import.json", "From JSON…"),
-        ("import.sql", "From SQL Dump…"),
+        ("import.sql", "From SQL dump…"),
         ("query.save-as", "Save SQL As…"),
-        ("grid.new-row", "Insert Row"),
-        ("grid.duplicate-row", "Duplicate Row"),
+        ("grid.new-row", "Add Row"),
+        ("grid.duplicate-row", "Duplicate Rows"),
         ("grid.set-empty", "EMPTY"),
         ("grid.set-default", "DEFAULT"),
         ("grid.set-now", "Now (local time)"),
     ];
+
+    /// Menu labels that expose an existing renderer action from another root menu.
+    /// File ▸ Close and Navigate ▸ Close Tab are two TablePlus entries for the same command.
+    pub const MENU_ACTION_ALIASES: &[(&str, &str)] = &[("navigate.close-tab", "tab.close")];
+
+    #[cfg(desktop)]
+    const FILE_MENU: (&str, &str) = ("menu.file", "File");
+    #[cfg(desktop)]
+    const EDIT_MENU: (&str, &str) = ("menu.edit", "Edit");
+    #[cfg(desktop)]
+    const VIEW_MENU: (&str, &str) = ("menu.view", "View");
+    #[cfg(desktop)]
+    const TOOLS_MENU: (&str, &str) = ("menu.tools", "Tools");
+    #[cfg(desktop)]
+    const CONNECTION_MENU: (&str, &str) = ("menu.connection", "Connection");
+    #[cfg(desktop)]
+    const NAVIGATE_MENU: (&str, &str) = ("menu.navigate", "Navigate");
+    #[cfg(not(target_os = "macos"))]
+    #[cfg(desktop)]
+    const LANGUAGE_MENU: (&str, &str) = ("menu.language", "Language");
+    #[cfg(desktop)]
+    const IMPORT_MENU: (&str, &str) = ("menu.import", "Import");
+    #[cfg(desktop)]
+    const SET_VALUE_MENU: (&str, &str) = ("menu.set-value", "Set Value");
+    #[cfg(desktop)]
+    const GO_TO_TAB_MENU: (&str, &str) = ("menu.go-to-tab", "Go to Tab");
+    #[cfg(desktop)]
+    const NAVIGATE_CLOSE_ITEM: (&str, &str) = ("navigate.close-tab", "Close Tab");
+
+    #[cfg(desktop)]
+    fn named_menu<'a, R: Runtime>(
+        app: &'a AppHandle<R>,
+        (id, text): (&str, &str),
+    ) -> SubmenuBuilder<'a, R, AppHandle<R>> {
+        SubmenuBuilder::with_id(app, id, text)
+    }
+
+    /// The source text of a built-in popup item. Dynamic labels belong to the recently opened
+    /// connections, paths, or plugins that supplied them.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub(crate) fn popup_menu_source_label(id: &str) -> Option<&'static str> {
+        [
+            FILE_MENU,
+            EDIT_MENU,
+            VIEW_MENU,
+            TOOLS_MENU,
+            CONNECTION_MENU,
+            NAVIGATE_MENU,
+            LANGUAGE_MENU,
+            IMPORT_MENU,
+            SET_VALUE_MENU,
+            GO_TO_TAB_MENU,
+            NAVIGATE_CLOSE_ITEM,
+            (tauri::menu::HELP_SUBMENU_ID, "Help"),
+            (crate::plugins::menu::SUBMENU_ID, "Plugins"),
+            (crate::recent::SUBMENU_ID, "Open Recent"),
+            (crate::recent::CLEAR_ID, "Clear Menu"),
+            (QUIT_ITEM_ID, "Exit"),
+        ]
+        .into_iter()
+        .find_map(|(item, text)| (item == id).then_some(text))
+        .or_else(|| {
+            MENU_ACTIONS
+                .iter()
+                .map(|&(item, text, _)| (item, text))
+                .chain(PLAIN_MENU_ACTIONS.iter().copied())
+                .find_map(|(item, text)| (item == id).then_some(text))
+        })
+    }
 
     /// The renderer action a menu item id stands for; `None` for predefined items and Quit.
     pub fn menu_action(id: &str) -> Option<&'static str> {
@@ -247,6 +347,12 @@ pub mod shell {
                     .iter()
                     .find(|(action, _)| *action == id)
                     .map(|(action, _)| *action)
+            })
+            .or_else(|| {
+                MENU_ACTION_ALIASES
+                    .iter()
+                    .find(|(menu_id, _)| *menu_id == id)
+                    .map(|(_, action)| *action)
             })
     }
 
@@ -284,9 +390,10 @@ pub mod shell {
             .build()
     }
 
-    /// App / File / Edit / View / Connection / Navigate / Window, TablePlus's menu bar. Edit keeps
-    /// the predefined items: they are what makes ⌘C / ⌘V / ⌘Z work in text fields on macOS.
-    /// Elsewhere there is no app menu: Settings and Exit end File, About ends Help.
+    /// App / File / Edit / View / Tools / Connection / Plugins / Navigate / Window, following
+    /// TablePlus's menu bar. Edit keeps the predefined items: they make ⌘C / ⌘V / ⌘Z work in text
+    /// fields on macOS.
+    /// Elsewhere there is no app menu: Exit ends File, Settings is a root item, About ends Help.
     #[cfg(desktop)]
     pub fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         let name = app.package_info().name.clone();
@@ -319,13 +426,9 @@ pub mod shell {
             .separator()
             .item(&quit)
             .build()?;
-        let file = SubmenuBuilder::new(app, "File")
+        let file = named_menu(app, FILE_MENU)
             .item(&action_item(app, "window.new")?)
-            .item(&action_item(app, "connection.new")?)
-            .item(&action_item(app, "workspace.new")?)
-            .item(&action_item(app, "sqlviewer.new")?)
-            .item(&action_item(app, "workspace.reload")?)
-            .item(&action_item(app, "tab.new-query")?)
+            .item(&action_item(app, "workspace.reopen-last-closed")?)
             .item(&action_item(app, "query.open")?)
             .item(&crate::recent::submenu(app)?)
             .separator()
@@ -333,33 +436,39 @@ pub mod shell {
             .item(&action_item(app, "query.save-selection")?)
             .item(&action_item(app, "query.add-to-queries")?)
             .separator()
-            .item(&action_item(app, "tab.close")?)
-            .item(&action_item(app, "tab.close-all")?)
-            .item(&action_item(app, "tab.reopen")?)
+            .item(&action_item(app, "sqlviewer.new")?)
             .separator()
             .item(&action_item(app, "backup.open")?)
             .item(&action_item(app, "restore.open")?)
+            .item(&action_item(app, "sync.open")?)
             .item(&action_item(app, "export.open")?)
             .item(
-                &SubmenuBuilder::new(app, "Import")
+                &named_menu(app, IMPORT_MENU)
                     .item(&action_item(app, "import.csv")?)
                     .item(&action_item(app, "import.json")?)
                     .item(&action_item(app, "import.sql")?)
                     .build()?,
             )
+            .separator()
+            .item(&action_item(app, "tab.close")?)
+            .separator()
             .item(&action_item(app, "ui.launcher")?);
         #[cfg(not(target_os = "macos"))]
-        let file = file
-            .separator()
-            .item(&action_item(app, "settings.open")?)
-            .separator()
-            .item(&quit);
+        let file = file.separator().item(&quit);
         let file = file.build()?;
+        #[cfg(not(target_os = "macos"))]
+        let settings = action_item(app, "settings.open")?;
         // The SQL editor's items, then the data grid's (TablePlus resolves the shared keys by
         // focus; so does the page, see `PLAIN_MENU_ACTIONS`).
-        let edit = SubmenuBuilder::new(app, "Edit")
+        let edit = named_menu(app, EDIT_MENU)
             .undo()
             .redo()
+            .separator()
+            .item(&action_item(app, "grid.commit")?)
+            .item(&action_item(app, "grid.discard")?)
+            .item(&action_item(app, "grid.preview")?)
+            .item(&action_item(app, "grid.new-row")?)
+            .item(&action_item(app, "grid.duplicate-row")?)
             .separator()
             .cut()
             .copy()
@@ -372,61 +481,89 @@ pub mod shell {
             .item(&action_item(app, "query.comment-block")?)
             .item(&action_item(app, "query.split")?)
             .separator()
-            .item(&action_item(app, "grid.new-row")?)
-            .item(&action_item(app, "grid.duplicate-row")?)
             .item(&action_item(app, "grid.delete-rows")?)
             .item(
-                &SubmenuBuilder::new(app, "Set Value")
+                &named_menu(app, SET_VALUE_MENU)
                     .item(&action_item(app, "grid.set-null")?)
                     .item(&action_item(app, "grid.set-empty")?)
                     .item(&action_item(app, "grid.set-default")?)
                     .item(&action_item(app, "grid.set-now")?)
                     .build()?,
             )
-            .item(&action_item(app, "grid.copy-cell")?)
-            .item(&action_item(app, "grid.copy-as")?)
-            .item(&action_item(app, "grid.quick-look")?)
+            .item(&action_item(app, "grid.copy-selected-cells")?)
+            .item(&action_item(app, "grid.paste-selected")?)
             .build()?;
-        let view = SubmenuBuilder::new(app, "View")
-            .item(&action_item(app, "palette.open")?)
-            .item(&action_item(app, "palette.databases")?)
-            .item(&action_item(app, "palette.connections")?)
-            .separator()
-            .item(&action_item(app, "view.data")?)
-            .item(&action_item(app, "view.structure")?)
-            .separator()
+        let view = named_menu(app, VIEW_MENU)
             .item(&action_item(app, "grid.columns")?)
             .item(&action_item(app, "grid.filter")?)
             .separator()
             .item(&action_item(app, "ui.toggle-sidebar")?)
             .item(&action_item(app, "ui.toggle-inspector")?)
             .item(&action_item(app, "ui.toggle-console")?)
-            .item(&action_item(app, "workspace.show")?)
-            .item(&action_item(app, "workspace.split-right")?)
-            .item(&action_item(app, "metrics.open")?)
             .separator()
-            .item(&action_item(app, "view.refresh")?)
+            .item(&action_item(app, "query.font-bigger")?)
+            .item(&action_item(app, "query.font-smaller")?)
             .separator()
+            .item(&action_item(app, "query.toggle-results")?)
             .item(&PredefinedMenuItem::fullscreen(app, None)?)
             .build()?;
+        // TablePlus's Tools menu: utilities previously split between View and Connection.
+        let tools = named_menu(app, TOOLS_MENU)
+            .item(&action_item(app, "admin.users")?)
+            .item(&action_item(app, "admin.process-list")?)
+            .item(&action_item(app, "palette.search-database")?)
+            .item(&action_item(app, "sync.open")?)
+            .item(&action_item(app, "backup.open")?)
+            .item(&action_item(app, "restore.open")?)
+            .item(&action_item(app, "sync.task-history")?)
+            .item(&action_item(app, "mcp.activity")?)
+            .separator()
+            .item(&action_item(app, "diagram.open")?)
+            .item(&action_item(app, "metrics.open")?)
+            .build()?;
         // TablePlus's Connection menu.
-        let connection = SubmenuBuilder::new(app, "Connection")
+        let connection = named_menu(app, CONNECTION_MENU)
+            .item(&action_item(app, "connection.new")?)
+            .item(&action_item(app, "connection.import")?)
+            .item(&action_item(app, "connection.edit")?)
+            .separator()
+            .item(&action_item(app, "palette.databases")?)
+            .item(&action_item(app, "palette.connections")?)
+            .separator()
+            .item(&action_item(app, "query.run-current")?)
+            .item(&action_item(app, "query.run")?)
+            .separator()
             .item(&action_item(app, "connection.encoding")?)
             .separator()
-            .item(&action_item(app, "admin.process-list")?)
-            .item(&action_item(app, "admin.users")?)
+            .item(&action_item(app, "workspace.reload")?)
+            .item(&action_item(app, "view.refresh")?)
             .separator()
             .item(&action_item(app, "connection.reconnect")?)
             .item(&action_item(app, "connection.disconnect")?)
             .build()?;
-        // Plugins ▸ Manage Plugins…, the enabled plugins' commands, Open Plugins Folder.
-        let plugins = crate::plugins::menu::build(app, &action_item(app, "plugins.manage")?)?;
-        let mut go_to_tab = SubmenuBuilder::new(app, "Go to Tab");
+        // Plugins ▸ the enabled plugins' commands and Open Plugins Folder.
+        let plugins = crate::plugins::menu::build(app)?;
+        let mut go_to_tab = named_menu(app, GO_TO_TAB_MENU);
         for n in 1..=9 {
             go_to_tab = go_to_tab.item(&action_item(app, &format!("tab.goto-{n}"))?);
         }
+        let navigate_close = MenuItemBuilder::with_id(NAVIGATE_CLOSE_ITEM.0, NAVIGATE_CLOSE_ITEM.1)
+            .accelerator("CmdOrCtrl+W")
+            .build(app)?;
         // TablePlus's Navigate menu (and Keymap ▸ Navigate).
-        let navigate = SubmenuBuilder::new(app, "Navigate")
+        let navigate = named_menu(app, NAVIGATE_MENU)
+            .item(&action_item(app, "palette.open")?)
+            .item(&action_item(app, "grid.jump-column")?)
+            .separator()
+            .item(&action_item(app, "tab.new-query")?)
+            .item(&navigate_close)
+            .separator()
+            .item(&action_item(app, "view.data")?)
+            .item(&action_item(app, "view.structure")?)
+            .separator()
+            .item(&action_item(app, "workspace.split-right")?)
+            .item(&action_item(app, "workspace.show")?)
+            .separator()
             .item(&action_item(app, "tab.back")?)
             .item(&action_item(app, "tab.forward")?)
             .separator()
@@ -440,6 +577,18 @@ pub mod shell {
             .item(&action_item(app, "ui.next-pane")?)
             .item(&action_item(app, "ui.prev-pane")?)
             .build()?;
+        #[cfg(not(target_os = "macos"))]
+        let language = named_menu(app, LANGUAGE_MENU)
+            .item(&action_item(app, "language.auto")?)
+            .item(&action_item(app, "language.en-US")?)
+            .item(&action_item(app, "language.id")?)
+            .item(&action_item(app, "language.vi")?)
+            .item(&action_item(app, "language.zh-CN")?)
+            .item(&action_item(app, "language.ja")?)
+            .item(&action_item(app, "language.fr")?)
+            .item(&action_item(app, "language.de")?)
+            .build()?;
+        #[cfg(target_os = "macos")]
         let window = SubmenuBuilder::new(app, "Window")
             .minimize()
             .item(&PredefinedMenuItem::maximize(app, None)?)
@@ -468,10 +617,16 @@ pub mod shell {
                 &file,
                 &edit,
                 &view,
+                &tools,
                 &connection,
                 &plugins,
                 &navigate,
+                #[cfg(not(target_os = "macos"))]
+                &language,
+                #[cfg(target_os = "macos")]
                 &window,
+                #[cfg(not(target_os = "macos"))]
+                &settings,
                 &help,
             ])
             .build()
@@ -499,7 +654,7 @@ pub mod shell {
             return;
         }
         if id == QUIT_ITEM_ID {
-            let _ = app.emit(EVENT_QUIT_REQUESTED, ());
+            crate::windows::request_quit(app);
         } else if let Some(action) = menu_action(id) {
             // Only the window the menu acts on runs it: the focused workspace window, or the
             // Settings window for the few items it handles (`windows::menu_route`).
@@ -657,6 +812,11 @@ pub mod shell {
         /// as unanswered (after the user cancelled the unsaved-changes dialog, say).
         pub fn set_unsaved(&self, unsaved: bool) {
             self.unsaved.store(unsaved, Ordering::SeqCst);
+            self.acknowledge();
+        }
+
+        /// Clears the watchdog once an exit request has an answer.
+        pub fn acknowledge(&self) {
             *self.requested_at.lock().unwrap_or_else(|p| p.into_inner()) = None;
         }
 
@@ -703,9 +863,9 @@ pub mod shell {
         use std::ffi::{c_char, c_int, c_void};
         use std::sync::OnceLock;
 
-        use tauri::{AppHandle, Emitter};
+        use tauri::AppHandle;
 
-        use super::{EVENT_QUIT_REQUESTED, ExitDecision, ExitSource, decide_exit};
+        use super::{ExitDecision, ExitSource, decide_exit};
 
         type Id = *mut c_void;
         type Sel = *const c_void;
@@ -748,7 +908,7 @@ pub mod shell {
                     let app = app.clone();
                     // Emitted off this AppKit callback, so it cannot re-enter the event loop.
                     tauri::async_runtime::spawn(async move {
-                        let _ = app.emit(EVENT_QUIT_REQUESTED, ());
+                        crate::windows::request_quit(&app);
                     });
                     NS_TERMINATE_CANCEL
                 }
@@ -826,22 +986,25 @@ pub mod shell {
         #[test]
         fn maps_menu_items_to_renderer_actions() {
             assert_eq!(menu_action("tab.new-query"), Some("tab.new-query"));
+            assert_eq!(menu_action("navigate.close-tab"), Some("tab.close"));
             assert_eq!(menu_action("settings.open"), Some("settings.open"));
             assert_eq!(menu_action("view.refresh"), Some("view.refresh"));
             assert_eq!(menu_action("backup.open"), Some("backup.open"));
             assert_eq!(menu_action("restore.open"), Some("restore.open"));
+            assert_eq!(menu_action("sync.open"), Some("sync.open"));
             assert_eq!(
                 menu_action("admin.process-list"),
                 Some("admin.process-list")
             );
             assert_eq!(menu_action("admin.users"), Some("admin.users"));
             assert_eq!(menu_action("app.check-updates"), Some("app.check-updates"));
+            assert_eq!(menu_action("language.id"), Some("language.id"));
             assert_eq!(
                 menu_action("connection.disconnect"),
                 Some("connection.disconnect")
             );
             assert_eq!(menu_action(QUIT_ITEM_ID), None);
-            assert_eq!(menu_action("grid.commit"), None);
+            assert_eq!(menu_action("grid.commit"), Some("grid.commit"));
             assert_eq!(menu_action(""), None);
             // Every entry has a label and an accelerator, and ids are unique.
             for (i, (id, label, accel)) in MENU_ACTIONS.iter().enumerate() {
@@ -904,6 +1067,10 @@ pub mod shell {
             renderer.sort();
             rust.sort();
             assert_eq!(renderer, rust);
+            for (menu_id, action_id) in MENU_ACTION_ALIASES {
+                assert_eq!(menu_action(menu_id), Some(*action_id));
+                assert!(renderer.iter().any(|id| id == action_id));
+            }
             for id in list("export const MENU_UNBOUND_ACTIONS") {
                 assert!(
                     PLAIN_MENU_ACTIONS.iter().any(|(plain, _)| *plain == id),
@@ -1117,6 +1284,10 @@ pub fn run() {
     // the plugin is only there when reporting is on, since it needs the Sentry client.
     let telemetry = telemetry::init();
     let builder = tauri::Builder::default();
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(
+        deeplink::on_second_launch,
+    ));
     let builder = match &telemetry {
         Some(telemetry) => builder.plugin(telemetry.plugin()),
         None => builder,
@@ -1126,16 +1297,29 @@ pub fn run() {
     // (`cfg(desktop)`): Android and iOS have no menu and one full-screen window, and a store
     // updates the app. The calls keep the order they always had on the desktop.
     let builder = builder
+        .plugin(
+            // A new process can open a different app DB. Its WebViews share this scope even
+            // when the on-disk WebView profile still holds the previous run's storage.
+            tauri::plugin::Builder::<_, ()>::new("prefs-session")
+                .js_init_script(format!(
+                    "Object.defineProperty(window, '__TABLER_SETTINGS_SESSION__', {{ value: '{}' }});",
+                    uuid::Uuid::new_v4()
+                ))
+                .build(),
+        )
         .manage(shell::QuitState::default())
         .manage(windows::WindowRegistry::default())
+        .manage(restore_workspace::RestoreWorkspace::default())
         .manage(updater::UpdaterState::default())
+        .on_page_load(windows::on_page_load)
         .on_window_event(windows::on_window_event);
     #[cfg(desktop)]
     let builder = builder
         .menu(shell::build_menu)
-        .on_menu_event(|app, event| shell::on_menu_event(app, event.id().as_ref()))
-        .on_page_load(windows::on_page_load);
+        .on_menu_event(|app, event| shell::on_menu_event(app, event.id().as_ref()));
     let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
+    #[cfg(all(desktop, target_os = "windows"))]
+    let builder = builder.plugin(windows::owned_window_frame_plugin());
     #[cfg(desktop)]
     let builder = builder.plugin(windows::window_state_plugin());
     let builder = builder
@@ -1176,12 +1360,12 @@ pub fn run() {
             recent::refresh_menu(app.handle());
             #[cfg(target_os = "macos")]
             shell::terminate_guard::install(app.handle());
-            // The main window (built from tauri.conf.json and restored by the window-state
-            // plugin before `setup`) back inside the screen.
+            // Normalize native chrome before restoring the main window's saved frame, then keep
+            // that frame inside the screen.
             if let Some(main) = app.get_webview_window(windows::MAIN_WINDOW) {
                 #[cfg(all(desktop, not(target_os = "macos")))]
-                if let Err(e) = windows::restore_main_frame(&main)
-                    .and_then(|()| windows::own_title_bar(&main))
+                if let Err(e) = windows::own_title_bar(&main)
+                    .and_then(|()| windows::restore_main_frame(&main))
                     .and_then(|()| windows::fit_to_work_area(&main, false))
                 {
                     log::warn!("could not set up the main window: {e}");
@@ -1197,19 +1381,38 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::app::app_info,
             commands::deeplink::take_pending_opens,
+            commands::deeplink::match_sqlite_file_profile,
+            commands::deeplink::open_sqlite_backup,
             commands::deeplink::mark_temporary_profile,
             commands::deeplink::list_temporary_profiles,
+            commands::deeplink::retire_temporary_profile,
             commands::sqlite_ssh::sqlite_ssh_upload,
+            commands::app::request_quit,
+            commands::app::active_quit,
             commands::app::quit_app,
             commands::app::set_unsaved,
             commands::app::cancel_quit,
             commands::app::window_open,
+            commands::app::window_prepare_tab_move,
+            commands::app::window_finish_tab_move,
+            commands::app::window_confirm_tab_move,
             commands::app::window_open_settings,
+            commands::app::window_close_settings,
             commands::app::window_open_export,
+            commands::app::window_open_backup,
+            commands::app::window_take_backup_request,
+            commands::app::window_backup_message,
+            commands::app::window_restore_workspace_request,
+            commands::app::window_restore_workspace_reply,
+            commands::app::window_request_backup_sync,
+            commands::app::window_open_quick_look,
+            commands::app::window_take_quick_look,
+            commands::app::window_quick_look_message,
+            commands::app::window_close_quick_look,
+            commands::app::window_open_export_pattern,
             commands::app::window_open_connection_picker,
             commands::app::window_select_connection_kind,
             commands::app::window_close_connection_picker,
-            commands::app::window_hide_connection_children,
             commands::app::window_connection_picker_action,
             commands::app::window_open_connection_form,
             commands::app::window_take_connection_form_kind,
@@ -1219,16 +1422,24 @@ pub fn run() {
             commands::app::window_connection_form_result,
             commands::app::window_connection_form_dirty,
             commands::app::window_export_message,
+            commands::app::window_take_export_pattern,
+            commands::app::window_show_export_pattern,
+            commands::app::window_focus_export_pattern,
+            commands::app::window_finish_export_pattern,
             commands::app::window_close_export,
             commands::app::window_take_settings_section,
             commands::app::window_route_profile,
             commands::app::window_take_handoff,
+            commands::app::window_finish_handoff,
             commands::app::window_set_connections,
             commands::app::window_label,
+            windows::window_save_close_state,
+            commands::app::window_session_instances,
             commands::app::window_is_session_owner,
             commands::profiles::list_profiles,
             commands::profiles::get_profile,
             commands::profiles::save_profile,
+            commands::profiles::set_profile_safe_mode,
             commands::profiles::delete_profile,
             commands::profiles::duplicate_profile,
             commands::profiles::reorder_profiles,
@@ -1266,6 +1477,7 @@ pub fn run() {
             commands::ddl::preview_ddl,
             commands::ddl::apply_ddl,
             commands::ddl::get_table_ddl,
+            commands::ddl::get_table_select_top_100,
             commands::objects::list_routines,
             commands::objects::list_sequences,
             commands::objects::list_system_schemas,
@@ -1282,6 +1494,8 @@ pub fn run() {
             commands::native::driver_util,
             commands::safety::verify_connection_password,
             commands::history::list_history,
+            commands::history::list_mcp_history,
+            commands::history::clear_mcp_history,
             commands::history::delete_history,
             commands::history::clear_history,
             commands::history::clear_history_before,
@@ -1305,8 +1519,10 @@ pub fn run() {
             commands::mcp::mcp_write_config,
             commands::sql_files::read_sql_file,
             commands::sql_files::sql_file_info,
+            commands::sql_files::match_sql_file_path,
             commands::sql_files::read_sql_file_head,
             commands::sql_files::write_sql_file,
+            commands::sql_files::write_sql_file_versioned,
             commands::sql_files::saved_query_path,
             commands::files::read_text_file,
             commands::files::write_text_file,
@@ -1315,6 +1531,8 @@ pub fn run() {
             commands::diagram::write_binary_file,
             commands::settings::get_settings,
             commands::settings::set_setting,
+            commands::settings::compare_and_set_settings,
+            commands::settings::save_connection_tags,
             commands::decoder::set_geometry_wkt,
             commands::menu::set_menu_accelerators,
             commands::menu::popup_app_menu,
@@ -1332,12 +1550,28 @@ pub fn run() {
             commands::import::preview_sql_dump,
             commands::import::import_sql_dump,
             commands::import::preview_json_import,
+            commands::import::scan_json_import,
             commands::import::import_json,
             commands::import::cancel_import,
             commands::backup::backup_list_binaries,
             commands::backup::backup_inspect_target,
+            commands::backup::backup_inspect_database_tables,
+            commands::backup::backup_inspect_database_dependencies,
+            commands::backup::backup_check_mysql_replace_foreign_keys,
             commands::backup::backup_inspect_file,
+            commands::backup::backup_inspect_restore_source,
+            commands::backup::backup_prepare_restore_sources,
+            commands::backup::backup_release_restore_sources,
+            commands::backup::backup_sync_temp_path,
+            commands::backup::backup_cleanup_sync_dump,
+            commands::backup::backup_sync_profile_stamp,
+            commands::backup::backup_sync_connections,
+            commands::backup::backup_reserve_restore,
+            commands::backup::backup_release_restore,
+            commands::backup::backup_restore_connections,
             commands::backup::backup_run,
+            commands::backup::backup_run_mysql_tables,
+            commands::backup::backup_run_prepared_restore,
             commands::backup::backup_cancel,
             commands::backup::backup_copy_sqlite,
             commands::backup::backup_install_with_brew,
@@ -1380,6 +1614,7 @@ pub fn run() {
             commands::assistant::assistant_tool_respond,
             commands::assistant::assistant_agent_status,
             commands::assistant::assistant_agent_login,
+            commands::update::update_available,
             commands::update::update_check,
             commands::update::update_download,
             commands::update::update_cancel,
@@ -1394,12 +1629,25 @@ pub fn run() {
         // (`shell::terminate_guard`); this catches exits requested any other way while a window
         // is open. The runtime's own request when its last window went away is always let through.
         RunEvent::ExitRequested { api, code, .. } => {
-            // macOS and Windows: the last workspace window closed and the Welcome window is on
-            // its way (`windows::reopens_welcome`): the runtime's own last-window exit waits.
+            // An app exit requested while Settings is saving belongs to the active quit. Starting
+            // another renderer watchdog here would make it race the Settings close deadline.
+            if code.is_some()
+                && app
+                    .try_state::<windows::WindowRegistry>()
+                    .is_some_and(|r| r.is_flushing_settings())
+                && app
+                    .try_state::<shell::QuitState>()
+                    .is_some_and(|quit| !quit.is_confirmed())
+            {
+                api.prevent_exit();
+                return;
+            }
+            // The renderer window that should handle startup or finish a quit can still be
+            // building when the runtime notices that the previous HWND closed.
             if code.is_none()
                 && app
                     .try_state::<windows::WindowRegistry>()
-                    .is_some_and(|r| r.welcome_pending())
+                    .is_some_and(|r| r.welcome_pending() || r.waiting_for_settings_build_on_exit())
             {
                 api.prevent_exit();
                 return;
@@ -1407,7 +1655,7 @@ pub fn run() {
             let source = shell::ExitSource::of_request(code);
             if shell::decide_exit(app, source) == shell::ExitDecision::AskRenderer {
                 api.prevent_exit();
-                let _ = app.emit(shell::EVENT_QUIT_REQUESTED, ());
+                windows::request_quit(app);
                 shell::retry_unanswered_exit(app, code.unwrap_or(0));
             }
         }

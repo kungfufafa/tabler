@@ -393,6 +393,108 @@ async fn postgres_admin() {
 }
 
 #[tokio::test]
+async fn postgres_recreated_role_is_untouched_by_an_open_draft() {
+    let Some((editor, _)) = open("TABLER_TEST_PG_URL", Driver::Postgres).await else {
+        return;
+    };
+    let (other, _) = open("TABLER_TEST_PG_URL", Driver::Postgres).await.unwrap();
+    let role = UserRef {
+        name: format!("admin_role_{}", suffix()),
+        host: None,
+    };
+    let mut create = UserChange {
+        original: None,
+        edited: Some(UserState {
+            name: role.name.clone(),
+            attributes: Some(RoleAttributes {
+                connection_limit: 11,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        password: None,
+    };
+    assert!(
+        admin::apply_user(other.as_ref(), &create)
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    let original = admin::load_user(editor.as_ref(), &role)
+        .await
+        .unwrap()
+        .state;
+    assert!(original.role_oid.is_some());
+    let drop_original = UserChange {
+        original: Some(original.clone()),
+        edited: None,
+        password: None,
+    };
+    assert!(
+        admin::apply_user(other.as_ref(), &drop_original)
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    create
+        .edited
+        .as_mut()
+        .unwrap()
+        .attributes
+        .as_mut()
+        .unwrap()
+        .connection_limit = 23;
+    assert!(
+        admin::apply_user(other.as_ref(), &create)
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+
+    let mut edited = original.clone();
+    edited.attributes.as_mut().unwrap().connection_limit = 17;
+    let stale = UserChange {
+        original: Some(original.clone()),
+        edited: Some(edited),
+        password: None,
+    };
+    let preview = admin::preview_user_on(editor.as_ref(), &stale).await;
+    let apply = admin::apply_user(editor.as_ref(), &stale).await.unwrap();
+    let drop = admin::apply_user(editor.as_ref(), &drop_original)
+        .await
+        .unwrap();
+    let replacement = admin::load_user(other.as_ref(), &role).await.unwrap().state;
+    let cleanup = UserChange {
+        original: Some(replacement.clone()),
+        edited: None,
+        password: None,
+    };
+    assert!(
+        admin::apply_user(other.as_ref(), &cleanup)
+            .await
+            .unwrap()
+            .error
+            .is_none()
+    );
+    editor.close().await;
+    other.close().await;
+
+    assert!(matches!(
+        preview,
+        Err(tabler_lib::error::AppError::RoleReplaced)
+    ));
+    for result in [apply, drop] {
+        assert_eq!(result.error.unwrap().code, "ROLE_REPLACED");
+        assert!(result.executed.is_empty() && result.failed_index.is_none());
+    }
+    assert_ne!(replacement.role_oid, original.role_oid);
+    assert_eq!(replacement.attributes.unwrap().connection_limit, 23);
+}
+
+#[tokio::test]
 async fn mysql_admin() {
     let Some((session, profile)) = open("TABLER_TEST_MYSQL_URL", Driver::Mysql).await else {
         return;

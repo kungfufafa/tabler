@@ -25,6 +25,7 @@ import {
   schemaItems,
   showSchemaInObjects,
   TABLE_LIMIT,
+  tabConnectionLabels,
   tabItems,
   tableItemKey,
   tableItems,
@@ -86,14 +87,14 @@ describe("keymapActionItems", () => {
   });
 
   it("hides tab actions that would do nothing", () => {
-    const idle = { hasConnection: false, tabCount: 0, closedCount: 0 };
+    const idle = { hasConnection: false, tabCount: 0 };
     expect(actionApplies("tab.new-query", idle)).toBe(false);
     expect(actionApplies("tab.close", idle)).toBe(false);
-    expect(actionApplies("tab.reopen", idle)).toBe(false);
     expect(actionApplies("export.open", idle)).toBe(false);
     expect(actionApplies("ui.toggle-sidebar", idle)).toBe(true);
-    const busy = { hasConnection: true, tabCount: 1, closedCount: 1 };
+    const busy = { hasConnection: true, exportAvailable: true, tabCount: 1 };
     expect(actionApplies("tab.new-query", busy)).toBe(true);
+    expect(actionApplies("tab.new-query", { ...busy, switchingDatabase: true })).toBe(false);
     expect(actionApplies("tab.close", busy)).toBe(true);
     expect(actionApplies("export.open", busy)).toBe(true);
     expect(actionApplies("tab.next", busy)).toBe(false);
@@ -695,7 +696,14 @@ describe("item builders", () => {
 
   it("connects saved profiles or switches to an already open connection", () => {
     const profile = (id: string, name: string) =>
-      ({ id, name, color: null, driver: "postgres", group: null }) as ConnectionProfile;
+      ({
+        id,
+        name,
+        color: null,
+        driver: "postgres",
+        group: null,
+        options: {},
+      }) as ConnectionProfile;
     const connect = vi.fn();
     const switchTo = vi.fn();
     const items = connectionItems([profile("p1", "Local"), profile("p2", "Prod")], {
@@ -715,8 +723,53 @@ describe("item builders", () => {
     expect(switchTo).toHaveBeenCalledWith("c2");
   });
 
+  it("carries the environment tag and the read-only state of a connection", () => {
+    const profile = {
+      id: "p1",
+      name: "Prod",
+      color: null,
+      driver: "postgres",
+      group: null,
+      options: { tag: "production", readOnly: true },
+    } as unknown as ConnectionProfile;
+    const [p1] = connectionItems([profile], {
+      openByProfile: new Map(),
+      activeConnectionId: null,
+      summary: () => "",
+      connect: vi.fn(),
+      switchTo: vi.fn(),
+    });
+    expect(p1).toMatchObject({ tag: "production", readOnly: true });
+  });
+
+  it("names the database of a tab's workspace when a profile has several open", () => {
+    const c = (connectionId: string, profileId: string, currentDatabase: string | null) => ({
+      connectionId,
+      profileId,
+      name: profileId === "p1" ? "Local" : "Prod",
+      driver: "postgres" as const,
+      currentDatabase,
+    });
+    expect(tabConnectionLabels([c("a", "p1", "shop")]).size).toBe(0);
+    const labels = tabConnectionLabels([
+      c("a", "p1", "shop"),
+      c("b", "p1", "blog"),
+      c("c", "p2", "x"),
+    ]);
+    expect(labels.get("a")).toBe("Local / shop");
+    expect(labels.get("b")).toBe("Local / blog");
+    expect(labels.get("c")).toBe("Prod");
+  });
+
   it("shows a connect in flight and does not start another", () => {
-    const profile = { id: "p1", name: "Local", color: null, driver: "postgres", group: null };
+    const profile = {
+      id: "p1",
+      name: "Local",
+      color: null,
+      driver: "postgres",
+      group: null,
+      options: {},
+    };
     const connect = vi.fn();
     const [p1] = connectionItems([profile as ConnectionProfile], {
       openByProfile: new Map(),
@@ -799,9 +852,7 @@ describe("item builders", () => {
     void json.run();
     expect(commands.runAction).toHaveBeenCalledWith("import.json");
     // The JSON import needs a connection, like the other imports.
-    expect(
-      actionApplies("import.json", { hasConnection: false, tabCount: 0, closedCount: 0 }),
-    ).toBe(false);
+    expect(actionApplies("import.json", { hasConnection: false, tabCount: 0 })).toBe(false);
     // Without a handler (no connection) it is not listed.
     const none = paletteCommandItems({
       themePref: "dark",

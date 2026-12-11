@@ -1,10 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { useDefaultActions } from "@/features/palette/defaultActions";
 import { ipc, type ConnectionInfo } from "@/lib/ipc";
 import { SEED_PROFILES } from "@/lib/ipc/mock/fixtures";
 import { useConnectionsStore } from "@/stores/connections";
+import { registerWindowWork, useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { WorkspaceRail } from "./WorkspaceRail";
 
@@ -21,14 +25,24 @@ const info = (connectionId: string, database: string, profileId = "p1"): Connect
   readOnly: false,
 });
 
-function renderRail() {
+function renderRail(surface?: ReactNode) {
   const qc = new QueryClient();
   return render(
     <QueryClientProvider client={qc}>
       <TooltipProvider>
+        {surface}
         <WorkspaceRail />
       </TooltipProvider>
     </QueryClientProvider>,
+  );
+}
+
+function DraftSurface() {
+  useDefaultActions();
+  return (
+    <div data-scope="grid-edit">
+      <input aria-label="Edit quantity" defaultValue="invalid amount" />
+    </div>
   );
 }
 
@@ -36,7 +50,7 @@ const rail = () => screen.getByRole("navigation", { name: "Open connections" });
 
 describe("WorkspaceRail database icons", () => {
   beforeEach(() => {
-    useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: null, disconnecting: [] });
     useUiStore.setState({
       view: "workspace",
       railOrder: [],
@@ -83,6 +97,59 @@ describe("WorkspaceRail database icons", () => {
     expect(button.querySelector("[data-slot=rail-read-only]")).toBeNull();
   });
 
+  it("identifies SQLite workspaces with the same file name by their paths", async () => {
+    const north = String.raw`C:\North fixture\Ops audit.sqlite`;
+    const south = String.raw`C:\South fixture\Ops audit.sqlite`;
+    for (const [connectionId, file] of [
+      ["north", north],
+      ["south", south],
+    ] as const) {
+      useConnectionsStore.getState().add({
+        ...info(connectionId, file, connectionId),
+        name: "Ops audit.sqlite",
+        driver: "sqlite",
+        serverVersion: "SQLite 3.51",
+      });
+    }
+    renderRail();
+
+    const northButton = within(rail()).getByRole("button", { name: north });
+    const southButton = within(rail()).getByRole("button", { name: south });
+    expect(southButton).toHaveAttribute("aria-current", "true");
+
+    fireEvent.focus(northButton);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(north);
+    fireEvent.click(northButton);
+    expect(northButton).toHaveAttribute("aria-current", "true");
+  });
+
+  it.each(["Connection manager", "scratch (Other)"])(
+    "keeps the cell editor focused when a click on %s cannot stage its draft",
+    async (target) => {
+      useConnectionsStore.getState().add(info("a", "tabler_dev"));
+      const { tabs, activeId } = useTabsStore.getState();
+      const tabId = useTabsStore.getState().openTable("a", { schema: "public", name: "items" });
+      const stage = vi.fn(() => false);
+      const remove = registerWindowWork(() => [
+        { id: "cell", title: "Edit quantity", count: 1, tabId, stage },
+      ]);
+      const { unmount } = renderRail(<DraftSurface />);
+      try {
+        const input = screen.getByRole("textbox", { name: "Edit quantity" });
+        input.focus();
+        await userEvent.setup().click(within(rail()).getByRole("button", { name: target }));
+        expect(stage).toHaveBeenCalledOnce();
+        expect(useUiStore.getState().view).toBe("workspace");
+        expect(useConnectionsStore.getState().activeId).toBe("a");
+        expect(input).toHaveFocus();
+      } finally {
+        unmount();
+        remove();
+        useTabsStore.setState({ tabs, activeId });
+      }
+    },
+  );
+
   it("is icons alone (TablePlus); the right-click menu adds the database or connection name", () => {
     useConnectionsStore.getState().add(info("a", "tabler_dev"));
     renderRail();
@@ -112,6 +179,41 @@ describe("WorkspaceRail database icons", () => {
         tab: null,
       }),
     );
+  });
+
+  it("keeps the current workspace if a pending Disconnect fails", async () => {
+    const connections = useConnectionsStore.getState();
+    connections.add(info("a", "tabler_dev"));
+    connections.add(info("b", "warehouse"));
+    connections.setActive("a");
+    let fail!: (error: Error) => void;
+    const disconnect = vi.spyOn(ipc.connections, "disconnect").mockReturnValue(
+      new Promise<void>((_resolve, reject) => {
+        fail = reject;
+      }),
+    );
+    const user = userEvent.setup();
+    renderRail();
+
+    const closing = within(rail()).getByRole("button", { name: "warehouse (Local PG)" });
+    fireEvent.contextMenu(closing);
+    await user.click(screen.getByRole("menuitem", { name: "Disconnect" }));
+    await waitFor(() => expect(disconnect).toHaveBeenCalledExactlyOnceWith("b"));
+    try {
+      await user.click(closing);
+      expect(useConnectionsStore.getState().activeId).toBe("a");
+      expect(closing).toHaveAttribute("aria-disabled", "true");
+    } finally {
+      await act(async () => fail(new Error("Connection shutdown could not be confirmed")));
+    }
+    await waitFor(() => expect(closing).not.toBeInTheDocument());
+    expect(useConnectionsStore.getState().activeId).toBe("a");
+    expect(within(rail()).getByRole("button", { name: "tabler_dev (Local PG)" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    await user.click(within(rail()).getByRole("button", { name: "scratch (Other)" }));
+    expect(useConnectionsStore.getState().activeId).toBe("other");
   });
 
   it("offers Reconnect for a lost workspace only", async () => {

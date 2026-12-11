@@ -3,11 +3,27 @@ import { isMock } from "@/lib/ipc/transport";
 /** The Settings window's label (`SETTINGS_WINDOW` in src-tauri/src/windows.rs). */
 export const SETTINGS_WINDOW_LABEL = "settings";
 export const EXPORT_WINDOW_PREFIX = "export-";
+export const BACKUP_WINDOW_PREFIX = "backup-";
+export const EXPORT_PATTERN_WINDOW_PREFIX = "export-pattern-";
+export const QUICK_LOOK_WINDOW_PREFIX = "quick-look-";
 export const CONNECTION_PICKER_WINDOW_PREFIX = "connection-picker-";
 export const CONNECTION_FORM_WINDOW_PREFIX = "connection-form-";
+export const NATIVE_PROMPT_WINDOW_PREFIX = "dialog-";
+export const FEATURE_WINDOW_PREFIX = "feature-";
 
-/** What a window shows: the app, Settings, Export, or the native connection picker. */
-export type WindowView = "app" | "settings" | "export" | "connection-picker" | "connection-form";
+/** What a window shows: the app, Settings, transfer tools, or a native dialog surface. */
+export type WindowView =
+  | "app"
+  | "settings"
+  | "export"
+  | "backup"
+  | "export-pattern"
+  | "quick-look"
+  | "connection-picker"
+  | "connection-form"
+  | "native-prompt"
+  | "feature-window"
+  | "mcp-activity";
 
 /**
  * This window's label, synchronously (Tauri puts it in `__TAURI_INTERNALS__` before the page
@@ -35,11 +51,23 @@ function viewParam(): string | null {
 
 /** What this window shows, decided before the first render: its label, else `?view=`. */
 export function windowView(): WindowView {
+  const label = currentWindowLabel();
+  const view = viewParam();
+  if (label?.startsWith(FEATURE_WINDOW_PREFIX)) return "feature-window";
+  if (label?.startsWith(NATIVE_PROMPT_WINDOW_PREFIX))
+    return view === "mcp-activity" ? "mcp-activity" : "native-prompt";
+  if (currentWindowLabel()?.startsWith(QUICK_LOOK_WINDOW_PREFIX)) return "quick-look";
+  if (currentWindowLabel()?.startsWith(EXPORT_PATTERN_WINDOW_PREFIX)) return "export-pattern";
   if (currentWindowLabel()?.startsWith(EXPORT_WINDOW_PREFIX)) return "export";
+  if (currentWindowLabel()?.startsWith(BACKUP_WINDOW_PREFIX)) return "backup";
   if (currentWindowLabel()?.startsWith(CONNECTION_PICKER_WINDOW_PREFIX)) return "connection-picker";
   if (currentWindowLabel()?.startsWith(CONNECTION_FORM_WINDOW_PREFIX)) return "connection-form";
   if (currentWindowLabel() === SETTINGS_WINDOW_LABEL) return "settings";
-  return viewParam() === "settings" ? "settings" : "app";
+  if (view === "settings") return "settings";
+  if (view === "native-prompt") return "native-prompt";
+  if (view === "feature-window") return "feature-window";
+  if (view === "mcp-activity") return "mcp-activity";
+  return "app";
 }
 
 /** Whether this window is the Settings window. */

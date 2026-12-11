@@ -9,10 +9,12 @@ import { NotAvailable } from "@/features/drivers/NotAvailable";
 import { actions, useAction } from "@/features/palette/actions";
 import { openAddToQueries } from "@/features/queries/dialogStore";
 import { invalidateConnectionSchema, reportHeldTables } from "@/features/structure/invalidate";
+import { useDirtyDialogGuard } from "@/hooks/useDirtyDialogGuard";
 import { comboFromEvent } from "@/lib/keys/combo";
 import { KEYMAP } from "@/lib/keys/keymap";
-import { resolveScope } from "@/lib/keys/useShortcuts";
+import { requiresFreshPress, resolveScope } from "@/lib/keys/useShortcuts";
 import { useConnectionsStore } from "@/stores/connections";
+import { useExportAvailable } from "@/features/export/availability";
 import { getPrefs } from "@/stores/prefs";
 import { getQueryTab, updateQueryTab, useQueryTabBusy, useQueryTabField } from "@/stores/queryTabs";
 import { useTabsStore, type Tab } from "@/stores/tabs";
@@ -32,7 +34,7 @@ import {
   toggleResults,
   type ControllerHooks,
 } from "./controller";
-import { focusEditor, getEditorState, syncDirty } from "./editorStates";
+import { focusEditor, getEditorState, getEditorView, syncDirty } from "./editorStates";
 import { HISTORY_KEY } from "./historyGroups";
 import { coreLanguage, useEditorLanguage, type EditorLanguage } from "./language";
 import { EditorBar } from "./EditorBar";
@@ -43,7 +45,7 @@ import { installFileAutoSave } from "./fileAutoSave";
 import { installQueryTabLifecycle } from "./lifecycle";
 import { QueryParamsDialog } from "./QueryParamsDialog";
 import { ResultsPane } from "./ResultsPane";
-import { activeEditorKey, closeSplit, isSplitOpen, openSplit } from "./split";
+import { activeEditorKey, closeSplit, isSplitOpen, openSplit, useSplitDraft } from "./split";
 
 installQueryTabLifecycle();
 installFileAutoSave();
@@ -63,12 +65,16 @@ function onQueryTabKeyDownCapture(e: KeyboardEvent<HTMLElement>): void {
     e.preventDefault();
     return;
   }
-  if (resolveScope(e.target instanceof Element ? e.target : null) !== "grid") return;
+  if (
+    e.nativeEvent.isComposing ||
+    resolveScope(e.target instanceof Element ? e.target : null) !== "grid"
+  )
+    return;
   const def = KEYMAP.find((d) => d.scope === "editor" && d.keys === combo);
   if (!def || !actions.has(def.id)) return;
   e.preventDefault();
   e.stopPropagation();
-  void actions.run(def.id);
+  if (!e.repeat || !requiresFreshPress(def.id)) void actions.run(def.id);
 }
 
 /** Editor / results split (percentages) until the user drags it. */
@@ -104,10 +110,20 @@ function QueryTabView({
   dialect: EditorLanguage;
 }) {
   const tabId = tab.id;
+  const canExport = useExportAvailable(tab.connectionId);
   const qc = useQueryClient();
   const isActive = useTabsStore((s) => s.activeId === tabId);
   const currentDatabase = useConnectionsStore(
     (s) => s.byId[tab.connectionId]?.info.currentDatabase ?? null,
+  );
+  const profileId = useConnectionsStore((s) => s.byId[tab.connectionId]?.info.profileId);
+  const connectionName = useConnectionsStore((s) => s.byId[tab.connectionId]?.info.name);
+  const historyScope = useMemo(
+    () =>
+      profileId && connectionName !== undefined
+        ? { profileId, connectionName, database: currentDatabase }
+        : undefined,
+    [profileId, connectionName, currentDatabase],
   );
   const busy = useQueryTabBusy(tabId);
   const historyOpen = useQueryTabField(tabId, "historyOpen");
@@ -117,6 +133,34 @@ function QueryTabView({
   const groupRef = useGroupRef();
   const resultsRef = usePanelRef();
   const resultsElement = useRef<HTMLDivElement>(null);
+  const splitDraft = useSplitDraft(tabId);
+  const splitCloseFocus = useRef<{
+    key: string;
+    view: ReturnType<typeof getEditorView>;
+    opener: Element | null;
+  } | null>(null);
+  const { requestClose: requestSplitClose, confirm: splitCloseConfirmation } = useDirtyDialogGuard({
+    dirty: splitDraft,
+    what: "SQL in the split pane",
+    onClose: () => {
+      splitCloseFocus.current = null;
+      closeSplit(tabId);
+      focusEditor(tabId);
+    },
+    restoreFocusAfterKeepEditing: () => {
+      const origin = splitCloseFocus.current;
+      splitCloseFocus.current = null;
+      if (
+        !origin?.view ||
+        useTabsStore.getState().activeId !== tabId ||
+        activeEditorKey(tabId) !== origin.key ||
+        getEditorView(origin.key) !== origin.view
+      )
+        return;
+      if (document.activeElement === document.body || document.activeElement === origin.opener)
+        origin.view.focus();
+    },
+  });
 
   const handlers = useMemo(() => {
     const hooks: ControllerHooks = {
@@ -158,12 +202,13 @@ function QueryTabView({
       fontSmaller: () => changeEditorFontSize(getPrefs().editorFontSize, -1),
       split: () => {
         if (!isSplitOpen(tabId)) return openSplit(tabId);
-        closeSplit(tabId);
-        focusEditor(tabId);
+        const key = activeEditorKey(tabId);
+        splitCloseFocus.current = { key, view: getEditorView(key), opener: document.activeElement };
+        requestSplitClose();
       },
     };
     return handlers;
-  }, [tabId, qc, tab.connectionId]);
+  }, [tabId, qc, tab.connectionId, requestSplitClose]);
 
   // Shortcuts, the palette and the native menu reach the visible query tab only.
   useAction("query.run", isActive ? handlers.run : null);
@@ -185,7 +230,7 @@ function QueryTabView({
   // Registered after the app shell's default (which exports the active table tab), so it wins here.
   useAction("export.open", isActive ? handlers.exportResults : null);
 
-  // A reopened tab (⇧⌘T) comes back clean in the tab store; re-derive from the document.
+  // Recheck the dirty flag against the actual document when the editor mounts.
   useEffect(() => {
     const state = getEditorState(tabId);
     if (state) syncDirty(tabId, state.doc);
@@ -253,7 +298,7 @@ function QueryTabView({
                 handlers={handlers}
               />
             </div>
-            <EditorBar tabId={tabId} handlers={handlers} />
+            <EditorBar tabId={tabId} handlers={handlers} canExport={canExport} />
           </div>
         </ResizablePanel>
         <ResizableHandle />
@@ -276,8 +321,10 @@ function QueryTabView({
         onOpenChange={(open) => toggleHistory(tabId, open)}
         onInsert={(sql) => void handlers.insert(sql)}
         onRun={(sql) => void handlers.runSql(sql)}
+        scope={historyScope}
       />
       <QueryParamsDialog tabId={tabId} />
+      {splitCloseConfirmation}
     </div>
   );
 }

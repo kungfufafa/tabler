@@ -23,6 +23,8 @@ import type { Value } from "../bindings/Value";
 import type { WorkspaceGroup } from "../bindings/WorkspaceGroup";
 import type { WorkspacePlan } from "../bindings/WorkspacePlan";
 import type { WorkspaceResult } from "../bindings/WorkspaceResult";
+import { toIpcError, type InvokeArgs } from "../transport";
+import { sameWorkspacePlan, WORKSPACE_PLAN_CHANGED } from "../workspacePlan";
 import "./handlers";
 import "./ddl";
 import "./objects";
@@ -108,6 +110,11 @@ function error(message: string, statementIndex: number | null = null): ErrorPayl
     statementIndex,
     data: null,
   };
+}
+
+function planningError(failure: unknown): ErrorPayload {
+  const { payload } = toIpcError(failure);
+  return { ...error(payload.message), ...payload };
 }
 
 /** Shown in the Preview SQL sheet of a MySQL replacement (as the backend words it). */
@@ -233,11 +240,7 @@ async function driverOf(connectionId: unknown): Promise<string> {
   return all.find((c) => c.connectionId === connectionId)?.driver ?? "postgres";
 }
 
-async function planOne(
-  connectionId: unknown,
-  driver: string,
-  g: WorkspaceGroup,
-): Promise<{ statements: string[]; warnings: string[]; transactional: boolean }> {
+async function planOne(connectionId: unknown, driver: string, g: WorkspaceGroup): Promise<DdlPlan> {
   switch (g.kind) {
     case "rows":
       return {
@@ -282,8 +285,7 @@ registerMock("preview_workspace_changes", async ({ connectionId, groups }) => {
     try {
       out.push({ ...(await planOne(connectionId, driver, g)), error: null });
     } catch (e) {
-      const message = (e as { message?: string }).message ?? String(e);
-      out.push({ statements: [], warnings: [], transactional: true, error: error(message) });
+      out.push({ statements: [], warnings: [], transactional: true, error: planningError(e) });
     }
   }
   return {
@@ -292,7 +294,11 @@ registerMock("preview_workspace_changes", async ({ connectionId, groups }) => {
   } satisfies WorkspacePlan;
 });
 
-registerMock("apply_workspace_changes", async ({ connectionId, groups: raw }) => {
+async function applyWorkspace({
+  connectionId,
+  groups: raw,
+  expectedPlan,
+}: InvokeArgs): Promise<WorkspaceResult> {
   const started = performance.now();
   const groups = raw as WorkspaceGroup[];
   const driver = await driverOf(connectionId);
@@ -305,14 +311,14 @@ registerMock("apply_workspace_changes", async ({ connectionId, groups: raw }) =>
     routine: null,
     error: null,
   }));
-  const plans: Array<{ statements: string[]; transactional: boolean }> = [];
+  const plans: GroupPlan[] = [];
   for (const [i, g] of groups.entries()) {
     try {
       const plan = await planOne(connectionId, driver, g);
-      plans.push(plan);
+      plans.push({ ...plan, error: null });
       results[i]!.sql = plan.statements;
     } catch (e) {
-      const err = error((e as { message?: string }).message ?? String(e));
+      const err = planningError(e);
       results[i] = { ...results[i]!, status: "failed", error: err };
       return {
         success: false,
@@ -325,6 +331,12 @@ registerMock("apply_workspace_changes", async ({ connectionId, groups: raw }) =>
     }
   }
   const atomic = isAtomic(driver, groups, plans);
+  if (
+    expectedPlan != null &&
+    !sameWorkspacePlan(expectedPlan as WorkspacePlan, { atomic, groups: plans })
+  ) {
+    mockError(WORKSPACE_PLAN_CHANGED.code, WORKSPACE_PLAN_CHANGED.message);
+  }
   const order = groups.map((_, i) => i).sort((a, b) => rank(groups[a]!) - rank(groups[b]!));
   const done = (failedGroup: number | null, err: ErrorPayload | null): WorkspaceResult => ({
     success: err === null,
@@ -375,4 +387,28 @@ registerMock("apply_workspace_changes", async ({ connectionId, groups: raw }) =>
     r.executed = r.sql;
   }
   return done(null, null);
+}
+
+const applies = new Map<string, { request: string; result: Promise<WorkspaceResult> }>();
+
+registerMock("apply_workspace_changes", (args) => {
+  const { requestId, connectionId, groups, expectedPlan } = args;
+  if (
+    typeof requestId !== "string" ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(requestId)
+  ) {
+    mockError("INVALID_INPUT", "Workspace commit request ID must be a UUID");
+  }
+  const id = requestId.toLowerCase();
+  const request = JSON.stringify([connectionId, groups, expectedPlan ?? null]);
+  const existing = applies.get(id);
+  if (existing) {
+    if (existing.request !== request) {
+      mockError("INVALID_INPUT", "Workspace commit request ID was already used with other changes");
+    }
+    return existing.result;
+  }
+  const result = applyWorkspace(args);
+  applies.set(id, { request, result });
+  return result;
 });

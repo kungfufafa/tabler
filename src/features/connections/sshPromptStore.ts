@@ -12,7 +12,11 @@ import { ipc, type SshPromptRequest } from "@/lib/ipc";
 export const SSH_PROMPT_HOST = "ssh-keyboard-interactive-prompt";
 
 /** Questions waiting for an answer; the first one is on screen. */
-export const useSshPromptStore = create<{ queue: SshPromptRequest[] }>()(() => ({ queue: [] }));
+export type PendingSshPrompt = SshPromptRequest & {
+  reply?: { sending: boolean; failures: number };
+};
+
+export const useSshPromptStore = create<{ queue: PendingSshPrompt[] }>()(() => ({ queue: [] }));
 
 /**
  * SSH passwords handed over for a connect (a `+ssh` URL's password: used for that session only,
@@ -20,6 +24,7 @@ export const useSshPromptStore = create<{ queue: SshPromptRequest[] }>()(() => (
  * being shown; each is used once.
  */
 const handedOver = new Map<string, string>();
+const sendingPreset = new Set<string>();
 
 export function presetSshPassword(profileId: string, password: string): void {
   handedOver.set(profileId, password);
@@ -42,19 +47,35 @@ export function isPasswordQuestion(r: SshPromptRequest): boolean {
 }
 
 export function enqueueSshPrompt(request: SshPromptRequest): void {
+  const { requestId } = request;
+  if (
+    sendingPreset.has(requestId) ||
+    useSshPromptStore.getState().queue.some((r) => r.requestId === requestId)
+  )
+    return;
   const preset = handedOver.get(request.profileId);
-  if (preset !== undefined && isPasswordQuestion(request)) {
+  if (preset !== undefined && request.purpose === "connect" && isPasswordQuestion(request)) {
     handedOver.delete(request.profileId);
-    answerSshPrompt(request.requestId, [preset]);
+    sendingPreset.add(requestId);
+    void ipc.connections.answerSshPrompt(requestId, [preset]).then(
+      () => sendingPreset.delete(requestId),
+      (error: unknown) => {
+        if (!sendingPreset.delete(requestId)) return;
+        logAnswerError(error);
+        // Delivery failed while the server was still waiting. Offer a fresh manual answer.
+        useSshPromptStore.setState((s) => ({
+          queue: [...s.queue, { ...request, reply: { sending: false, failures: 1 } }],
+        }));
+      },
+    );
     return;
   }
-  useSshPromptStore.setState((s) =>
-    s.queue.some((r) => r.requestId === request.requestId) ? s : { queue: [...s.queue, request] },
-  );
+  useSshPromptStore.setState((s) => ({ queue: [...s.queue, request] }));
 }
 
 /** Removes a question from the queue (answered here, or no longer awaited by the backend). */
 export function dropSshPrompt(requestId: string): void {
+  sendingPreset.delete(requestId);
   useSshPromptStore.setState((s) =>
     s.queue.some((r) => r.requestId === requestId)
       ? { queue: s.queue.filter((r) => r.requestId !== requestId) }
@@ -62,21 +83,42 @@ export function dropSshPrompt(requestId: string): void {
   );
 }
 
-/** Answers question `requestId` (null cancels the connect or test waiting for it). */
+function logAnswerError(err: unknown) {
+  console.warn("[ssh] could not answer the SSH server's question", err);
+}
+
+/** Answers the active round (null cancels) and keeps it available if delivery fails. */
 export function answerSshPrompt(requestId: string, answers: string[] | null): void {
-  dropSshPrompt(requestId);
-  // A late answer (the backend gave up meanwhile) is ignored by the backend.
-  void ipc.connections.answerSshPrompt(requestId, answers).catch((err: unknown) => {
-    console.warn("[ssh] could not answer the SSH server's question", err);
-  });
+  const [round, ...waiting] = useSshPromptStore.getState().queue;
+  if (round?.requestId !== requestId || round.reply?.sending) return;
+  const reply = { sending: true, failures: round.reply?.failures ?? 0 };
+  useSshPromptStore.setState({ queue: [{ ...round, reply }, ...waiting] });
+  void ipc.connections.answerSshPrompt(requestId, answers).then(
+    () => dropSshPrompt(requestId),
+    (err: unknown) => {
+      const [current, ...rest] = useSshPromptStore.getState().queue;
+      // A done event or owner cleanup may already have advanced the queue.
+      if (current?.reply !== reply) return;
+      logAnswerError(err);
+      useSshPromptStore.setState({
+        queue: [{ ...current, reply: { sending: false, failures: reply.failures + 1 } }, ...rest],
+      });
+    },
+  );
+}
+
+/** Cancels a backend question nobody can show. */
+export function cancelUnshownSshPrompt(requestId: string): void {
+  void ipc.connections.answerSshPrompt(requestId, null).catch(() => {});
 }
 
 /** Cancels every queued question (the prompt host went away). */
 export function cancelSshPrompts(): void {
   const pending = useSshPromptStore.getState().queue;
-  if (pending.length === 0) return;
-  useSshPromptStore.setState({ queue: [] });
-  pending.forEach((r) => void ipc.connections.answerSshPrompt(r.requestId, null).catch(() => {}));
+  const ids = [...sendingPreset, ...pending.map((r) => r.requestId)];
+  sendingPreset.clear();
+  if (pending.length > 0) useSshPromptStore.setState({ queue: [] });
+  ids.forEach(cancelUnshownSshPrompt);
 }
 
 /** The server's question without its trailing colon: `Verification code: ` → `Verification code`. */

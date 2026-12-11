@@ -132,4 +132,31 @@ describe("server expressions in staged cells", () => {
     const del: StagedChange = { op: "delete", rowId: "d", key: { kind: "rowid", value: 2 } };
     expect(withServerExprs(del)).toBe(del);
   });
+
+  it("preserves document field names that match inherited properties when staging expressions", () => {
+    const key = { kind: "rowid" as const, value: 1 };
+    const literal = { t: "text" as const, v: "kept" };
+    const staged = withServerExprs({
+      op: "update",
+      rowId: "row",
+      key,
+      changes: { ["__proto__"]: literal, seen: exprValue("now") },
+    });
+    expect(staged).toMatchObject({ changes: { ["__proto__"]: literal }, exprs: { seen: "now" } });
+    expect(staged.op === "update" && Object.hasOwn(staged.changes, "__proto__")).toBe(true);
+
+    const expression = withServerExprs({
+      op: "update",
+      rowId: "row",
+      key,
+      changes: { ["__proto__"]: exprValue("now"), seen: literal },
+    });
+    expect(expression).toMatchObject({
+      changes: { seen: literal },
+      exprs: { ["__proto__"]: "now" },
+    });
+    expect(expression.op === "update" && Object.hasOwn(expression.exprs ?? {}, "__proto__")).toBe(
+      true,
+    );
+  });
 });

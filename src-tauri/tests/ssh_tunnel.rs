@@ -1638,6 +1638,8 @@ async fn lost_tunnel_session_never_reaches_another_tunnel() {
     let conn = Arc::new(Connection {
         id: info.connection_id,
         profile: profile_a.clone(),
+        source_profile: None,
+        session_change: Default::default(),
         session: RwLock::new(session.clone().into()),
         info: RwLock::new(info),
         schema_cache: RwLock::new(HashMap::new()),
@@ -1738,6 +1740,8 @@ async fn register_connection(
     let conn = Arc::new(Connection {
         id: info.connection_id,
         profile: profile.clone(),
+        source_profile: None,
+        session_change: Default::default(),
         session: RwLock::new(session.into()),
         info: RwLock::new(info),
         schema_cache: RwLock::new(HashMap::new()),

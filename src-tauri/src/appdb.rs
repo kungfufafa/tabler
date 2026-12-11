@@ -1,6 +1,8 @@
 //! The app's own SQLite database: connection profiles, settings, query history, trusted SSH hosts
 //! and (dev-only) secrets. Lives in the Tauri app data dir.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +11,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::types::history::{HistoryEntry, HistoryFilter, NewHistoryEntry};
-use crate::types::profile::ConnectionProfile;
+use crate::types::profile::{ConnectionProfile, ConnectionTag, SafeModeLevel, TAG_NAME_MAX};
 use crate::types::saved_query::{
     QueryFolder, QueryFolderInput, SavedQuery, SavedQueryInput, SavedQueryLibrary,
 };
@@ -85,6 +87,8 @@ const MIGRATIONS: &[&str] = &[
         updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS metrics_boards_profile ON metrics_boards(profile_id);",
+    // v4: the oldest revision still compatible with an edit that leaves the tag alone.
+    "ALTER TABLE profiles ADD COLUMN tag_rename_base TEXT;",
 ];
 
 /// Settings key set once the app DB's saved queries were written out as `.sql` files.
@@ -120,6 +124,16 @@ fn clamp_i64(n: u64) -> i64 {
 
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// A saved profile's timestamp also distinguishes edits within the same clock tick.
+fn profile_updated_at(previous: Option<&str>) -> String {
+    let now = chrono::Utc::now();
+    let next = previous
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .and_then(|value| value.checked_add_signed(chrono::TimeDelta::milliseconds(1)))
+        .map_or(now, |value| now.max(value.with_timezone(&chrono::Utc)));
+    next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// Longest saved query / folder name accepted.
@@ -169,6 +183,171 @@ fn decode_profile(name: &str, data: &str) -> Result<ConnectionProfile, AppError>
     })
 }
 
+fn profile_at(conn: &Connection, id: Uuid) -> Result<Option<ConnectionProfile>, AppError> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT name, data FROM profiles WHERE id = ?1",
+            params![id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| AppError::AppDb(e.to_string()))?;
+    row.map(|(name, data)| decode_profile(&name, &data))
+        .transpose()
+}
+
+fn profile_edit_conflict() -> AppError {
+    AppError::InvalidInput(
+        "This connection changed in another window. Reopen it to review the saved details.".into(),
+    )
+}
+
+fn deleted_profile() -> AppError {
+    AppError::NotFound(
+        "This connection was deleted. Open the Connection Manager to create a new connection."
+            .into(),
+    )
+}
+
+fn profile_revision_precedes_only_tag_renames(
+    conn: &Connection,
+    id: Uuid,
+    expected: &str,
+    current: &str,
+) -> Result<bool, AppError> {
+    let base: Option<String> = conn
+        .query_row(
+            "SELECT tag_rename_base FROM profiles WHERE id = ?1",
+            params![id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|e| AppError::AppDb(e.to_string()))?;
+    let Some(base) = base else { return Ok(false) };
+    let revisions = [base.as_str(), expected, current].map(chrono::DateTime::parse_from_rfc3339);
+    Ok(matches!(revisions, [Ok(base), Ok(expected), Ok(current)]
+        if base <= expected && expected <= current))
+}
+
+fn delete_profile_at(conn: &Connection, id: Uuid) -> Result<bool, AppError> {
+    let db = |e: rusqlite::Error| AppError::AppDb(e.to_string());
+    let id = id.to_string();
+    let n = conn
+        .execute("DELETE FROM profiles WHERE id = ?1", params![id])
+        .map_err(db)?;
+    // Saved queries are kept for every connection. Metrics boards belong to this profile.
+    conn.execute(
+        "UPDATE saved_queries SET profile_id = NULL WHERE profile_id = ?1",
+        params![id],
+    )
+    .map_err(db)?;
+    conn.execute(
+        "DELETE FROM metrics_boards WHERE profile_id = ?1",
+        params![id],
+    )
+    .map_err(db)?;
+    Ok(n > 0)
+}
+
+const CONNECTION_TAGS_SETTING: &str = "connectionTags";
+const TEMPORARY_KEY: &str = "deeplink.temporaryProfiles";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct TemporaryProfile {
+    id: Uuid,
+    updated_at: String,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn setting_at(conn: &Connection, key: &str) -> Result<Option<serde_json::Value>, AppError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| AppError::AppDb(error.to_string()))?;
+    Ok(raw.and_then(|value| serde_json::from_str(&value).ok()))
+}
+
+fn write_setting_at(
+    conn: &Connection,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<(), AppError> {
+    if value.is_null() {
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])
+    } else {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, serde_json::to_string(value)?],
+        )
+    }
+    .map_err(|error| AppError::AppDb(error.to_string()))?;
+    Ok(())
+}
+
+fn temporary_profiles_at(conn: &Connection) -> Result<Vec<TemporaryProfile>, AppError> {
+    Ok(setting_at(conn, TEMPORARY_KEY)?
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default())
+}
+
+fn write_temporary_profiles_at(
+    conn: &Connection,
+    profiles: &[TemporaryProfile],
+) -> Result<(), AppError> {
+    write_setting_at(conn, TEMPORARY_KEY, &serde_json::to_value(profiles)?)
+}
+
+fn custom_tag_key(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > TAG_NAME_MAX {
+        return None;
+    }
+    match ConnectionTag::from_name(name) {
+        ConnectionTag::Custom(name) => Some(name.to_lowercase()),
+        _ => None,
+    }
+}
+
+fn checked_tag_renames<'a>(
+    previous: &serde_json::Value,
+    tags: &'a serde_json::Value,
+    renames: &[(String, String)],
+) -> Result<HashMap<String, &'a str>, AppError> {
+    let invalid = || AppError::InvalidInput("Invalid custom connection tags".into());
+    let mut names = HashMap::new();
+    for tag in tags.as_array().ok_or_else(invalid)? {
+        let name = tag["name"].as_str().ok_or_else(invalid)?;
+        let key = custom_tag_key(name).ok_or_else(invalid)?;
+        if name != name.trim() || !tag["color"].is_string() || names.insert(key, name).is_some() {
+            return Err(invalid());
+        }
+    }
+    let old_names: HashSet<_> = previous
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| tag["name"].as_str().and_then(custom_tag_key))
+        .collect();
+    let invalid_rename = || AppError::InvalidInput("Invalid custom connection tag rename".into());
+    let mut replacements = HashMap::new();
+    for (from, to) in renames {
+        let from = custom_tag_key(from)
+            .filter(|key| old_names.contains(key))
+            .ok_or_else(invalid_rename)?;
+        let to = custom_tag_key(to)
+            .and_then(|key| names.get(&key).copied())
+            .ok_or_else(invalid_rename)?;
+        if replacements.insert(from, to).is_some() {
+            return Err(invalid_rename());
+        }
+    }
+    Ok(replacements)
+}
+
 fn parse_uuid(s: Option<String>) -> Option<Uuid> {
     s.and_then(|s| Uuid::parse_str(&s).ok())
 }
@@ -216,12 +395,26 @@ fn folder_exists(conn: &Connection, id: Uuid) -> Result<bool, rusqlite::Error> {
     .map(|r| r.is_some())
 }
 
+/// Passes SQLite an extended-length path on Windows. Resolve the directory because SQLite may
+/// be about to create the database file.
+pub(crate) fn sqlite_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    if path.is_absolute()
+        && let (Some(dir), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(dir) = std::fs::canonicalize(dir)
+    {
+        return Cow::Owned(dir.join(name));
+    }
+    Cow::Borrowed(path)
+}
+
 impl AppDb {
     pub fn open(path: &Path) -> Result<AppDb, AppError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path).map_err(|e| AppError::AppDb(e.to_string()))?;
+        let conn =
+            Connection::open(sqlite_path(path)).map_err(|e| AppError::AppDb(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;",
         )
@@ -295,17 +488,7 @@ impl AppDb {
 
     /// One saved profile; `Unsupported` for a row this build cannot read.
     pub fn get_profile(&self, id: Uuid) -> Result<Option<ConnectionProfile>, AppError> {
-        let conn = self.lock();
-        let row: Option<(String, String)> = conn
-            .query_row(
-                "SELECT name, data FROM profiles WHERE id = ?1",
-                params![id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| AppError::AppDb(e.to_string()))?;
-        row.map(|(name, data)| decode_profile(&name, &data))
-            .transpose()
+        profile_at(&self.lock(), id)
     }
 
     /// Inserts or updates a profile, filling timestamps. Returns the stored profile. Only the
@@ -314,15 +497,60 @@ impl AppDb {
         &self,
         profile: &ConnectionProfile,
     ) -> Result<ConnectionProfile, AppError> {
+        self.write_profile(profile, false, None)
+    }
+
+    /// Saves a form's revision or creates its new profile. Untouched tags follow the live row.
+    pub(crate) fn save_profile(
+        &self,
+        profile: &ConnectionProfile,
+        preserve_tag: bool,
+    ) -> Result<ConnectionProfile, AppError> {
+        self.write_profile(profile, preserve_tag, Some(&profile.updated_at))
+    }
+
+    fn write_profile(
+        &self,
+        profile: &ConnectionProfile,
+        preserve_tag: bool,
+        expected_revision: Option<&str>,
+    ) -> Result<ConnectionProfile, AppError> {
+        let db = |e: rusqlite::Error| AppError::AppDb(e.to_string());
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db)?;
         let mut p = profile.clone();
-        let now = now_rfc3339();
-        let existing = self.get_profile(p.id)?;
+        let existing = profile_at(&tx, p.id)?;
+        if let Some(expected) = expected_revision {
+            match (&existing, expected.trim().is_empty()) {
+                (Some(_), true) => return Err(profile_edit_conflict()),
+                (None, false) => return Err(deleted_profile()),
+                (Some(current), false) if expected != current.updated_at => {
+                    if !preserve_tag
+                        || !profile_revision_precedes_only_tag_renames(
+                            &tx,
+                            p.id,
+                            expected,
+                            &current.updated_at,
+                        )?
+                    {
+                        return Err(profile_edit_conflict());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let now = profile_updated_at(existing.as_ref().map(|p| p.updated_at.as_str()));
         match &existing {
             Some(old) => {
                 p.created_at = old.created_at.clone();
                 p.last_connected_at = old.last_connected_at.clone();
-                if p.sort_order == 0 {
+                if expected_revision.is_some() || p.sort_order == 0 {
                     p.sort_order = old.sort_order;
+                }
+                if preserve_tag {
+                    p.options.tag = old.options.tag.clone();
                 }
                 // Option keys of a newer build: the dialog does not know them and saves without
                 // them, so the stored ones are kept.
@@ -332,23 +560,23 @@ impl AppDb {
                     }
                 }
             }
+            None if preserve_tag => return Err(deleted_profile()),
             None => {
                 p.created_at = now.clone();
-                let conn = self.lock();
-                let max: Option<i64> = conn
+                let max: Option<i64> = tx
                     .query_row("SELECT max(sort_order) FROM profiles", [], |r| r.get(0))
-                    .map_err(|e| AppError::AppDb(e.to_string()))?;
+                    .map_err(db)?;
                 p.sort_order = (max.unwrap_or(0) + 1) as i32;
             }
         }
         p.updated_at = now;
         let data = serde_json::to_string(&p)?;
-        let conn = self.lock();
-        conn.execute(
+        tx.execute(
             "INSERT INTO profiles (id, name, driver, data, sort_order, created_at, updated_at, last_connected_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, driver = excluded.driver, data = excluded.data,
-               sort_order = excluded.sort_order, updated_at = excluded.updated_at",
+               sort_order = excluded.sort_order, updated_at = excluded.updated_at,
+               tag_rename_base = NULL",
             params![
                 p.id.to_string(),
                 p.name,
@@ -360,51 +588,219 @@ impl AppDb {
                 p.last_connected_at
             ],
         )
-        .map_err(|e| AppError::AppDb(e.to_string()))?;
+        .map_err(db)?;
+        tx.commit().map_err(db)?;
         Ok(p)
+    }
+
+    /// Moves the live profile without reapplying a snapshot from before another edit.
+    pub(crate) fn set_profile_group(
+        &self,
+        id: Uuid,
+        group: Option<&str>,
+    ) -> Result<Option<(ConnectionProfile, bool)>, AppError> {
+        let db = |e: rusqlite::Error| AppError::AppDb(e.to_string());
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let Some(current) = profile_at(&tx, id)? else {
+            return Ok(None);
+        };
+        if current.group.as_deref() == group {
+            return Ok(Some((current, false)));
+        }
+        let updated = profile_updated_at(Some(&current.updated_at));
+        let (name, data): (String, String) = tx
+            .query_row(
+                "UPDATE profiles SET updated_at = ?2, tag_rename_base = NULL,
+                   data = json_set(data, '$.group', ?3, '$.updatedAt', ?2)
+                 WHERE id = ?1 RETURNING name, data",
+                params![id.to_string(), updated, group],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(db)?;
+        let saved = decode_profile(&name, &data)?;
+        tx.commit().map_err(db)?;
+        Ok(Some((saved, true)))
+    }
+
+    /// Sets Safe Mode only when the profile still matches the one checked by the dialog.
+    pub fn set_profile_safe_mode(
+        &self,
+        expected: &ConnectionProfile,
+        level: SafeModeLevel,
+    ) -> Result<ConnectionProfile, AppError> {
+        let conflict = || {
+            AppError::InvalidInput("The connection changed. Review Safe Mode and try again.".into())
+        };
+        let db = |e: rusqlite::Error| AppError::AppDb(e.to_string());
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let current = profile_at(&tx, expected.id)?.ok_or_else(conflict)?;
+        let mut checked = expected.clone();
+        // The launcher can reorder or reconnect without editing a profile. Opaque future
+        // options stay in SQLite, including numbers that would lose precision in JavaScript.
+        checked.sort_order = current.sort_order;
+        checked
+            .last_connected_at
+            .clone_from(&current.last_connected_at);
+        checked.options.unknown.clone_from(&current.options.unknown);
+        if checked != current {
+            return Err(conflict());
+        }
+        let updated = profile_updated_at(Some(&current.updated_at));
+        let (name, data): (String, String) = tx
+            .query_row(
+                "UPDATE profiles SET updated_at = ?2, tag_rename_base = NULL,
+                   data = json_set(data, '$.options.safeMode', json(?3), '$.updatedAt', ?2)
+                 WHERE id = ?1 RETURNING name, data",
+                params![
+                    expected.id.to_string(),
+                    updated,
+                    serde_json::to_string(&level)?
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db)?;
+        let saved = decode_profile(&name, &data)?;
+        let mut temporary = temporary_profiles_at(&tx)?;
+        if let Some(marker) = temporary
+            .iter_mut()
+            .find(|marker| marker.id == current.id && marker.updated_at == current.updated_at)
+        {
+            // Changing Safe Mode from the toolbar keeps the profile temporary. An older
+            // marker already superseded by Save must keep its old timestamp.
+            marker.updated_at.clone_from(&saved.updated_at);
+            write_temporary_profiles_at(&tx, &temporary)?;
+        }
+        tx.commit().map_err(db)?;
+        Ok(saved)
+    }
+
+    /// Reads and prunes temporary markers using the same snapshot as their profile revisions.
+    pub(crate) fn temporary_profile_ids(&self) -> Result<Vec<Uuid>, AppError> {
+        Ok(self
+            .temporary_profile_revisions()?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    pub(crate) fn temporary_profile_revisions(&self) -> Result<Vec<(Uuid, String)>, AppError> {
+        let db = |e: rusqlite::Error| AppError::AppDb(e.to_string());
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let mut temporary = temporary_profiles_at(&tx)?;
+        let before = temporary.len();
+        temporary.retain(|marker| {
+            matches!(profile_at(&tx, marker.id), Ok(Some(p)) if p.updated_at == marker.updated_at)
+        });
+        if temporary.len() != before {
+            write_temporary_profiles_at(&tx, &temporary)?;
+        }
+        tx.commit().map_err(db)?;
+        Ok(temporary
+            .into_iter()
+            .map(|marker| (marker.id, marker.updated_at))
+            .collect())
+    }
+
+    /// Marks the live profile revision or removes its marker when the user keeps the profile.
+    pub(crate) fn mark_temporary_profile(&self, id: Uuid, temporary: bool) -> Result<(), AppError> {
+        let db = |e: rusqlite::Error| AppError::AppDb(e.to_string());
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let mut profiles = temporary_profiles_at(&tx)?;
+        profiles.retain(|marker| marker.id != id);
+        if temporary {
+            let profile =
+                profile_at(&tx, id)?.ok_or_else(|| AppError::NotFound(format!("profile {id}")))?;
+            profiles.push(TemporaryProfile {
+                id,
+                updated_at: profile.updated_at,
+                extra: serde_json::Map::new(),
+            });
+        }
+        write_temporary_profiles_at(&tx, &profiles)?;
+        tx.commit().map_err(db)
+    }
+
+    /// Retires a profile and its marker together if the marker still describes the live revision.
+    /// Startup also supplies the exact revision it saw before beginning the purge.
+    pub(crate) fn retire_temporary_profile(
+        &self,
+        id: Uuid,
+        expected: Option<&str>,
+    ) -> Result<Option<ConnectionProfile>, AppError> {
+        let db = |e: rusqlite::Error| AppError::AppDb(e.to_string());
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let mut temporary = temporary_profiles_at(&tx)?;
+        let matches = |marker: &TemporaryProfile| {
+            marker.id == id && expected.is_none_or(|revision| marker.updated_at == revision)
+        };
+        if !temporary.iter().any(matches) {
+            return Ok(None);
+        }
+        let retired = profile_at(&tx, id)?.filter(|profile| {
+            temporary
+                .iter()
+                .any(|marker| matches(marker) && marker.updated_at == profile.updated_at)
+        });
+        if retired.is_some() && !delete_profile_at(&tx, id)? {
+            return Ok(None);
+        }
+        temporary.retain(|marker| !matches(marker));
+        write_temporary_profiles_at(&tx, &temporary)?;
+        tx.commit().map_err(db)?;
+        Ok(retired)
     }
 
     pub fn delete_profile(&self, id: Uuid) -> Result<bool, AppError> {
         let mut conn = self.lock();
         let db = |e: rusqlite::Error| AppError::AppDb(e.to_string());
         let tx = conn.transaction().map_err(db)?;
-        let n = tx
-            .execute(
-                "DELETE FROM profiles WHERE id = ?1",
-                params![id.to_string()],
-            )
-            .map_err(db)?;
-        // Its saved queries are kept, for every connection.
-        tx.execute(
-            "UPDATE saved_queries SET profile_id = NULL WHERE profile_id = ?1",
-            params![id.to_string()],
-        )
-        .map_err(db)?;
-        // Its Metrics boards go with it: a board holds SQL written for that connection's schema
-        // (never shown elsewhere), and without the profile nothing could list or delete it
-        // (also the case for a URL-opened temporary connection that is purged).
-        tx.execute(
-            "DELETE FROM metrics_boards WHERE profile_id = ?1",
-            params![id.to_string()],
-        )
-        .map_err(db)?;
+        let deleted = delete_profile_at(&tx, id)?;
         tx.commit().map_err(db)?;
-        Ok(n > 0)
+        Ok(deleted)
     }
 
-    pub fn reorder_profiles(&self, ids: &[Uuid]) -> Result<(), AppError> {
+    /// The profiles whose stored order changed, returned only after commit.
+    pub fn reorder_profiles(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
         let mut conn = self.lock();
         let tx = conn
             .transaction()
             .map_err(|e| AppError::AppDb(e.to_string()))?;
-        for (i, id) in ids.iter().enumerate() {
-            tx.execute(
-                "UPDATE profiles SET sort_order = ?1, data = json_set(data, '$.sortOrder', ?1) WHERE id = ?2",
-                params![i as i64 + 1, id.to_string()],
-            )
-            .map_err(|e| AppError::AppDb(e.to_string()))?;
+        // Repeated ids have always taken their final position in the supplied order.
+        let positions: HashMap<_, _> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i as i64 + 1))
+            .collect();
+        let mut changed = Vec::new();
+        for (id, position) in positions {
+            let count = tx
+                .execute(
+                    "UPDATE profiles SET sort_order = ?1, data = json_set(data, '$.sortOrder', ?1) \
+                     WHERE id = ?2 AND (sort_order IS NOT ?1 OR json_extract(data, '$.sortOrder') IS NOT ?1)",
+                    params![position, id.to_string()],
+                )
+                .map_err(|e| AppError::AppDb(e.to_string()))?;
+            if count > 0 {
+                changed.push(id);
+            }
         }
-        tx.commit().map_err(|e| AppError::AppDb(e.to_string()))
+        tx.commit().map_err(|e| AppError::AppDb(e.to_string()))?;
+        Ok(changed)
     }
 
     pub fn touch_last_connected(&self, id: Uuid) -> Result<(), AppError> {
@@ -440,31 +836,108 @@ impl AppDb {
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<serde_json::Value>, AppError> {
-        let conn = self.lock();
-        let v: Option<String> = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| AppError::AppDb(e.to_string()))?;
-        Ok(v.and_then(|s| serde_json::from_str(&s).ok()))
+        setting_at(&self.lock(), key)
     }
 
     pub fn set_setting(&self, key: &str, value: &serde_json::Value) -> Result<(), AppError> {
-        let conn = self.lock();
-        if value.is_null() {
-            conn.execute("DELETE FROM settings WHERE key = ?1", params![key])
-                .map_err(|e| AppError::AppDb(e.to_string()))?;
-        } else {
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, serde_json::to_string(value)?],
-            )
-            .map_err(|e| AppError::AppDb(e.to_string()))?;
+        write_setting_at(&self.lock(), key, value)
+    }
+
+    /// Atomically replaces a set of settings only when every current value matches its snapshot.
+    /// This lets independent windows safely update shared JSON settings without losing one
+    /// another's read-modify-write changes.
+    pub fn compare_and_set_settings(
+        &self,
+        expected: &serde_json::Map<String, serde_json::Value>,
+        values: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<bool, AppError> {
+        if expected.len() != values.len() || expected.keys().any(|key| !values.contains_key(key)) {
+            return Err(AppError::InvalidInput(
+                "settings compare-and-set keys must match".to_string(),
+            ));
         }
-        Ok(())
+
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| AppError::AppDb(error.to_string()))?;
+        for (key, expected_value) in expected {
+            let current = setting_at(&tx, key)?.unwrap_or(serde_json::Value::Null);
+            if &current != expected_value {
+                return Ok(false);
+            }
+        }
+
+        for (key, value) in values {
+            write_setting_at(&tx, key, value)?;
+        }
+        tx.commit()
+            .map_err(|error| AppError::AppDb(error.to_string()))?;
+        Ok(true)
+    }
+
+    /// Saves a tag catalog and renames on live profile rows together. A stale catalog returns None.
+    pub fn save_connection_tags(
+        &self,
+        expected: &serde_json::Value,
+        tags: &serde_json::Value,
+        renames: &[(String, String)],
+    ) -> Result<Option<Vec<String>>, AppError> {
+        let db = |error: rusqlite::Error| AppError::AppDb(error.to_string());
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let current = setting_at(&tx, CONNECTION_TAGS_SETTING)?.unwrap_or(serde_json::Value::Null);
+        if &current != expected {
+            return Ok(None);
+        }
+        let replacements = checked_tag_renames(&current, tags, renames)?;
+        write_setting_at(&tx, CONNECTION_TAGS_SETTING, tags)?;
+
+        let mut changed = Vec::new();
+        if !replacements.is_empty() {
+            let profiles = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, updated_at, json_extract(data, '$.options.tag') FROM profiles
+                         WHERE CASE WHEN json_valid(data)
+                               THEN json_type(data, '$.options.tag') = 'text' ELSE 0 END
+                         ORDER BY id",
+                    )
+                    .map_err(db)?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(db)?;
+                rows.collect::<Result<Vec<(String, String, String)>, _>>()
+                    .map_err(db)?
+            };
+            for (id, previous_at, tag) in profiles {
+                let Some(name) = custom_tag_key(&tag)
+                    .and_then(|key| replacements.get(&key).copied())
+                    .filter(|name| *name != tag)
+                else {
+                    continue;
+                };
+                // Patch the current JSON in SQLite without decoding or resaving a whole profile.
+                let updated = profile_updated_at(Some(&previous_at));
+                let count = tx
+                    .execute(
+                        "UPDATE profiles SET updated_at = ?2,
+                           tag_rename_base = COALESCE(tag_rename_base, updated_at),
+                           data = json_set(data, '$.options.tag', ?3, '$.updatedAt', ?2)
+                         WHERE id = ?1",
+                        params![id, updated, name],
+                    )
+                    .map_err(db)?;
+                if count != 1 {
+                    return Err(AppError::AppDb("Could not update a connection tag".into()));
+                }
+                changed.push(id);
+            }
+        }
+        tx.commit().map_err(db)?;
+        Ok(Some(changed))
     }
 
     // ----- dev-only plaintext secrets ---------------------------------------
@@ -551,10 +1024,24 @@ impl AppDb {
     /// Match Case / Whole Word / Regex refine it (checked in Rust after a LIKE pre-filter, which
     /// is exact for a plain search and a superset otherwise; a regex scans every row).
     pub fn list_history(&self, filter: &HistoryFilter) -> Result<Vec<HistoryEntry>, AppError> {
+        self.list_history_with_source(filter, None)
+    }
+
+    /// MCP tool calls and their SQL statements, newest first.
+    pub fn list_mcp_history(&self, filter: &HistoryFilter) -> Result<Vec<HistoryEntry>, AppError> {
+        self.list_history_with_source(filter, Some("mcp"))
+    }
+
+    fn list_history_with_source(
+        &self,
+        filter: &HistoryFilter,
+        source: Option<&str>,
+    ) -> Result<Vec<HistoryEntry>, AppError> {
         let limit = filter
             .limit
             .unwrap_or(HISTORY_DEFAULT_LIMIT)
             .clamp(1, HISTORY_MAX_LIMIT);
+        let database = filter.database.as_deref().filter(|name| !name.is_empty());
         let term = filter.search.as_deref().filter(|s| !s.is_empty());
         let matcher = match term {
             Some(t) if filter.match_case || filter.whole_word || filter.regex => {
@@ -579,6 +1066,9 @@ impl AppDb {
                  WHERE (?1 IS NULL OR profile_id = ?1)
                    AND (?2 IS NULL OR sql LIKE ?2 ESCAPE '\\')
                    AND (?3 IS NULL OR id < ?3)
+                   AND (?4 IS NULL OR source = ?4 OR (?4 = 'mcp' AND source = 'mcp-activity'))
+                   AND (?4 IS NOT NULL OR source <> 'mcp-activity')
+                   AND (?5 IS NULL OR database IS NULL OR database = '' OR database = ?5)
                  ORDER BY id DESC",
             )
             .map_err(db)?;
@@ -587,7 +1077,9 @@ impl AppDb {
                 params![
                     filter.profile_id.map(|id| id.to_string()),
                     pattern,
-                    filter.before_id
+                    filter.before_id,
+                    source,
+                    database
                 ],
                 |r| {
                     let profile_id: Option<String> = r.get(1)?;
@@ -620,6 +1112,17 @@ impl AppDb {
             }
         }
         Ok(out)
+    }
+
+    /// Clears MCP tool activity and SQL statements, without clearing editor history.
+    pub fn clear_mcp_history(&self) -> Result<u64, AppError> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM history WHERE source IN ('mcp', 'mcp-activity')",
+            [],
+        )
+        .map(|n| n as u64)
+        .map_err(|e| AppError::AppDb(e.to_string()))
     }
 
     /// Deletes the history older than `before` (RFC 3339), of one profile or of all: "Clear
@@ -925,7 +1428,21 @@ mod tests {
             list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             ["b-second", "a-first"]
         );
-        db.reorder_profiles(&[b.id, a.id]).unwrap();
+        let changed: HashSet<_> = db
+            .reorder_profiles(&[b.id, a.id])
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(changed, HashSet::from([a.id, b.id]));
+        assert!(db.reorder_profiles(&[b.id, a.id]).unwrap().is_empty());
+        assert!(
+            db.reorder_profiles(&[b.id, a.id, Uuid::new_v4()])
+                .unwrap()
+                .is_empty()
+        );
+        // A repeated id keeps its last position. Repeating the request is a no-op.
+        assert_eq!(db.reorder_profiles(&[b.id, a.id, a.id]).unwrap(), [a.id]);
+        assert!(db.reorder_profiles(&[b.id, a.id, a.id]).unwrap().is_empty());
         let list = db.list_profiles().unwrap();
         assert_eq!(list[0].id, b.id);
         assert_eq!(list[0].sort_order, 1);
@@ -939,6 +1456,198 @@ mod tests {
         );
         assert!(db.delete_profile(a.id).unwrap());
         assert!(db.get_profile(a.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn safe_mode_rejects_a_same_timestamp_rename_and_updates_only_its_fields() {
+        let db = AppDb::open_in_memory().unwrap();
+        let mut initial = profile("Original name");
+        initial.options.safe_mode = Some(SafeModeLevel::Safe);
+        initial.options.read_only = true;
+        initial.options.unknown.insert(
+            "futureOption".into(),
+            serde_json::json!(9_007_199_254_740_993_u64),
+        );
+        let expected = db.upsert_profile(&initial).unwrap();
+        let other = db.upsert_profile(&profile("Other connection")).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE profiles SET name = ?2,
+                   data = json_set(data, '$.name', ?2, '$.futureField', ?3)
+                 WHERE id = ?1",
+                params![expected.id.to_string(), "New name", "preserve"],
+            )
+        })
+        .unwrap();
+
+        let mut fresh = db.get_profile(expected.id).unwrap().unwrap();
+        assert_eq!(fresh.updated_at, expected.updated_at);
+        let error = db
+            .set_profile_safe_mode(&expected, SafeModeLevel::AlertNonSelect)
+            .unwrap_err();
+        assert_eq!(error.code(), "INVALID_INPUT");
+        assert_eq!(
+            error.to_string(),
+            "The connection changed. Review Safe Mode and try again."
+        );
+        assert_eq!(db.get_profile(expected.id).unwrap().unwrap(), fresh);
+
+        // Background launcher metadata may change while the dialog waits, and an unknown
+        // future value may have rounded when the renderer read it.
+        db.reorder_profiles(&[other.id, expected.id]).unwrap();
+        db.touch_last_connected(expected.id).unwrap();
+        fresh.options.unknown.insert(
+            "futureOption".into(),
+            serde_json::json!(9_007_199_254_740_992_u64),
+        );
+        let before = db.get_profile(expected.id).unwrap().unwrap();
+        let mut expected_json: serde_json::Value =
+            serde_json::from_str(&newer::raw_data(&db, expected.id)).unwrap();
+        let saved = db
+            .set_profile_safe_mode(&fresh, SafeModeLevel::AlertNonSelect)
+            .unwrap();
+        assert_eq!(saved.name, "New name");
+        assert_eq!(saved.sort_order, 2);
+        assert!(saved.last_connected_at.is_some());
+        assert!(saved.updated_at > before.updated_at);
+        expected_json["updatedAt"] = serde_json::json!(saved.updated_at);
+        expected_json["options"]["safeMode"] = serde_json::json!("alertNonSelect");
+        let actual: serde_json::Value =
+            serde_json::from_str(&newer::raw_data(&db, expected.id)).unwrap();
+        assert_eq!(actual, expected_json);
+        assert_eq!(db.get_profile(expected.id).unwrap().unwrap(), saved);
+    }
+
+    #[test]
+    fn safe_mode_keeps_temporary_profiles_but_does_not_revive_a_saved_or_promoted_profile() {
+        let db = AppDb::open_in_memory().unwrap();
+        let temporary = db.upsert_profile(&profile("Temporary")).unwrap();
+        let to_save = db.upsert_profile(&profile("Saved later")).unwrap();
+        db.mark_temporary_profile(temporary.id, true).unwrap();
+        db.mark_temporary_profile(to_save.id, true).unwrap();
+
+        let safe = db
+            .set_profile_safe_mode(&temporary, SafeModeLevel::Safe)
+            .unwrap();
+        assert!(safe.updated_at > temporary.updated_at);
+        assert_eq!(safe.options.safe_mode, Some(SafeModeLevel::Safe));
+        assert!(
+            db.set_profile_safe_mode(&temporary, SafeModeLevel::Silent)
+                .is_err()
+        );
+        assert_eq!(
+            db.temporary_profile_ids().unwrap(),
+            [temporary.id, to_save.id]
+        );
+
+        // An explicit save makes the recorded marker stale before the next list/prune.
+        let saved = db.upsert_profile(&to_save).unwrap();
+        db.set_profile_safe_mode(&saved, SafeModeLevel::Safe)
+            .unwrap();
+        let safe = db
+            .set_profile_safe_mode(&safe, SafeModeLevel::SafeNonSelect)
+            .unwrap();
+        assert_eq!(db.temporary_profile_ids().unwrap(), [temporary.id]);
+
+        db.mark_temporary_profile(temporary.id, false).unwrap();
+        db.set_profile_safe_mode(&safe, SafeModeLevel::Alert)
+            .unwrap();
+        assert!(db.temporary_profile_ids().unwrap().is_empty());
+        assert_eq!(db.list_profiles().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn safe_mode_rolls_back_if_its_temporary_profile_marker_cannot_be_updated() {
+        let db = AppDb::open_in_memory().unwrap();
+        let original = db.upsert_profile(&profile("Temporary")).unwrap();
+        db.mark_temporary_profile(original.id, true).unwrap();
+        let marked = db.get_setting(TEMPORARY_KEY).unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_marker_write BEFORE UPDATE ON settings
+                 BEGIN SELECT RAISE(ABORT, 'cannot advance marker'); END;",
+            )
+        })
+        .unwrap();
+
+        assert!(
+            db.set_profile_safe_mode(&original, SafeModeLevel::Safe)
+                .is_err()
+        );
+        assert_eq!(db.get_profile(original.id).unwrap(), Some(original));
+        assert_eq!(db.get_setting(TEMPORARY_KEY).unwrap(), marked);
+    }
+
+    #[test]
+    fn temporary_retirement_preserves_a_profile_saved_after_disconnect_checked_the_marker() {
+        let db = AppDb::open_in_memory().unwrap();
+        let promoted = db.upsert_profile(&profile("Promoted")).unwrap();
+        db.mark_temporary_profile(promoted.id, true).unwrap();
+        assert_eq!(db.temporary_profile_ids().unwrap(), [promoted.id]);
+
+        // An explicit connection form save can finish before the renderer clears its marker.
+        let saved = db.upsert_profile(&promoted).unwrap();
+        assert!(
+            db.retire_temporary_profile(promoted.id, None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.get_profile(promoted.id).unwrap(), Some(saved));
+        assert!(db.temporary_profile_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn startup_retirement_only_removes_the_temporary_revision_it_saw() {
+        let db = AppDb::open_in_memory().unwrap();
+        let original = db.upsert_profile(&profile("Earlier run")).unwrap();
+        let changed = db.upsert_profile(&profile("Changed")).unwrap();
+        db.mark_temporary_profile(original.id, true).unwrap();
+        db.mark_temporary_profile(changed.id, true).unwrap();
+        let startup = db.temporary_profile_revisions().unwrap();
+        let changed = db
+            .set_profile_safe_mode(&changed, SafeModeLevel::Safe)
+            .unwrap();
+        let new = db.upsert_profile(&profile("Opened at startup")).unwrap();
+        db.mark_temporary_profile(new.id, true).unwrap();
+
+        let removed: Vec<_> = startup
+            .into_iter()
+            .filter_map(|(id, revision)| db.retire_temporary_profile(id, Some(&revision)).unwrap())
+            .collect();
+        assert_eq!(removed.as_slice(), std::slice::from_ref(&original));
+        assert!(db.get_profile(original.id).unwrap().is_none());
+        assert_eq!(db.get_profile(changed.id).unwrap(), Some(changed.clone()));
+        assert_eq!(db.temporary_profile_ids().unwrap(), [changed.id, new.id]);
+    }
+
+    #[test]
+    fn resaving_an_unchanged_profile_advances_its_timestamp_even_if_the_clock_is_behind() {
+        let db = AppDb::open_in_memory().unwrap();
+        let p = db.upsert_profile(&profile("Connection")).unwrap();
+        let previous = (chrono::Utc::now() + chrono::TimeDelta::minutes(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE profiles SET updated_at = ?2,
+                   data = json_set(data, '$.updatedAt', ?2) WHERE id = ?1",
+                params![p.id.to_string(), previous],
+            )
+        })
+        .unwrap();
+        let before = db.get_profile(p.id).unwrap().unwrap();
+        let saved = db.upsert_profile(&before).unwrap();
+        assert!(saved.updated_at > before.updated_at);
+        let next = db.upsert_profile(&saved).unwrap();
+        assert!(next.updated_at > saved.updated_at);
+        let mut expected = before.clone();
+        expected.updated_at = next.updated_at.clone();
+        assert_eq!(next, expected);
+        assert_eq!(
+            db.set_profile_safe_mode(&before, SafeModeLevel::Safe)
+                .unwrap_err()
+                .code(),
+            "INVALID_INPUT"
+        );
     }
 
     /// A row a newer Tabler saved (a driver this build lacks): left out of the list, refused by
@@ -1135,6 +1844,93 @@ mod tests {
         assert!(!db.saved_queries_migrated().unwrap());
         db.mark_saved_queries_migrated().unwrap();
         assert!(db.saved_queries_migrated().unwrap());
+    }
+
+    #[test]
+    fn history_limits_rows_after_scoping_to_the_database() {
+        let db = AppDb::open_in_memory().unwrap();
+        let profile = Some(Uuid::new_v4());
+        db.insert_history(&[
+            entry(profile, "select 'original'", true),
+            NewHistoryEntry {
+                database: None,
+                ..entry(profile, "select 'legacy null'", true)
+            },
+            NewHistoryEntry {
+                database: Some(String::new()),
+                ..entry(profile, "select 'legacy empty'", true)
+            },
+            NewHistoryEntry {
+                database: Some("APP".into()),
+                ..entry(profile, "select 'distinct database'", true)
+            },
+            entry(Some(Uuid::new_v4()), "select 'another profile'", true),
+            NewHistoryEntry {
+                source: "mcp".into(),
+                ..entry(profile, "select 'mcp statement'", true)
+            },
+            NewHistoryEntry {
+                source: "mcp-activity".into(),
+                ..entry(profile, "mcp activity", true)
+            },
+        ])
+        .unwrap();
+        let newer = NewHistoryEntry {
+            database: Some("reporting".into()),
+            ..entry(profile, "select 'newer reporting rows'", true)
+        };
+        db.insert_history(&vec![newer; HISTORY_DEFAULT_LIMIT as usize])
+            .unwrap();
+        let unscoped = HistoryFilter {
+            profile_id: profile,
+            ..HistoryFilter::default()
+        };
+        let all = db.list_history(&unscoped).unwrap();
+        assert_eq!(all.len(), HISTORY_DEFAULT_LIMIT as usize);
+        assert!(
+            all.iter()
+                .all(|row| row.database.as_deref() == Some("reporting"))
+        );
+        assert_eq!(
+            db.list_history(&HistoryFilter {
+                database: Some(String::new()),
+                ..unscoped.clone()
+            })
+            .unwrap(),
+            all
+        );
+
+        let filter = HistoryFilter {
+            database: Some("app".into()),
+            ..unscoped
+        };
+        let sql_of =
+            |rows: Vec<HistoryEntry>| rows.into_iter().map(|row| row.sql).collect::<Vec<_>>();
+        let scoped = db.list_history(&filter).unwrap();
+        assert_eq!(
+            sql_of(scoped.clone()),
+            [
+                "select 'mcp statement'",
+                "select 'legacy empty'",
+                "select 'legacy null'",
+                "select 'original'"
+            ]
+        );
+        assert_eq!(
+            sql_of(db.list_mcp_history(&filter).unwrap()),
+            ["mcp activity", "select 'mcp statement'"]
+        );
+        assert_eq!(
+            sql_of(
+                db.list_history(&HistoryFilter {
+                    before_id: Some(scoped[2].id),
+                    limit: Some(1),
+                    ..filter
+                })
+                .unwrap()
+            ),
+            ["select 'original'"]
+        );
     }
 
     #[test]
@@ -1463,6 +2259,139 @@ mod tests {
             .map(|b| b.name)
             .collect();
         assert_eq!(names, ["everywhere", "only on other"]);
+    }
+
+    #[test]
+    fn connection_tags_reject_stale_catalog_without_writes() {
+        let db = AppDb::open_in_memory().unwrap();
+        let old = serde_json::json!([{ "name": "Lab", "color": "gray" }]);
+        let next = serde_json::json!([{ "name": "Studio", "color": "gray" }]);
+        assert_eq!(
+            db.save_connection_tags(&serde_json::Value::Null, &old, &[])
+                .unwrap(),
+            Some(vec![])
+        );
+        let mut conn = profile("Tagged");
+        conn.options.tag = Some(ConnectionTag::from_name("Lab"));
+        let conn = db.upsert_profile(&conn).unwrap();
+        let before = newer::raw_data(&db, conn.id);
+        let concurrent = serde_json::json!([{ "name": "Lab", "color": "blue" }]);
+        db.set_setting(CONNECTION_TAGS_SETTING, &concurrent)
+            .unwrap();
+
+        assert_eq!(
+            db.save_connection_tags(&old, &next, &[("Lab".into(), "Studio".into())])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_setting(CONNECTION_TAGS_SETTING).unwrap(),
+            Some(concurrent)
+        );
+        assert_eq!(newer::raw_data(&db, conn.id), before);
+    }
+
+    #[test]
+    fn connection_tags_rename_preserves_live_profile_fields_and_unknown_json() {
+        let db = AppDb::open_in_memory().unwrap();
+        let old = serde_json::json!([{ "name": "Lab", "color": "gray" }]);
+        let next = serde_json::json!([{ "name": "Studio", "color": "gray" }]);
+        db.set_setting(CONNECTION_TAGS_SETTING, &old).unwrap();
+        let mut conn = profile("Old profile name");
+        conn.options.tag = Some(ConnectionTag::from_name("Lab"));
+        let mut conn = db.upsert_profile(&conn).unwrap();
+        // Another edit after the tag dialog's catalog was read.
+        conn.name = "Edited elsewhere".into();
+        conn.options.read_only = true;
+        let conn = db.upsert_profile(&conn).unwrap();
+        db.with_conn(|db| {
+            db.execute(
+                "UPDATE profiles SET data = json_set(data,
+                   '$.futureField', 'keep this', '$.options.futureOption', 9007199254740993)
+                 WHERE id = ?1",
+                params![conn.id.to_string()],
+            )
+        })
+        .unwrap();
+        db.touch_last_connected(conn.id).unwrap();
+        let before = db.get_profile(conn.id).unwrap().unwrap();
+        let mut expected: serde_json::Value =
+            serde_json::from_str(&newer::raw_data(&db, conn.id)).unwrap();
+
+        assert_eq!(
+            db.save_connection_tags(&old, &next, &[("Lab".into(), "Studio".into())])
+                .unwrap(),
+            Some(vec![conn.id.to_string()])
+        );
+        let saved = db.get_profile(conn.id).unwrap().unwrap();
+        assert!(saved.updated_at > before.updated_at);
+        expected["updatedAt"] = serde_json::json!(saved.updated_at);
+        expected["options"]["tag"] = serde_json::json!("Studio");
+        let raw: serde_json::Value = serde_json::from_str(&newer::raw_data(&db, conn.id)).unwrap();
+        assert_eq!(raw, expected);
+        assert_eq!(db.get_setting(CONNECTION_TAGS_SETTING).unwrap(), Some(next));
+        assert_eq!(saved.name, "Edited elsewhere");
+        assert!(saved.options.read_only);
+        assert_eq!(saved.last_connected_at, before.last_connected_at);
+    }
+
+    #[test]
+    fn connection_tags_match_case_variants_and_skip_already_canonical_profiles() {
+        let db = AppDb::open_in_memory().unwrap();
+        let old = serde_json::json!([{ "name": "équipe", "color": "gray" }]);
+        let next = serde_json::json!([{ "name": "Équipe", "color": "blue" }]);
+        db.set_setting(CONNECTION_TAGS_SETTING, &old).unwrap();
+        let mut variant = profile("Variant");
+        variant.options.tag = Some(ConnectionTag::from_name("éQUIPE"));
+        let variant = db.upsert_profile(&variant).unwrap();
+        let mut canonical = profile("Canonical");
+        canonical.options.tag = Some(ConnectionTag::from_name("Équipe"));
+        let canonical = db.upsert_profile(&canonical).unwrap();
+        let mut builtin = profile("Built-in");
+        builtin.options.tag = Some(ConnectionTag::Production);
+        let builtin = db.upsert_profile(&builtin).unwrap();
+
+        assert_eq!(
+            db.save_connection_tags(&old, &next, &[("ÉQUIPE".into(), "équipe".into())])
+                .unwrap(),
+            Some(vec![variant.id.to_string()])
+        );
+        let saved = db.get_profile(variant.id).unwrap().unwrap();
+        assert_eq!(saved.options.tag, canonical.options.tag);
+        assert_eq!(db.get_profile(canonical.id).unwrap(), Some(canonical));
+        assert_eq!(db.get_profile(builtin.id).unwrap(), Some(builtin));
+    }
+
+    #[test]
+    fn connection_tags_roll_back_catalog_and_earlier_profiles_on_update_failure() {
+        let db = AppDb::open_in_memory().unwrap();
+        let old = serde_json::json!([{ "name": "Lab", "color": "gray" }]);
+        let next = serde_json::json!([{ "name": "Studio", "color": "gray" }]);
+        db.set_setting(CONNECTION_TAGS_SETTING, &old).unwrap();
+        let mut first = profile("First profile");
+        first.id = Uuid::from_u128(1);
+        first.options.tag = Some(ConnectionTag::from_name("Lab"));
+        let first = db.upsert_profile(&first).unwrap();
+        let mut second = profile("Blocked profile");
+        second.id = Uuid::from_u128(2);
+        second.options.tag = first.options.tag.clone();
+        let second = db.upsert_profile(&second).unwrap();
+        db.with_conn(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER reject_tag BEFORE UPDATE OF data ON profiles
+                 WHEN OLD.name = 'Blocked profile'
+                 BEGIN SELECT RAISE(ABORT, 'test profile update blocked'); END;",
+            )
+        })
+        .unwrap();
+
+        let err = db
+            .save_connection_tags(&old, &next, &[("Lab".into(), "Studio".into())])
+            .unwrap_err();
+        assert!(err.to_string().contains("test profile update blocked"));
+        assert_eq!(db.get_setting(CONNECTION_TAGS_SETTING).unwrap(), Some(old));
+        assert_eq!(db.get_profile(first.id).unwrap(), Some(first));
+        assert_eq!(db.get_profile(second.id).unwrap(), Some(second));
     }
 
     #[test]

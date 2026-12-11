@@ -232,18 +232,19 @@ export function collapseStep(
 }
 
 /**
- * → on a connection: the closed group whose header is next to it (right below it, else right above
- * it, with no other connection in between), so ← then → gets back to where it was. With no row
- * (everything closed), the first closed group. Null when there is nothing to open.
+ * → reopens the group just closed with ← if its header is still visible. Otherwise choose the
+ * closed group next to the connection (below first), or the first closed group when no row is shown.
  */
 export function expandStep(
   tree: ConnectionTree,
   collapsed: readonly string[],
   profileId: string | null,
+  justClosed?: string,
 ): string | null {
   const items = outlineItems(tree, collapsed);
   const closed = (x: OutlineItem | undefined) =>
     x?.kind === "group" && collapsed.includes(x.path) ? x.path : null;
+  if (justClosed && items.some((item) => closed(item) === justClosed)) return justClosed;
   if (profileId === null) return items.map(closed).find((g) => g !== null) ?? null;
   const i = rowIndex(items, profileId);
   if (i < 0) return null;

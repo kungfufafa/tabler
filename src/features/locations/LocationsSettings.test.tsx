@@ -1,9 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc } from "@/lib/ipc";
+import { ipc, type LocationInspection } from "@/lib/ipc";
 import { resetMockLocations } from "@/lib/ipc/mock/locations";
-import { resetPrefsForTests, setPref, usePrefsStore } from "@/stores/prefs";
+import { resetMockSettings } from "@/lib/ipc/mock/settings";
+import {
+  DEFAULT_PREFS,
+  PREFS_KEY,
+  resetPrefsForTests,
+  setPref,
+  usePrefsStore,
+} from "@/stores/prefs";
 import { LocationsHost } from "./LocationsHost";
 import { LocationsSettings } from "./LocationsSettings";
 import { locationPrompt } from "./model";
@@ -19,8 +26,16 @@ vi.mock("sonner", () => ({ toast }));
 
 function renderWith(ui: React.ReactNode) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
-  return qc;
+  return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
+}
+
+function holdInspection() {
+  let finish!: (value: LocationInspection) => void;
+  const result = new Promise<LocationInspection>((resolve) => {
+    finish = resolve;
+  });
+  const inspect = vi.spyOn(ipc.locations, "inspect").mockReturnValueOnce(result);
+  return { inspect, finish };
 }
 
 beforeEach(() => {
@@ -92,6 +107,98 @@ describe("Settings ▸ Locations", () => {
         description: "The folder does not exist.",
       }),
     );
+  });
+
+  it("holds a requested restart until the pending preference write succeeds", async () => {
+    resetMockSettings();
+    await ipc.settings.set(PREFS_KEY, DEFAULT_PREFS);
+    const current = await ipc.locations.get();
+    vi.spyOn(ipc.locations, "get").mockResolvedValue({
+      ...current,
+      pendingDataDir: "/Users/me/Dropbox/Tabler",
+    });
+    const restart = vi.spyOn(ipc.locations, "restart").mockResolvedValue(undefined);
+    const save = vi
+      .spyOn(ipc.settings, "compareAndSet")
+      .mockRejectedValueOnce(new Error("App database is temporarily unavailable"));
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    renderWith(<LocationsSettings />);
+    const restartButton = await screen.findByRole("button", { name: "Restart Now" });
+
+    vi.useFakeTimers();
+    try {
+      setPref("connectTimeout", 90);
+      await act(async () => {
+        fireEvent.click(restartButton);
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(restart).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith("Could not save preferences", expect.any(Object));
+      expect((await ipc.settings.get())[PREFS_KEY]).toMatchObject({
+        connectTimeout: DEFAULT_PREFS.connectTimeout,
+      });
+
+      await act(async () => {
+        fireEvent.click(restartButton);
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(restart).toHaveBeenCalledOnce();
+      expect((await ipc.settings.get())[PREFS_KEY]).toMatchObject({ connectTimeout: 90 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("accepts one folder choice until inspection ends and allows another after Cancel", async () => {
+    const { inspect, finish } = holdInspection();
+    const dataPath = "/Users/me/Dropbox/Tabler";
+    const queriesPath = "/Users/me/queries";
+    const pick = vi
+      .spyOn(window, "prompt")
+      .mockReturnValueOnce(dataPath)
+      .mockReturnValueOnce(queriesPath);
+    renderWith(<LocationsSettings />);
+    const [data, queries] = await screen.findAllByRole("button", { name: "Choose…" });
+    fireEvent.click(data!);
+    await waitFor(() => expect(inspect).toHaveBeenCalledWith("data", dataPath));
+    fireEvent.click(queries!);
+    expect(pick).toHaveBeenCalledOnce();
+
+    await act(async () =>
+      finish({ path: dataPath, isCurrent: false, hasData: false, queryFiles: 0, problem: null }),
+    );
+    const confirmation = await screen.findByRole("alertdialog");
+    expect(confirmation).toHaveTextContent(dataPath);
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(queries!);
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(queriesPath);
+  });
+
+  it("keeps a scheduled data folder change when its inspection finishes after leaving Locations", async () => {
+    const current = await ipc.locations.get();
+    const pendingDataDir = "/Users/me/Dropbox/Tabler";
+    vi.spyOn(ipc.locations, "get").mockResolvedValue({ ...current, pendingDataDir });
+    const { inspect, finish } = holdInspection();
+    const pick = vi.spyOn(window, "prompt").mockReturnValue(current.dataDir);
+    const change = vi.spyOn(ipc.locations, "setData");
+    const view = renderWith(<LocationsSettings />);
+    expect(await screen.findByText(`After a restart: ${pendingDataDir}`)).toBeVisible();
+    fireEvent.click(screen.getAllByRole("button", { name: "Choose…" })[0]!);
+    await waitFor(() => expect(inspect).toHaveBeenCalledWith("data", current.dataDir));
+    expect(pick).toHaveBeenCalledOnce();
+
+    view.unmount();
+    await act(async () =>
+      finish({
+        path: current.dataDir,
+        isCurrent: true,
+        hasData: true,
+        queryFiles: 0,
+        problem: null,
+      }),
+    );
+    expect(change).not.toHaveBeenCalled();
   });
 });
 

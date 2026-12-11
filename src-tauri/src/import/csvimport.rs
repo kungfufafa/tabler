@@ -11,7 +11,7 @@
 //! got imported).
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +39,10 @@ use super::csvread::{CsvReader, Record, RecordRead};
 use super::detect::{
     TypeGuess, created_value_problem, detect_delimiter, parse_bool, timestamp_in_utc,
 };
+use super::source_revision::{
+    FingerprintReader, SourceFingerprint, check_source_revision, open_source_file,
+    preview_source_path, source_stamp,
+};
 use super::text::{CountingReader, Utf8Reader, detect_encoding, is_utf8_prefix};
 
 /// Data rows the preview shows.
@@ -60,29 +64,24 @@ pub(crate) fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn open_file(path: &str) -> Result<(File, u64), AppError> {
-    let p = Path::new(path);
-    if !p.is_absolute() {
-        return Err(AppError::InvalidInput(
-            "the file path must be absolute".into(),
-        ));
-    }
-    let file = File::open(p).map_err(|e| AppError::Io(format!("cannot open \"{path}\": {e}")))?;
-    let meta = file.metadata()?;
-    if meta.is_dir() {
-        return Err(AppError::InvalidInput(format!("\"{path}\" is a folder")));
+pub(crate) fn open_import_source(
+    path: &str,
+    expected: Option<&str>,
+) -> Result<(File, u64), AppError> {
+    let (mut file, meta) = open_source_file(path, expected.map(|_| AppError::ImportSourceChanged))?;
+    if let Some(expected) = expected {
+        check_source_revision(&mut file, &meta, expected, AppError::ImportSourceChanged)?;
     }
     Ok((file, meta.len()))
 }
 
 fn quote_byte(quote: &str) -> Result<u8, AppError> {
-    match quote {
-        "\"" => Ok(b'"'),
-        "'" => Ok(b'\''),
-        // The export's "Space" quote: every value between spaces (a space inside is doubled).
-        " " => Ok(b' '),
+    let mut chars = quote.chars();
+    match (chars.next(), chars.next()) {
+        // TablePlus permits a custom quote character. Space is also a built-in option.
+        (Some(c), None) if c.is_ascii_graphic() || c == ' ' => Ok(c as u8),
         _ => Err(AppError::InvalidInput(
-            "the CSV quote must be \", ' or a space".into(),
+            "the CSV quote must be one printable ASCII character".into(),
         )),
     }
 }
@@ -100,64 +99,57 @@ fn delimiter_byte(delimiter: &str, quote: u8) -> Result<u8, AppError> {
     }
 }
 
-/// The start of the file, for detection.
-pub(crate) fn sniff(path: &str) -> Result<Vec<u8>, AppError> {
-    let (file, _) = open_file(path)?;
+/// Reads the start of an open file for detection. The reader replays these exact bytes.
+pub(crate) fn sniff(file: &mut File) -> Result<Vec<u8>, AppError> {
     let mut sample = Vec::with_capacity(SNIFF_BYTES);
     file.take(SNIFF_BYTES as u64).read_to_end(&mut sample)?;
     Ok(sample)
 }
 
 /// Resolves the format's open choices (delimiter, encoding) from the start of the file.
-pub fn resolve_format(path: &str, format: &CsvFormat) -> Result<(u8, u8, TextEncoding), AppError> {
+fn resolve_format(sample: &[u8], format: &CsvFormat) -> Result<(u8, u8, TextEncoding), AppError> {
     let quote = quote_byte(&format.quote)?;
-    let sample = if format.encoding.is_none() || format.delimiter.is_none() {
-        Some(sniff(path)?)
-    } else {
-        None
-    };
-    let encoding = match format.encoding {
-        Some(e) => e,
-        None => detect_encoding(sample.as_deref().unwrap_or_default()),
-    };
+    let encoding = format.encoding.unwrap_or_else(|| detect_encoding(sample));
     let delimiter = match &format.delimiter {
         Some(d) => delimiter_byte(d, quote)?,
         None => {
-            let raw = sample.unwrap_or_default();
-            let cut = raw.len() >= SNIFF_BYTES;
+            let cut = sample.len() >= SNIFF_BYTES;
             let mut text = String::new();
-            Utf8Reader::new(raw.as_slice(), encoding)
+            Utf8Reader::new(sample, encoding)
                 .read_to_string(&mut text)
                 .or_else(|_| {
                     // A cut or invalid UTF-8 sample: detect on what decodes.
-                    text = String::from_utf8_lossy(&raw).into_owned();
+                    text = String::from_utf8_lossy(sample).into_owned();
                     Ok::<usize, std::io::Error>(0)
                 })?;
             detect_delimiter(&text, quote, cut)
         }
     };
+    if delimiter == quote {
+        return Err(AppError::InvalidInput(
+            "the CSV delimiter and quote must be different".into(),
+        ));
+    }
     Ok((delimiter, quote, encoding))
 }
 
-type FileReader = CsvReader<BufReader<Utf8Reader<CountingReader<File>>>>;
-
-fn open_reader(
-    path: &str,
+fn csv_reader<R: Read>(
+    input: R,
     delimiter: u8,
     quote: u8,
     encoding: TextEncoding,
-    bytes: Arc<AtomicU64>,
-) -> Result<(FileReader, u64), AppError> {
-    let (file, size) = open_file(path)?;
-    let decoded = Utf8Reader::new(CountingReader::new(file, bytes), encoding);
-    Ok((
-        CsvReader::new(
-            BufReader::with_capacity(FILE_BUFFER, decoded),
-            delimiter,
-            quote,
-        ),
-        size,
-    ))
+    format: &CsvFormat,
+) -> Result<CsvReader<BufReader<Utf8Reader<R>>>, AppError> {
+    let reader = CsvReader::new(
+        BufReader::with_capacity(FILE_BUFFER, Utf8Reader::new(input, encoding)),
+        delimiter,
+        quote,
+    );
+    if format.include_blank_lines == Some(true) {
+        reader.include_single_column_blank_lines(format.header)
+    } else {
+        Ok(reader)
+    }
 }
 
 fn column_name(header: Option<&Record>, i: usize) -> String {
@@ -170,23 +162,22 @@ fn column_name(header: Option<&Record>, i: usize) -> String {
 
 /// Reads the preview (blocking: call it off the async workers).
 pub fn preview_csv(path: &str, format: &CsvFormat) -> Result<CsvPreview, AppError> {
-    let (delimiter, quote, encoding) = resolve_format(path, format)?;
-    if encoding == TextEncoding::Utf8 && format.encoding.is_some() {
+    let (mut file, meta) = open_source_file(path, None)?;
+    let stamp = source_stamp(&meta)?;
+    let prefix = sniff(&mut file)?;
+    let (delimiter, quote, encoding) = resolve_format(&prefix, format)?;
+    if format.encoding == Some(TextEncoding::Utf8) && !is_utf8_prefix(&prefix) {
         // An explicit UTF-8 on a file that is not: say so now rather than at some row.
-        let sample = sniff(path)?;
-        if !is_utf8_prefix(&sample) {
-            return Err(AppError::InvalidInput(
-                "the file is not valid UTF-8: choose its encoding".into(),
-            ));
-        }
+        return Err(AppError::InvalidInput(
+            "the file is not valid UTF-8: choose its encoding".into(),
+        ));
     }
-    let (mut reader, size) = open_reader(
-        path,
-        delimiter,
-        quote,
-        encoding,
-        Arc::new(AtomicU64::new(0)),
-    )?;
+    let mut fingerprint = SourceFingerprint::new();
+    let input = FingerprintReader {
+        inner: prefix.as_slice().chain(&mut file),
+        fingerprint: &mut fingerprint,
+    };
+    let mut reader = csv_reader(input, delimiter, quote, encoding, format)?;
     let header = if format.header {
         reader.next_record()?
     } else {
@@ -200,6 +191,11 @@ pub fn preview_csv(path: &str, format: &CsvFormat) -> Result<CsvPreview, AppErro
         }
     }
     let more = sample.len() > PREVIEW_ROWS || reader.next_record()?.is_some();
+    drop(reader);
+    if source_stamp(&file.metadata()?)? != stamp {
+        return Err(AppError::ImportSourceChanged);
+    }
+    let source_revision = Some(fingerprint.revision(&stamp));
     let width = sample
         .iter()
         .map(|r| r.fields.len())
@@ -240,11 +236,13 @@ pub fn preview_csv(path: &str, format: &CsvFormat) -> Result<CsvPreview, AppErro
         })
         .collect();
     Ok(CsvPreview {
-        path: path.to_string(),
+        path: preview_source_path(path, &file).unwrap_or_else(|| path.to_owned()),
         file_name: file_name(Path::new(path)),
-        size,
+        size: meta.len(),
         delimiter: (delimiter as char).to_string(),
         encoding,
+        source_revision,
+        source_header: header.map(|record| record.fields.into_iter().map(|f| f.text).collect()),
         columns,
         rows,
         sampled_rows: sample.len() as u32,
@@ -671,13 +669,24 @@ async fn import_in_chunks(
     chunk_cells: usize,
 ) -> Result<CsvImportReport, AppError> {
     let plan = plan(session.core_dialect(Feature::ImportCsv)?, req, meta)?;
-    let open = |bytes: Arc<AtomicU64>| {
-        let (delimiter, quote, encoding) = resolve_format(&req.path, &req.format)?;
-        let (reader, total) = open_reader(&req.path, delimiter, quote, encoding, bytes)?;
+    let path = req.path.clone();
+    let expected = req.source_revision.clone();
+    let format = req.format.clone();
+    let open = move |bytes: Arc<AtomicU64>| {
+        let (mut file, total) = open_import_source(&path, expected.as_deref())?;
+        let prefix = if format.encoding.is_none() || format.delimiter.is_none() {
+            sniff(&mut file)?
+        } else {
+            Vec::new()
+        };
+        let (delimiter, quote, encoding) = resolve_format(&prefix, &format)?;
+        let input = CountingReader::new(Cursor::new(prefix).chain(file), bytes);
+        let reader = csv_reader(input, delimiter, quote, encoding, &format)?;
         Ok((Box::new(reader) as Box<dyn RecordRead>, total))
     };
     let input = RecordInput {
         header: req.format.header,
+        expected_header: req.expected_header.as_deref(),
         empty_as_null: req.empty_as_null,
     };
     import_records(
@@ -695,9 +704,11 @@ async fn import_in_chunks(
 
 /// How the records of an import's source are read.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RecordInput {
+pub(crate) struct RecordInput<'a> {
     /// The first record is a header (skipped; it sets the width every record must have).
     pub header: bool,
+    /// An approved CSV header to check before the import can write anything.
+    pub expected_header: Option<&'a [String]>,
     /// An unquoted empty field is NULL.
     pub empty_as_null: bool,
 }
@@ -709,8 +720,8 @@ pub(crate) async fn import_records(
     session: &dyn DbSession,
     plan: Plan,
     meta: Option<&TableMeta>,
-    input: RecordInput,
-    open: impl FnOnce(Arc<AtomicU64>) -> Result<(Box<dyn RecordRead>, u64), AppError>,
+    input: RecordInput<'_>,
+    open: impl FnOnce(Arc<AtomicU64>) -> Result<(Box<dyn RecordRead>, u64), AppError> + Send + 'static,
     mut progress: impl FnMut(CsvImportProgress) + Send,
     cancel: CancellationToken,
     chunk_cells: usize,
@@ -749,11 +760,46 @@ pub(crate) async fn import_records(
     let narrowing = Narrowing::for_caps(&caps);
     let bytes = Arc::new(AtomicU64::new(0));
     let read_count = Arc::new(AtomicU64::new(0));
-    let (reader, total_bytes) = open(bytes.clone())?;
+    let counter = bytes.clone();
+    let (mut reader, total_bytes) = tokio::task::spawn_blocking(move || open(counter))
+        .await
+        .map_err(|e| AppError::internal(format!("import reader failed: {e}")))??;
+    let width = if let Some(expected) = input.expected_header {
+        // Check and consume the header on the reader that will import the rows. MySQL can
+        // create the destination before reading its first chunk.
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        if !input.header {
+            return Err(AppError::CsvHeaderChanged);
+        }
+        let (checked_reader, header) = tokio::task::spawn_blocking(move || {
+            let header = reader.next_record();
+            (reader, header)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("import reader failed: {e}")))?;
+        reader = checked_reader;
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        if !header?.is_some_and(|header| {
+            header
+                .fields
+                .iter()
+                .map(|field| field.text.as_str())
+                .eq(expected.iter().map(String::as_str))
+        }) {
+            return Err(AppError::CsvHeaderChanged);
+        }
+        Some((expected.len(), "the header has"))
+    } else {
+        None
+    };
     let mut source = Some(Source {
         reader,
-        header_pending: input.header,
-        width: None,
+        header_pending: input.header && width.is_none(),
+        width,
         next_row: 1,
     });
 
@@ -762,6 +808,7 @@ pub(crate) async fn import_records(
         rows_read: 0,
         single_transaction: true,
         created_table: false,
+        canonical_target: None,
         cancelled: false,
         failure: None,
         rows_skipped: 0,
@@ -785,6 +832,9 @@ pub(crate) async fn import_records(
     if dialect == Dialect::Mysql
         && let Some(sql) = create_in_tx.take()
     {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
         session.execute(&sql, &[]).await?;
         report.created_table = true;
     }
@@ -885,9 +935,16 @@ pub(crate) async fn import_records(
         emit(&mut progress, ImportPhase::Writing, report.rows_imported);
         // SQLite reports no statement index: keep the statements to find the failing one.
         let kept = (dialect == Dialect::Sqlite).then(|| statements.clone());
-        let attempt = session.transaction(statements).await;
+        let attempt = session.import_transaction(&plan.table, statements).await;
         match attempt {
-            Ok(_) => {
+            Ok(canonical_target) => {
+                if rows > 0 {
+                    if report.rows_imported == 0 {
+                        report.canonical_target = canonical_target;
+                    } else if report.canonical_target != canonical_target {
+                        report.canonical_target = None;
+                    }
+                }
                 report.rows_imported += rows;
                 utc += chunk.utc;
                 if created_here {
@@ -973,7 +1030,10 @@ pub(crate) async fn import_with_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::FakeSession;
+    use crate::types::caps::SessionCaps;
     use crate::types::import::{ImportColumnDef, InsertMode};
+    use crate::types::profile::Driver;
     use std::io::Write;
 
     fn write(dir: &Path, name: &str, bytes: &[u8]) -> String {
@@ -988,6 +1048,7 @@ mod tests {
             quote: "\"".into(),
             encoding: None,
             header,
+            include_blank_lines: None,
         }
     }
 
@@ -1073,6 +1134,7 @@ mod tests {
             quote: " ".into(),
             encoding: Some(TextEncoding::Utf8),
             header: true,
+            include_blank_lines: None,
         };
         let p = preview_csv(&path, &spaced).unwrap();
         let names: Vec<&str> = p.columns.iter().map(|c| c.name.as_str()).collect();
@@ -1084,13 +1146,23 @@ mod tests {
                 vec![Some("2".into()), Some(String::new()), Some("x,y".into())],
             ]
         );
-        // The quote cannot be the delimiter; anything but `"`, `'` and a space is refused.
+        // The quote cannot be the delimiter.
         let mut same = spaced.clone();
         same.delimiter = Some(" ".into());
         assert!(preview_csv(&path, &same).is_err());
-        let mut other = spaced;
-        other.quote = "x".into();
-        assert!(preview_csv(&path, &other).is_err());
+        let custom_path = write(dir.path(), "custom.csv", b"id,note\n1,xwith,comma x\n");
+        let custom = CsvFormat {
+            delimiter: Some(",".into()),
+            quote: "x".into(),
+            encoding: Some(TextEncoding::Utf8),
+            header: true,
+            include_blank_lines: None,
+        };
+        let p = preview_csv(&custom_path, &custom).unwrap();
+        assert_eq!(
+            p.rows,
+            vec![vec![Some("1".into()), Some("with,comma ".into())]]
+        );
     }
 
     fn request(path: &str, target: ImportTarget, mapping: &[Option<&str>]) -> CsvImportRequest {
@@ -1102,12 +1174,111 @@ mod tests {
                 quote: "\"".into(),
                 encoding: Some(TextEncoding::Utf8),
                 header: true,
+                include_blank_lines: None,
             },
+            expected_header: None,
+            source_revision: None,
             target,
             mapping: mapping.iter().map(|m| m.map(str::to_string)).collect(),
             empty_as_null: true,
             mode: InsertMode::StopOnError,
         }
+    }
+
+    #[test]
+    fn preview_preserves_decoded_header_fields_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(
+            dir.path(),
+            "rows.csv",
+            b"\" name \",,\"last, first\"\nAda,,Zed\n",
+        );
+        let mut headed = format(true);
+        headed.delimiter = Some(",".into());
+        let p = preview_csv(&path, &headed).unwrap();
+        assert_eq!(
+            p.source_header.unwrap(),
+            [" name ", "", "last, first"].map(str::to_owned)
+        );
+        headed.header = false;
+        assert!(preview_csv(&path, &headed).unwrap().source_header.is_none());
+    }
+
+    #[tokio::test]
+    async fn changed_or_missing_header_avoids_mysql_autocommit_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "rows.csv", b"id,name\n1,Ada\n");
+        let mut req = request(
+            &path,
+            ImportTarget::Create {
+                table: TableRef::new(None, "markers"),
+                columns: vec![
+                    created("id", ImportType::Integer),
+                    created("name", ImportType::Text),
+                ],
+            },
+            &[Some("id"), Some("name")],
+        );
+        req.expected_header = preview_csv(&path, &req.format).unwrap().source_header;
+        assert!(req.expected_header.is_some());
+        let session = FakeSession::new(SessionCaps::core(Driver::Mysql, Dialect::Mysql, None));
+        for replacement in [b"name,id\nAda,1\n".as_slice(), b"".as_slice()] {
+            write(dir.path(), "rows.csv", replacement);
+            let error = run_csv_import(&session, &req, None, |_| {}, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "CSV_HEADER_CHANGED");
+        }
+        assert!(session.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_while_opening_input_avoids_mysql_autocommit_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "rows.csv", b"id\n1\n");
+        let req = request(
+            &path,
+            ImportTarget::Create {
+                table: TableRef::new(None, "markers"),
+                columns: vec![created("id", ImportType::Integer)],
+            },
+            &[Some("id")],
+        );
+        let session = FakeSession::new(SessionCaps::core(Driver::Mysql, Dialect::Mysql, None));
+        let cancel = CancellationToken::new();
+        let cancel_opening = cancel.clone();
+        let result = import_records(
+            &session,
+            plan(Dialect::Mysql, &req, None).unwrap(),
+            None,
+            RecordInput {
+                header: true,
+                expected_header: None,
+                empty_as_null: true,
+            },
+            move |bytes| {
+                let (file, total) = open_import_source(&path, None)?;
+                let reader = csv_reader(
+                    CountingReader::new(file, bytes),
+                    b',',
+                    b'"',
+                    TextEncoding::Utf8,
+                    &format(true),
+                )?;
+                cancel_opening.cancel();
+                Ok((Box::new(reader), total))
+            },
+            |_| {},
+            cancel.clone(),
+            CHUNK_CELLS,
+        )
+        .await;
+        assert!(
+            session.calls().is_empty(),
+            "sent SQL: {:?}",
+            session.calls()
+        );
+        assert!(matches!(result, Err(AppError::Cancelled)));
     }
 
     #[test]
@@ -1317,15 +1488,15 @@ mod tests {
     fn reader_over(text: &str) -> CsvReader<BufReader<Utf8Reader<CountingReader<File>>>> {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "r.csv", text.as_bytes());
-        let (reader, _) = open_reader(
-            &path,
+        let (file, _) = open_import_source(&path, None).unwrap();
+        csv_reader(
+            CountingReader::new(file, Arc::new(AtomicU64::new(0))),
             b',',
             b'"',
             TextEncoding::Utf8,
-            Arc::new(AtomicU64::new(0)),
+            &format(false),
         )
-        .unwrap();
-        reader
+        .unwrap()
     }
 
     #[test]

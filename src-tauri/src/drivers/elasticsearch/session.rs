@@ -11,7 +11,7 @@
 //! running search on the server); a console run also cancels the tasks its requests started
 //! (found by its `x-opaque-id`), which closing the connection does not stop.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,7 +39,7 @@ use crate::types::caps::{
     RawFilter, SchemaMode, SessionCaps, TxMode,
 };
 use crate::types::driver::ReadOnlyMode;
-use crate::types::mutate::{ApplyRequest, ApplyResult, RowResult};
+use crate::types::mutate::{ApplyRequest, ApplyResult, RowResult, StagedChange};
 use crate::types::profile::Driver;
 use crate::types::query::StatementKind;
 use crate::types::schema::{
@@ -56,6 +56,7 @@ use super::json::{self, Json};
 use super::params::ElasticParams;
 use super::processes;
 use super::reply::{self, Grid};
+use super::source_shape::{SourceShape, SourceShapes, SourceVersion, ancestors};
 use super::values;
 
 const DRIVER: Driver = Driver::Elasticsearch;
@@ -90,6 +91,7 @@ pub struct EsSession {
     /// The 6.x mapping type of each target (`_doc`, `doc`…), read with its structure.
     types: Mutex<HashMap<String, Option<String>>>,
     targets: Mutex<HashMap<String, TargetInfo>>,
+    source_shapes: Mutex<SourceShapes>,
     runs: AtomicU64,
 }
 
@@ -113,6 +115,7 @@ impl EsSession {
             trace,
             types: Mutex::new(HashMap::new()),
             targets: Mutex::new(HashMap::new()),
+            source_shapes: Mutex::default(),
             runs: AtomicU64::new(0),
         }
     }
@@ -616,7 +619,7 @@ impl TableSource for EsSession {
         let started = Instant::now();
         let target = check_target(&meta.table.name)?;
         let fields = Self::mapped_fields(meta);
-        let columns: Vec<ColumnMeta> = match &req.columns {
+        let mut columns: Vec<ColumnMeta> = match &req.columns {
             Some(names) => meta
                 .columns
                 .iter()
@@ -657,6 +660,30 @@ impl TableSource for EsSession {
                     .await
             })
             .await?;
+        if req.columns.is_none() {
+            let mapped: HashSet<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+            let parents: HashSet<&str> = mapped.iter().flat_map(|name| ancestors(name)).collect();
+            let mut arrays = BTreeSet::new();
+            let mut shapes = self.source_shapes.lock().unwrap_or_else(|p| p.into_inner());
+            for hit in &page.hits {
+                let Some(source @ Json::Obj(_)) = hit.get("_source") else {
+                    continue;
+                };
+                let shape = SourceShape::from_source(source);
+                arrays.extend(
+                    shape
+                        .array_paths()
+                        .filter(|path| parents.contains(path) && !mapped.contains(path))
+                        .map(str::to_owned),
+                );
+                if let Some(version) = SourceVersion::from_hit(hit) {
+                    shapes.record(version, shape);
+                }
+            }
+            for name in arrays {
+                columns.push(catalog::array_column(&name, columns.len() as u32 + 1));
+            }
+        }
         let rows = values::hit_rows(&page.hits, &columns);
         Ok(BrowsePage {
             columns,
@@ -832,6 +859,23 @@ impl NativeSession for EsSession {
                 .and_then(Json::as_str)
             {
                 check_target(index)?;
+            }
+        }
+        let shapes = self.source_shapes.lock().unwrap_or_else(|p| p.into_inner());
+        for change in &req.changes {
+            if let StagedChange::Update {
+                key: RowKey::Pk(key),
+                changes,
+                ..
+            } = change
+            {
+                let mut paths = changes.keys().filter(|name| name.contains('.')).peekable();
+                if paths.peek().is_some() {
+                    let version = SourceVersion::from_key(target, key);
+                    for path in paths {
+                        shapes.check_path(version.as_ref(), path)?;
+                    }
+                }
             }
         }
         Ok(NativePlan {

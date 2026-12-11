@@ -37,6 +37,8 @@ export interface WindowFrame {
   y: number;
   width: number;
   height: number;
+  /** Scale at the saved position. Older frames use the current window's scale. */
+  scaleFactor?: number;
 }
 
 /**
@@ -48,10 +50,9 @@ export interface SavedShape {
   shape: WindowShape;
   frame: WindowFrame | null;
   /**
-   * The workspace shape is maximized (zoomed on macOS; kept current while it is the workspace
-   * window, `rememberMaximized`, and remembered while it is the Welcome window). On Windows the
-   * window-state plugin does not maximize the main window itself: a maximized window cannot be
-   * un-maximized while hidden without showing it.
+   * Whether the workspace is maximized (zoomed on macOS) is kept with its last restored frame.
+   * On Windows the window-state plugin does not maximize the main window itself: a maximized
+   * window cannot be un-maximized while hidden without showing it.
    */
   maximized?: boolean;
 }
@@ -70,14 +71,15 @@ export type Reshape =
 
 /**
  * The window takes the shape `to`; `current` is where it is now and `maximized` whether it was
- * maximized. Leaving the workspace shape remembers both, coming back to it returns them. A window
- * that never took a shape is a workspace window (the configured size).
+ * maximized, if that state could be read from the workspace. Leaving the workspace shape remembers
+ * both, coming back to it returns them. A window that never took a shape is a workspace window
+ * (the configured size).
  */
 export function planReshape(
   saved: SavedShape | null,
   to: WindowShape,
   current: WindowFrame | null,
-  maximized = false,
+  maximized?: boolean,
 ): { saved: SavedShape; change: Reshape } {
   const from = saved?.shape ?? "workspace";
   const kept = saved?.frame ?? null;
@@ -85,7 +87,7 @@ export function planReshape(
   const flag = (on: boolean) => (on ? { maximized: true } : {});
   if (from === "workspace" && to === "welcome")
     return {
-      saved: { shape: to, frame: current ?? kept, ...flag(maximized || wasMaximized) },
+      saved: { shape: to, frame: current ?? kept, ...flag(maximized ?? wasMaximized) },
       change: { kind: "toWelcome" },
     };
   if (from === "welcome" && to === "workspace")
@@ -96,32 +98,46 @@ export function planReshape(
   return { saved: { shape: to, frame: kept, ...flag(wasMaximized) }, change: { kind: "keep" } };
 }
 
-/**
- * The workspace window was maximized (zoomed) or restored by the user. Kept only while the window
- * is remembered as a workspace window (a reshape to Welcome records it itself).
- */
-export function rememberMaximized(label: string, maximized: boolean): void {
+/** Whether the frame can be a workspace window's, including on its next restore. */
+export const fitsWorkspace = (frame: WindowFrame | null): frame is WindowFrame =>
+  frame !== null &&
+  frame.width >= WORKSPACE_SIZE.minWidth &&
+  frame.height >= WORKSPACE_SIZE.minHeight;
+
+/** Persists settled workspace geometry while keeping the last restored frame when maximized. */
+export function rememberWorkspaceGeometry(
+  label: string,
+  maximized: boolean,
+  frame: WindowFrame | null = null,
+): void {
   const saved = loadSavedShape(label);
   if (saved && saved.shape !== "workspace") return;
-  if ((saved?.maximized === true) === maximized) return;
-  const { maximized: _, ...rest } = saved ?? { shape: "workspace" as const, frame: null };
-  storeSavedShape(label, maximized ? { ...rest, maximized } : rest);
+  const previous = saved?.frame ?? null;
+  const next = !maximized && fitsWorkspace(frame) ? frame : previous;
+  const unchanged =
+    next === previous ||
+    (next?.x === previous?.x &&
+      next?.y === previous?.y &&
+      next?.width === previous?.width &&
+      next?.height === previous?.height &&
+      next?.scaleFactor === previous?.scaleFactor);
+  if ((saved?.maximized === true) === maximized && unchanged) return;
+  storeSavedShape(label, { shape: "workspace", frame: next, ...(maximized && { maximized }) });
 }
 
 /**
- * The shape the window should have (null: not known yet, leave it). A window with a connection,
- * or one about to open some (the startup restore, a handed-over connection), or with the
- * standalone SQL Viewer up is a workspace window; one with nothing is the Welcome window, once
- * the startup has decided there is nothing to open.
+ * The shape the window should have (null while undecided). An active workspace, startup restore,
+ * handed-over connection or standalone SQL Viewer uses the workspace frame. Welcome uses its
+ * compact frame once startup has settled.
  */
 export function desiredShape(s: {
-  connections: number;
+  workspaceActive: boolean;
   opening: boolean;
   decided: boolean;
   /** Something that needs the room of a workspace window without a connection. */
   roomy?: boolean;
 }): WindowShape | null {
-  if (s.connections > 0 || s.opening || s.roomy) return "workspace";
+  if (s.workspaceActive || s.opening || s.roomy) return "workspace";
   return s.decided ? "welcome" : null;
 }
 
@@ -142,7 +158,13 @@ function parseFrame(raw: unknown): WindowFrame | null {
   const f = raw as Record<string, unknown>;
   if (!isNumber(f.x) || !isNumber(f.y) || !isNumber(f.width) || !isNumber(f.height)) return null;
   if (f.width < 200 || f.height < 200) return null;
-  return { x: f.x, y: f.y, width: f.width, height: f.height };
+  return {
+    x: f.x,
+    y: f.y,
+    width: f.width,
+    height: f.height,
+    ...(isNumber(f.scaleFactor) && f.scaleFactor > 0 ? { scaleFactor: f.scaleFactor } : {}),
+  };
 }
 
 /** What is remembered of the window `label` (null: nothing, or not readable). */
@@ -187,6 +209,8 @@ interface WindowShapeState {
   decided: boolean;
   /** The startup is opening workspaces: the window is a workspace window meanwhile. */
   opening: boolean;
+  /** A destination is waiting for a moved tab's ownership to be confirmed. */
+  preparingTabMove: boolean;
   /** Connections being opened from a file or link (`linkOpening`): a workspace window meanwhile. */
   linking: number;
   setShape: (shape: WindowShape | null) => void;
@@ -196,6 +220,7 @@ export const useWindowShape = create<WindowShapeState>()((set) => ({
   shape: null,
   decided: false,
   opening: false,
+  preparingTabMove: false,
   linking: 0,
   setShape: (shape) => set({ shape }),
 }));

@@ -32,6 +32,7 @@ pub const SORT_PREFIX: &str = "sort: ";
 
 /// Elasticsearch's default `index.max_result_window`.
 pub const DEFAULT_RESULT_WINDOW: u64 = 10_000;
+pub const ARRAY_COLUMN_TYPE: &str = "array";
 
 /// The value kind of a mapping type.
 pub fn kind_of(es_type: &str) -> ValueKind {
@@ -351,6 +352,13 @@ fn column(name: &str, es_type: &str, nullable: bool) -> ColumnMeta {
         extra: None,
         base_type: None,
     }
+}
+
+pub fn array_column(name: &str, ordinal: u32) -> ColumnMeta {
+    let mut column = column(name, ARRAY_COLUMN_TYPE, true);
+    column.ordinal = ordinal;
+    column.extra = Some("not sortable".into());
+    column
 }
 
 /// The settings Tabler reads from `GET /<index>/_settings?flat_settings=true`.

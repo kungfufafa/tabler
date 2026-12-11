@@ -71,11 +71,22 @@ function tokenValue(token: PatternToken, ctx: PatternContext): string {
 
 const TOKEN_NAMES = new Set<string>(PATTERN_TOKENS.map((t) => t.token));
 const isToken = (name: string): name is PatternToken => TOKEN_NAMES.has(name);
+const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?=\.|$)/i;
 
-/** A value as one file-name part: no path separators, colons or control characters. */
-export function sanitizeValue(value: string): string {
+function escapeFileNamePart(value: string): string {
   // eslint-disable-next-line no-control-regex
-  return value.replace(/[/:\\\u0000-\u001f\u007f]/g, "_").trim();
+  return value.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, "_").trim();
+}
+
+function escapeDeviceName(name: string): string {
+  return WINDOWS_DEVICE_NAME.test(name) ? `_${name}` : name;
+}
+
+/** Escape a value that will be followed by Sync's underscore and timestamp. */
+export function sanitizeValue(value: string): string {
+  const name = escapeFileNamePart(value);
+  // The timestamp makes a bare device name safe, even though a dot before it preserves the stem.
+  return name.includes(".") ? escapeDeviceName(name) : name;
 }
 
 type Part = { literal: string } | { value: string };
@@ -88,7 +99,7 @@ function parts(pattern: string, ctx: PatternContext): Part[] {
     const name = m[1]!;
     if (!isToken(name)) continue; // Unknown `{…}` stays as typed.
     if (m.index > last) out.push({ literal: pattern.slice(last, m.index) });
-    out.push({ value: sanitizeValue(tokenValue(name, ctx)) });
+    out.push({ value: escapeFileNamePart(tokenValue(name, ctx)) });
     last = m.index + m[0].length;
   }
   if (last < pattern.length) out.push({ literal: pattern.slice(last) });
@@ -98,11 +109,10 @@ function parts(pattern: string, ctx: PatternContext): Part[] {
 const SEPARATOR = /[-_ .]/;
 
 /**
- * Renders `pattern` into a relative path without extension. An empty token also drops the
- * separator after it (or before it, at the end), so `{tag}_{database}` without a tag gives
- * `app`, not `_app`. Empty, `.` and `..` folder names are dropped; never empty (`backup`).
+ * An empty token drops the separator after it (or before it, at the end), so
+ * `{tag}_{database}` without a tag gives `app`. Empty, `.` and `..` segments are dropped.
  */
-export function renderPattern(pattern: string, ctx: PatternContext): string {
+function renderSegments(pattern: string, ctx: PatternContext): string[] {
   const list = parts(pattern, ctx);
   let text = "";
   let dropNextSeparator = false;
@@ -127,16 +137,26 @@ export function renderPattern(pattern: string, ctx: PatternContext): string {
     }
     text += literal;
   });
-  const segments = text
+  return text
     .split("/")
     .map((s) => s.trim())
     .filter((s) => s !== "" && s !== "." && s !== "..");
-  return segments.length > 0 ? segments.join("/") : "backup";
 }
 
-/** The backup's path below the chosen folder: rendered pattern + extension. */
+function portableSegment(segment: string): string {
+  return escapeDeviceName(escapeFileNamePart(segment).replace(/[. ]+$/g, ""));
+}
+
+/** The backup's portable path below the chosen folder, including its extension. */
 export function backupFileName(pattern: string, ctx: PatternContext, extension: string): string {
-  return `${renderPattern(pattern, ctx)}${extension}`;
+  const segments = renderSegments(pattern, ctx);
+  const file = portableSegment(`${segments.pop() ?? "backup"}${extension}`) || "backup";
+  return [...segments.map(portableSegment).filter(Boolean), file].join("/");
+}
+
+/** Renders a portable relative path without an extension. */
+export function renderPattern(pattern: string, ctx: PatternContext): string {
+  return backupFileName(pattern, ctx, "");
 }
 
 /** Inserts `{token}` into `pattern` at `[start, end)` (the input's selection). */

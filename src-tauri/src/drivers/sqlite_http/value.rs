@@ -10,15 +10,7 @@ use crate::types::value::Value;
 
 // Declared types read as the local driver reads them (SQLite's affinity plus the DATE / DATETIME /
 // BOOLEAN / JSON conventions of ORMs).
-pub(crate) use crate::drivers::sqlite::decode::kind_from_decltype;
-
-/// An integer cell: a BOOLEAN column shows true / false, anything else the number.
-pub fn integer_value(n: i64, kind: ValueKind) -> Value {
-    match kind {
-        ValueKind::Bool => Value::Bool(n != 0),
-        _ => Value::from_i64(n),
-    }
-}
+pub(crate) use crate::drivers::sqlite::decode::{integer_value, kind_from_decltype};
 
 /// A text cell, typed by its column's kind (dates, JSON and decimals keep their text).
 pub fn text_value(s: String, kind: ValueKind) -> Value {

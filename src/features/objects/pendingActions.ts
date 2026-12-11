@@ -12,13 +12,13 @@ import { openWorkspaceSheet } from "@/features/commit/store";
 import { retainRowContexts } from "@/features/commit/rowContext";
 import { useAction } from "@/features/palette/actions";
 import { useConnectionsStore } from "@/stores/connections";
-import { onConfirmedClose, registerConnectionWork, useTabsStore } from "@/stores/tabs";
 import {
-  discardObjectOps,
-  pendingObjectCount,
-  retargetObjectOps,
-  usePendingOpsStore,
-} from "./pendingOps";
+  onConfirmedClose,
+  registerConnectionWork,
+  retainedTabs,
+  useTabsStore,
+} from "@/stores/tabs";
+import { countOf, discardObjectOps, retargetObjectOps, usePendingOpsStore } from "./pendingOps";
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -62,11 +62,14 @@ export function installPendingOps(): void {
   installed = true;
   registerConnectionWork(() => {
     const byId = useConnectionsStore.getState().byId;
-    return Object.keys(usePendingOpsStore.getState().byConnection).map((connectionId) => ({
-      connectionId,
-      title: `Pending item operations on ${byId[connectionId]?.info.name ?? "the connection"}`,
-      count: pendingObjectCount(connectionId),
-    }));
+    return Object.entries(usePendingOpsStore.getState().byConnection).map(
+      ([connectionId, operations]) => ({
+        connectionId,
+        title: `Pending item operations on ${byId[connectionId]?.info.name ?? "the connection"}`,
+        count: countOf(operations),
+        operationIds: operations.map(({ id }) => id),
+      }),
+    );
   });
   onConfirmedClose((request) => {
     for (const entry of request.dirty) {
@@ -82,8 +85,9 @@ export function installPendingOps(): void {
   // What the staged rows of every table tab were staged against (`features/commit/rowContext`)
   // outlives the tab's view, not the tab (recently closed ones keep theirs, like their slices).
   useTabsStore.subscribe((s, prev) => {
-    if (s.tabs === prev.tabs && s.closed === prev.closed) return;
-    retainRowContexts(new Set([...s.tabs, ...s.closed].map((t) => t.id)));
+    if (s.tabs === prev.tabs && s.closed === prev.closed && s.transferring === prev.transferring)
+      return;
+    retainRowContexts(new Set([...retainedTabs(s), ...s.closed].map((t) => t.id)));
   });
   // `hasUnsaved` consumers (the window-close guard, the quit reporter) re-check on tab-store
   // changes only: tell them when the pending ops change.

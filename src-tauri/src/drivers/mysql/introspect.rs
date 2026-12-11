@@ -304,6 +304,63 @@ async fn show_create(
     s(&mut row, 1)
 }
 
+fn is_persistent_table_definition(definition: &str) -> bool {
+    definition.starts_with("CREATE TABLE ") || definition.starts_with("CREATE OR REPLACE TABLE ")
+}
+
+fn import_table_spelling(
+    schema: &str,
+    name: &str,
+    mode: &str,
+    catalog: TableRef,
+) -> Option<TableRef> {
+    match mode {
+        "0" if catalog.schema.as_deref() == Some(schema) && catalog.name == name => Some(catalog),
+        "1" | "2" => Some(catalog),
+        _ => None,
+    }
+}
+
+/// Resolves the persistent table's catalog spelling on the worker that imported into it.
+pub async fn import_catalog_table(
+    conn: &mut Traced<'_>,
+    table: &TableRef,
+) -> Result<Option<TableRef>, AppError> {
+    let schema = schema_of(conn, table).await?;
+    let definition = show_create(conn, "TABLE", &schema, &table.name).await;
+    if !definition
+        .as_deref()
+        .is_some_and(is_persistent_table_definition)
+    {
+        return Ok(None);
+    }
+    // SHOW CREATE proves the worker sees a permanent table, but may echo the input alias.
+    // Read the stored names with the server's catalog comparison and validate mode 0 exactly.
+    let mut candidates = rows(
+        conn,
+        "SELECT TABLE_SCHEMA, TABLE_NAME, CAST(@@lower_case_table_names AS CHAR) \
+         FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+         AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') LIMIT 2",
+        vec![p(&schema), p(&table.name)],
+    )
+    .await?;
+    let [candidate] = candidates.as_mut_slice() else {
+        return Ok(None);
+    };
+    let (Some(stored_schema), Some(stored_name), Some(mode)) = (
+        non_empty(s(candidate, 0)),
+        non_empty(s(candidate, 1)),
+        s(candidate, 2),
+    ) else {
+        return Ok(None);
+    };
+    let catalog = TableRef {
+        schema: Some(stored_schema),
+        name: stored_name,
+    };
+    Ok(import_table_spelling(&schema, &table.name, &mode, catalog))
+}
+
 pub async fn view_definition(
     conn: &mut Traced<'_>,
     table: &TableRef,
@@ -740,6 +797,52 @@ pub async fn completion_metadata(conn: &mut Traced<'_>) -> Result<CompletionMeta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_identity_requires_a_permanent_table_on_the_writing_worker() {
+        assert!(is_persistent_table_definition(
+            "CREATE TABLE `orders` (id INT)"
+        ));
+        assert!(is_persistent_table_definition(
+            "CREATE OR REPLACE TABLE `orders` (id INT)"
+        ));
+        assert!(!is_persistent_table_definition(
+            "CREATE TEMPORARY TABLE `orders` (id INT)"
+        ));
+        assert!(!is_persistent_table_definition(
+            "CREATE OR REPLACE TEMPORARY TABLE `orders` (id INT)"
+        ));
+        assert!(!is_persistent_table_definition(
+            "CREATE VIEW `orders` AS SELECT 1"
+        ));
+    }
+
+    #[test]
+    fn import_identity_keeps_the_catalog_spelling_only_in_verified_case_modes() {
+        let mixed = TableRef::new(Some("Shop"), "Orders");
+        let lower = TableRef::new(Some("shop"), "orders");
+        assert_eq!(
+            import_table_spelling("Shop", "Orders", "0", mixed.clone()),
+            Some(mixed.clone())
+        );
+        assert_eq!(
+            import_table_spelling("Shop", "orders", "0", mixed.clone()),
+            None
+        );
+        assert_eq!(
+            import_table_spelling("shop", "Orders", "0", mixed.clone()),
+            None
+        );
+        assert_eq!(
+            import_table_spelling("Shop", "Orders", "1", lower.clone()),
+            Some(lower)
+        );
+        assert_eq!(
+            import_table_spelling("shop", "orders", "2", mixed.clone()),
+            Some(mixed.clone())
+        );
+        assert_eq!(import_table_spelling("Shop", "Orders", "3", mixed), None);
+    }
 
     #[test]
     fn parses_enum_and_set_members() {

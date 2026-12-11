@@ -1,9 +1,16 @@
 import { bytesHex } from "@/features/datagrid/cellText";
 import { loadExportOptions } from "@/features/export/options";
-import { openExport, setExportDraft, useExportStore } from "@/features/export/store";
+import { openExport } from "@/features/export/store";
 import type { GridColumn } from "@/features/datagrid/types";
+import { focusTabSurface } from "@/features/palette/focus";
 import { isMock, type ColumnMeta, type FilterGroup, type TableRef, type Value } from "@/lib/ipc";
 import { valueText } from "@/lib/values";
+import { useConnectionsStore } from "@/stores/connections";
+import { useTableTabsStore, type FilterRowSpec } from "@/stores/tableTabs";
+import { useTabsStore } from "@/stores/tabs";
+import { useUiStore } from "@/stores/ui";
+import { filterMemoryKey, rememberFilterState } from "./filterMemory";
+import { recallColumnLayout } from "./tableViewMemory";
 
 /**
  * Set Value ▸ Add a File…: the native open panel. The browser mock has no file dialog, so it asks
@@ -20,22 +27,22 @@ export async function pickBinaryFile(): Promise<string | null> {
 }
 
 /**
- * Cell menu ▸ Export Current Page…: the export dialog on the tab's table, preset to "Only current
- * page" (unless an export is already running: the dialog then shows its progress).
+ * Cell menu ▸ Export Current Page…: a fixed-page dialog on the tab's table (unless an export is
+ * already running: the dialog then shows its progress).
  */
 export function openExportCurrentPage(connectionId: string, table: TableRef, tabId: string): void {
-  const running = useExportStore.getState().run !== null;
-  openExport({ connectionId, source: { kind: "table", table, tabId } });
-  if (running) return;
   const options = loadExportOptions();
-  setExportDraft({
-    options,
-    scope: "page",
-    visibleOnly: true,
-    tableName: "",
-    batchText: String(options.sql.batchSize),
-    allRows: false,
-  });
+  openExport(
+    { connectionId, source: { kind: "table", table, tabId }, intent: "currentPage" },
+    {
+      options,
+      scope: "page",
+      visibleOnly: true,
+      tableName: "",
+      batchText: String(options.sql.batchSize),
+      allRows: false,
+    },
+  );
 }
 
 /** The `=` filter Quick Look's foreign-key viewer browses the referenced table with. */
@@ -57,6 +64,41 @@ export function fkFilterText(value: Value): string | null {
   if (value.t === "null" || value.t === "default") return null;
   if (value.t === "bytes") return value.v.truncated ? null : bytesHex(value.v.base64);
   return valueText(value) ?? "";
+}
+
+/** Opens the foreign-key target on its first filtered page with its own column layout. */
+export function openReferencedTable(
+  connectionId: string,
+  table: TableRef,
+  filters: FilterRowSpec[],
+): void {
+  const tabs = useTabsStore.getState();
+  const id = tabs.navigateTable(connectionId, table, "table", {
+    changesFilters: true,
+  });
+  if (id === null) return;
+  const info = useConnectionsStore.getState().byId[connectionId]?.info;
+  const key = info ? filterMemoryKey(info.profileId, info.currentDatabase, table) : null;
+  const columnState = recallColumnLayout(key);
+  const { ensure, update } = useTableTabsStore.getState();
+  ensure(id, columnState ? { columnState } : undefined);
+  update(id, { filters, conjunction: "and", filtersVisible: true, offset: 0 });
+  const slice = useTableTabsStore.getState().slices[id];
+  if (key && slice?.filters === filters) rememberFilterState(key, slice);
+  if (id !== tabs.activeId && info && useUiStore.getState().view === "workspace") {
+    // The outgoing grid may unmount before the referenced grid has loaded.
+    focusTabSurface(() => {
+      const connections = useConnectionsStore.getState();
+      const current = connections.byId[connectionId];
+      return (
+        useUiStore.getState().view === "workspace" &&
+        useTabsStore.getState().activeId === id &&
+        connections.activeId === connectionId &&
+        current?.info.currentDatabase === info.currentDatabase &&
+        !current.switchingDatabase
+      );
+    });
+  }
 }
 
 /** `schema.name` (or the name alone) for labels. */

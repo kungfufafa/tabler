@@ -1,4 +1,5 @@
 import { ChevronDown, Search, SlidersHorizontal } from "lucide-react";
+import { useRef } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -14,6 +15,7 @@ import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import type { InspectorMode } from "@/stores/inspector";
 import { useUiStore } from "@/stores/ui";
+import { focusDetailsField } from "./fields";
 
 /**
  * TablePlus's row-detail search row: a round "Search for field" pill (magnifier + chevron), and a
@@ -29,12 +31,14 @@ export function DetailsSearchBar({
   query?: string;
   onQuery?: (query: string) => void;
   mode: InspectorMode;
-  onMode: (mode: InspectorMode) => void;
+  onMode: (mode: InspectorMode) => boolean;
 }) {
   const toggle = useUiStore((s) => s.toggleInspector);
   const closeKeys = shortcutFor("ui.toggle-inspector");
+  const controls = useRef<HTMLDivElement>(null);
+  const rejected = useRef(false);
   return (
-    <div className="flex h-6 shrink-0 items-center justify-end gap-1.5 pr-1.5 pl-2">
+    <div ref={controls} className="flex h-6 shrink-0 items-center justify-end gap-1.5 pr-1.5 pl-2">
       {onQuery && (
         <div className="relative min-w-0 flex-1">
           <span
@@ -74,16 +78,32 @@ export function DetailsSearchBar({
             <SlidersHorizontal className="size-[18px]" strokeWidth={1.5} />
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="min-w-44">
+        <DropdownMenuContent
+          align="end"
+          className="min-w-44"
+          data-row-details=""
+          onCloseAutoFocus={(event) => {
+            if (!rejected.current) return;
+            rejected.current = false;
+            const draft = controls.current?.closest("aside")?.querySelector("[data-details-draft]");
+            if (focusDetailsField(draft)) event.preventDefault();
+          }}
+        >
           <DropdownMenuRadioGroup
             value={mode}
-            onValueChange={(v) => onMode(v === "cell" ? "cell" : "row")}
+            onValueChange={(v) => {
+              rejected.current = !onMode(v === "cell" ? "cell" : "row");
+            }}
           >
             <DropdownMenuRadioItem value="row">Details</DropdownMenuRadioItem>
             <DropdownMenuRadioItem value="cell">Cell View</DropdownMenuRadioItem>
           </DropdownMenuRadioGroup>
           <DropdownMenuSeparator />
-          <DropdownMenuItem onSelect={toggle}>
+          <DropdownMenuItem
+            onSelect={() => {
+              rejected.current = !toggle();
+            }}
+          >
             Close Row Details
             {closeKeys && <DropdownMenuShortcut>{formatCombo(closeKeys)}</DropdownMenuShortcut>}
           </DropdownMenuItem>

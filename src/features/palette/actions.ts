@@ -1,12 +1,12 @@
 import { createContext, useContext, useEffect } from "react";
+import { useWindowShape } from "@/stores/windowShape";
 
 export type TabGoto = `tab.goto-${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}`;
 
 export type ActionId =
   | "tab.new-query"
   | "tab.close"
-  | "tab.close-all"
-  | "tab.reopen"
+  | "tab.reopen-closed"
   | "tab.next"
   | "tab.prev"
   /** The tab bar's ‹ › (tab history). */
@@ -16,7 +16,7 @@ export type ActionId =
   | "workspace.show"
   /** Split Right (⇧⌘D outside the SQL editor): a second tab group beside the first. */
   | "workspace.split-right"
-  /** File ▸ New Window (⌘N). */
+  /** File ▸ New Workspace (⌘N / Ctrl+N). */
   | "window.new"
   /** Window ▸ Move Tab to New Window. */
   | "window.move-tab"
@@ -27,9 +27,19 @@ export type ActionId =
   | "palette.open"
   /** The palette narrowed to the databases (and schemas) of the active connection (⌘K). */
   | "palette.databases"
+  /** Tools ▸ Search in Database…: objects across the schemas of the active connection. */
+  | "palette.search-database"
   /** The palette narrowed to the saved connections (⇧⌘K). */
   | "palette.connections"
   | "settings.open"
+  | "language.auto"
+  | "language.en-US"
+  | "language.id"
+  | "language.vi"
+  | "language.zh-CN"
+  | "language.ja"
+  | "language.fr"
+  | "language.de"
   | "ui.toggle-sidebar"
   | "ui.toggle-inspector"
   | "ui.toggle-console"
@@ -42,8 +52,12 @@ export type ActionId =
   | "view.data"
   | "view.structure"
   | "connection.reconnect"
-  /** Shows the welcome screen with the new-connection form (File ▸ New Connection…, no key). */
+  /** Connection ▸ New…: opens the saved-profile picker. */
   | "connection.new"
+  /** Connection ▸ Import Connection…: picks a Tabler or TablePlus profile export. */
+  | "connection.import"
+  /** Connection ▸ Edit…: edits the active workspace's saved profile. */
+  | "connection.edit"
   | "grid.commit"
   /** Always opens the Preview SQL sheet, whatever "Confirm before commit" says. */
   | "grid.preview"
@@ -51,6 +65,8 @@ export type ActionId =
   | "grid.filter"
   /** Opens the toolbar's column visibility menu. */
   | "grid.columns"
+  /** Jump to a visible or hidden column in the active table grid (Ctrl+L on Windows). */
+  | "grid.jump-column"
   | "grid.new-row"
   | "grid.delete-rows"
   | "grid.duplicate-row"
@@ -63,8 +79,9 @@ export type ActionId =
   /** Shows / hides the row detail panel (the inspector on its Row view). */
   | "grid.toggle-detail"
   | "grid.copy"
-  | "grid.copy-as"
+  | "grid.copy-selected-cells"
   | "grid.paste"
+  | "grid.paste-selected"
   /** The Quick Look Editor on the focused cell (⌘↩ in a grid, middle-click). */
   | "grid.quick-look"
   /** The Set Value menu on the focused cell (⌥↩). */
@@ -107,9 +124,9 @@ export type ActionId =
   | "query.font-smaller"
   /** Splits the query editor in two (⇧⌘D), or closes the split. */
   | "query.split"
-  /** Connection ▸ Process List… (⌘.; inside the SQL editor ⌘. stays Cancel). */
+  /** Tools ▸ Process List… (⌘.; inside the SQL editor ⌘. stays Cancel). */
   | "admin.process-list"
-  /** Connection ▸ User Management… */
+  /** Tools ▸ User Management… */
   | "admin.users"
   /** ⌘K database list: New Database… / Drop Database…; PostgreSQL New Schema… / Drop Schema…. */
   | "admin.new-database"
@@ -123,8 +140,14 @@ export type ActionId =
   /** File ▸ Backup… / Restore…: the backup window (pg_dump / mysqldump and friends). */
   | "backup.open"
   | "restore.open"
+  | "sync.open"
+  | "sync.schedules"
+  /** Tools ▸ Schedule Task History… (recent scheduled database sync runs). */
+  | "sync.task-history"
+  /** Tools ▸ MCP Activity… (recent SQL statements issued by MCP clients). */
+  | "mcp.activity"
   | "export.open"
-  /** File ▸ Import ▸ From CSV… / From SQL Dump… into the active connection. */
+  /** File ▸ Import ▸ From CSV… / From SQL dump… into the active connection. */
   | "import.csv"
   | "import.sql"
   /** File ▸ Import ▸ From JSON…: an array of objects or NDJSON, through the CSV wizard. */
@@ -136,24 +159,26 @@ export type ActionId =
   /** Edit ▸ Toggle Line Comment (⌘/) / Toggle Block Comment (⌥⌘/) in the SQL editor. */
   | "query.comment-line"
   | "query.comment-block"
-  /** File ▸ Reload Workspace (⌘R): every tab of the active workspace, its sidebar and completion. */
+  /** Connection ▸ Reload Workspace (⌘R): every tab of the active workspace, its sidebar and completion. */
   | "workspace.reload"
-  /** File ▸ New Workspace: the connection picker (⇧⌘K); a connection opens in a workspace of its own. */
+  /** File ▸ Reopen last closed workspace…: reconnects and restores its saved tabs. */
+  | "workspace.reopen-last-closed"
+  /** Open saved connections (⇧⌘K) to switch to or add a connection workspace in this window. */
   | "workspace.new"
   /** File ▸ New SQL Viewer (⇧⌘O): a .sql viewer / editor that runs nothing. */
   | "sqlviewer.new"
-  /** Edit ▸ Copy Cell Value: the focused grid cell's value (no default key; ⇧⌘C is the console). */
+  /** Edit ▸ Copy Cell Value: the focused grid cell's value (Tabler addition; no default key). */
   | "grid.copy-cell"
   /** ⌘↩ outside the SQL editor, grid and filter bar: opens the SQL editor (Run Current in a SQL tab). */
   | "query.open-editor"
-  /** Navigate ▸ Select Next / Previous Pane (⇧⌘] / ⇧⌘[): sidebar → tab → row detail → console. */
+  /** Navigate ▸ Select Next / Previous Pane (⌥⌘] / ⌥⌘[ on Mac, Ctrl+Alt on Windows). */
   | "ui.next-pane"
   | "ui.prev-pane"
   /** Window ▸ Lock Tabler (⌃⌘L): the passcode lock screen (Settings ▸ Security ▸ Passcode). */
   | "app.lock"
   /** Check for Updates… (the app menu on macOS, Help elsewhere): looks for a newer build. */
   | "app.check-updates"
-  /** Plugins ▸ Manage Plugins… (⌘L). */
+  /** Tools ▸ Manage Plugins… (⌘L). */
   | "plugins.manage"
   /** Plugins ▸ SQL Format (⌃I in the SQL editor): the built-in SQL Formatter plugin. */
   | "plugins.sql-format"
@@ -253,6 +278,7 @@ class ActionRegistry {
   }
 
   async run(id: ActionId): Promise<boolean> {
+    if (useWindowShape.getState().preparingTabMove) return false;
     if (this.gate && !this.gate(id)) return false;
     this.notify(id);
     const list = this.handlers.get(id);

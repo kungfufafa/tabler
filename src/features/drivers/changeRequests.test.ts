@@ -338,9 +338,15 @@ describe("features ANDed into the menus", () => {
         handlers,
       ),
     );
-    // No import, New, Clone, Rename, Truncate, Delete, Copy Script As or diagram: nothing left
-    // after Export, so no separator either.
-    expect(menu).toEqual(["open-new-tab", "open-structure", "copy-name", "s1", "export"]);
+    // No import, New, Clone, Rename, Truncate, Delete, Copy Script As or diagram: only the Export
+    // submenu (Export Tables) is left, with no separator.
+    expect(menu).toEqual([
+      "open-new-tab",
+      "open-structure",
+      "copy-name",
+      "export",
+      "export/export-tables",
+    ]);
   });
 
   // A Redshift session: PostgreSQL's driver, its own dialect, so no core one (critique A10).
@@ -381,7 +387,7 @@ describe("features ANDed into the menus", () => {
     ];
     for (const menu of menus)
       for (const t of TEMPLATES) expect(menu.filter((id) => id.endsWith(t))).toEqual([]);
-    // No CREATE TABLE or schema either (no such features): New ▸ is Group… alone, or nothing.
+    // No CREATE TABLE or schema either (no such features): New ▸ is New group alone, or nothing.
     expect(ids(headerMenu({ ...header, ...rs, groups: true }, newOn))).toEqual([
       "new",
       "new/new-group",

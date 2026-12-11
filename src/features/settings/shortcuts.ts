@@ -16,17 +16,15 @@ export interface ShortcutGroup {
 }
 
 /**
- * A key the app handles itself rather than through KEYMAP and the action registry: grid
- * navigation (DataGrid), the cell editors, CodeMirror's own keymaps. Listed so the shortcut sheet
- * is complete; combos are spelled like KEYMAP's (`Up`, `PageDown`, `Mod+Alt+G`…).
+ * Keyboard behavior handled locally by a feature, such as grid navigation and CodeMirror keys.
+ * An action reference displays its effective global binding. Fixed combos use KEYMAP spelling.
  */
-export interface ReferenceShortcut {
+export type ReferenceShortcut = {
   scope: Scope;
-  keys: string;
   label: string;
-}
+} & ({ keys: string; nonMacKeys?: string } | { action: ShortcutDef["id"] });
 
-/** Rows with the same label merge, so alternatives (Enter / F2) share one line. */
+/** Rows with the same label merge, so alternate keys share one line. */
 export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   // Table grid (DataGrid's keydown handler and clicks). The grid selects rows (TablePlus).
   { scope: "grid", keys: "Up", label: "Select the Row Above / Below" },
@@ -37,7 +35,6 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "grid", keys: "Mod+Click", label: "Add / Remove a Row" },
   { scope: "grid", keys: "Left", label: "Previous / Next Cell in the Row" },
   { scope: "grid", keys: "Right", label: "Previous / Next Cell in the Row" },
-  { scope: "grid", keys: "Tab", label: "Previous / Next Cell in the Row" },
   { scope: "grid", keys: "Shift+Tab", label: "Previous / Next Cell in the Row" },
   { scope: "grid", keys: "Mod+Up", label: "First / Last Row" },
   { scope: "grid", keys: "Mod+Down", label: "First / Last Row" },
@@ -45,12 +42,12 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "grid", keys: "Mod+End", label: "First / Last Row" },
   { scope: "grid", keys: "Home", label: "First / Last Column" },
   { scope: "grid", keys: "End", label: "First / Last Column" },
+  { scope: "grid", keys: "Mod+Left", label: "First / Last Column" },
+  { scope: "grid", keys: "Mod+Right", label: "First / Last Column" },
   { scope: "grid", keys: "PageUp", label: "Page Up / Down" },
   { scope: "grid", keys: "PageDown", label: "Page Up / Down" },
   { scope: "grid", keys: "Enter", label: "Edit Cell (typing does not edit)" },
-  { scope: "grid", keys: "F2", label: "Edit Cell (typing does not edit)" },
-  { scope: "grid", keys: "Backspace", label: "Delete Selected Rows" },
-  { scope: "grid", keys: "Delete", label: "Delete Selected Rows" },
+  { scope: "grid", keys: "Tab", label: "Edit Cell (typing does not edit)" },
   { scope: "grid", keys: "Escape", label: "Select Only the Focused Row" },
   { scope: "grid", keys: "Mod+A", label: "Select All Rows" },
   { scope: "grid", keys: "Alt+Click", label: "Select a Column (on its header)" },
@@ -61,8 +58,8 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "grid-edit", keys: "Escape", label: "Cancel the Edit" },
   { scope: "grid-edit", keys: "Alt+Enter", label: "New Line (opens the multi-line editor)" },
   { scope: "grid-edit", keys: "Mod+Enter", label: "Save (JSON / multi-line editor)" },
-  // The editors take ⌘S themselves: they stage what was typed, then commit the tab.
-  { scope: "grid-edit", keys: "Mod+S", label: "Stage the Edit and Commit Changes" },
+  // The editors take the Commit Changes binding and stage what was typed first.
+  { scope: "grid-edit", action: "grid.commit", label: "Stage the Edit and Commit Changes" },
   // SQL editor (CodeMirror's default, search and completion keymaps).
   { scope: "editor", keys: "Mod+F", label: "Find and Replace" },
   { scope: "editor", keys: "F3", label: "Find Next" },
@@ -70,7 +67,12 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "editor", keys: "Shift+F3", label: "Find Previous" },
   { scope: "editor", keys: "Mod+Shift+G", label: "Find Previous" },
   { scope: "editor", keys: "Mod+D", label: "Select Next Occurrence" },
-  { scope: "editor", keys: "Mod+Alt+G", label: "Go to Line" },
+  {
+    scope: "editor",
+    keys: "Mod+Alt+G",
+    nonMacKeys: "Ctrl+Alt+Shift+G",
+    label: "Go to Line",
+  },
   { scope: "editor", keys: "Alt+Up", label: "Move Line Up / Down" },
   { scope: "editor", keys: "Alt+Down", label: "Move Line Up / Down" },
   { scope: "editor", keys: "Ctrl+Space", label: "Show Completions" },
@@ -79,7 +81,12 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "editor", keys: "Mod+Click", label: "Add a Caret" },
   { scope: "editor", keys: "Ctrl+Shift+Up", label: "Add a Caret Above / Below" },
   { scope: "editor", keys: "Ctrl+Shift+Down", label: "Add a Caret Above / Below" },
-  { scope: "editor", keys: "Mod+Ctrl+G", label: "Select All Occurrences" },
+  {
+    scope: "editor",
+    keys: "Mod+Ctrl+G",
+    nonMacKeys: "Ctrl+Alt+G",
+    label: "Select All Occurrences",
+  },
   { scope: "editor", keys: "Escape", label: "Back to a Single Caret" },
   // Sidebar items tree (SchemaTree's keydown handler and clicks).
   { scope: "sidebar", keys: "Mod+Click", label: "Add / Remove an Item" },
@@ -88,7 +95,12 @@ export const REFERENCE_SHORTCUTS: ReadonlyArray<ReferenceShortcut> = [
   { scope: "sidebar", keys: "Shift+Down", label: "Select a Range of Items" },
   { scope: "sidebar", keys: "Mod+A", label: "Select All Items" },
   { scope: "sidebar", keys: "Mod+C", label: "Copy the Selected Names" },
-  { scope: "sidebar", keys: "Backspace", label: "Delete the Selected Items" },
+  {
+    scope: "sidebar",
+    keys: "Backspace",
+    nonMacKeys: "Delete",
+    label: "Delete the Selected Items",
+  },
   { scope: "sidebar", keys: "Alt+Backspace", label: "Truncate the Selected Tables" },
   { scope: "sidebar", keys: "Shift+Backspace", label: "Delete with CASCADE (PostgreSQL)" },
   {
@@ -104,6 +116,7 @@ export const SCOPE_TITLES: Record<Scope, string> = {
   grid: "Table grid",
   "grid-edit": "Cell editor",
   filter: "Filter bar",
+  find: "Find and replace",
   editor: "SQL editor",
   dialog: "Dialogs",
 };
@@ -114,6 +127,7 @@ export const SCOPE_ORDER: Scope[] = [
   "grid",
   "grid-edit",
   "filter",
+  "find",
   "editor",
   "dialog",
 ];
@@ -148,6 +162,16 @@ interface Entry {
   rowKey: string;
 }
 
+function referenceCombo(
+  ref: ReferenceShortcut,
+  defs: ShortcutDef[],
+  mac: boolean,
+): string | undefined {
+  if ("keys" in ref) return mac ? ref.keys : (ref.nonMacKeys ?? ref.keys);
+  const combo = defs.find((def) => def.id === ref.action)?.keys;
+  return combo && findShortcut(combo, "global", defs)?.id === ref.action ? combo : undefined;
+}
+
 /**
  * Turns the keymap plus the reference keys into the read-only Settings → Shortcuts table: grouped
  * by scope (fixed order, empty groups dropped), duplicate bindings removed (a reference key the
@@ -171,16 +195,20 @@ export function groupShortcuts(
       bindingKey: `${d.id}\u0000${d.keys}`,
       rowKey: `${d.id}\u0000${d.label}`,
     })),
-    ...reference
-      .filter((r) => findShortcut(r.keys, r.scope, defList) === undefined)
-      .map((r) => ({
-        scope: r.scope,
-        keys: r.keys,
-        label: r.label,
-        id: `ref:${r.keys}`,
-        bindingKey: `ref\u0000${r.scope}\u0000${r.keys}`,
-        rowKey: `ref\u0000${r.label}`,
-      })),
+    ...reference.flatMap((ref) => {
+      const keys = referenceCombo(ref, defList, mac);
+      if (!keys || findShortcut(keys, ref.scope, defList)) return [];
+      return [
+        {
+          scope: ref.scope,
+          keys,
+          label: ref.label,
+          id: `ref:${keys}`,
+          bindingKey: `ref\u0000${ref.scope}\u0000${keys}`,
+          rowKey: `ref\u0000${ref.label}`,
+        },
+      ];
+    }),
   ];
 
   const seen = new Set<string>();

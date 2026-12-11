@@ -14,15 +14,15 @@ import { useSessionDetails } from "./statusDetailsModel";
 import { pillModel, pillText, tagLabel, type SegmentRole } from "./statusPillModel";
 import { ToolbarTip } from "./ToolbarButton";
 
-/** Preserve the profile and visible object as long as possible at narrow widths. */
-const SHRINK: Record<SegmentRole, string> = {
-  state: "shrink-0",
-  server: "shrink-[3]",
-  transport: "shrink-[6]",
+/** Give connection identity the space first, based on the pill's own available width. */
+const SEGMENT_LAYOUT: Record<SegmentRole, string> = {
+  state: "hidden shrink-[2] @min-[220px]/status:flex",
+  server: "hidden shrink-[3] @min-[460px]/status:flex",
+  transport: "hidden shrink-0 @min-[460px]/status:flex",
   name: "shrink",
-  database: "shrink-[4]",
-  schema: "shrink-[8]",
-  object: "shrink",
+  database: "hidden shrink-[2] @min-[200px]/status:flex",
+  schema: "hidden shrink-[6] @min-[500px]/status:flex",
+  object: "hidden shrink-[2] @min-[320px]/status:flex",
 };
 
 /** The segments TablePlus writes in capitals: the connection's name, its database, SSH / TLS. */
@@ -33,7 +33,7 @@ const UPPER: ReadonlySet<SegmentRole> = new Set<SegmentRole>(["name", "database"
  * monospace, left-aligned and inset 13px.
  */
 const PILL =
-  "focus-visible:ring-ring/50 flex h-9 min-w-48 flex-1 items-center @max-3xl/toolbar:min-w-28 justify-start gap-0 overflow-hidden rounded-full border-0 px-3 font-mono text-[12px] leading-4 font-normal outline-none transition-colors focus-visible:ring-2";
+  "focus-visible:ring-ring/50 flex h-9 min-w-48 flex-1 items-center justify-start gap-0 overflow-hidden rounded-full border-0 px-3 font-mono text-[12px] leading-4 font-normal outline-none transition-colors focus-visible:ring-2 @max-3xl/toolbar:min-w-8 @max-3xl/toolbar:px-1.5 @max-2xl/toolbar:min-w-6";
 
 /** Without a connection: a faint capsule with a centred note. */
 const NEUTRAL =
@@ -110,7 +110,7 @@ export function StatusPill() {
   const color = active.info.color || null;
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <ToolbarTip label="Connection details">
+      <ToolbarTip label={<span className="max-w-80 wrap-anywhere">{text}</span>}>
         <PopoverTrigger asChild>
           <button
             type="button"
@@ -118,7 +118,11 @@ export function StatusPill() {
             data-state={model.problem ?? "connected"}
             data-color={color ?? "default"}
             aria-label={`${text} (connection details)`}
-            className={cn(PILL, model.problem ? WARNING : color ? FILLED : DEFAULT_FILL)}
+            className={cn(
+              PILL,
+              "@container/status",
+              model.problem ? WARNING : color ? FILLED : DEFAULT_FILL,
+            )}
             style={
               model.problem
                 ? undefined
@@ -130,30 +134,31 @@ export function StatusPill() {
           >
             {model.problem && <StateIcon aria-hidden className="mr-1.5 size-4 shrink-0" />}
             {model.tag && (
-              <>
-                <span data-slot="status-pill-tag" className="max-w-24 shrink-0 truncate">
+              <span className="hidden shrink-0 items-center @min-[144px]/status:flex" aria-hidden>
+                <span data-slot="status-pill-tag" className="max-w-24 truncate">
                   {tagLabel(model.tag)}
                 </span>
                 <Sep text=" | " />
-              </>
+              </span>
             )}
             <span className="flex min-w-0 items-center" aria-hidden>
-              {model.segments.map((s, i) => (
-                <span
-                  key={`${s.role}:${i}`}
-                  data-role={s.role}
-                  className={cn(
-                    "flex min-w-0 items-center",
-                    SHRINK[s.role],
-                    s.role === "schema" && "hidden @min-[920px]/toolbar:flex",
-                  )}
-                >
-                  {i > 0 && <Sep text=" : " />}
-                  <span className={cn("min-w-0 truncate", UPPER.has(s.role) && "uppercase")}>
-                    {s.text}
+              {model.segments.map(({ role, text }) => {
+                // Optional segments keep their own separator on the side nearest the name.
+                const beforeName = role === "state" || role === "server" || role === "transport";
+                return (
+                  <span
+                    key={role}
+                    data-role={role}
+                    className={cn("flex min-w-0 items-center", SEGMENT_LAYOUT[role])}
+                  >
+                    {role !== "name" && !beforeName && <Sep text=" : " />}
+                    <span className={cn("min-w-0 truncate", UPPER.has(role) && "uppercase")}>
+                      {text}
+                    </span>
+                    {beforeName && <Sep text=" : " />}
                   </span>
-                </span>
-              ))}
+                );
+              })}
             </span>
           </button>
         </PopoverTrigger>

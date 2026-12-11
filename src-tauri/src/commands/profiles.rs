@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
 use crate::commands::connections::{
@@ -18,8 +18,8 @@ use crate::tunnel::{KeyboardInteractive, SshPromptPurpose, TunnelAuth, TunnelHan
 use crate::types::driver::ExtraSecret;
 use crate::types::profile::{
     ConnectionProfile, ConnectionTag, ConnectionsFilePreview, ConnectionsFileSource, Driver,
-    ExportConnectionsRequest, PasswordMode, ProfileInput, SecretStatus, SshAuth, SshConfig,
-    SshPasswordMode, TAG_NAME_MAX, TestResult,
+    ExportConnectionsRequest, PasswordMode, ProfileInput, SafeModeLevel, SecretStatus, SshAuth,
+    SshConfig, SshPasswordMode, TAG_NAME_MAX, TestResult,
 };
 
 /// Settings key of the connection group names (so empty groups exist): a JSON array of strings.
@@ -43,10 +43,18 @@ pub async fn get_profile(
 }
 
 fn validate(profile: &ConnectionProfile) -> Result<(), AppError> {
+    validate_with_tag_policy(profile, false)
+}
+
+fn validate_with_tag_policy(
+    profile: &ConnectionProfile,
+    preserve_tag: bool,
+) -> Result<(), AppError> {
     if profile.name.trim().is_empty() {
         return Err(AppError::InvalidInput("Connection name is required".into()));
     }
-    if let Some(ConnectionTag::Custom(name)) = &profile.options.tag
+    if !preserve_tag
+        && let Some(ConnectionTag::Custom(name)) = &profile.options.tag
         && (name.is_empty() || name.chars().count() > TAG_NAME_MAX)
     {
         return Err(AppError::InvalidInput(format!(
@@ -187,35 +195,105 @@ async fn typed_or_stored(
 
 #[tauri::command]
 pub async fn save_profile(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: ProfileInput,
+    preserve_tag: Option<bool>,
 ) -> Result<ConnectionProfile, AppError> {
-    run_save(&state, &input).await
+    let result = run_save_with_tag_policy(&state, &input, preserve_tag.unwrap_or(false)).await;
+    let committed = match &result {
+        Ok(profile) => Some(profile.id),
+        Err(AppError::ProfileSaveCredentialsFailed { saved_profile, .. }) => Some(saved_profile.id),
+        Err(_) => None,
+    };
+    if let Some(id) = committed {
+        emit_profile_changed(&app, id);
+    }
+    result
 }
 
-/// The body of [`save_profile`], callable without a Tauri runtime.
+pub(crate) fn emit_profile_changed<R: tauri::Runtime>(app: &AppHandle<R>, id: Uuid) {
+    if let Err(e) = app.emit("profile:changed", id.to_string()) {
+        log::warn!("could not emit profile:changed: {e}");
+    }
+}
+
+#[tauri::command]
+pub async fn set_profile_safe_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expected: ConnectionProfile,
+    level: SafeModeLevel,
+) -> Result<ConnectionProfile, AppError> {
+    let saved = state.appdb.set_profile_safe_mode(&expected, level)?;
+    emit_profile_changed(&app, saved.id);
+    Ok(saved)
+}
+
+/// Saves a profile with its explicitly supplied tag, callable without a Tauri runtime.
 pub async fn run_save(
     state: &AppState,
     input: &ProfileInput,
 ) -> Result<ConnectionProfile, AppError> {
-    validate(&input.profile)?;
-    let stored = state.appdb.upsert_profile(&input.profile)?;
-    store_secrets(state, input).await?;
+    run_save_with_tag_policy(state, input, false).await
+}
+
+async fn run_save_with_tag_policy(
+    state: &AppState,
+    input: &ProfileInput,
+    preserve_tag: bool,
+) -> Result<ConnectionProfile, AppError> {
+    validate_with_tag_policy(&input.profile, preserve_tag)?;
+    // Keep the profile row and its credential writes in the same order across Saves.
+    let _lifetime = state.profile_lifetime(input.profile.id).write_owned().await;
+    let stored = state.appdb.save_profile(&input.profile, preserve_tag)?;
+    if let Err(source) = store_secrets(state, input).await {
+        return Err(AppError::ProfileSaveCredentialsFailed {
+            saved_profile: Box::new(stored),
+            source: Box::new(source),
+        });
+    }
     Ok(stored)
 }
 
 #[tauri::command]
-pub async fn delete_profile(state: State<'_, AppState>, id: Uuid) -> Result<(), AppError> {
+pub async fn delete_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: Uuid,
+) -> Result<(), AppError> {
+    run_delete_profile(&state, id, |id| emit_profile_changed(&app, id)).await
+}
+
+async fn run_delete_profile(
+    state: &AppState,
+    id: Uuid,
+    profile_changed: impl FnOnce(Uuid),
+) -> Result<(), AppError> {
+    let _lifetime = state.profile_lifetime(id).write_owned().await;
     let key_path = state
         .appdb
         .get_profile(id)?
         .and_then(|p| p.ssh)
         .and_then(|s| s.key_path);
-    state.appdb.delete_profile(id)?;
+    let deleted = state.appdb.delete_profile(id)?;
+    let cleanup = cleanup_deleted_profile(state, id, key_path.as_deref()).await;
+    // A cleanup failure does not undo the committed deletion.
+    if deleted {
+        profile_changed(id);
+    }
+    cleanup
+}
+
+pub(crate) async fn cleanup_deleted_profile(
+    state: &AppState,
+    id: Uuid,
+    key_path: Option<&str>,
+) -> Result<(), AppError> {
     state.secrets.delete_all(id).await?;
     state.set_session_password(id, None);
     if let Some(path) = key_path {
-        remove_imported_ssh_key(&state, &path)?;
+        remove_imported_ssh_key(state, path)?;
     }
     Ok(())
 }
@@ -243,9 +321,17 @@ fn remove_imported_ssh_key(state: &AppState, path: &str) -> Result<(), AppError>
 
 #[tauri::command]
 pub async fn duplicate_profile(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: Uuid,
 ) -> Result<ConnectionProfile, AppError> {
+    let stored = run_duplicate_profile(&state, id).await?;
+    emit_profile_changed(&app, stored.id);
+    Ok(stored)
+}
+
+async fn run_duplicate_profile(state: &AppState, id: Uuid) -> Result<ConnectionProfile, AppError> {
+    let _source = state.profile_lifetime(id).read_owned().await;
     let mut p = state
         .appdb
         .get_profile(id)?
@@ -254,14 +340,39 @@ pub async fn duplicate_profile(
     p.name = format!("{} copy", p.name);
     p.sort_order = 0;
     p.last_connected_at = None;
-    let stored = state.appdb.upsert_profile(&p)?;
-    state.secrets.copy_all(id, p.id).await?;
-    Ok(stored)
+    save_new_profile(state, &p, state.secrets.copy_all(id, p.id)).await
+}
+
+/// A new id may have credentials before it appears in the profile catalog.
+async fn save_new_profile(
+    state: &AppState,
+    profile: &ConnectionProfile,
+    credentials: impl Future<Output = Result<(), AppError>>,
+) -> Result<ConnectionProfile, AppError> {
+    let result = credentials
+        .await
+        .and_then(|()| state.appdb.upsert_profile(profile));
+    if result.is_err()
+        && let Err(e) = state.secrets.delete_all(profile.id).await
+    {
+        log::warn!(
+            "could not clean up credentials for unsaved connection {}: {e}",
+            profile.id
+        );
+    }
+    result
 }
 
 #[tauri::command]
-pub async fn reorder_profiles(state: State<'_, AppState>, ids: Vec<Uuid>) -> Result<(), AppError> {
-    state.appdb.reorder_profiles(&ids)
+pub async fn reorder_profiles(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<Uuid>,
+) -> Result<(), AppError> {
+    for id in state.appdb.reorder_profiles(&ids)? {
+        emit_profile_changed(&app, id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -564,31 +675,33 @@ pub fn stored_group_records(state: &AppState) -> Result<Vec<profiles_io::GroupRe
 /// profiles in `group` (`None` or blank: no group). Unknown ids are skipped.
 #[tauri::command]
 pub async fn move_profiles_to_group(
+    app: AppHandle,
     state: State<'_, AppState>,
     ids: Vec<Uuid>,
     group: Option<String>,
 ) -> Result<Vec<ConnectionProfile>, AppError> {
-    move_to_group(&state, &ids, group)
+    move_to_group(&state, &ids, group, |id| emit_profile_changed(&app, id)).await
 }
 
-pub fn move_to_group(
+async fn move_to_group(
     state: &AppState,
     ids: &[Uuid],
     group: Option<String>,
+    mut profile_changed: impl FnMut(Uuid),
 ) -> Result<Vec<ConnectionProfile>, AppError> {
     let group = group
         .map(|g| g.trim().to_string())
         .filter(|g| !g.is_empty());
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        let Some(mut p) = state.appdb.get_profile(*id)? else {
+        let _lifetime = state.profile_lifetime(*id).read_owned().await;
+        let Some((profile, changed)) = state.appdb.set_profile_group(*id, group.as_deref())? else {
             continue;
         };
-        if p.group != group {
-            p.group = group.clone();
-            p = state.appdb.upsert_profile(&p)?;
+        if changed {
+            profile_changed(profile.id);
         }
-        out.push(p);
+        out.push(profile);
     }
     Ok(out)
 }
@@ -785,6 +898,7 @@ pub async fn inspect_file(
 /// the preview and ticked "Keep this password command"); the others ask for their password.
 #[tauri::command]
 pub async fn import_connections(
+    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
     password: Option<String>,
@@ -792,15 +906,25 @@ pub async fn import_connections(
     keep_password_commands: Option<Vec<Uuid>>,
 ) -> Result<Vec<ConnectionProfile>, AppError> {
     let keep = keep_password_commands.unwrap_or_default();
-    run_import(&state, &path, password.as_deref(), &ids, &keep).await
+    let mut last_committed = None;
+    let result = run_import(&state, &path, password.as_deref(), &ids, &keep, |id| {
+        last_committed = Some(id);
+    })
+    .await;
+    // Imports use fresh ids. One event refreshes the list, including a partially successful batch.
+    if let Some(id) = last_committed {
+        emit_profile_changed(&app, id);
+    }
+    result
 }
 
-pub async fn run_import(
+async fn run_import(
     state: &AppState,
     path: &str,
     password: Option<&str>,
     ids: &[Uuid],
     keep_password_commands: &[Uuid],
+    mut profile_committed: impl FnMut(Uuid),
 ) -> Result<Vec<ConnectionProfile>, AppError> {
     let (_, ReadOutcome::Opened { payload, .. }) = read_connections_file(path, password).await?
     else {
@@ -822,29 +946,46 @@ pub async fn run_import(
         // from a file (the import preview does not show it).
         profile.options.bootstrap_script = None;
         // An SSH key a TablePlus export carried: a key file of the profile's own.
-        if let (Some(key), Some(ssh)) = (payload.ssh_keys.get(&file_id), profile.ssh.as_mut()) {
-            ssh.key_path = Some(write_ssh_key(profile.id, key).await?);
-        }
-        let stored = state.appdb.upsert_profile(&profile)?;
-        let id = stored.id;
-        if stored.options.password_mode() == PasswordMode::Keychain
-            && let Some(p) = &secrets.password
+        let imported_key = if let (Some(key), Some(ssh)) =
+            (payload.ssh_keys.get(&file_id), profile.ssh.as_mut())
         {
-            state.secrets.set(id, SecretKind::DbPassword, p).await?;
-        }
-        for (value, kind) in [
-            (&secrets.ssh_password, SecretKind::SshPassword),
-            (&secrets.ssh_passphrase, SecretKind::SshPassphrase),
-        ] {
-            if let Some(secret) = value.as_deref().filter(|s| !s.is_empty()) {
-                state.secrets.set(id, kind, secret).await?;
+            let path = write_ssh_key(profile.id, key).await?;
+            ssh.key_path = Some(path.clone());
+            Some(path)
+        } else {
+            None
+        };
+        let result = save_new_profile(state, &profile, async {
+            let id = profile.id;
+            if profile.options.password_mode() == PasswordMode::Keychain
+                && let Some(p) = &secrets.password
+            {
+                state.secrets.set(id, SecretKind::DbPassword, p).await?;
             }
-        }
-        for extra in stored.driver.descriptor().extra_secrets {
-            if let Some(secret) = secrets.extra(*extra).filter(|s| !s.is_empty()) {
-                state.secrets.set(id, (*extra).into(), secret).await?;
+            for (value, kind) in [
+                (&secrets.ssh_password, SecretKind::SshPassword),
+                (&secrets.ssh_passphrase, SecretKind::SshPassphrase),
+            ] {
+                if let Some(secret) = value.as_deref().filter(|s| !s.is_empty()) {
+                    state.secrets.set(id, kind, secret).await?;
+                }
             }
+            for extra in profile.driver.descriptor().extra_secrets {
+                if let Some(secret) = secrets.extra(*extra).filter(|s| !s.is_empty()) {
+                    state.secrets.set(id, (*extra).into(), secret).await?;
+                }
+            }
+            Ok(())
+        })
+        .await;
+        if result.is_err()
+            && let Some(path) = imported_key
+            && let Err(e) = remove_imported_ssh_key(state, &path)
+        {
+            log::warn!("could not clean up the imported SSH key {path}: {e}");
         }
+        let stored = result?;
+        profile_committed(stored.id);
         imported.push(stored);
     }
     // The imported connections' groups, plus the file's empty groups when importing everything,
@@ -868,6 +1009,16 @@ mod tests {
     use crate::appdb::AppDb;
     use crate::secrets::{Backend, Secrets};
     use crate::types::profile::{ProfileOptions, SslMode};
+
+    async fn run_import(
+        state: &AppState,
+        path: &str,
+        password: Option<&str>,
+        ids: &[Uuid],
+        keep_password_commands: &[Uuid],
+    ) -> Result<Vec<ConnectionProfile>, AppError> {
+        super::run_import(state, path, password, ids, keep_password_commands, |_| {}).await
+    }
 
     fn sqlite_input(path: &str) -> ProfileInput {
         ProfileInput {
@@ -907,6 +1058,54 @@ mod tests {
         let appdb = AppDb::open_in_memory().unwrap();
         // Never the Keychain in unit tests.
         AppState::new(appdb.clone(), Secrets::new(Backend::File, appdb))
+    }
+
+    #[tokio::test]
+    async fn a_failed_credential_write_leaves_no_new_profile_or_partial_secret() {
+        let state = state();
+        let profile = pg_profile("unpublished", None);
+        let result = save_new_profile(&state, &profile, async {
+            assert!(state.appdb.get_profile(profile.id).unwrap().is_none());
+            state
+                .secrets
+                .set(profile.id, SecretKind::DbPassword, "fixture")
+                .await?;
+            Err(AppError::Secrets("injected credential failure".into()))
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(state.appdb.get_profile(profile.id).unwrap().is_none());
+        assert!(!state.secrets.status(profile.id).await.unwrap().has_password);
+    }
+
+    #[tokio::test]
+    async fn a_committed_delete_notifies_even_when_credential_cleanup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tabler.sqlite");
+        let appdb = AppDb::open(&path).unwrap();
+        let state = AppState::new(appdb.clone(), Secrets::new(Backend::File, appdb));
+        let profile = state
+            .appdb
+            .upsert_profile(&pg_profile("gone", None))
+            .unwrap();
+        state
+            .secrets
+            .set(profile.id, SecretKind::DbPassword, "fixture")
+            .await
+            .unwrap();
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_delete_secret BEFORE DELETE ON secrets BEGIN \
+                 SELECT RAISE(FAIL, 'injected credential cleanup failure'); END;",
+            )
+            .unwrap();
+
+        let mut changed = Vec::new();
+        let result = run_delete_profile(&state, profile.id, |id| changed.push(id)).await;
+        assert!(result.is_err());
+        assert!(state.appdb.get_profile(profile.id).unwrap().is_none());
+        assert_eq!(changed, [profile.id]);
     }
 
     fn pg_profile(name: &str, group: Option<&str>) -> ConnectionProfile {
@@ -1052,8 +1251,7 @@ mod tests {
         assert_eq!(resolved.get(ExtraSecret::SessionToken), None);
 
         // Duplicate and delete go through every kind.
-        let copy = Uuid::new_v4();
-        state.secrets.copy_all(id, copy).await.unwrap();
+        let copy = run_duplicate_profile(&state, id).await.unwrap().id;
         assert!(state.secrets.status(copy).await.unwrap().has_session_token);
 
         // Exported with the passwords (sealed by the file password), imported back.
@@ -1098,8 +1296,16 @@ mod tests {
         input.session_token = Some(String::new());
         store_secrets(&state, &input).await.unwrap();
         assert!(!state.secrets.status(id).await.unwrap().has_session_token);
-        state.secrets.delete_all(copy).await.unwrap();
+        let mut changed = Vec::new();
+        run_delete_profile(&state, copy, |id| changed.push(id))
+            .await
+            .unwrap();
         assert!(!state.secrets.status(copy).await.unwrap().has_session_token);
+        assert!(state.appdb.get_profile(copy).unwrap().is_none());
+        run_delete_profile(&state, copy, |id| changed.push(id))
+            .await
+            .unwrap();
+        assert_eq!(changed, [copy]);
     }
 
     /// The core profiles' saves and tests never read or change the second secrets' entries.
@@ -1177,9 +1383,14 @@ mod tests {
         assert!(preview.connections[0].duplicate_name);
         assert!(preview.connections[0].has_password);
 
-        let imported = run_import(&target, &path, Some("pw"), &[a.id, b.id], &[])
-            .await
-            .unwrap();
+        let mut committed = Vec::new();
+        let imported = super::run_import(&target, &path, Some("pw"), &[a.id, b.id], &[], |id| {
+            assert!(target.appdb.get_profile(id).unwrap().is_some());
+            committed.push(id);
+        })
+        .await
+        .unwrap();
+        assert_eq!(committed, [imported[0].id, imported[1].id]);
         assert_eq!(imported.len(), 2);
         assert!(imported.iter().all(|p| p.id != a.id && p.id != b.id));
         assert_eq!(imported[0].name, "Alpha");
@@ -1360,6 +1571,243 @@ mod tests {
         assert_eq!(state.appdb.get_profile(p.id).unwrap().unwrap(), saved);
     }
 
+    #[tokio::test]
+    async fn two_editors_cannot_overwrite_the_first_saved_profile() {
+        let state = state();
+        let mut first = sqlite_input("/x.db");
+        first.profile.options.connect_timeout_secs = Some(30);
+        first.profile = run_save(&state, &first).await.unwrap();
+        let mut second = first.clone();
+        let id = first.profile.id;
+        let other = run_save(&state, &sqlite_input("/other.db")).await.unwrap();
+        state.appdb.reorder_profiles(&[other.id, id]).unwrap();
+
+        first.profile.name = "First editor saved".into();
+        let saved = run_save_with_tag_policy(&state, &first, true)
+            .await
+            .unwrap();
+        assert_eq!(saved.sort_order, 2);
+        second.profile.options.connect_timeout_secs = Some(6);
+        let error = run_save_with_tag_policy(&state, &second, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "INVALID_INPUT");
+        assert_eq!(
+            error.to_string(),
+            "This connection changed in another window. Reopen it to review the saved details."
+        );
+        assert_eq!(state.appdb.get_profile(id).unwrap(), Some(saved.clone()));
+        assert_eq!(saved.name, "First editor saved");
+        assert_eq!(saved.options.connect_timeout_secs, Some(30));
+
+        second.profile.updated_at.clear();
+        assert_eq!(
+            run_save(&state, &second).await.unwrap_err().code(),
+            "INVALID_INPUT"
+        );
+        assert_eq!(state.appdb.get_profile(id).unwrap(), Some(saved));
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_profile_edit_keeps_the_live_tag_after_a_rename() {
+        let state = state();
+        let old = serde_json::json!([{ "name": "Lab", "color": "gray" }]);
+        let next = serde_json::json!([{ "name": "Studio", "color": "gray" }]);
+        let latest = serde_json::json!([{ "name": "Office", "color": "gray" }]);
+        state.appdb.set_setting("connectionTags", &old).unwrap();
+        let mut input = sqlite_input("/x.db");
+        input.profile.options.tag = Some(ConnectionTag::from_name("Lab"));
+        input.profile = run_save(&state, &input).await.unwrap();
+        let id = input.profile.id;
+        assert_eq!(
+            state
+                .appdb
+                .save_connection_tags(&old, &next, &[("Lab".into(), "Studio".into())])
+                .unwrap(),
+            Some(vec![id.to_string()])
+        );
+        assert_eq!(
+            state
+                .appdb
+                .save_connection_tags(&next, &latest, &[("Studio".into(), "Office".into())])
+                .unwrap(),
+            Some(vec![id.to_string()])
+        );
+
+        input.profile.name = "New name".into();
+        input.profile.options.read_only = true;
+        let saved = run_save_with_tag_policy(&state, &input, true)
+            .await
+            .unwrap();
+        assert_eq!(saved.name, "New name");
+        assert!(saved.options.read_only);
+        assert_eq!(saved.options.tag, Some(ConnectionTag::from_name("Office")));
+        assert_eq!(state.appdb.get_profile(id).unwrap().unwrap(), saved);
+
+        // Explicit tag changes use the latest successful form revision.
+        input.profile = saved;
+        input.profile.options.tag = None;
+        let cleared = run_save(&state, &input).await.unwrap();
+        assert_eq!(cleared.options.tag, None);
+        input.profile = cleared;
+        input.profile.options.tag = Some(ConnectionTag::Testing);
+        let retagged = run_save(&state, &input).await.unwrap();
+        assert_eq!(retagged.options.tag, Some(ConnectionTag::Testing));
+        assert_eq!(state.appdb.get_profile(id).unwrap().unwrap(), retagged);
+    }
+
+    #[tokio::test]
+    async fn a_tag_rename_does_not_make_a_stale_credential_edit_current() {
+        let state = state();
+        let old = serde_json::json!([{ "name": "Lab", "color": "gray" }]);
+        let next = serde_json::json!([{ "name": "Studio", "color": "gray" }]);
+        state.appdb.set_setting("connectionTags", &old).unwrap();
+        let mut input = sqlite_input("/unused.db");
+        input.profile = pg_profile("Credential fixture", None);
+        input.profile.options.tag = Some(ConnectionTag::from_name("Lab"));
+        input.password = Some("initial fixture value".into());
+        input.profile = run_save(&state, &input).await.unwrap();
+        let mut stale = input.clone();
+        let id = input.profile.id;
+
+        input.password = Some("rotated fixture value".into());
+        let rotated = run_save(&state, &input).await.unwrap();
+        assert_eq!(rotated.name, stale.profile.name);
+        assert_eq!(rotated.options, stale.profile.options);
+        assert!(rotated.updated_at > stale.profile.updated_at);
+        assert_eq!(
+            state
+                .appdb
+                .save_connection_tags(&old, &next, &[("Lab".into(), "Studio".into())])
+                .unwrap(),
+            Some(vec![id.to_string()])
+        );
+        let current = state.appdb.get_profile(id).unwrap().unwrap();
+
+        stale.profile.name = "Old editor name".into();
+        stale.password = Some("stale fixture value".into());
+        assert_eq!(
+            run_save_with_tag_policy(&state, &stale, true)
+                .await
+                .unwrap_err()
+                .code(),
+            "INVALID_INPUT"
+        );
+        assert_eq!(state.appdb.get_profile(id).unwrap(), Some(current));
+        assert_eq!(
+            state
+                .secrets
+                .get(id, SecretKind::DbPassword)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("rotated fixture value")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_save_returns_the_exact_committed_revision_for_retry() {
+        let state = state();
+        let mut input = sqlite_input("/unused.db");
+        input.profile = pg_profile("Starting details", None);
+        input.password = Some("credential before retry".into());
+        input.profile = run_save(&state, &input).await.unwrap();
+        let id = input.profile.id;
+        state
+            .appdb
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_secret_save BEFORE INSERT ON secrets
+                     BEGIN SELECT RAISE(FAIL, 'fixture credential failure'); END;",
+                )
+            })
+            .unwrap();
+
+        input.profile.name = "Saved details".into();
+        input.password = Some("credential after retry".into());
+        let error = run_save(&state, &input).await.unwrap_err();
+        assert_eq!(error.code(), "APP_DB");
+        let payload = error.to_payload();
+        assert!(payload.message.contains("connection details were saved"));
+        let data = payload.data.unwrap();
+        assert!(!data.to_string().contains("credential after retry"));
+        let committed: ConnectionProfile =
+            serde_json::from_value(data["savedProfile"].clone()).unwrap();
+        assert_eq!(
+            state.appdb.get_profile(id).unwrap(),
+            Some(committed.clone())
+        );
+        assert_eq!(committed.name, "Saved details");
+        assert!(committed.updated_at > input.profile.updated_at);
+        assert_eq!(
+            state
+                .secrets
+                .get(id, SecretKind::DbPassword)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("credential before retry")
+        );
+
+        state
+            .appdb
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_secret_save;"))
+            .unwrap();
+        input.profile = committed;
+        let retried = run_save(&state, &input).await.unwrap();
+        assert_eq!(retried.name, "Saved details");
+        assert_eq!(
+            state
+                .secrets
+                .get(id, SecretKind::DbPassword)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("credential after retry")
+        );
+    }
+
+    #[tokio::test]
+    async fn preserving_a_tag_ignores_the_stale_input_tag() {
+        let state = state();
+        let mut input = sqlite_input("/x.db");
+        input.profile = run_save(&state, &input).await.unwrap();
+        input.profile.options.tag = Some(ConnectionTag::Custom("x".repeat(TAG_NAME_MAX + 1)));
+
+        assert!(run_save(&state, &input).await.is_err());
+        let saved = run_save_with_tag_policy(&state, &input, true)
+            .await
+            .unwrap();
+        assert_eq!(saved.options.tag, None);
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_edit_does_not_recreate_a_deleted_profile() {
+        let state = state();
+        let mut input = sqlite_input("/x.db");
+        input.profile = pg_profile("Removed", None);
+        input.profile = run_save(&state, &input).await.unwrap();
+        let id = input.profile.id;
+        state.appdb.delete_profile(id).unwrap();
+
+        input.profile.name = "Changed from old dialog".into();
+        input.password = Some("unused test value".into());
+        let error = run_save_with_tag_policy(&state, &input, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "NOT_FOUND");
+        assert!(error.to_string().contains("Open the Connection Manager"));
+        assert!(state.appdb.get_profile(id).unwrap().is_none());
+        assert!(
+            state
+                .secrets
+                .get(id, SecretKind::DbPassword)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     /// Group images (TablePlus: a group takes an image of the user's own): they live in the
     /// `connectionGroups` setting, go out with an export and come back with an import, where a
     /// stored image is never replaced and a missing one is filled in.
@@ -1519,11 +1967,25 @@ mod tests {
             .appdb
             .upsert_profile(&pg_profile("b", Some("Old")))
             .unwrap();
-        let moved =
-            move_to_group(&state, &[a.id, b.id, Uuid::new_v4()], Some(" New ".into())).unwrap();
+        let mut changed = Vec::new();
+        let moved = move_to_group(
+            &state,
+            &[a.id, b.id, Uuid::new_v4()],
+            Some(" New ".into()),
+            |id| changed.push(id),
+        )
+        .await
+        .unwrap();
         assert_eq!(moved.len(), 2);
         assert!(moved.iter().all(|p| p.group.as_deref() == Some("New")));
-        let out = move_to_group(&state, &[b.id], Some("  ".into())).unwrap();
+        move_to_group(&state, &[a.id], Some("New".into()), |id| changed.push(id))
+            .await
+            .unwrap();
+        assert_eq!(changed, [a.id, b.id]);
+        let out = move_to_group(&state, &[b.id], Some("  ".into()), |id| changed.push(id))
+            .await
+            .unwrap();
+        assert_eq!(changed, [a.id, b.id, b.id]);
         assert_eq!(out[0].group, None);
         assert_eq!(state.appdb.get_profile(b.id).unwrap().unwrap().group, None);
         // The list order is kept.
@@ -1600,10 +2062,64 @@ mod tests {
         let result = run_connection_test(&state, input.clone()).await.unwrap();
         assert!(result.ok, "{}", result.message);
         // A failing bootstrap script is the test's result.
-        input.profile.options.bootstrap_script = Some("echo 'no vpn' >&2; exit 2".into());
+        use crate::secrets::{LoginShell, login_shell};
+        let bootstrap = match login_shell() {
+            LoginShell::Posix(_) => "echo 'no vpn' >&2; exit 2",
+            #[cfg(windows)]
+            LoginShell::Cmd(_) => "echo no vpn 1>&2& exit /b 2",
+            #[cfg(windows)]
+            LoginShell::PowerShell(_) => "[Console]::Error.WriteLine('no vpn'); exit 2",
+        };
+        input.profile.options.bootstrap_script = Some(bootstrap.into());
         let result = run_connection_test(&state, input).await.unwrap();
         assert!(!result.ok);
-        assert!(result.message.contains("no vpn"), "{}", result.message);
+        assert!(
+            result.message.contains("no vpn") && result.message.contains("exit status 2"),
+            "{}",
+            result.message
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_test_names_the_failed_startup_source_and_can_retry() {
+        let state = state();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("startup.sqlite")
+            .to_string_lossy()
+            .into_owned();
+        drivers::sqlite::create_database_file(&path).await.unwrap();
+        let rc = dir.path().join(".sqliterc");
+        std::fs::write(&rc, ".headers on\nSELECT * FROM missing_rc_table;\n").unwrap();
+        let mut input = sqlite_input(&path);
+        input.profile.options.sqlite_resource_file = Some(rc.to_string_lossy().into_owned());
+        input.profile.options.startup_sql = Some("SELECT * FROM missing_bootstrap_table;".into());
+
+        let result = run_connection_test(&state, input.clone()).await.unwrap();
+        assert!(!result.ok);
+        assert!(
+            result
+                .message
+                .starts_with("SQLite resource file (.sqliterc) failed:")
+                && result.message.contains("missing_rc_table"),
+            "{}",
+            result.message
+        );
+
+        std::fs::write(&rc, ".headers on\nCREATE TEMP TABLE ready (value);\n").unwrap();
+        let result = run_connection_test(&state, input.clone()).await.unwrap();
+        assert!(!result.ok);
+        assert!(
+            result.message.starts_with("SQLite bootstrap SQL failed:")
+                && result.message.contains("missing_bootstrap_table"),
+            "{}",
+            result.message
+        );
+
+        input.profile.options.startup_sql = Some("SELECT value FROM temp.ready;".into());
+        let result = run_connection_test(&state, input).await.unwrap();
+        assert!(result.ok, "{}", result.message);
     }
 
     /// A profile of a driver this build lacks is refused before its bootstrap script runs.

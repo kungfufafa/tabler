@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useDisconnect } from "@/features/connections/useConnections";
 import { actions, useAction } from "@/features/palette/actions";
 import { disconnectGuarded } from "@/features/palette/commands";
@@ -31,20 +31,47 @@ import { UserManagementDialog } from "./UserManagement";
 export function AdminHost() {
   useAdminActions();
   const request = useAdminStore((s) => s.request);
+  const session = useAdminStore((s) => s.session);
   const connection = useConnectionsStore((s) =>
     request ? (s.byId[request.connectionId] ?? null) : null,
   );
   const gone = request !== null && connection === null;
+  const lifetime = useRef<AbortController | null>(null);
+
+  useLayoutEffect(() => {
+    if (!request || gone) return;
+    const controller = new AbortController();
+    lifetime.current = controller;
+    // Approval can resolve before React commits a replacement dialog.
+    const unwatch = useAdminStore.subscribe((state) => {
+      if (state.request !== request || state.session !== session) controller.abort();
+    });
+    return () => {
+      unwatch();
+      controller.abort();
+      lifetime.current = null;
+    };
+  }, [request, session, gone]);
 
   // The connection went away (disconnect, lost): nothing left to administer.
   useEffect(() => {
-    if (gone) closeAdmin();
-  }, [gone]);
+    const active = useAdminStore.getState();
+    if (gone && active.request === request && active.session === session) closeAdmin();
+  }, [gone, request, session]);
 
   if (!request || !connection) return null;
   const { connectionId, panel, target } = request;
   const info = connection.info;
   const key = `${panel}:${connectionId}:${target ?? ""}`;
+  const ddlKey = `${key}:${session}`;
+  const isCurrentRequest = () => {
+    const active = useAdminStore.getState();
+    return active.request === request && active.session === session;
+  };
+  const getSignal = () => (isCurrentRequest() ? lifetime.current?.signal : undefined);
+  const closeCurrentRequest = () => {
+    if (isCurrentRequest()) closeAdmin();
+  };
   switch (panel) {
     case "processList":
       return (
@@ -59,60 +86,66 @@ export function AdminHost() {
     case "users":
       return (
         <UserManagementDialog
-          key={key}
+          key={ddlKey}
           connectionId={connectionId}
           driver={info.driver}
           connectionName={info.name}
           currentDatabase={info.currentDatabase}
           currentUser={info.currentUser}
-          onClose={closeAdmin}
+          getSignal={getSignal}
+          onClose={closeCurrentRequest}
         />
       );
     case "createDatabase":
       return (
         <CreateDatabaseDialog
-          key={key}
+          key={ddlKey}
           connectionId={connectionId}
           driver={info.driver}
-          onClose={closeAdmin}
+          getSignal={getSignal}
+          onClose={closeCurrentRequest}
         />
       );
     case "renameDatabase":
       return (
         <RenameDatabaseDialog
-          key={key}
+          key={ddlKey}
           connectionId={connectionId}
           database={target ?? ""}
           currentDatabase={info.currentDatabase}
-          onClose={closeAdmin}
+          getSignal={getSignal}
+          onClose={closeCurrentRequest}
         />
       );
     case "dropDatabase":
       return (
         <DropDatabaseDialog
-          key={key}
+          key={ddlKey}
           connectionId={connectionId}
           database={target ?? null}
           currentDatabase={info.currentDatabase}
-          onClose={closeAdmin}
+          getSignal={getSignal}
+          onClose={closeCurrentRequest}
         />
       );
     case "createSchema":
       return (
         <CreateSchemaDialog
-          key={key}
+          key={ddlKey}
           connectionId={connectionId}
           currentUser={info.currentUser}
-          onClose={closeAdmin}
+          getSignal={getSignal}
+          onClose={closeCurrentRequest}
         />
       );
     case "dropSchema":
       return (
         <DropSchemaDialog
-          key={key}
+          key={ddlKey}
           connectionId={connectionId}
           schema={target ?? null}
-          onClose={closeAdmin}
+          getSignal={getSignal}
+          onClose={closeCurrentRequest}
         />
       );
   }
@@ -121,7 +154,7 @@ export function AdminHost() {
 /**
  * ⌘. while the SQL tab on screen runs a query stops it instead of opening the Process List,
  * wherever the focus is in that tab (the editor has its own ⌘. Cancel; the results grid and the
- * rest reach this). Connection ▸ Process List… and the palette always open the list.
+ * rest reach this). Tools ▸ Process List… and the palette always open the list.
  */
 function cancelsRunningQuery(): boolean {
   if (!isShortcutDispatch()) return false;

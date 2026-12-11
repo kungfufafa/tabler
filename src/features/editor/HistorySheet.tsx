@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   CaseSensitive,
   CircleCheck,
@@ -13,6 +13,7 @@ import {
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -20,8 +21,11 @@ import {
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
+import { create } from "zustand";
 import { EmptyState } from "@/components/EmptyState";
 import { Kbd } from "@/components/Kbd";
+import { QuietStatus } from "@/components/QuietLoading";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -46,22 +50,77 @@ import { Toggle } from "@/components/ui/toggle";
 import { McpBadge } from "@/features/sidebar/McpBadge";
 import {
   historyMatcher,
+  isForeignHistoryEntry,
+  isInvalidHistoryRegex,
   isMcpEntry,
-  readHistorySearchOptions,
-  writeHistorySearchOptions,
-  type HistorySearchOptions,
+  reportForeignHistoryEntry,
+  useHistorySearchOptions,
+  writeHistorySearchOptions as setOptions,
+  type HistoryScope,
 } from "@/features/sidebar/historyEntry";
 import { formatDuration } from "@/lib/format/time";
 import { ipc, toIpcError, type HistoryEntry } from "@/lib/ipc";
 import { formatCombo } from "@/lib/keys/combo";
+import { capturePickerFocus } from "@/lib/pickerFocus";
 import { cn } from "@/lib/utils";
+import { useTabsStore } from "@/stores/tabs";
 import { focusEditor } from "./editorStates";
 import { groupByDay, HISTORY_KEY, timeOfDay } from "./historyGroups";
 import { plural, rowsLabel } from "./labels";
+import { activeEditorKey } from "./split";
 
 const SEARCH_DEBOUNCE_MS = 200;
 /** How long a deleted entry can still be brought back with the toast's Undo. */
 export const HISTORY_UNDO_MS = 5000;
+
+// The window owns the Undo interval and toast even after the query editor unmounts.
+type HistoryDeleteTimer = ReturnType<typeof setTimeout>;
+const usePendingDeletes = create<{ entries: ReadonlyMap<number, HistoryDeleteTimer | null> }>()(
+  () => ({ entries: new Map() }),
+);
+
+function setPendingDelete(id: number, timer?: HistoryDeleteTimer | null): void {
+  usePendingDeletes.setState(({ entries }) => {
+    const next = new Map(entries);
+    if (timer === undefined) next.delete(id);
+    else next.set(id, timer);
+    return { entries: next };
+  });
+}
+
+function queueHistoryDelete(qc: QueryClient, id: number): boolean {
+  if (usePendingDeletes.getState().entries.has(id)) return false;
+  const timer = setTimeout(async () => {
+    // Keep the entry hidden until the backend result settles, without offering Undo during I/O.
+    setPendingDelete(id, null);
+    try {
+      await ipc.history.delete([id]);
+      // Invalidation alone reuses a pending first read, which can still return the deleted entry.
+      await qc.cancelQueries({ queryKey: HISTORY_KEY });
+      qc.setQueriesData<HistoryEntry[]>({ queryKey: HISTORY_KEY }, (list) =>
+        list?.filter((entry) => entry.id !== id),
+      );
+      await qc.invalidateQueries({ queryKey: HISTORY_KEY });
+    } catch (e) {
+      toast.error("Could not delete the entry", { description: toIpcError(e).message });
+    } finally {
+      setPendingDelete(id);
+    }
+  }, HISTORY_UNDO_MS);
+  setPendingDelete(id, timer);
+  toast.message("Deleted the history entry", {
+    duration: HISTORY_UNDO_MS,
+    action: {
+      label: "Undo",
+      onClick: () => {
+        if (usePendingDeletes.getState().entries.get(id) !== timer) return;
+        clearTimeout(timer);
+        setPendingDelete(id);
+      },
+    },
+  });
+  return true;
+}
 
 function useDebounced<T>(value: T, ms: number): T {
   const [debounced, setDebounced] = useState(value);
@@ -116,8 +175,8 @@ const isTextField = (el: HTMLElement) =>
   el.closest("input, textarea, [contenteditable='true']") !== null;
 
 /**
- * ⌘H: every statement the backend recorded, newest first, grouped by day. A click only selects the
- * entry; a double-click (or Enter) inserts the SQL at the cursor and NEVER runs it; ⌘↩ (or the
+ * History: every statement the backend recorded, newest first, grouped by day. A click only selects
+ * the entry; a double-click (or Enter) inserts the SQL at the cursor and NEVER runs it; ⌘↩ (or the
  * entry's Run button) runs it. The search field drives the list as a combobox (arrows, Enter, ⌘↩)
  * and has the History pane's options (Match Case, Whole Word, Regex; remembered and shared with
  * the pane); ⌘⌫ deletes the active entry while the list itself has focus.
@@ -128,57 +187,85 @@ export function HistorySheet({
   onOpenChange,
   onInsert,
   onRun,
+  scope,
 }: {
   tabId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onInsert: (sql: string) => void;
   onRun: (sql: string) => void;
+  /** The tab's connection: the list defaults to it, and only its entries run from here. */
+  scope?: HistoryScope;
 }) {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
-  const [options, setOptionsState] = useState(readHistorySearchOptions);
+  const [allConnections, setAllConnections] = useState(false);
+  const scoped = scope && !allConnections ? scope : null;
+  const profileId = scoped?.profileId ?? null;
+  const database = scoped?.database || null;
+  const options = useHistorySearchOptions();
   const term = useDebounced(search.trim(), SEARCH_DEBOUNCE_MS);
   const needle = search.trim();
   const typedMatcher = historyMatcher(needle, options);
-  const invalidRegex = typedMatcher === "invalid";
+  const historyKey = useMemo(
+    () => [...HISTORY_KEY, term, options, profileId, database] as const,
+    [term, options, profileId, database],
+  );
   const history = useQuery({
-    queryKey: [...HISTORY_KEY, term, options],
-    queryFn: () => ipc.history.list({ search: term || null, limit: 200, ...options }),
-    enabled: open && historyMatcher(term, options) !== "invalid",
+    queryKey: historyKey,
+    queryFn: () =>
+      ipc.history.list({ profileId, database, search: term || null, limit: 200, ...options }),
+    enabled: open,
     placeholderData: (prev) => prev,
   });
-  /** Entries deleted in the sheet but still undoable: hidden now, deleted when the toast ends. */
-  const [undoable, setUndoable] = useState<ReadonlySet<number>>(() => new Set());
-  // The fetch is debounced and keeps showing the previous list until the new one lands. Filter by
-  // what is typed right now, so the rows on screen (and the one Enter / ⌘↩ acts on) always match.
+  const [retrying, setRetrying] = useState<{ key: typeof historyKey; error: string } | null>(null);
+  const activeRetry = retrying?.key === historyKey ? retrying : null;
+  const currentTerm = term === needle;
+  const historyError = currentTerm ? (history.error?.message ?? activeRetry?.error ?? null) : null;
+  const settled = currentTerm && !history.isPlaceholderData && !history.isPending;
+  const searchingRegex = typedMatcher === "backend" && !settled;
+  const invalidRegex =
+    typedMatcher === "backend" && currentTerm && isInvalidHistoryRegex(history.error);
+  const pendingDeletes = usePendingDeletes((s) => s.entries);
+  // Literal searches can narrow placeholder rows. Regex actions require the current Rust result.
   const entries = useMemo(
     () =>
-      typedMatcher === "invalid"
+      searchingRegex || historyError !== null
         ? []
         : (history.data ?? []).filter(
             (e) =>
-              !undoable.has(e.id) && (typeof typedMatcher !== "function" || typedMatcher(e.sql)),
+              !pendingDeletes.has(e.id) &&
+              // Placeholder rows can be from All connections while the scoped query loads.
+              (profileId === null || e.profileId === profileId) &&
+              !(database && e.database && e.database !== database) &&
+              (typeof typedMatcher !== "function" || typedMatcher(e.sql)),
           ),
     // The matcher is rebuilt each render; what it depends on is listed instead.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [history.data, needle, options, undoable],
+    [
+      history.data,
+      historyError,
+      searchingRegex,
+      needle,
+      options,
+      pendingDeletes,
+      profileId,
+      database,
+    ],
   );
-  const setOptions = (patch: Partial<HistorySearchOptions>) =>
-    setOptionsState((o) => {
-      const next = { ...o, ...patch };
-      writeHistorySearchOptions(next);
-      return next;
-    });
-  // The History pane may have changed them since the sheet last opened.
-  useEffect(() => {
-    if (open) setOptionsState(readHistorySearchOptions());
-  }, [open]);
-  const settled = term === search.trim() && !history.isPlaceholderData;
   const groups = useMemo(() => groupByDay(entries), [entries]);
-  const [activeIndex, setActiveIndex] = useState(0);
-  const active = Math.max(0, Math.min(activeIndex, entries.length - 1));
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const active =
+    selectedId === null && entries.length > 0
+      ? 0
+      : entries.findIndex((entry) => entry.id === selectedId);
   const listRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const retryFocus = useRef<{
+    key: typeof historyKey;
+    button: HTMLButtonElement;
+    dialog: Element | null;
+  } | null>(null);
   /** An entry was picked and the sheet is closing: ignore the clicks that trail behind. */
   const closing = useRef(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -187,7 +274,11 @@ export function HistorySheet({
   const activeEntry = entries[active];
   const activeDescendant = activeEntry ? optionId(activeEntry) : undefined;
 
-  useEffect(() => setActiveIndex(0), [needle, options, open]);
+  useEffect(() => setSelectedId(null), [needle, options, open, profileId, database]);
+  useEffect(() => {
+    const first = entries[0];
+    if (open && first) setSelectedId((selected) => selected ?? first.id);
+  }, [entries, open]);
   useEffect(() => {
     if (open) closing.current = false;
   }, [open]);
@@ -196,72 +287,49 @@ export function HistorySheet({
       ?.querySelector(`[data-index="${active}"]`)
       ?.scrollIntoView({ block: "nearest" });
   }, [active]);
+  useLayoutEffect(() => {
+    const request = retryFocus.current;
+    if (!request) return;
+    if (!open || request.key !== historyKey) {
+      retryFocus.current = null;
+      return;
+    }
+    if (history.isFetching || activeRetry) return;
+    retryFocus.current = null;
+    capturePickerFocus(history.isError ? request.button : searchRef.current, request.dialog)();
+  }, [open, historyKey, history.isFetching, history.isError, activeRetry]);
 
-  const invalidate = () => void qc.invalidateQueries({ queryKey: HISTORY_KEY });
-  const remove = useMutation({
-    mutationFn: (ids: number[]) => ipc.history.delete(ids),
-    onSuccess: invalidate,
-    onError: (e) =>
-      toast.error("Could not delete the entry", { description: toIpcError(e).message }),
-  });
-  /** Deletes waiting for their Undo window to end, by entry id. */
-  const pendingDeletes = useRef(new Map<number, ReturnType<typeof setTimeout>>());
-  const commitDelete = (id: number) => {
-    const timer = pendingDeletes.current.get(id);
-    if (timer === undefined) return;
-    clearTimeout(timer);
-    pendingDeletes.current.delete(id);
-    remove.mutate([id], {
-      onSettled: () =>
-        setUndoable((prev) => {
-          const next = new Set(prev);
-          next.delete(id);
-          return next;
-        }),
-    });
+  const retryHistory = async (button: HTMLButtonElement) => {
+    if (activeRetry || history.isFetching || !history.error) return;
+    if (button.ownerDocument.activeElement === button)
+      retryFocus.current = { key: historyKey, button, dialog: button.closest('[role="dialog"]') };
+    const request = { key: historyKey, error: history.error.message };
+    setRetrying(request);
+    try {
+      await history.refetch({ cancelRefetch: false });
+    } finally {
+      setRetrying((current) => (current === request ? null : current));
+    }
   };
-  const commitDeleteRef = useRef(commitDelete);
-  commitDeleteRef.current = commitDelete;
-  // A delete still in its Undo window when the editor goes away is kept, not forgotten.
-  useEffect(() => {
-    const pending = pendingDeletes.current;
-    return () => {
-      for (const id of [...pending.keys()]) commitDeleteRef.current(id);
-    };
-  }, []);
+
+  const invalidate = () => qc.invalidateQueries({ queryKey: HISTORY_KEY });
   /**
    * One entry (the trash icon, ⌘⌫): it leaves the list at once and is deleted when the toast's
    * Undo window ends, so a slip of the mouse is not permanent.
    */
   const deleteEntry = (e: HistoryEntry) => {
-    if (pendingDeletes.current.has(e.id)) return;
-    setUndoable((prev) => new Set(prev).add(e.id));
-    pendingDeletes.current.set(
-      e.id,
-      setTimeout(() => commitDeleteRef.current(e.id), HISTORY_UNDO_MS),
-    );
-    toast.message("Deleted the history entry", {
-      duration: HISTORY_UNDO_MS,
-      action: {
-        label: "Undo",
-        onClick: () => {
-          const timer = pendingDeletes.current.get(e.id);
-          if (timer === undefined) return;
-          clearTimeout(timer);
-          pendingDeletes.current.delete(e.id);
-          setUndoable((prev) => {
-            const next = new Set(prev);
-            next.delete(e.id);
-            return next;
-          });
-        },
-      },
-    });
+    if (!queueHistoryDelete(qc, e.id)) return;
+    if (activeEntry?.id === e.id) {
+      setSelectedId((entries[active + 1] ?? entries[active - 1])?.id ?? null);
+    }
   };
   const clear = useMutation({
     mutationFn: () => ipc.history.clear(null),
-    onSuccess: () => {
-      invalidate();
+    onSuccess: async () => {
+      // A list read started before the clear can still return the old statements.
+      await qc.cancelQueries({ queryKey: HISTORY_KEY });
+      qc.setQueriesData<HistoryEntry[]>({ queryKey: HISTORY_KEY }, []);
+      void invalidate();
       toast.message("Query history cleared");
     },
     onError: (e) => toast.error("Could not clear history", { description: toIpcError(e).message }),
@@ -269,31 +337,46 @@ export function HistorySheet({
 
   /** Closes the sheet and inserts / runs the entry, once: later clicks of the gesture are ignored. */
   const pick = (e: HistoryEntry | undefined, then: (sql: string) => void) => {
-    if (!e || closing.current) return;
+    if (!e || closing.current) return false;
     closing.current = true;
     onOpenChange(false);
     then(e.sql);
+    return true;
   };
   const insert = (e: HistoryEntry | undefined) => pick(e, onInsert);
-  const run = (e: HistoryEntry | undefined) => pick(e, onRun);
+  const run = (e: HistoryEntry | undefined) => {
+    if (!e || !scope || !isForeignHistoryEntry(e, scope)) return pick(e, onRun);
+    // Another connection's (or database's) statement never runs on this tab unseen: it lands in
+    // the editor, to read and run on purpose.
+    if (pick(e, onInsert)) reportForeignHistoryEntry(e, scope);
+  };
 
   const onKeyDown = (ev: KeyboardEvent<HTMLElement>) => {
+    if (ev.defaultPrevented || ev.nativeEvent.isComposing) return;
     const target = ev.target as HTMLElement;
     // Buttons (delete, clear, close) handle their own keys.
     if (target.closest("button")) return;
     const mod = ev.metaKey || ev.ctrlKey;
     if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
       ev.preventDefault();
-      const delta = ev.key === "ArrowDown" ? 1 : -1;
-      setActiveIndex(Math.max(0, Math.min(entries.length - 1, active + delta)));
+      const forward = ev.key === "ArrowDown";
+      const next =
+        active < 0
+          ? forward
+            ? 0
+            : entries.length - 1
+          : Math.max(0, Math.min(entries.length - 1, active + (forward ? 1 : -1)));
+      if (entries[next]) setSelectedId(entries[next].id);
     } else if (ev.key === "Enter") {
       ev.preventDefault();
+      if (ev.repeat) return;
       if (mod) run(activeEntry);
       else insert(activeEntry);
     } else if (ev.key === "Backspace" && mod) {
       // In the search field ⌘⌫ deletes the typed text; only the focused list deletes entries.
       if (isTextField(target) || !activeEntry) return;
       ev.preventDefault();
+      if (ev.repeat) return;
       deleteEntry(activeEntry);
     }
   };
@@ -304,9 +387,16 @@ export function HistorySheet({
       <SheetContent
         side="right"
         className="flex w-[460px] max-w-full flex-col gap-0 p-0 sm:max-w-[460px]"
+        onEscapeKeyDown={(event) => {
+          if (event.isComposing || event.repeat) event.preventDefault();
+        }}
         onCloseAutoFocus={(e) => {
           e.preventDefault();
-          focusEditor(tabId);
+          if (
+            document.activeElement === document.body &&
+            useTabsStore.getState().activeId === tabId
+          )
+            focusEditor(activeEditorKey(tabId));
         }}
         onKeyDown={onKeyDown}
       >
@@ -322,6 +412,7 @@ export function HistorySheet({
           <div className="relative mt-2">
             <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
             <Input
+              ref={searchRef}
               autoFocus
               role="combobox"
               aria-controls={listboxId}
@@ -359,6 +450,24 @@ export function HistorySheet({
               </OptionToggle>
             </div>
           </div>
+          {scope && (
+            <div className="mt-1 flex items-center gap-2 text-xs">
+              <span className="text-muted-foreground min-w-0 truncate">
+                {allConnections
+                  ? "Showing every connection"
+                  : `Showing ${scope.connectionName}${scope.database ? ` / ${scope.database}` : ""}`}
+              </span>
+              <Toggle
+                size="sm"
+                pressed={allConnections}
+                onPressedChange={setAllConnections}
+                aria-label="All connections"
+                className="data-[state=on]:bg-brand-soft data-[state=on]:text-brand ml-auto h-6 px-2 text-xs"
+              >
+                All connections
+              </Toggle>
+            </div>
+          )}
         </SheetHeader>
 
         <div
@@ -373,11 +482,26 @@ export function HistorySheet({
           {invalidRegex ? (
             <EmptyState
               title="Invalid regular expression"
-              description="Fix the pattern, or turn Regex off."
+              description={historyError ?? undefined}
             />
-          ) : history.isError ? (
-            <EmptyState title="Could not load the history" description={history.error.message} />
-          ) : entries.length === 0 && settled && !history.isPending ? (
+          ) : historyError !== null ? (
+            <EmptyState title="Could not load the history" description={historyError}>
+              <Button
+                size="sm"
+                variant="outline"
+                aria-disabled={history.isFetching || !!activeRetry || undefined}
+                className="aria-disabled:opacity-50"
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && event.repeat) event.preventDefault();
+                }}
+                onClick={(event) => void retryHistory(event.currentTarget)}
+              >
+                Retry
+              </Button>
+            </EmptyState>
+          ) : searchingRegex ? (
+            <QuietStatus delay={400}>Searching history</QuietStatus>
+          ) : entries.length === 0 && settled ? (
             <EmptyState
               icon={History}
               title={term ? "No matches" : "No history yet"}
@@ -397,7 +521,7 @@ export function HistorySheet({
                 </div>
                 {g.entries.map((e) => {
                   const i = index++;
-                  const selected = i === active;
+                  const selected = e.id === activeEntry?.id;
                   return (
                     <div
                       key={e.id}
@@ -411,7 +535,7 @@ export function HistorySheet({
                       )}
                       // A click selects; the double-click inserts (it never runs the statement).
                       onClick={() => {
-                        if (!closing.current) setActiveIndex(i);
+                        if (!closing.current) setSelectedId(e.id);
                       }}
                       onDoubleClick={() => insert(e)}
                     >
@@ -494,22 +618,44 @@ export function HistorySheet({
         </SheetFooter>
       </SheetContent>
 
-      <AlertDialog open={confirmClear} onOpenChange={setConfirmClear}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Clear query history?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              Every recorded statement, for all connections, is deleted. This cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction size="sm" variant="destructive" onClick={() => clear.mutate()}>
-              Clear History
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={confirmClear ? "clear-query-history" : null}
+        spec={
+          confirmClear
+            ? {
+                title: "Clear query history?",
+                message:
+                  "Every recorded statement, for all connections, is deleted. This cannot be undone.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "clear", label: "Clear History", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          setConfirmClear(false);
+          if (result?.buttonId === "clear") clear.mutate();
+        }}
+      >
+        <AlertDialog open={confirmClear} onOpenChange={setConfirmClear}>
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">Clear query history?</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                Every recorded statement, for all connections, is deleted. This cannot be undone.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction size="sm" variant="destructive" onClick={() => clear.mutate()}>
+                Clear History
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </Sheet>
   );
 }

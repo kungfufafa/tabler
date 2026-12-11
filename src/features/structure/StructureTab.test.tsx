@@ -4,8 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { resetCommitStore } from "@/features/commit/store";
 import { CommitTestHost } from "@/features/commit/testHost";
+import { commitWorkspace } from "@/features/commit/workspace";
+import * as nativePrompt from "@/features/dialogs/nativePrompt";
 import { actions } from "@/features/palette/actions";
 import { InspectorPanel } from "@/features/inspector/InspectorPanel";
+import {
+  filterMemoryKey,
+  recallFilters,
+  rememberFilters,
+  resetFilterMemoryForTests,
+} from "@/features/table-tab/filterMemory";
+import { TabContent } from "@/features/tabs/TabContent";
+import { capsOf } from "@/lib/caps";
 import { ipc, type DdlOp, type TableRef } from "@/lib/ipc";
 import { resetMockDdl } from "@/lib/ipc/mock/ddl";
 import { isMac } from "@/lib/keys/combo";
@@ -15,7 +25,9 @@ import { EditorView } from "@codemirror/view";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTabsStore, type Tab } from "@/stores/tabs";
 import { getPrefs, resetPrefsForTests } from "@/stores/prefs";
+import { newFilterRow, useTableTabsStore } from "@/stores/tableTabs";
 import { useColumnSelectionStore } from "./columnSelection";
+import { ddlKey } from "./invalidate";
 import { useStructureStore } from "./store";
 import { StructureTab } from "./StructureTab";
 
@@ -32,7 +44,11 @@ vi.mock("sonner", () => ({ toast }));
 async function setup(
   profileId = "p-local-pg",
   table: TableRef = { schema: "public", name: "users" },
-  { keyboard = false, preview = false }: { keyboard?: boolean; preview?: boolean } = {},
+  {
+    keyboard = false,
+    preview = false,
+    followActive = false,
+  }: { keyboard?: boolean; preview?: boolean; followActive?: boolean } = {},
 ) {
   const info = await ipc.connections.connect(profileId);
   useConnectionsStore.getState().add(info);
@@ -49,7 +65,7 @@ async function setup(
         <button type="button" data-scope="sidebar">
           sidebar row
         </button>
-        <StructureTab tab={tab} />
+        {followActive ? <TabContent /> : <StructureTab tab={tab} />}
         <CommitTestHost />
         <InspectorPanel />
       </TooltipProvider>
@@ -60,7 +76,7 @@ async function setup(
   await screen.findByRole("region", { name: "Columns" });
   const ops = () => useStructureStore.getState().byTab[id]?.ops ?? [];
   const current = () => useTabsStore.getState().tabs.find((t) => t.id === id)!;
-  return { id, ops, current, connectionId: info.connectionId };
+  return { id, ops, current, connectionId: info.connectionId, qc };
 }
 
 const cell = (key: string) => {
@@ -91,8 +107,10 @@ const commitSheet = (sheet: HTMLElement) =>
   fireEvent.click(within(sheet).getByRole("button", { name: /^Commit/ }));
 
 beforeEach(() => {
+  resetFilterMemoryForTests();
   useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
   useTabsStore.setState({ tabs: [], activeId: null, closed: [], closeRequest: null });
+  useTableTabsStore.setState({ slices: {} });
   useStructureStore.setState({ byTab: {} });
   useColumnSelectionStore.setState({ selection: null });
   resetPrefsForTests();
@@ -105,6 +123,65 @@ afterEach(() => {
 });
 
 describe("StructureTab", () => {
+  it("refreshes read-only metadata only after clearing the server cache", async () => {
+    const connect = ipc.connections.connect;
+    const capability = vi
+      .spyOn(ipc.connections, "connect")
+      .mockImplementationOnce(async (...args) => {
+        const info = await connect(...args);
+        return { ...info, capabilities: { ...capsOf(info), dialect: "redshift" } };
+      });
+    let release!: () => void;
+    let cacheCleared = false;
+    const cacheInvalidation = new Promise<void>((resolve) => (release = resolve));
+    const invalidate = vi.spyOn(ipc.schema, "invalidate").mockImplementation(async () => {
+      await cacheInvalidation;
+      cacheCleared = true;
+    });
+    const table = ipc.schema.table;
+    const read = vi.spyOn(ipc.schema, "table").mockImplementation(async (...args) => ({
+      ...(await table(...args)),
+      comment: cacheCleared ? "Current remote description" : "Previously cached description",
+    }));
+    try {
+      await setup();
+      expect(screen.getByText(/Previously cached description/)).toBeInTheDocument();
+      const refresh = screen.getByRole("button", { name: "Refresh" });
+      refresh.focus();
+      await act(async () => fireEvent.click(refresh));
+      expect(invalidate).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(refresh).toHaveAttribute("aria-disabled", "true");
+      expect(refresh).toHaveFocus();
+
+      fireEvent.click(refresh);
+      expect(invalidate).toHaveBeenCalledTimes(1);
+      await act(async () => release());
+      expect(await screen.findByText(/Current remote description/)).toBeInTheDocument();
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(refresh).toHaveFocus();
+
+      invalidate.mockRejectedValueOnce(new Error("Connection closed before refresh"));
+      fireEvent.click(refresh);
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("Could not refresh the table", {
+          description: "Connection closed before refresh",
+        }),
+      );
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(refresh).not.toHaveAttribute("aria-disabled", "true");
+
+      fireEvent.click(refresh);
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+      expect(invalidate).toHaveBeenCalledTimes(3);
+    } finally {
+      release();
+      read.mockRestore();
+      invalidate.mockRestore();
+      capability.mockRestore();
+    }
+  });
+
   it("lists columns, indexes, foreign keys and (Triggers button) triggers", async () => {
     await setup("p-local-pg", { schema: "public", name: "posts" });
     expect(cell("c:user_id:name").value).toBe("user_id");
@@ -134,7 +211,18 @@ describe("StructureTab", () => {
   });
 
   it("stages a rename, reviews it (⇧⌘P) and applies it", async () => {
-    const { ops } = await setup();
+    const { connectionId, id, ops } = await setup();
+    const info = useConnectionsStore.getState().byId[connectionId]!.info;
+    const key = filterMemoryKey(info.profileId, info.currentDatabase, {
+      schema: "public",
+      name: "users",
+    });
+    const draft = {
+      rows: [newFilterRow("nickname", "contains", "qa")],
+      conjunction: "and" as const,
+    };
+    useTableTabsStore.getState().ensure(id, { filterDraft: draft, filtersVisible: true });
+    rememberFilters(key, { draft, filters: [], conjunction: "and", visible: true });
     type(cell("c:nickname:name"), "nick");
     expect(ops()).toEqual([
       {
@@ -161,6 +249,11 @@ describe("StructureTab", () => {
     await waitFor(() => expect(cell("c:nick:name").value).toBe("nick"));
     expect(cell("c:nick:name").closest("td")).not.toHaveClass("bg-changed");
     await waitFor(() => expect(screen.queryByText("Preview Changes")).not.toBeInTheDocument());
+    expect(useTableTabsStore.getState().slices[id]?.filterDraft?.rows[0]).toMatchObject({
+      column: "nick",
+      value: "qa",
+    });
+    expect(recallFilters(key)?.draft).toEqual(useTableTabsStore.getState().slices[id]?.filterDraft);
   });
 
   it("shows the failed statement and keeps the staged ops when apply fails", async () => {
@@ -176,6 +269,48 @@ describe("StructureTab", () => {
     expect(alert).toHaveTextContent("All changes were reverted.");
     expect(ops()).toHaveLength(1);
     expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("pauses structure editing and undo during apply, then restores editing after failure", async () => {
+    const { connectionId, ops } = await setup();
+    resetPrefsForTests({ ...getPrefs(), confirmCommit: false });
+    type(cell("c:nickname:name"), "nick");
+    let reject!: (error: Error) => void;
+    const apply = vi.spyOn(ipc.workspace, "apply").mockImplementationOnce(
+      () =>
+        new Promise((_resolve, fail) => {
+          reject = fail;
+        }),
+    );
+    let commit!: Promise<boolean>;
+    act(() => {
+      commit = commitWorkspace(connectionId);
+    });
+    try {
+      await waitFor(() => expect(apply).toHaveBeenCalledOnce());
+      expect(screen.getByText("Wait for the commit to finish")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Undo last change" })).toBeDisabled();
+      expect(actions.has("grid.undo")).toBe(false);
+      expect(ops()).toMatchObject([{ op: "renameColumn", newName: "nick" }]);
+    } finally {
+      await act(async () => {
+        reject(new Error("offline"));
+        await commit;
+      });
+      apply.mockRestore();
+    }
+    const review = await screen.findByRole("dialog", { name: "Preview Changes" });
+    const notice = within(review).getByRole("alert");
+    expect(notice).toHaveTextContent("Check the database before retrying");
+    expect(notice).toHaveTextContent("offline");
+    fireEvent.click(within(review).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(review).not.toBeInTheDocument());
+
+    expect(screen.getByRole("button", { name: "Undo last change" })).toBeEnabled();
+    expect(cell("c:nickname:name")).not.toHaveAttribute("readonly");
+    expect(cell("c:nickname:name").value).toBe("nick");
+    await act(() => actions.run("grid.undo"));
+    expect(ops()).toEqual([]);
   });
 
   it("⌘S inside a cell commits the cell's edit first, then the workspace", async () => {
@@ -345,6 +480,34 @@ describe("StructureTab", () => {
     expect(input).toHaveValue("nickname");
   });
 
+  it.each(["Escape", "ArrowDown"] as const)(
+    "leaves %s to the IME while a column name is being composed",
+    async (key) => {
+      const { ops } = await setup(
+        "p-local-pg",
+        { schema: "public", name: "users" },
+        { keyboard: true },
+      );
+      const input = cell("c:nickname:name");
+      act(() => input.focus());
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: "なまえ" } });
+
+      const allowedDefault = fireEvent.keyDown(input, { key, isComposing: true });
+      expect(ops()).toEqual([]);
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue("なまえ");
+      expect(allowedDefault).toBe(true);
+
+      fireEvent.compositionEnd(input, { data: "名前" });
+      fireEvent.change(input, { target: { value: "名前" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(ops()).toEqual([
+        expect.objectContaining({ op: "renameColumn", name: "nickname", newName: "名前" }),
+      ]);
+    },
+  );
+
   it("MySQL: a new column offers no auto increment box (ADD COLUMN cannot key it)", async () => {
     await setup("p-shop-mysql", { schema: "tabler_dev", name: "users" });
     await act(() => actions.run("grid.new-row"));
@@ -379,7 +542,7 @@ describe("StructureTab", () => {
     await act(() => actions.run("grid.preview"));
     const { sheet } = await structureSection();
     commitSheet(sheet);
-    await screen.findByText(/Changes before it stay committed/);
+    await screen.findByText("Applied changes stay committed. Remaining changes stay pending.");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByText("Preview Changes")).not.toBeInTheDocument());
 
@@ -436,7 +599,189 @@ describe("StructureTab", () => {
     expect(getEditorState(second.id)?.doc.toString()).toBe(ddl);
   });
 
-  it("says so when the CREATE statement cannot be loaded", async () => {
+  it("waits for the latest CREATE statement and can retry a failed Info refresh", async () => {
+    const { connectionId, qc, id } = await setup();
+    const table = { schema: "public", name: "users" };
+    const fresh = "CREATE TABLE users (id bigint NOT NULL);";
+    let reject!: (error: Error) => void;
+    const refresh = new Promise<string>((_, fail) => (reject = fail));
+    const read = vi
+      .spyOn(ipc.ddl, "tableDdl")
+      .mockReturnValueOnce(refresh)
+      .mockResolvedValue(fresh);
+    qc.setQueryData(ddlKey(connectionId, table), "CREATE TABLE users (id smallint);");
+
+    fireEvent.click(screen.getByRole("button", { name: "Info" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(read).toHaveBeenCalledOnce());
+    const open = within(dialog).getByRole("button", { name: "Open in SQL Editor" });
+    const copy = within(dialog).getByRole("button", { name: "Copy" });
+    try {
+      expect(open).toBeDisabled();
+      expect(copy).toBeDisabled();
+    } finally {
+      await act(async () => reject(new Error("Could not read the table definition")));
+    }
+
+    await within(dialog).findByText("Could not read the table definition");
+    expect(open).toBeDisabled();
+    expect(copy).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(open).toBeEnabled());
+    expect(copy).toBeEnabled();
+    fireEvent.click(open);
+
+    const active = useTabsStore.getState().activeId!;
+    expect(active).not.toBe(id);
+    expect(getEditorState(active)?.doc.toString()).toBe(fresh);
+  });
+
+  it.each(["done", "escape", "another control", "another tab"] as const)(
+    "returns focus from native Info only to the current Structure view on %s",
+    async (outcome) => {
+      const { connectionId } = await setup();
+      const grid = screen.getByRole("region", { name: "Columns" }).closest('[data-scope="grid"]');
+      const info = screen.getByRole("button", { name: "Info" });
+      const other = screen.getByRole("button", { name: "sidebar row" });
+      let finish!: (result: nativePrompt.NativePromptResult | null) => void;
+      const supported = vi.spyOn(nativePrompt, "supportsNativePromptWindows").mockReturnValue(true);
+      const prompt = vi
+        .spyOn(nativePrompt, "openNativePrompt")
+        .mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+
+      try {
+        info.focus();
+        fireEvent.click(info);
+        await waitFor(() => expect(prompt).toHaveBeenCalledOnce());
+        if (outcome === "escape") info.blur();
+        if (outcome === "another control") other.focus();
+        if (outcome === "another tab") {
+          act(() => {
+            useTabsStore.getState().newQuery(connectionId);
+          });
+        }
+        await act(async () =>
+          finish(outcome === "escape" ? null : { buttonId: "done", values: {} }),
+        );
+
+        expect(
+          outcome === "another control" ? other : outcome === "another tab" ? info : grid,
+        ).toHaveFocus();
+      } finally {
+        prompt.mockRestore();
+        supported.mockRestore();
+      }
+    },
+  );
+
+  it("keeps the native Info prompt available when a stale Open in SQL action arrives", async () => {
+    const { connectionId, qc, id } = await setup(undefined, undefined, { followActive: true });
+    const table = { schema: "public", name: "users" };
+    const fresh = "CREATE TABLE users (id bigint NOT NULL);";
+    let finish!: (sql: string) => void;
+    const reloading = new Promise<string>((resolve) => (finish = resolve));
+    const supported = vi.spyOn(nativePrompt, "supportsNativePromptWindows").mockReturnValue(true);
+    const update = vi.fn<(spec: nativePrompt.NativePromptSpec) => void>();
+    const prompt = vi
+      .spyOn(nativePrompt, "openNativePrompt")
+      .mockImplementation(async (_spec, signal, handlers) => {
+        handlers?.onSession?.({ update });
+        return new Promise((resolve) => {
+          signal?.addEventListener("abort", () => resolve(null), { once: true });
+        });
+      });
+    const read = vi
+      .spyOn(ipc.ddl, "tableDdl")
+      .mockRejectedValueOnce(new Error("Could not read the table definition"))
+      .mockReturnValueOnce(reloading);
+    qc.setQueryData(ddlKey(connectionId, table), "CREATE TABLE users (id smallint);");
+
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Info" }));
+      await waitFor(() =>
+        expect(update).toHaveBeenLastCalledWith(
+          expect.objectContaining({ message: "Could not read the table definition" }),
+        ),
+      );
+      const action = prompt.mock.calls[0]![2]!.onAction!;
+      act(() => action("open-sql", {}));
+      expect(useTabsStore.getState().activeId).toBe(id);
+      act(() => action("retry", {}));
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      act(() => action("open-sql", {}));
+      expect(useTabsStore.getState().activeId).toBe(id);
+
+      await act(async () => finish(fresh));
+      await waitFor(() =>
+        expect(update).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            details: [expect.objectContaining({ text: fresh })],
+          }),
+        ),
+      );
+      expect(prompt).toHaveBeenCalledOnce();
+      act(() => action("open-sql", {}));
+      const active = useTabsStore.getState().activeId!;
+      expect(active).not.toBe(id);
+      expect(getEditorState(active)?.doc.toString()).toBe(fresh);
+      await waitFor(() => expect(document.querySelector(".cm-content")).toHaveFocus());
+    } finally {
+      await act(async () => finish(fresh));
+      read.mockRestore();
+      prompt.mockRestore();
+      supported.mockRestore();
+    }
+  });
+
+  it("opens one SQL editor when Open in SQL is pressed twice during the same load", async () => {
+    const { id } = await setup();
+    let finish!: (ddl: string) => void;
+    const loading = new Promise<string>((resolve) => (finish = resolve));
+    const read = vi.spyOn(ipc.ddl, "tableDdl").mockReturnValueOnce(loading);
+    const button = screen.getByRole("button", { name: "Open in SQL" });
+    const ddl = "CREATE TABLE users (id bigint NOT NULL);";
+    try {
+      fireEvent.click(button);
+      await waitFor(() => expect(read).toHaveBeenCalledOnce());
+      fireEvent.click(button);
+      await act(async () => finish(ddl));
+
+      const { tabs, activeId } = useTabsStore.getState();
+      expect(tabs.map((tab) => tab.kind)).toEqual(["structure", "query"]);
+      expect(activeId).not.toBe(id);
+      expect(getEditorState(activeId!)?.doc.toString()).toBe(ddl);
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      await act(async () => finish(ddl));
+      read.mockRestore();
+    }
+  });
+
+  it("leaves the current tab focused when Open in SQL finishes after leaving its source", async () => {
+    const { connectionId, id } = await setup(undefined, undefined, { followActive: true });
+    let finish!: (ddl: string) => void;
+    const loading = new Promise<string>((resolve) => (finish = resolve));
+    const read = vi.spyOn(ipc.ddl, "tableDdl").mockReturnValueOnce(loading);
+    const ddl = "CREATE TABLE users (id bigint NOT NULL);";
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Open in SQL" }));
+      await waitFor(() => expect(read).toHaveBeenCalledOnce());
+      let next!: string;
+      act(() => {
+        next = useTabsStore.getState().newQuery(connectionId);
+      });
+      await act(async () => finish(ddl));
+
+      const { tabs, activeId } = useTabsStore.getState();
+      expect(tabs.map((tab) => tab.id)).toEqual([id, next]);
+      expect(activeId).toBe(next);
+    } finally {
+      await act(async () => finish(ddl));
+      read.mockRestore();
+    }
+  });
+
+  it("reports a CREATE statement load error and lets Open in SQL retry", async () => {
     await setup();
     vi.spyOn(ipc.ddl, "tableDdl").mockRejectedValueOnce({
       code: "DB_ERROR",
@@ -449,6 +794,10 @@ describe("StructureTab", () => {
       }),
     );
     expect(useTabsStore.getState().tabs.some((t) => t.kind === "query")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Open in SQL" }));
+    await waitFor(() =>
+      expect(useTabsStore.getState().tabs.some((t) => t.kind === "query")).toBe(true),
+    );
     vi.restoreAllMocks();
   });
 
@@ -525,6 +874,38 @@ describe("StructureTab", () => {
     expect(section).toHaveTextContent(
       /CREATE OR REPLACE VIEW "public"\."active_users" AS SELECT .* WHERE true;/,
     );
+  });
+
+  it("shows the pending view definition again after switching tabs", async () => {
+    const { id, ops, connectionId } = await setup(
+      "p-local-pg",
+      { schema: "public", name: "active_users" },
+      { followActive: true },
+    );
+    const editor = async () => {
+      const host = await screen.findByTestId("structure-sql-editor");
+      return EditorView.findFromDOM(host.querySelector<HTMLElement>(".cm-editor")!)!;
+    };
+    const view = await editor();
+    const original = view.state.doc.toString();
+    const draft = original.replace("WHERE is_active", "WHERE true");
+    act(() => view.dispatch({ changes: { from: 0, to: original.length, insert: draft } }));
+    expect(ops()).toEqual([{ op: "rawSql", sql: draft }]);
+
+    act(() =>
+      useTabsStore
+        .getState()
+        .openTable(connectionId, { schema: "public", name: "users" }, "structure"),
+    );
+    expect(screen.queryByTestId("structure-sql-editor")).toBeNull();
+    act(() => useTabsStore.getState().activate(id));
+    const restored = await editor();
+    expect(restored.state.doc.toString()).toBe(draft);
+    expect(ops()).toEqual([{ op: "rawSql", sql: draft }]);
+
+    await act(() => actions.run("grid.discard"));
+    expect(ops()).toEqual([]);
+    expect(restored.state.doc.toString()).toBe(original);
   });
 });
 
@@ -614,6 +995,36 @@ describe("StructureTab: order columns by, and bulk edit in the right sidebar", (
     // One ⌘Z takes the whole bulk edit back.
     await act(() => actions.run("grid.undo"));
     expect(ops()).toEqual([]);
+  });
+
+  it("keeps a refused inspector draft from staging against another column with the same type", async () => {
+    const { ops } = await setup("p-local-pg", POSTS);
+    await act(() => actions.run("grid.new-row"));
+    const original = ops();
+    expect(original).toMatchObject([{ op: "addColumn", column: { dataType: "text" } }]);
+
+    fireEvent.click(numberOf("title"));
+    const type = await screen.findByRole("textbox", { name: "Type" });
+    act(() => type.focus());
+    fireEvent.change(type, { target: { value: "serial" } });
+    fireEvent.keyDown(type, { key: "Enter" });
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringContaining("serial only exists for new columns"),
+    );
+    expect(ops()).toEqual(original);
+
+    const newColumn = screen.getByRole("button", { name: "Select column column_1" });
+    fireEvent.mouseDown(newColumn, { button: 0 });
+    fireEvent.click(newColumn);
+    const current = await screen.findByRole("textbox", { name: "Type" });
+    act(() => current.focus());
+    act(() => current.blur());
+    expect(ops()).toEqual(original);
+    expect(current).toHaveValue("text");
+
+    fireEvent.change(current, { target: { value: "varchar(35)" } });
+    fireEvent.keyDown(current, { key: "Enter" });
+    expect(ops()).toMatchObject([{ op: "addColumn", column: { dataType: "varchar(35)" } }]);
   });
 
   it("an invalid bulk edit is refused as a whole, with one message", async () => {

@@ -1,6 +1,6 @@
 import type { SQLDialect } from "@codemirror/lang-sql";
 import type { Extension } from "@codemirror/state";
-import type { ComponentType, ReactNode } from "react";
+import type { ComponentType, ReactNode, RefObject } from "react";
 import type { UseFormReturn } from "react-hook-form";
 import type { ConnectionFormValues } from "@/features/connections/schema";
 import type { ParsedConnectionUrl } from "@/features/connections/url";
@@ -59,6 +59,8 @@ export interface FormIssue {
 /** What a lane's own fields (`KindUi.Fields`) are given. */
 export interface KindFieldsProps {
   form: UseFormReturn<ConnectionFormValues>;
+  /** The opening of the connection form that owns asynchronous picker results. */
+  formSession?: RefObject<number>;
   /** The database the form is for. */
   kind: DatabaseKind;
   /** Whether the profile has a stored secret (the field then says "leave empty to keep"). */
@@ -160,7 +162,7 @@ export interface InspectorSlotProps {
   /** The selected row's cells by column; null when no row is selected. */
   row: Readonly<Record<string, Value>> | null;
   /** Stages new cell values for the row (absent when the row cannot be edited). */
-  onStage?: (changes: Record<string, Value>) => void;
+  onStage?: (changes: Record<string, Value>) => boolean | void;
 }
 
 /** What a lane's structure view (`DriverUi.StructureView`) gets in place of the Structure tab. */

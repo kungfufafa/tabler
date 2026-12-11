@@ -124,6 +124,17 @@ impl Session {
         either!(self, s => s.table_meta(table).await)
     }
 
+    pub async fn table_meta_at_verified_database(
+        &self,
+        table: &TableRef,
+        database: Option<&str>,
+    ) -> Result<TableMeta, AppError> {
+        match self {
+            Session::Sql(s) => s.table_meta_at_verified_database(table, database).await,
+            Session::Native(n) => n.table_meta(table).await,
+        }
+    }
+
     /// A view's SQL; for a native store what defines the collection (`definition`).
     pub async fn view_definition(&self, table: &TableRef) -> Result<Option<String>, AppError> {
         match self {

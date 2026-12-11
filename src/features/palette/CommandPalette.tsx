@@ -2,6 +2,7 @@ import { Command as CommandPrimitive } from "cmdk";
 import {
   Check,
   Database,
+  Lock,
   Minus,
   Plus,
   FileCode2,
@@ -29,6 +30,7 @@ import { ColorDot } from "@/components/ColorDot";
 import { Kbd } from "@/components/Kbd";
 import { QuietStatus } from "@/components/QuietLoading";
 import { TableIcon } from "@/components/TypeIcon";
+import { claimPendingFileConnection, clearPendingFiles } from "@/features/deeplink/store";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -38,8 +40,10 @@ import {
 } from "@/components/ui/context-menu";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { openCreateDatabase, openDropDatabase } from "@/features/admin/store";
+import { TagPill } from "@/features/connections/badges";
+import { activeEditorKey } from "@/features/editor/split";
 import { comboFromEvent, isMac } from "@/lib/keys/combo";
-import { KEYMAP } from "@/lib/keys/keymap";
+import { findShortcut } from "@/lib/keys/keymap";
 import { accentColor } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useActiveConnection, useConnectionsStore } from "@/stores/connections";
@@ -64,6 +68,27 @@ import { usePaletteStore, type PaletteMode } from "./store";
 import { usePaletteItems } from "./usePaletteItems";
 
 type PaletteRun = () => unknown;
+
+/** The workspace and pane owning a choice while the palette animates closed. */
+function capturePaletteOrigin(): () => boolean {
+  const view = useUiStore.getState().view;
+  const tabId = useTabsStore.getState().activeId;
+  const pane = tabId && activeEditorKey(tabId);
+  const { activeId: connectionId, byId } = useConnectionsStore.getState();
+  const database = connectionId ? byId[connectionId]?.info.currentDatabase : undefined;
+  return () => {
+    const current = useConnectionsStore.getState();
+    const connection = connectionId ? current.byId[connectionId] : undefined;
+    return (
+      useUiStore.getState().view === view &&
+      useTabsStore.getState().activeId === tabId &&
+      (!tabId || activeEditorKey(tabId) === pane) &&
+      current.activeId === connectionId &&
+      connection?.info.currentDatabase === database &&
+      !connection?.switchingDatabase
+    );
+  };
+}
 
 function reportFailure(e: unknown) {
   toast.error("Could not run the command", {
@@ -96,42 +121,27 @@ const OPENER_MODES: Partial<Record<ActionId, PaletteMode>> = {
   "palette.connections": "connections",
 };
 
-/**
- * ⌘P / ⌘K / ⇧⌘K inside the palette. Global shortcuts are suppressed while a dialog has focus, so
- * the palette handles its openers itself: the combo of the open mode closes it, another one
- * switches the mode.
- */
-const TOGGLE_COMBOS: ReadonlyMap<string, PaletteMode> = new Map(
-  KEYMAP.flatMap((d) => {
-    const mode = OPENER_MODES[d.id];
-    return mode ? [[d.keys, mode] as const] : [];
-  }),
-);
-
 const MODE_TEXT: Record<
   PaletteMode,
-  { title: string; description: string; placeholder: string; verb: string; empty: string }
+  { title: string; description: string; placeholder: string; empty: string }
 > = {
   all: {
     title: "Open Anything",
     description:
       "Search tables, views, schemas, databases, open tabs, connections and commands. Type > to list every command.",
     placeholder: "Search tables, views, databases, connections and commands",
-    verb: "Open",
     empty: "No items",
   },
   databases: {
     title: "Open Database",
     description: "Open a database in its own workspace, or return to one already open.",
     placeholder: "Search for database…",
-    verb: "Open",
     empty: "No databases on this server",
   },
   connections: {
     title: "Switch Connection",
     description: "Switch to an open connection or connect a saved one.",
     placeholder: "Switch connection…",
-    verb: "Switch",
     empty: "No saved connections",
   },
   objects: {
@@ -139,7 +149,6 @@ const MODE_TEXT: Record<
     description:
       "Search every table, view and function of the database, in all of its schemas, loaded or not.",
     placeholder: "Search in database…",
-    verb: "Open",
     empty: "No tables, views or functions",
   },
 };
@@ -161,7 +170,7 @@ export function CommandPalette() {
   const toggle = usePaletteStore((s) => s.toggle);
   const commands = usePaletteCommands();
   const pending = useRef<PaletteRun | null>(null);
-  const restoreFocus = useRef<HTMLElement | null>(null);
+  const restoreFocus = useRef<{ element: HTMLElement; isCurrent: () => boolean } | null>(null);
 
   // Remember what had focus (grid, editor, sidebar…) synchronously at the moment of opening,
   // before the dialog's input steals it.
@@ -176,13 +185,23 @@ export function CommandPalette() {
           // from where focus was, rather than behind the reopened palette or not at all.
           pending.current = null;
           const target = restoreFocus.current;
-          if (target?.isConnected) target.focus({ preventScroll: true });
+          const focused = document.activeElement;
+          if (
+            target?.element.isConnected &&
+            target.isCurrent() &&
+            (focused === document.body || focused?.closest("[cmdk-root]"))
+          )
+            target.element.focus({ preventScroll: true });
           execute(fn);
         }
         const el = document.activeElement;
-        // Reopened during the close animation: keep the original target.
-        if (el instanceof HTMLElement && el.closest("[cmdk-root]")) return;
-        restoreFocus.current = el instanceof HTMLElement && el !== document.body ? el : null;
+        // A quick reopen can find the old input still closing or body focused after it unmounted.
+        // Keep the pending target so onCloseAutoFocus can restore it or focus the current tab.
+        if (el?.closest("[cmdk-root]") || (el === document.body && restoreFocus.current)) return;
+        restoreFocus.current =
+          el instanceof HTMLElement && el !== document.body
+            ? { element: el, isCurrent: capturePaletteOrigin() }
+            : null;
       }),
     [],
   );
@@ -195,12 +214,14 @@ export function CommandPalette() {
   }, []);
 
   const runAfterClose = useCallback(
-    (fn: PaletteRun) => {
-      pending.current = fn;
+    (fn: PaletteRun, abandon?: () => void) => {
+      const isCurrent = capturePaletteOrigin();
+      const run = () => (isCurrent() ? fn() : abandon?.());
+      pending.current = run;
       setOpen(false);
       // Safety net should the close-focus callback not fire (e.g. the shell unmounts).
       window.setTimeout(() => {
-        if (pending.current === fn) flush();
+        if (pending.current === run) flush();
       }, 500);
     },
     [flush, setOpen],
@@ -216,9 +237,19 @@ export function CommandPalette() {
   );
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) clearPendingFiles();
+        setOpen(next);
+      }}
+    >
       <DialogContent
         showCloseButton={false}
+        data-preserve-cell-draft
+        onEscapeKeyDown={(e) => {
+          if (e.isComposing || e.repeat) e.preventDefault();
+        }}
         onCloseAutoFocus={(e) => {
           // A modal Radix dialog returns focus to its trigger, and the palette has none: put focus
           // back where it was ourselves, then run the chosen command from there.
@@ -226,11 +257,14 @@ export function CommandPalette() {
           // A late callback from a previous closing while the palette is open again: the reopened
           // palette owns focus, and the choice already ran when it reopened.
           if (usePaletteStore.getState().open) return;
-          const el = restoreFocus.current;
+          const target = restoreFocus.current;
           restoreFocus.current = null;
-          if (el?.isConnected) el.focus({ preventScroll: true });
-          // The grid that had focus went away (its tab was switched meanwhile): use the new one.
-          else if (el) focusTabSurface();
+          const focused = document.activeElement;
+          if (target && (!focused || focused === document.body)) {
+            if (target.element.isConnected && target.isCurrent())
+              target.element.focus({ preventScroll: true });
+            else if (useUiStore.getState().view === "workspace") focusTabSurface();
+          }
           flush();
         }}
         className="bg-popover ring-foreground/10 top-[14dvh] flex max-h-[calc(86dvh-1rem)] max-w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0 shadow-2xl sm:max-w-[min(620px,calc(100%-2rem))]"
@@ -261,7 +295,7 @@ function PaletteBody({
   /** What the query starts as (Search in Database… hands over the sidebar's search). */
   initialQuery?: string;
   commands: PaletteCommands;
-  onRun: (fn: PaletteRun) => void;
+  onRun: (fn: PaletteRun, abandon?: () => void) => void;
   onToggle: (mode: PaletteMode) => void;
 }) {
   // Not deferred on purpose: ↩ right after typing must act on the results for what was typed.
@@ -282,11 +316,13 @@ function PaletteBody({
 
   // Selection belongs to a query: a new query selects its best match.
   const [selection, setSelection] = useState<{ query: string; key: string } | null>(null);
-  const selectedKey =
-    selection && selection.query === query && flat.some((i) => i.key === selection.key)
-      ? selection.key
-      : (flat[0]?.key ?? "");
-  const selected = flat.find((i) => i.key === selectedKey) ?? null;
+  const selected =
+    (selection?.query === query
+      ? flat.find((item) => item.key === selection.key && !item.disabled)
+      : undefined) ??
+    flat.find((item) => !item.disabled) ??
+    null;
+  const selectedKey = selected?.key ?? "";
   const modClick = useRef(false);
   // Every list (TablePlus): a click only selects a row, a double-click or ↩ opens it, ⌘-click
   // opens it in a new tab at once. A stray click while moving the pointer opens nothing.
@@ -306,14 +342,27 @@ function PaletteBody({
 
   const choose = (item: PaletteItem, alt: boolean) => {
     // Keys pressed during the close animation still reach the (fading) input; ignore them.
-    if (!usePaletteStore.getState().open) return;
+    const { open, session } = usePaletteStore.getState();
+    if (item.disabled || !open || item.destinationAvailable?.() === false) return;
     // "Load All Schemas": the list grows in place.
     if (item.keepOpen) {
       execute(item.run);
       return;
     }
-    if (!item.noRecent) recordMru(item.key);
-    onRun(alt && item.runAlt ? item.runAlt : item.run);
+    const alternative = alt ? item.runAlt : undefined;
+    const choice =
+      !alternative && item.acceptsWaitingSqlFiles ? claimPendingFileConnection() : undefined;
+    onRun(() => {
+      const result = alternative ? alternative() : item.run(choice);
+      if (result === false) {
+        // A destination can change while the palette closes. Keep its search unless a newer
+        // session opened or the originating editor refused to leave an incomplete draft.
+        const palette = usePaletteStore.getState();
+        if (!palette.open && palette.session === session && item.destinationAvailable?.() === false)
+          palette.openPalette(mode, query);
+      } else if (!item.noRecent) recordMru(item.key);
+      return result;
+    }, choice?.finish);
   };
 
   /** A row's right-click entry: most close the palette first, Copy Name keeps it open. */
@@ -328,11 +377,16 @@ function PaletteBody({
     pointerSelect.current = false;
     if (e.nativeEvent.isComposing) return;
     const combo = comboFromEvent(e.nativeEvent);
-    const toggleTo = TOGGLE_COMBOS.get(combo);
+    // Global openers are suppressed while a dialog has focus. Honor the current bindings here.
+    const opener = findShortcut(combo, "global");
+    const toggleTo = opener && OPENER_MODES[opener.id];
     if (toggleTo) {
-      // Toggle rather than close: while the dialog is still animating out, ⌘P reopens it.
+      // A fresh press can reopen the palette while its exit animation is still running.
       e.preventDefault();
-      onToggle(toggleTo);
+      if (!e.repeat) onToggle(toggleTo);
+    } else if (e.key === "Enter" && e.repeat) {
+      // The key may still be held from a choice in the previous opening.
+      e.preventDefault();
     } else if (combo === "Mod+Enter" && selected) {
       e.preventDefault();
       choose(selected, true);
@@ -412,7 +466,6 @@ function PaletteBody({
 
       <Footer
         selected={selected}
-        verb={text.verb}
         hint={objects && mode === "all"}
         databaseActions={mode === "databases"}
         onRun={onRun}
@@ -437,7 +490,8 @@ function newConnectionSection(commands: PaletteCommands): PaletteSection {
     group: "actions",
     label: "New Connection…",
     icon: { type: "action", icon: Plus },
-    run: () => commands.newConnection(),
+    acceptsWaitingSqlFiles: true,
+    run: (choice) => commands.newConnection(choice),
     verb: "Run",
     noRecent: true,
   };
@@ -576,16 +630,21 @@ function PaletteItemRow({
       // ContextMenuTrigger (asChild) hands its handlers and data attributes down.
       {...rest}
       value={item.key}
+      disabled={item.disabled}
       onSelect={onSelect}
       // A ContextMenuTrigger parent composes its own pointer handler into this one.
       onPointerDown={onPointerDown}
       onDoubleClick={onDoubleClick}
-      className="data-[selected=true]:bg-brand-soft relative flex h-7 cursor-default items-center gap-2 rounded-md px-2 text-sm outline-none select-none"
+      className="data-[selected=true]:bg-brand-soft relative flex h-7 cursor-default items-center gap-2 rounded-md px-2 text-sm outline-none select-none aria-disabled:opacity-60"
     >
       <ItemIcon icon={item.icon} />
       <span className="min-w-0 truncate">
         <Highlight text={item.label} ranges={ranges} />
       </span>
+      {item.tag && <TagPill tag={item.tag} />}
+      {item.readOnly && (
+        <Lock className="text-muted-foreground size-3 shrink-0" aria-label="Read-only" />
+      )}
       {item.detail && !showKind && (
         <span className="text-muted-foreground min-w-0 shrink-[3] truncate text-xs">
           {item.detail}
@@ -667,13 +726,11 @@ function Highlight({ text, ranges }: { text: string; ranges: readonly MatchRange
 
 function Footer({
   selected,
-  verb,
   hint,
   databaseActions,
   onRun,
 }: {
   selected: PaletteItem | null;
-  verb: string;
   /** Shows "Type > for all commands" (Open Anything's object list). */
   hint: boolean;
   /** ⌘K: the database list's + / − buttons. */
@@ -688,10 +745,12 @@ function Footer({
         <Kbd combo="Down" />
         Navigate
       </span>
-      <span className="flex items-center gap-1">
-        <Kbd combo="Enter" />
-        {selected?.verb ?? verb}
-      </span>
+      {selected && (
+        <span className="flex items-center gap-1">
+          <Kbd combo="Enter" />
+          {selected.verb}
+        </span>
+      )}
       {selected?.runAlt && (
         <span className="flex items-center gap-1">
           <Kbd combo="Mod+Enter" />
@@ -736,7 +795,13 @@ function DatabaseButtons({
   const button =
     "hover:bg-accent hover:text-foreground focus-visible:ring-ring/50 flex size-5 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50";
   return (
-    <span className="-ml-1.5 flex items-center gap-0.5">
+    <span
+      className="-ml-1.5 flex items-center gap-0.5"
+      onKeyDown={(event) => {
+        // Let the focused button activate before cmdk can handle Enter as a row selection.
+        if (event.key === "Enter") event.stopPropagation();
+      }}
+    >
       <button
         type="button"
         aria-label="New Database…"

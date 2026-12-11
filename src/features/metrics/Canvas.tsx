@@ -16,7 +16,7 @@ import {
 } from "./layout";
 import { canWireTo, KIND_INFO, wire, type BoardObject } from "./model";
 import { ObjectCard, type CardHandlers } from "./ObjectCard";
-import { updateObjects } from "./store";
+import { updateObjects, type BoardScope } from "./store";
 import type { BoardRuntime } from "./useBoardRuntime";
 
 /** Pointer travel (px) below which a press on an object is a click, not a drag. */
@@ -62,7 +62,7 @@ const leftMid = (r: Rect) => ({ x: r.left, y: r.top + r.height / 2 });
  * it, ⌫ deletes it.
  */
 export function Canvas({
-  boardId,
+  scope,
   objects,
   editing,
   selectedId,
@@ -72,7 +72,7 @@ export function Canvas({
   onDuplicate,
   onDelete,
 }: {
-  boardId: string;
+  scope: BoardScope;
   objects: readonly BoardObject[];
   editing: boolean;
   selectedId: string | null;
@@ -82,6 +82,7 @@ export function Canvas({
   onDuplicate: (id: string) => void;
   onDelete: (id: string) => void;
 }) {
+  const { boardId } = scope;
   const grid = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [gesture, setGesture] = useState<Gesture | null>(null);
@@ -332,7 +333,7 @@ export function Canvas({
             return (
               <ObjectCard
                 key={o.id}
-                boardId={boardId}
+                scope={scope}
                 object={o}
                 editing={editing}
                 selected={editing && selectedId === o.id}

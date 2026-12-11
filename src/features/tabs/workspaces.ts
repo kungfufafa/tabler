@@ -1,9 +1,14 @@
 import { useMemo } from "react";
 import { create } from "zustand";
-import type { Driver } from "@/lib/ipc";
-import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
+import { focusTabSurface } from "@/features/palette/focus";
+import type { ConnectionTag, Driver } from "@/lib/ipc";
+import {
+  isConnectionTransitioning,
+  useConnectionsStore,
+  type OpenConnection,
+} from "@/stores/connections";
 import { workspaceKey } from "@/stores/session";
-import { useTabsStore } from "@/stores/tabs";
+import { stageTabDrafts, useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 
 /**
@@ -98,12 +103,86 @@ export function stepWorkspace(
   return next === activeId ? null : next;
 }
 
-/** Shows a workspace (its connection, last tab and sidebar), leaving the connection manager. */
-export function showWorkspace(connectionId: string): void {
+let cancelPendingWorkspaceActivation: (() => void) | undefined;
+
+/** Keeps a deferred activation eligible while its original selection is still current. */
+export function beginWorkspaceActivation({ watchTabs = true }: { watchTabs?: boolean } = {}) {
+  cancelPendingWorkspaceActivation?.();
+  const cancel = () => {
+    stops.forEach((stop) => stop());
+    if (cancelPendingWorkspaceActivation === cancel) cancelPendingWorkspaceActivation = undefined;
+  };
+  const stops = [
+    useConnectionsStore.subscribe((next, prev) => {
+      if (next.activeId !== prev.activeId) cancel();
+    }),
+    useTabsStore.subscribe((next, prev) => {
+      if (watchTabs && next.activeId !== prev.activeId) cancel();
+    }),
+    useUiStore.subscribe((next, prev) => {
+      if (next.view !== prev.view) cancel();
+    }),
+  ];
+  cancelPendingWorkspaceActivation = cancel;
+  return { cancel, isCurrent: () => cancelPendingWorkspaceActivation === cancel };
+}
+
+export function isSelectableWorkspace(
+  connection: OpenConnection | undefined,
+  disconnecting: boolean,
+): boolean {
+  return connection !== undefined && !isConnectionTransitioning(connection, disconnecting);
+}
+
+/** Shows a workspace and optionally focuses its last tab when the visible workspace changes. */
+export function showWorkspace(
+  connectionId: string,
+  { focusTab = false }: { focusTab?: boolean } = {},
+): boolean {
   const connections = useConnectionsStore.getState();
-  if (!connections.byId[connectionId]) return;
+  if (
+    !isSelectableWorkspace(
+      connections.byId[connectionId],
+      connections.disconnecting.includes(connectionId),
+    )
+  )
+    return false;
+  const changingConnection = connections.activeId !== connectionId;
+  if (changingConnection && !stageWorkspaceEdits()) return false;
+  const ui = useUiStore.getState();
+  const leavingManager = ui.view === "launcher";
+  cancelPendingWorkspaceActivation?.();
   connections.setActive(connectionId);
-  useUiStore.getState().setView("workspace");
+  ui.setView("workspace");
+  if (focusTab && (changingConnection || leavingManager)) {
+    const { activeId: tabId, tabs } = useTabsStore.getState();
+    if (tabs.some((tab) => tab.id === tabId && tab.connectionId === connectionId)) {
+      focusTabSurface(
+        () =>
+          useUiStore.getState().view === "workspace" &&
+          useConnectionsStore.getState().activeId === connectionId &&
+          useTabsStore.getState().activeId === tabId,
+      );
+    }
+  }
+  return true;
+}
+
+/** Shows the connection manager while keeping the current workspace and its tabs open. */
+export function showConnectionManager(): boolean {
+  const ui = useUiStore.getState();
+  if (ui.view === "launcher") return true;
+  if (!stageWorkspaceEdits()) return false;
+  ui.setView("launcher");
+  return true;
+}
+
+/** A workspace change unmounts its cell editors, so finish their local edits first. */
+function stageWorkspaceEdits(): boolean {
+  const { activeId } = useConnectionsStore.getState();
+  const { tabs, closeRequest } = useTabsStore.getState();
+  if (closeRequest) return false;
+  return stageTabDrafts(tabs.filter((tab) => tab.connectionId === activeId).map((tab) => tab.id));
 }
 
 /**
@@ -111,14 +190,15 @@ export function showWorkspace(connectionId: string): void {
  * active workspace comes back first.
  */
 export function cycleWorkspace(delta: 1 | -1): void {
-  const { activeId } = useConnectionsStore.getState();
-  const order = railOrder();
-  if (useUiStore.getState().view === "launcher" && activeId) {
-    showWorkspace(activeId);
-    return;
-  }
-  const target = stepWorkspace(order, activeId, delta);
-  if (target) showWorkspace(target);
+  const { activeId, byId, disconnecting } = useConnectionsStore.getState();
+  const order = railOrder().filter((id) =>
+    isSelectableWorkspace(byId[id], disconnecting.includes(id)),
+  );
+  const target =
+    useUiStore.getState().view === "launcher" && activeId && order.includes(activeId)
+      ? activeId
+      : stepWorkspace(order, activeId, delta);
+  if (target) showWorkspace(target, { focusTab: true });
 }
 
 /** Open state of Show Workspaces (⇧⌘\). */
@@ -133,15 +213,23 @@ export interface WorkspaceEntry {
   color: string | null;
   driver: Driver;
   database: string | null;
+  /** The profile's environment tag (production, local, …). */
+  tag: ConnectionTag | null;
+  readOnly: boolean;
   tabCount: number;
 }
 
-/** The open workspaces in rail order, filtered by name / database (every term must match). */
+export function workspaceSearchText({ name, tag, database }: WorkspaceEntry): string {
+  return [name, tag, database].filter(Boolean).join(" ");
+}
+
+/** The open workspaces in rail order, filtered by name, tag, and database. */
 export function workspaceEntries(
   order: readonly string[],
   byId: Readonly<Record<string, OpenConnection>>,
   tabCounts: ReadonlyMap<string, number>,
   query = "",
+  tagOf: (profileId: string) => ConnectionTag | null = () => null,
 ): WorkspaceEntry[] {
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   return order.flatMap((id) => {
@@ -153,9 +241,11 @@ export function workspaceEntries(
       color: c.info.color,
       driver: c.info.driver,
       database: c.info.currentDatabase,
+      tag: tagOf(c.info.profileId),
+      readOnly: c.info.readOnly,
       tabCount: tabCounts.get(id) ?? 0,
     };
-    const text = `${entry.name} ${entry.database ?? ""}`.toLowerCase();
+    const text = workspaceSearchText(entry).toLowerCase();
     return terms.every((t) => text.includes(t)) ? [entry] : [];
   });
 }

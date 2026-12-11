@@ -9,11 +9,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::types::history::NewHistoryEntry;
 
 use super::tools::{self, CallCancel, Ctx, UnknownTool};
 
@@ -40,6 +42,16 @@ const DISCARD_CHUNK: usize = 64 * 1024;
 
 pub const TOO_LARGE_MESSAGE: &str = "Request too large";
 pub const BUSY_MESSAGE: &str = "Too many requests in flight";
+const ACTIVITY_ARGUMENT_KEYS: &[&str] = &[
+    "connection",
+    "database",
+    "schema",
+    "table",
+    "limit",
+    "offset",
+    "format",
+    "mode",
+];
 
 /// What `serve` bounds: a line, and the requests being handled.
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +100,7 @@ pub struct Server {
     /// Calls running now, by request id (as JSON text).
     inflight: Mutex<HashMap<String, Arc<CallCancel>>>,
     initialized: AtomicBool,
+    client_name: Mutex<String>,
 }
 
 impl Server {
@@ -96,6 +109,7 @@ impl Server {
             ctx,
             inflight: Mutex::new(HashMap::new()),
             initialized: AtomicBool::new(false),
+            client_name: Mutex::new("MCP client".into()),
         }
     }
 
@@ -175,6 +189,15 @@ impl Server {
         }
         Some(match method {
             "initialize" => {
+                if let Some(name) = params.pointer("/clientInfo/name").and_then(Json::as_str) {
+                    let name = clean_text(name, 120);
+                    *self.client_name.lock().unwrap_or_else(|p| p.into_inner()) = if name.is_empty()
+                    {
+                        "MCP client".into()
+                    } else {
+                        name
+                    };
+                }
                 let requested = params.get("protocolVersion").and_then(Json::as_str);
                 response(
                     &id,
@@ -199,7 +222,9 @@ impl Server {
 
     async fn notification(&self, method: &str, params: &Json) {
         match method {
-            "notifications/initialized" => self.initialized.store(true, Ordering::SeqCst),
+            "notifications/initialized" => {
+                self.initialized.store(true, Ordering::SeqCst);
+            }
             "notifications/cancelled" => {
                 let Some(id) = params.get("requestId") else {
                     return;
@@ -220,6 +245,14 @@ impl Server {
 
     async fn call(&self, id: Json, params: &Json) -> Option<Json> {
         let Some(name) = params.get("name").and_then(Json::as_str) else {
+            self.record_activity(
+                "Tool call: (invalid request)\nArguments: {}".into(),
+                None,
+                chrono::Utc::now().to_rfc3339(),
+                0,
+                false,
+                Some("Missing tool name".into()),
+            );
             return Some(error(
                 &id,
                 INVALID_PARAMS,
@@ -227,6 +260,10 @@ impl Server {
             ));
         };
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        let started_at = chrono::Utc::now().to_rfc3339();
+        let started = Instant::now();
+        let safe_name = clean_text(name, 120);
+        let safe_args = safe_activity_arguments(&args);
         let key = id.to_string();
         let cancel = Arc::new(CallCancel::default());
         self.inflight
@@ -238,6 +275,32 @@ impl Server {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&key);
+        let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let (success, failure) = match &outcome {
+            Ok(output) => (
+                !output.is_error,
+                output
+                    .is_error
+                    .then(|| "Tool returned an error".to_string()),
+            ),
+            Err(UnknownTool(_)) => (false, Some("Unknown tool".into())),
+        };
+        let database = safe_args
+            .get("database")
+            .and_then(Json::as_str)
+            .map(str::to_string);
+        self.record_activity(
+            format!("Tool call: {safe_name}\nArguments: {}", safe_args),
+            database,
+            started_at,
+            elapsed_ms,
+            success && !cancel.is_cancelled(),
+            if cancel.is_cancelled() {
+                Some("Cancelled".into())
+            } else {
+                failure
+            },
+        );
         if cancel.is_cancelled() {
             return None;
         }
@@ -253,6 +316,38 @@ impl Server {
         })
     }
 
+    fn record_activity(
+        &self,
+        summary: String,
+        database: Option<String>,
+        started_at: String,
+        duration_ms: u64,
+        success: bool,
+        error: Option<String>,
+    ) {
+        let client_name = self
+            .client_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let entry = NewHistoryEntry {
+            profile_id: None,
+            connection_name: client_name,
+            database,
+            sql: summary,
+            started_at,
+            duration_ms: Some(duration_ms),
+            row_count: None,
+            affected: None,
+            success,
+            error,
+            source: "mcp-activity".into(),
+        };
+        if let Err(error) = self.ctx.appdb().insert_history(&[entry]) {
+            log::warn!("mcp: could not record tool activity: {error}");
+        }
+    }
+
     /// Cancels every running call (the client went away).
     pub async fn cancel_all(&self) {
         let calls: Vec<Arc<CallCancel>> = self
@@ -266,6 +361,33 @@ impl Server {
             call.cancel().await;
         }
     }
+}
+
+fn clean_text(value: &str, max_chars: usize) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+fn safe_activity_arguments(args: &Json) -> Json {
+    let Some(object) = args.as_object() else {
+        return json!({});
+    };
+    let mut safe = serde_json::Map::new();
+    for key in ACTIVITY_ARGUMENT_KEYS {
+        let Some(value) = object.get(*key) else {
+            continue;
+        };
+        let sanitized = match value {
+            Json::String(text) => Json::String(clean_text(text, 160)),
+            Json::Number(_) | Json::Bool(_) | Json::Null => value.clone(),
+            _ => continue,
+        };
+        safe.insert((*key).into(), sanitized);
+    }
+    Json::Object(safe)
 }
 
 /// One line read from the client.

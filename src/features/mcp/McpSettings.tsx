@@ -1,6 +1,7 @@
 import { Copy, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -275,31 +276,67 @@ export function McpSettings() {
           </div>
         </div>
       </SettingGroup>
-      <AlertDialog open={preview !== null} onOpenChange={(o) => !o && !writing && setPreview(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-[34rem]">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">
-              {preview && `Add Tabler to ${labelOf(preview.client)}?`}
-            </AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {preview?.before === null ? "Tabler creates " : "Tabler changes "}
-              <span className="font-mono break-all">{preview?.path}</span>
-              {preview?.before === null
-                ? "."
-                : ". Other servers and settings in the file stay as they are."}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {preview && <ConfigDiff preview={preview} />}
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm" disabled={writing}>
-              Cancel
-            </AlertDialogCancel>
-            <Button size="sm" disabled={writing} onClick={() => preview && void write(preview)}>
-              {preview?.before === null ? "Create File" : "Save Changes"}
-            </Button>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={preview ? `${preview.client}:${preview.path}` : null}
+        spec={
+          preview
+            ? {
+                title: `Add Tabler to ${labelOf(preview.client)}?`,
+                message: `${preview.before === null ? "Tabler creates" : "Tabler changes"} ${preview.path}${preview.before === null ? "." : ". Other servers and settings in the file stay as they are."}\n\n${diffLines(
+                  preview.before ?? "",
+                  preview.after,
+                )
+                  .map((line) =>
+                    line.kind === "skip"
+                      ? `⋯ ${line.count} unchanged line${line.count === 1 ? "" : "s"}`
+                      : `${line.kind === "add" ? "+" : line.kind === "del" ? "−" : " "}${line.text}`,
+                  )
+                  .join("\n")}`,
+                width: 720,
+                height: 620,
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "save", label: preview.before === null ? "Create File" : "Save Changes" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const current = preview;
+          setPreview(null);
+          if (result?.buttonId === "save" && current) void write(current);
+        }}
+      >
+        <AlertDialog
+          open={preview !== null}
+          onOpenChange={(o) => !o && !writing && setPreview(null)}
+        >
+          <AlertDialogContent className="data-[size=default]:sm:max-w-[34rem]">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">
+                {preview && `Add Tabler to ${labelOf(preview.client)}?`}
+              </AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                {preview?.before === null ? "Tabler creates " : "Tabler changes "}
+                <span className="font-mono break-all">{preview?.path}</span>
+                {preview?.before === null
+                  ? "."
+                  : ". Other servers and settings in the file stay as they are."}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            {preview && <ConfigDiff preview={preview} />}
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm" disabled={writing}>
+                Cancel
+              </AlertDialogCancel>
+              <Button size="sm" disabled={writing} onClick={() => preview && void write(preview)}>
+                {preview?.before === null ? "Create File" : "Save Changes"}
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </>
   );
 }

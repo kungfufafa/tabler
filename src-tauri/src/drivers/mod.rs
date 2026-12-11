@@ -16,6 +16,8 @@ use crate::error::AppError;
 use crate::sqlgen::Dialect;
 use crate::sqlgen::dialect::spec::ExplainForm;
 use crate::sqlgen::dialect::{DialectRef, SqlDialect, ensure_built};
+use crate::sqlgen::quote::MysqlLiteralMode;
+use crate::sqlgen::search_path::ReplayNamespace;
 use crate::sqlgen::split::leading_keywords;
 use crate::types::admin::{KillOutcome, KillScope, ProcessRow, UserDetail, UserRef, UserSummary};
 use crate::types::browse::{TraceCategory, TracedSql};
@@ -552,6 +554,19 @@ pub fn cancel_requested(slot: &CancelSlot) -> bool {
     slot.state().requested
 }
 
+/// Waits for cancellation while a read-only preflight has no server-side statement handle.
+pub(crate) async fn wait_for_cancel(slot: &CancelSlot) {
+    loop {
+        let notified = slot.0.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if cancel_requested(slot) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// Waits (at most `limit`) until every cancel request handed out by `request_cancel` has been
 /// sent, so none of them can still land on the connection once it runs something else.
 /// Returns `false` on timeout.
@@ -759,6 +774,9 @@ pub fn tx_effect(
             }
         }
         "PREPARE" if w(1) == "TRANSACTION" => Some(false),
+        // MariaDB's query ANALYZE leaves the transaction alone. ANALYZE [LOCAL |
+        // NO_WRITE_TO_BINLOG] TABLE is the maintenance statement that commits implicitly.
+        "ANALYZE" if mysql && !matches!(w(1), "TABLE" | "LOCAL" | "NO_WRITE_TO_BINLOG") => None,
         // MySQL commits implicitly before most DDL and administrative statements, once they
         // have been parsed: a statement with a syntax error leaves the transaction open.
         "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE" | "GRANT" | "REVOKE" | "LOCK"
@@ -902,6 +920,16 @@ pub struct ServerInfo {
 }
 
 /// A live connection to one database server (pool + dedicated editor session).
+/// One leased MySQL worker, kept from final DDL planning through execution.
+#[async_trait]
+pub trait MysqlDdlWorker: Send + Sync {
+    fn literal_mode(&self) -> MysqlLiteralMode;
+    async fn table_meta(&self, table: &TableRef) -> Result<TableMeta, AppError>;
+    async fn transaction(&self, statements: Vec<TxStatement>)
+    -> Result<Vec<ExecOutcome>, AppError>;
+    async fn execute(&self, sql: &str, params: &[Value]) -> Result<ExecOutcome, AppError>;
+}
+
 #[async_trait]
 pub trait DbSession: Send + Sync {
     fn driver(&self) -> Driver;
@@ -911,6 +939,11 @@ pub trait DbSession: Send + Sync {
 
     async fn server_info(&self) -> Result<ServerInfo, AppError>;
     async fn ping(&self) -> Result<(), AppError>;
+
+    /// Checks that this SQL dump runner and the actual editor parse strings the same way.
+    async fn require_sql_dump_string_mode(&self) -> Result<(), AppError> {
+        Ok(())
+    }
     async fn close(&self);
 
     // --- introspection (worker pool) ---
@@ -918,6 +951,14 @@ pub trait DbSession: Send + Sync {
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>, AppError>;
     async fn list_tables(&self, schema: &str) -> Result<Vec<TableSummary>, AppError>;
     async fn table_meta(&self, table: &TableRef) -> Result<TableMeta, AppError>;
+    /// Detached reads can pin unqualified metadata to a database the caller just verified.
+    async fn table_meta_at_verified_database(
+        &self,
+        table: &TableRef,
+        _database: Option<&str>,
+    ) -> Result<TableMeta, AppError> {
+        self.table_meta(table).await
+    }
     async fn view_definition(&self, table: &TableRef) -> Result<Option<String>, AppError>;
     async fn completion_metadata(&self) -> Result<CompletionMetadata, AppError>;
 
@@ -964,6 +1005,24 @@ pub trait DbSession: Send + Sync {
     async fn transaction(&self, statements: Vec<TxStatement>)
     -> Result<Vec<ExecOutcome>, AppError>;
 
+    /// Writes one import batch and returns its persistent catalog table when the writing
+    /// connection can identify it. Identity lookup never changes the committed outcome.
+    async fn import_transaction(
+        &self,
+        _table: &TableRef,
+        statements: Vec<TxStatement>,
+    ) -> Result<Option<TableRef>, AppError> {
+        self.transaction(statements).await?;
+        Ok(None)
+    }
+
+    /// MySQL DDL literals must be planned for the exact worker that will execute them.
+    async fn mysql_ddl_worker(&self) -> Result<Box<dyn MysqlDdlWorker + '_>, AppError> {
+        Err(AppError::Unsupported(
+            "a MySQL DDL worker is unavailable".into(),
+        ))
+    }
+
     // --- SQL editor ---
     /// Runs one statement on the dedicated **editor** session (so `BEGIN` / `SET` persist across
     /// runs), streaming result rows into `sink` in chunks. Stops reading after `max_rows` rows
@@ -986,6 +1045,20 @@ pub trait DbSession: Send + Sync {
         sink: &mut dyn RowSink,
         cancel: CancelSlot,
     ) -> Result<u64, AppError>;
+
+    /// Replays a query in its selected or captured namespace on a worker only.
+    async fn stream_query_in_namespace(
+        &self,
+        _sql: &str,
+        _params: &[Value],
+        _scope: ReplayNamespace<'_>,
+        _sink: &mut dyn RowSink,
+        _cancel: CancelSlot,
+    ) -> Result<u64, AppError> {
+        Err(AppError::Unsupported(
+            "This connection cannot stream a query with a selected schema.".into(),
+        ))
+    }
 
     /// Aborts the statement a handle was taken from (`request_cancel`). Never fails because
     /// nothing was running.
@@ -1285,6 +1358,18 @@ impl ConnectTarget<'_> {
 /// Opens a SQL session for `target`'s profile with its driver (see `registry::connect`).
 pub async fn connect(target: ConnectTarget<'_>) -> Result<Arc<dyn DbSession>, AppError> {
     registry::connect(target).await
+}
+
+/// Opens the private writer used by a prepared SQL dump. Its PostgreSQL editor must agree
+/// with the splitter on ordinary strings for the whole execution.
+pub(crate) async fn connect_for_sql_dump(
+    target: ConnectTarget<'_>,
+) -> Result<Arc<dyn DbSession>, AppError> {
+    if target.profile.driver == Driver::Postgres {
+        registry::ensure_built(target.profile)?;
+        return postgres::connect_for_sql_dump(target).await;
+    }
+    connect(target).await
 }
 
 /// Opens the session of `target`'s profile, SQL or native (see `registry::open`).
@@ -1795,6 +1880,16 @@ mod tests {
             None
         );
         assert_eq!(tx_effect("BEGIN NOT ATOMIC SELECT 1; END", my, None), None);
+        assert_eq!(
+            tx_effect("ANALYZE FORMAT=JSON DELETE FROM t", my, None),
+            None
+        );
+        assert_eq!(tx_effect("ANALYZE SELECT * FROM t", my, None), None);
+        assert_eq!(tx_effect("ANALYZE TABLE t", my, None), Some(false));
+        assert_eq!(
+            tx_effect("ANALYZE NO_WRITE_TO_BINLOG TABLE t", my, None),
+            Some(false)
+        );
 
         // `… AND CHAIN` that failed (outside a transaction block) opens nothing.
         let not_in_tx = db_error("25P01", None);

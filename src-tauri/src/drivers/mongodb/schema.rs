@@ -5,7 +5,7 @@
 //! and it is nullable when a document holds null or lacks the field. Embedded documents and
 //! arrays are one Json column each.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ::mongodb::bson::Document;
 
@@ -55,9 +55,16 @@ impl FieldStats {
 
 /// The fields of a sample, `_id` first, then by frequency and name.
 pub fn infer(sample: &[Document]) -> Vec<FieldStats> {
+    infer_fields(sample, |_| true)
+}
+
+fn infer_fields(sample: &[Document], include: impl Fn(&str) -> bool) -> Vec<FieldStats> {
     let mut by_name: HashMap<&str, (usize, HashMap<&'static str, usize>)> = HashMap::new();
     for d in sample {
         for (k, v) in d {
+            if !include(k) {
+                continue;
+            }
             let entry = by_name.entry(k.as_str()).or_default();
             entry.0 += 1;
             *entry.1.entry(type_label(v)).or_default() += 1;
@@ -92,18 +99,37 @@ pub fn columns(fields: &[FieldStats], sampled: usize) -> Vec<ColumnMeta> {
         out.push(column(ID, "objectId", ValueKind::Other, false, 1, None));
     }
     for f in fields {
-        let ordinal = out.len() as u32 + 1;
-        let nullable = f.name != ID && (f.has_null() || f.present < sampled);
-        out.push(column(
-            &f.name,
-            &f.data_type(),
-            kind_of(f.dominant()),
-            nullable,
-            ordinal,
-            Some(format!("in {} of {sampled} sampled documents", f.present)),
-        ));
+        out.push(field_column(f, sampled, out.len() as u32 + 1));
     }
     out
+}
+
+/// A full page can contain fields that the collection sample missed or that were just added.
+/// Keep the sampled columns as they were and append the newly observed fields. The collection
+/// metadata still decides whether documents have an editable `_id`.
+pub fn page_columns(sampled: &[ColumnMeta], docs: &[Document]) -> Vec<ColumnMeta> {
+    let known: HashSet<_> = sampled.iter().map(|c| c.name.as_str()).collect();
+    let extra = infer_fields(docs, |name| name != ID && !known.contains(name));
+    let mut out = Vec::with_capacity(sampled.len() + extra.len());
+    out.extend_from_slice(sampled);
+    for field in &extra {
+        out.push(field_column(field, docs.len(), out.len() as u32 + 1));
+    }
+    out
+}
+
+fn field_column(field: &FieldStats, sampled: usize, ordinal: u32) -> ColumnMeta {
+    column(
+        &field.name,
+        &field.data_type(),
+        kind_of(field.dominant()),
+        field.name != ID && (field.has_null() || field.present < sampled),
+        ordinal,
+        Some(format!(
+            "in {} of {sampled} sampled documents",
+            field.present
+        )),
+    )
 }
 
 fn column(
@@ -218,5 +244,11 @@ mod tests {
         let cols = columns(&infer(&[doc! { "a": 1 }]), 1);
         assert_eq!(cols.len(), 1);
         assert!(!cols[0].is_pk);
+        let page = page_columns(&cols, &[doc! { "_id": 1, "a": 2, "extra": true }]);
+        assert_eq!(
+            page.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["a", "extra"]
+        );
+        assert!(page.iter().all(|c| !c.is_pk));
     }
 }

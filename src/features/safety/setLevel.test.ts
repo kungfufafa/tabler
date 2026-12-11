@@ -1,10 +1,14 @@
-import { describe, expect, it } from "vitest";
-import type { ConnectionProfile, ProfileInput, SafeModeLevel } from "@/lib/ipc";
+import { toast } from "sonner";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ipc, type ConnectionProfile, type ProfileInput, type SafeModeLevel } from "@/lib/ipc";
 import { SEED_PROFILES } from "@/lib/ipc/mock/fixtures";
 import { SECRET_STORE } from "@/lib/platform";
-import { protectedChanges } from "./setLevel";
+import { changeSafeModeLevel, protectedChanges } from "./setLevel";
+import * as safetyPrompts from "./store";
 
 const PG = SEED_PROFILES.find((p) => p.id === "p-local-pg")!;
+
+afterEach(() => vi.restoreAllMocks());
 
 function saved(safeMode: SafeModeLevel, options: Partial<ConnectionProfile["options"]> = {}) {
   return { ...PG, options: { ...PG.options, safeMode, readOnly: true, ...options } };
@@ -86,3 +90,26 @@ describe("protectedChanges", () => {
     }
   });
 });
+
+it.each(["keychain", "passcode"] as const)(
+  "keeps the saved Safe Mode level when %s status cannot be read",
+  async (verifier) => {
+    const driver = verifier === "keychain" ? "postgres" : "d1";
+    const profile: ConnectionProfile = { ...saved("safe"), driver };
+    vi.spyOn(ipc.profiles, "get").mockResolvedValue(profile);
+    const failure = new Error("Credential store unavailable");
+    if (verifier === "keychain") vi.spyOn(ipc.profiles, "secretStatus").mockRejectedValue(failure);
+    else vi.spyOn(ipc.security, "passcodeStatus").mockRejectedValue(failure);
+    const save = vi.spyOn(ipc.profiles, "setSafeMode");
+    const prompt = vi.spyOn(safetyPrompts, "requestSafetyPrompt").mockResolvedValue(false);
+    const error = vi.spyOn(toast, "error");
+
+    await expect(
+      changeSafeModeLevel({ profileId: profile.id, name: profile.name, driver }, "silent"),
+    ).resolves.toBeNull();
+
+    expect(prompt).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith("Could not verify Safe Mode", expect.anything());
+  },
+);

@@ -545,8 +545,8 @@ pub fn read_script(dir: &Path, identifier: &str, script: &str) -> Result<String,
 
 // --- the native Plugins menu -----------------------------------------------------------------------
 
-/// The Plugins menu between Connection and Navigate: Manage Plugins… (⌘L), the enabled plugins'
-/// commands (sent by the renderer, `set_entries`), Open Plugins Folder.
+/// The Plugins menu between Connection and Navigate: enabled plugin commands (sent by the
+/// renderer, `set_entries`) and Open Plugins Folder. Manage Plugins… lives under Tools.
 pub mod menu {
     #[cfg(desktop)]
     use tauri::menu::{
@@ -565,27 +565,22 @@ pub mod menu {
     pub const REVEAL_ID: &str = "plugins.reveal-folder";
     /// Payload: the run id (`<identifier>#<index>`) of the chosen command; to the focused window.
     pub const EVENT_RUN: &str = "plugins:run";
-    /// Items before the commands (Manage Plugins…, a separator) and after them (a separator, Open
-    /// Plugins Folder).
+    /// Plugin commands are inserted at the start. A separator and Open Plugins Folder stay after
+    /// them; the placeholder appears only when there are no commands.
     #[cfg(desktop)]
-    const LEADING: usize = 2;
+    const LEADING: usize = 0;
     #[cfg(desktop)]
     const TRAILING: usize = 2;
     const MAX_ENTRIES: usize = 500;
 
     /// The menu as built at startup: no commands yet (the renderer sends them once it loaded).
     #[cfg(desktop)]
-    pub fn build<R: Runtime>(
-        app: &AppHandle<R>,
-        manage: &MenuItem<R>,
-    ) -> tauri::Result<Submenu<R>> {
+    pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Submenu<R>> {
         let note = MenuItemBuilder::with_id(NOTE_ID, "No Plugins Enabled")
             .enabled(false)
             .build(app)?;
         let reveal = MenuItemBuilder::with_id(REVEAL_ID, "Open Plugins Folder").build(app)?;
         SubmenuBuilder::with_id(app, SUBMENU_ID, "Plugins")
-            .item(manage)
-            .separator()
             .item(&note)
             .separator()
             .item(&reveal)
@@ -708,7 +703,7 @@ pub mod menu {
         Err(crate::shell::no_native_menu())
     }
 
-    /// Replaces the commands between Manage Plugins… and Open Plugins Folder.
+    /// Replaces the plugin commands before Open Plugins Folder.
     #[cfg(desktop)]
     pub fn set_entries<R: Runtime>(
         app: &AppHandle<R>,

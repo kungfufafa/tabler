@@ -8,6 +8,7 @@ import { utf16ToChar } from "@/features/editor/offsets";
 import { splitStatements, type StatementRange } from "@/features/editor/scanner";
 import type { ColumnMeta } from "../bindings/ColumnMeta";
 import type { ConnectionInfo } from "../bindings/ConnectionInfo";
+import type { DatabaseTarget } from "../bindings/DatabaseTarget";
 import type { Driver } from "../bindings/Driver";
 import type { ErrorPayload } from "../bindings/ErrorPayload";
 import type { ExplainMode } from "../bindings/ExplainMode";
@@ -17,14 +18,17 @@ import type { HistoryFilter } from "../bindings/HistoryFilter";
 import type { QueryEvent } from "../bindings/QueryEvent";
 import type { ResultColumn } from "../bindings/ResultColumn";
 import type { RunOptions } from "../bindings/RunOptions";
+import type { SqlFileLink } from "../bindings/SqlFileLink";
 import type { StatementResult } from "../bindings/StatementResult";
 import type { StatementSpan } from "../bindings/StatementSpan";
 import type { TableMeta } from "../bindings/TableMeta";
 import type { Value } from "../bindings/Value";
 import type { ValueKind } from "../bindings/ValueKind";
+import type { InvokeArgs } from "../transport";
 import type { MockSession } from "./drivers";
 import { tableMetaFor, tablesFor } from "./fixtures";
 import { mockLaneSession } from "./handlers";
+import { cancelLoad } from "./loads";
 import { rowsFor } from "./rows";
 import { mockError, mockInvoke, registerMock } from "./transport";
 
@@ -33,11 +37,54 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // --- shared state ----------------------------------------------------------------
 
-interface Running {
+export interface MockQueryRun {
   cancelled: boolean;
 }
-/** queryId → cancel flag of the statement batch / explain in flight. */
-const running = new Map<string, Running>();
+/** Connection and query ID → cancel flag of the query in flight. */
+const running = new Map<string, MockQueryRun>();
+const earlyCancels = new Map<string, number>();
+const EARLY_CANCEL_TTL_MS = 60_000;
+const MAX_EARLY_CANCELS = 256;
+const HYPHENATED_UUID = "[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12}";
+const UUID = new RegExp(
+  `^(?:[\\da-f]{32}|${HYPHENATED_UUID}|\\{${HYPHENATED_UUID}\\}|urn:uuid:${HYPHENATED_UUID})$`,
+  "i",
+);
+
+function activeQueryKey(connectionId: unknown, queryId: string): string {
+  return JSON.stringify([connectionId, queryId]);
+}
+
+function rememberEarlyCancel(key: string): void {
+  const now = Date.now();
+  for (const [pending, expiresAt] of earlyCancels) {
+    if (expiresAt <= now) earlyCancels.delete(pending);
+  }
+  if (earlyCancels.has(key)) return;
+  if (earlyCancels.size >= MAX_EARLY_CANCELS)
+    mockError("INVALID_INPUT", "Too many pending cancellations. Try again.");
+  earlyCancels.set(key, now + EARLY_CANCEL_TTL_MS);
+}
+
+export function withQuerySlot<T>(handle: (args: InvokeArgs, run: MockQueryRun) => Promise<T>) {
+  return async (args: InvokeArgs): Promise<T> => {
+    const run = { cancelled: false };
+    const { connectionId, queryId } = args;
+    if (typeof queryId !== "string") return handle(args, run);
+    const key = activeQueryKey(connectionId, queryId);
+    if (running.has(key)) mockError("INVALID_INPUT", `query "${queryId}" is already running`);
+    const expiresAt = earlyCancels.get(key);
+    earlyCancels.delete(key);
+    if (expiresAt !== undefined && expiresAt > Date.now())
+      mockError("CANCELLED", "query cancelled");
+    running.set(key, run);
+    try {
+      return await handle(args, run);
+    } finally {
+      running.delete(key);
+    }
+  };
+}
 
 const SEED_FILES: Array<[string, string]> = [
   [
@@ -115,6 +162,7 @@ seedHistory();
 /** Test helper: back to the seeded history and files, nothing running. */
 export function resetMockQueryState(opts: { emptyHistory?: boolean } = {}): void {
   running.clear();
+  earlyCancels.clear();
   files.clear();
   for (const [k, v] of SEED_FILES) files.set(k, v);
   seedHistory();
@@ -151,11 +199,25 @@ function record(
   });
 }
 
-async function connectionInfo(connectionId: unknown): Promise<ConnectionInfo> {
+async function connectionInfo(
+  connectionId: unknown,
+  run: MockQueryRun,
+  target?: DatabaseTarget,
+): Promise<ConnectionInfo> {
   const list = await mockInvoke<ConnectionInfo[]>("list_connections", {});
-  return (
-    list.find((c) => c.connectionId === connectionId) ?? mockError("NOT_CONNECTED", "not connected")
-  );
+  const info =
+    list.find((c) => c.connectionId === connectionId) ??
+    mockError("NOT_CONNECTED", "not connected");
+  if (target != null) {
+    if (run.cancelled) mockError("CANCELLED", "query cancelled");
+    if (info.currentDatabase !== target.database) {
+      mockError(
+        "INVALID_INPUT",
+        "The database changed. Review the active database and try the operation again.",
+      );
+    }
+  }
+  return info;
 }
 
 // --- errors ------------------------------------------------------------------------
@@ -328,7 +390,7 @@ interface Ctx {
   driver: Driver;
   /** The whole submitted text (positions are relative to it). */
   text: string;
-  run: Running;
+  run: MockQueryRun;
   maxRows: number;
   /** When the running statement times out (`RunOptions.timeoutSecs`); null = never. */
   deadline: number | null;
@@ -1078,8 +1140,15 @@ async function runLane(
   return results;
 }
 
-registerMock("run_sql", async ({ connectionId, queryId, sql, options, onEvent }) => {
-  const info = await connectionInfo(connectionId);
+export async function runMockSql(
+  { connectionId, sql, options, onEvent, databaseTarget }: InvokeArgs,
+  run: MockQueryRun,
+): Promise<StatementResult[]> {
+  const info = await connectionInfo(
+    connectionId,
+    run,
+    databaseTarget as DatabaseTarget | undefined,
+  );
   // A mock driver beyond the core ones runs its own statements.
   const lane = mockLaneSession(info.connectionId);
   if (lane) return runLane(info, lane, String(sql ?? ""), options, onEvent);
@@ -1092,9 +1161,6 @@ registerMock("run_sql", async ({ connectionId, queryId, sql, options, onEvent })
     ...(options as Partial<RunOptions>),
   };
   const channel = onEvent as { send?: (e: QueryEvent) => void } | undefined;
-  const run: Running = { cancelled: false };
-  const id = String(queryId);
-  running.set(id, run);
   const ctx: Ctx = {
     info,
     driver: info.driver,
@@ -1107,90 +1173,94 @@ registerMock("run_sql", async ({ connectionId, queryId, sql, options, onEvent })
   };
   const began = performance.now();
   const results: StatementResult[] = [];
-  try {
-    const statements = splitStatements(text, dialect);
-    for (let index = 0; index < statements.length; index++) {
-      const st = statements[index]!;
-      const stmtSql = text.slice(st.start, st.end);
-      const span = {
-        start: utf16ToChar(text, st.start),
-        end: utf16ToChar(text, st.end),
-        line: st.line,
+  const statements = splitStatements(text, dialect);
+  for (let index = 0; index < statements.length; index++) {
+    const st = statements[index]!;
+    const stmtSql = text.slice(st.start, st.end);
+    const span = {
+      start: utf16ToChar(text, st.start),
+      end: utf16ToChar(text, st.end),
+      line: st.line,
+    };
+    const startedAt = new Date().toISOString();
+    const t0 = performance.now();
+    ctx.send({ event: "started", data: { index, sql: stmtSql, span } });
+    const base: StatementResult = {
+      index,
+      sql: stmtSql,
+      span,
+      kind: "empty",
+      columns: [],
+      resultSets: 0,
+      rowCount: 0,
+      truncated: false,
+      affected: null,
+      lastInsertId: null,
+      startedAt,
+      durationMs: 0,
+      error: null,
+      notices: [],
+    };
+    try {
+      if (run.cancelled) throw cancelledError(info.driver, index);
+      ctx.deadline = ctx.timeoutSecs > 0 ? Date.now() + ctx.timeoutSecs * 1000 : null;
+      const r = await execute(ctx, stmtSql, st.start, index, opts.explain);
+      const result: StatementResult = {
+        ...base,
+        ...r,
+        durationMs: Math.max(1, Math.round(performance.now() - t0)),
       };
-      const startedAt = new Date().toISOString();
-      const t0 = performance.now();
-      ctx.send({ event: "started", data: { index, sql: stmtSql, span } });
-      const base: StatementResult = {
-        index,
-        sql: stmtSql,
-        span,
-        kind: "empty",
-        columns: [],
-        resultSets: 0,
-        rowCount: 0,
-        truncated: false,
-        affected: null,
-        lastInsertId: null,
-        startedAt,
-        durationMs: 0,
-        error: null,
-        notices: [],
+      results.push(result);
+      ctx.send({ event: "finished", data: { index, result } });
+      record(info, stmtSql, "editor", {
+        durationMs: result.durationMs,
+        rowCount: r.kind === "rows" ? r.rowCount : null,
+        affected: r.affected,
+      });
+    } catch (e) {
+      if (!(e instanceof SqlError)) throw e;
+      const result: StatementResult = {
+        ...base,
+        error: e.payload,
+        durationMs: Math.round(performance.now() - t0),
       };
-      try {
-        if (run.cancelled) throw cancelledError(info.driver, index);
-        ctx.deadline = ctx.timeoutSecs > 0 ? Date.now() + ctx.timeoutSecs * 1000 : null;
-        const r = await execute(ctx, stmtSql, st.start, index, opts.explain);
-        const result: StatementResult = {
-          ...base,
-          ...r,
-          durationMs: Math.max(1, Math.round(performance.now() - t0)),
-        };
-        results.push(result);
-        ctx.send({ event: "finished", data: { index, result } });
-        record(info, stmtSql, "editor", {
-          durationMs: result.durationMs,
-          rowCount: r.kind === "rows" ? r.rowCount : null,
-          affected: r.affected,
-        });
-      } catch (e) {
-        if (!(e instanceof SqlError)) throw e;
-        const result: StatementResult = {
-          ...base,
-          error: e.payload,
-          durationMs: Math.round(performance.now() - t0),
-        };
-        results.push(result);
-        ctx.send({ event: "failed", data: { index, error: e.payload } });
-        record(info, stmtSql, "editor", {
-          durationMs: result.durationMs,
-          error: e.payload.message,
-        });
-        if (
-          e.payload.code === "CANCELLED" ||
-          e.payload.code === "QUERY_TIMEOUT" ||
-          opts.stopOnError
-        )
-          break;
-      }
+      results.push(result);
+      ctx.send({ event: "failed", data: { index, error: e.payload } });
+      record(info, stmtSql, "editor", {
+        durationMs: result.durationMs,
+        error: e.payload.message,
+      });
+      if (e.payload.code === "CANCELLED" || e.payload.code === "QUERY_TIMEOUT" || opts.stopOnError)
+        break;
     }
-  } finally {
-    running.delete(id);
   }
   ctx.send({
     event: "done",
     data: { totalMs: Math.max(1, Math.round(performance.now() - began)) },
   });
   return results;
-});
+}
+registerMock("run_sql", withQuerySlot(runMockSql));
 
-registerMock("cancel_query", ({ queryId }) => {
-  const run = running.get(String(queryId));
+registerMock("cancel_query", ({ connectionId, queryId, beforeStart }) => {
+  const loadCancelled = cancelLoad(queryId);
+  if (typeof queryId !== "string") return null;
+  const key = activeQueryKey(connectionId, queryId);
+  const run = running.get(key);
   if (run) run.cancelled = true;
+  else if (!loadCancelled && beforeStart === true && UUID.test(queryId)) rememberEarlyCancel(key);
   return null;
 });
 
-registerMock("explain", async ({ connectionId, sql, mode, queryId }) => {
-  const info = await connectionInfo(connectionId);
+async function explainMockSql(
+  { connectionId, sql, mode, databaseTarget }: InvokeArgs,
+  run: MockQueryRun,
+): Promise<ExplainResult> {
+  const info = await connectionInfo(
+    connectionId,
+    run,
+    databaseTarget as DatabaseTarget | undefined,
+  );
   const text = String(sql ?? "");
   const lane = mockLaneSession(info.connectionId);
   if (lane?.explain) {
@@ -1200,9 +1270,6 @@ registerMock("explain", async ({ connectionId, sql, mode, queryId }) => {
     return lane.explain(text.slice(st.start, st.end), mode as ExplainMode);
   }
   const dialect = mockDialect(info);
-  const run: Running = { cancelled: false };
-  const id = queryId ? String(queryId) : crypto.randomUUID();
-  running.set(id, run);
   const ctx: Ctx = {
     info,
     driver: info.driver,
@@ -1248,10 +1315,9 @@ registerMock("explain", async ({ connectionId, sql, mode, queryId }) => {
       throw e.payload;
     }
     throw e;
-  } finally {
-    running.delete(id);
   }
-});
+}
+registerMock("explain", withQuerySlot(explainMockSql));
 
 /** The History search (Match Case / Whole Word / Regex), as `appdb.rs` matches it. */
 export function historyMatcher(f: {
@@ -1277,9 +1343,10 @@ export function historyMatcher(f: {
   return (sql) => re.test(sql);
 }
 
-registerMock("list_history", ({ filter }) => {
+function listMockHistory(filter: unknown, source?: string | string[]): HistoryEntry[] {
   const f = {
     profileId: null,
+    database: null,
     search: null,
     limit: null,
     beforeId: null,
@@ -1294,11 +1361,25 @@ registerMock("list_history", ({ filter }) => {
     .filter(
       (h) =>
         (f.profileId === null || h.profileId === f.profileId) &&
+        (!f.database || !h.database || h.database === f.database) &&
+        (source === undefined ||
+          (Array.isArray(source) ? source.includes(h.source) : h.source === source)) &&
         (f.beforeId === null || h.id < f.beforeId) &&
         (!matches || matches(h.sql)),
     )
     .sort((a, b) => b.id - a.id)
     .slice(0, limit);
+}
+
+registerMock("list_history", ({ filter }) => listMockHistory(filter));
+registerMock("list_mcp_history", ({ filter }) => listMockHistory(filter, ["mcp", "mcp-activity"]));
+
+registerMock("clear_mcp_history", () => {
+  const count = history.filter(
+    (entry) => entry.source === "mcp" || entry.source === "mcp-activity",
+  ).length;
+  history = history.filter((entry) => entry.source !== "mcp" && entry.source !== "mcp-activity");
+  return count;
 });
 
 registerMock("clear_history_before", ({ before, profileId }) => {
@@ -1364,6 +1445,14 @@ function bigFileHead(maxBytes: number): string {
   return lines.join("");
 }
 
+registerMock("match_sql_file_path", ({ path, candidates }) => {
+  // The mock filesystem identifies files by exact paths and has no aliases.
+  const p = String(path);
+  return (files.has(p) || BIG_FILES.has(p)) && Array.isArray(candidates) && candidates.includes(p)
+    ? p
+    : null;
+});
+
 registerMock("sql_file_info", ({ path }) => {
   const p = String(path);
   const big = BIG_FILES.get(p);
@@ -1385,6 +1474,13 @@ registerMock("read_sql_file", ({ path }) => {
   return content;
 });
 
+/** The mock stores text. A stable checksum stands in for the native revision of the raw file. */
+function mockSqlRevision(text: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+  return `mock:${text.length}:${hash >>> 0}`;
+}
+
 registerMock("read_sql_file_head", ({ path, maxBytes }) => {
   const p = String(path);
   const limit = typeof maxBytes === "number" ? maxBytes : null;
@@ -1404,7 +1500,14 @@ registerMock("read_sql_file_head", ({ path, maxBytes }) => {
   const compressed = /\.gz$/i.test(p);
   const total = compressed ? Math.ceil(utf8Length(text) / 4) : utf8Length(text);
   if (limit === null || utf8Length(text) <= limit)
-    return { text, totalBytes: total, truncated: false, compressed, encoding: null };
+    return {
+      text,
+      totalBytes: total,
+      truncated: false,
+      compressed,
+      encoding: null,
+      revision: mockSqlRevision(text),
+    };
   // Cut after the last complete line that fits.
   const bytes = new TextEncoder().encode(text).slice(0, limit);
   const head = new TextDecoder().decode(bytes).replace(/\uFFFD$/, "");
@@ -1423,6 +1526,31 @@ registerMock("write_sql_file", ({ path, content }) => {
   files.set(path, String(content ?? ""));
   return null;
 });
+
+registerMock(
+  "write_sql_file_versioned",
+  ({ path, content, expectedRevision, previewSource, linkedSources }) => {
+    if (typeof path !== "string" || !path.trim()) mockError("INVALID_INPUT", "path required");
+    if (path === previewSource)
+      mockError(
+        "SQL_PREVIEW_SOURCE",
+        "This SQL preview cannot replace its source file. Choose a different file to save the copy.",
+      );
+    // The in-memory filesystem identifies files by their exact keys.
+    const revision =
+      typeof expectedRevision === "string"
+        ? expectedRevision
+        : (linkedSources as SqlFileLink[] | undefined)?.find((source) => source.path === path)
+            ?.revision;
+    const before = files.get(path);
+    if (revision !== undefined && (before === undefined || mockSqlRevision(before) !== revision)) {
+      mockError("SQL_FILE_CHANGED", "The file changed on disk");
+    }
+    const next = String(content ?? "");
+    files.set(path, next);
+    return mockSqlRevision(next);
+  },
+);
 
 registerMock("write_text_file", ({ path, content }) => {
   if (typeof path !== "string" || !path.trim()) mockError("INVALID_INPUT", "path required");

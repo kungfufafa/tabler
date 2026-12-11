@@ -1,10 +1,19 @@
 import { useEffect } from "react";
 import { listenEvent, RENDERER_ID } from "@/lib/ipc/events";
-import { applyPrefsFromOtherWindow } from "@/stores/prefs";
-import { isThemePref, useUiStore, type ThemePref } from "@/stores/ui";
+import {
+  applyPrefsFromOtherWindow,
+  isFileAutoSaveIntentStorageKey,
+  syncFileAutoSaveIntent,
+} from "@/stores/prefs";
+import {
+  followThemePref,
+  isThemePref,
+  UI_STORAGE_KEY,
+  useUiStore,
+  type ThemePref,
+} from "@/stores/ui";
 
-/** The UI store's localStorage key (its `persist` name). */
-export const UI_STORAGE_KEY = "tabler.ui";
+export { UI_STORAGE_KEY };
 
 /** The theme another window wrote to the UI store's localStorage copy, if valid. */
 export function themeFromStorage(raw: string | null): ThemePref | null {
@@ -18,9 +27,8 @@ export function themeFromStorage(raw: string | null): ThemePref | null {
 }
 
 /**
- * Settings changed in one window reach the others right away: the preferences another window
- * saved (`prefs:changed`, keyboard shortcuts included) and the theme (kept in localStorage, whose
- * changes other windows see as `storage` events). Returns the uninstall function.
+ * Other windows follow saved preferences via `prefs:changed`, and immediate file-autosave choices
+ * and theme changes via localStorage. Returns the uninstall function.
  */
 export function installCrossWindowSync(): () => void {
   let gone = false;
@@ -32,12 +40,20 @@ export function installCrossWindowSync(): () => void {
     else unlisten = u;
   });
   const onStorage = (e: StorageEvent) => {
+    if (isFileAutoSaveIntentStorageKey(e.key)) syncFileAutoSaveIntent();
     if (e.key !== UI_STORAGE_KEY) return;
-    const theme = themeFromStorage(e.newValue);
-    if (theme && theme !== useUiStore.getState().themePref)
-      useUiStore.getState().setThemePref(theme);
+    try {
+      if (e.storageArea && e.storageArea !== localStorage) return;
+      const theme = themeFromStorage(
+        e.storageArea ? localStorage.getItem(UI_STORAGE_KEY) : e.newValue,
+      );
+      if (theme) followThemePref(theme);
+    } catch {
+      // A window without access to the mirror keeps its last theme.
+    }
   };
   window.addEventListener("storage", onStorage);
+  syncFileAutoSaveIntent();
   return () => {
     gone = true;
     unlisten?.();

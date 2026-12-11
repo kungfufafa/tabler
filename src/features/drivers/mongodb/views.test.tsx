@@ -87,6 +87,25 @@ describe("the inspector", () => {
     render(<MongoInspector connectionId="c" table={table} columns={[]} row={null} />);
     expect(screen.getByTestId("mongo-no-document")).toBeInTheDocument();
   });
+
+  it.each(["", "$operator", "dot.path", "embedded\0null"])(
+    "blocks the whole Stage action when %j is an invalid update field",
+    (name) => {
+      const onStage = vi.fn();
+      render(
+        <MongoInspector connectionId="c" table={table} columns={[]} row={row} onStage={onStage} />,
+      );
+      const editor = screen.getByRole("textbox", { name: "Document" });
+      const original = JSON.parse((editor as HTMLTextAreaElement).value);
+      fireEvent.change(editor, {
+        target: { value: JSON.stringify({ ...original, [name]: true, validField: "would stage" }) },
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent("Cannot stage field");
+      expect(screen.getByRole("button", { name: /^Stage/ })).toBeDisabled();
+      fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true });
+      expect(onStage).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("a collection's menu", () => {

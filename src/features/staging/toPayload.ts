@@ -1,6 +1,16 @@
 import type { BrowsePage, RowKey, StagedChange, Value } from "@/lib/ipc";
 import type { StagingState } from "./types";
 
+/** A binary preview cannot stand in for the bytes of a row key or a copied value. */
+export function valueHasTruncatedBytes(value: Value): boolean {
+  if (value.t === "bytes") return value.v.truncated;
+  return value.t === "array" && value.v.some(valueHasTruncatedBytes);
+}
+
+export function rowKeyHasTruncatedBytes(key: RowKey): boolean {
+  return key.kind !== "rowid" && Object.values(key.value).some(valueHasTruncatedBytes);
+}
+
 /** Backend row key for a fetched row (by PK, SQLite rowid, or every original column). */
 export function rowKeyFor(page: BrowsePage, index: number): RowKey {
   const row = page.rows[index] ?? [];
@@ -13,13 +23,12 @@ export function rowKeyFor(page: BrowsePage, index: number): RowKey {
       value: Object.fromEntries(page.pkColumns.map((c) => [c, row[colIndex(c)] ?? { t: "null" }])),
     };
   }
-  // Blobs arrive as capped previews, so they cannot be matched; skip them but keep each other
-  // column paired with ITS value (the index is the unfiltered column position).
-  const value: Record<string, Value> = {};
-  page.columns.forEach((c, i) => {
-    if (c.kind !== "bytes") value[c.name] = row[i] ?? { t: "null" };
-  });
-  return { kind: "allColumns", value };
+  return {
+    kind: "allColumns",
+    value: Object.fromEntries(
+      page.columns.map((column, i) => [column.name, row[i] ?? { t: "null" }]),
+    ),
+  };
 }
 
 /** Converts staged edits to the backend payload. Keys use ORIGINAL values, so edited PKs still match. */
@@ -32,10 +41,16 @@ export function toStagedChanges(
   const name = (i: number) => columns[i]?.name ?? "";
   for (const [rowKey, change] of s.changes) {
     if (change.status === "inserted") {
-      const values: Record<string, Value> = {};
-      columns.forEach((c, i) => {
-        values[c.name] = change.patch.get(i) ?? { t: "default" };
-      });
+      const values = Object.fromEntries<Value>([
+        ...(change.documentPatch ?? []),
+        ...columns.map(
+          (c, i) =>
+            [
+              c.name,
+              change.patch.get(i) ?? change.documentPatch?.get(c.name) ?? { t: "default" },
+            ] as const,
+        ),
+      ]);
       out.push({ op: "insert", rowId: rowKey, values });
       continue;
     }
@@ -43,9 +58,11 @@ export function toStagedChanges(
     if (!key) continue;
     if (change.status === "deleted") {
       out.push({ op: "delete", rowId: rowKey, key });
-    } else if (change.patch.size > 0) {
-      const changes: Record<string, Value> = {};
-      for (const [i, v] of change.patch) changes[name(i)] = v;
+    } else if (change.patch.size > 0 || change.documentPatch?.size) {
+      const changes = Object.fromEntries([
+        ...(change.documentPatch ?? []),
+        ...Array.from(change.patch, ([i, value]) => [name(i), value] as const),
+      ]);
       out.push({ op: "update", rowId: rowKey, key, changes });
     }
   }

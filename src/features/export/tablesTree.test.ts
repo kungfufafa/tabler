@@ -84,6 +84,10 @@ describe("multi-database table tree", () => {
     expect(databaseFileBase("tabler_dev")).toBe("tabler_dev");
     expect(databaseFileBase("my db/../x")).toBe("my_db_.._x");
     expect(databaseFileBase("..")).toBe("database");
+    expect(databaseFileBase("sales.")).toBe("sales");
+    expect(databaseFileBase("NUL.report")).toBe("_NUL.report");
+    expect(databaseFileBase("LPT¹.notes")).toBe("_LPT¹.notes");
+    expect(databaseFileBase("COM10.notes")).toBe("COM10.notes");
   });
 
   describe("uniqueDatabaseBases", () => {

@@ -18,9 +18,19 @@
   },
   "bundle": {
     "targets": ["nsis", "msi"],
+    "fileAssociations": [],
     "windows": {
       "webviewInstallMode": { "type": "downloadBootstrapper" },
-      "nsis": { "installMode": "currentUser" }
+      "nsis": { "installMode": "currentUser", "installerHooks": "windows/open-with.nsh" },
+      "wix": {
+        "fragmentPaths": ["windows/open-with.wxs"],
+        "componentRefs": ["TablerOpenWith"]
+      }
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": { "schemes": ["tabler"] }
     }
   }
 }

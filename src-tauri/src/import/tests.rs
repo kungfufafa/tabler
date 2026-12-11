@@ -1,17 +1,22 @@
-//! CSV import and SQL dump import against a real SQLite session (a temporary file).
+//! CSV, JSON and SQL dump imports against a real SQLite session (a temporary file).
 
+use std::fs::{File, FileTimes};
 use std::io::Write;
 use std::path::Path;
 
 use tokio_util::sync::CancellationToken;
 
-use super::csvimport::{import_with_chunks, run_csv_import};
-use super::dump::run_sql_import;
+use super::csvimport::{import_with_chunks, preview_csv, run_csv_import};
+use super::dump::{preview_dump, run_sql_import};
+use super::jsonimport::{preview_json, run_json_import};
 use crate::drivers::sqlite::LiteSession;
 use crate::drivers::{CancelSlot, DbSession};
+use crate::error::AppError;
+use crate::export::writer::{CsvSpec, FormatSpec, RowWriter};
+use crate::sqlgen::Dialect;
 use crate::types::import::{
     CsvFormat, CsvImportRequest, ImportColumnDef, ImportTarget, ImportType, InsertMode,
-    SqlImportRequest, TextEncoding,
+    JsonImportRequest, SqlImportRequest, TextEncoding,
 };
 use crate::types::profile::ConnectionProfile;
 use crate::types::schema::TableRef;
@@ -63,7 +68,10 @@ fn request(
             quote: "\"".into(),
             encoding: Some(TextEncoding::Utf8),
             header: true,
+            include_blank_lines: None,
         },
+        expected_header: None,
+        source_revision: None,
         target: ImportTarget::Existing {
             table: TableRef::new(Some("main"), table),
         },
@@ -86,6 +94,191 @@ async fn people(s: &LiteSession) -> crate::types::schema::TableMeta {
 }
 
 const PEOPLE_MAP: [Option<&str>; 4] = [Some("id"), Some("name"), Some("age"), Some("active")];
+
+#[tokio::test]
+async fn csv_round_trips_a_one_column_null_and_empty_string_when_blank_lines_are_included() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path()).await;
+    let table = TableRef::new(Some("main"), "markers");
+    s.execute("CREATE TABLE markers (v TEXT)", &[])
+        .await
+        .unwrap();
+    let meta = s.table_meta(&table).await.unwrap();
+    let mut writer = RowWriter::new(FormatSpec::Csv(CsvSpec::standard(b',')), Vec::new());
+    writer.begin(&["v".into()]).unwrap();
+    writer.write_row(&[Value::Null]).unwrap();
+    writer.write_row(&[Value::Text(String::new())]).unwrap();
+    let path = write(dir.path(), "markers.csv", &writer.finish().unwrap());
+    let mut req = request(&path, "markers", &[Some("v")], InsertMode::StopOnError);
+
+    let legacy = preview_csv(&path, &req.format).unwrap();
+    assert_eq!(legacy.rows, [vec![Some(String::new())]]);
+
+    req.format.include_blank_lines = Some(true);
+    let preview = preview_csv(&path, &req.format).unwrap();
+    assert_eq!(preview.rows, [vec![None], vec![Some(String::new())]]);
+    req.expected_header = preview.source_header;
+    req.source_revision = preview.source_revision;
+    let report = run_csv_import(&s, &req, Some(&meta), |_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(report.failure.is_none());
+    assert_eq!(report.rows_imported, 2);
+    assert_eq!(
+        rows(&s, "SELECT v FROM markers ORDER BY rowid").await,
+        [vec![Value::Null], vec![Value::Text(String::new())]]
+    );
+}
+
+#[tokio::test]
+async fn reordered_header_aborts_before_writes_and_matching_header_keeps_first_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path()).await;
+    let meta = people(&s).await;
+    let original = b"id,name,age,active\n1,Ann,30,yes\n";
+    let path = write(dir.path(), "p.csv", original);
+    let mut req = request(&path, "people", &PEOPLE_MAP, InsertMode::StopOnError);
+    req.expected_header = preview_csv(&path, &req.format).unwrap().source_header;
+    assert!(req.expected_header.is_some());
+
+    write(dir.path(), "p.csv", b"id,age,name,active\n1,30,Ann,yes\n");
+    let error = run_csv_import(&s, &req, Some(&meta), |_| {}, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "CSV_HEADER_CHANGED");
+    assert_eq!(count(&s, "people").await, 0);
+
+    write(dir.path(), "p.csv", original);
+    let report = run_csv_import(&s, &req, Some(&meta), |_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(report.failure, None);
+    assert_eq!(report.rows_imported, 1);
+    assert_eq!(count(&s, "people").await, 1);
+}
+
+fn rewrite_preserving_stamp(path: &str, bytes: &[u8]) {
+    let before = std::fs::metadata(path).unwrap();
+    let modified = before.modified().unwrap();
+    std::fs::write(path, bytes).unwrap();
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(modified))
+        .unwrap();
+    let after = std::fs::metadata(path).unwrap();
+    assert_eq!(
+        (after.len(), after.modified().unwrap()),
+        (before.len(), modified)
+    );
+}
+
+#[tokio::test]
+async fn a_same_size_csv_edit_after_the_sniff_requires_preview_before_inserting_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path()).await;
+    let meta = people(&s).await;
+    // The changed field lies beyond the encoding and delimiter detection prefix.
+    let name = "a".repeat(70_000);
+    let text = |id| format!("name,id,age,active\n{name},{id},30,yes\n");
+    let path = write(dir.path(), "previewed.csv", text(101).as_bytes());
+    let mapping = [Some("name"), Some("id"), Some("age"), Some("active")];
+    let mut req = request(&path, "people", &mapping, InsertMode::StopOnError);
+    let initial = preview_csv(&path, &req.format).unwrap();
+    assert_eq!(initial.rows[0][1].as_deref(), Some("101"));
+    assert!(initial.source_revision.is_some());
+    req.source_revision = initial.source_revision;
+    req.expected_header = initial.source_header;
+
+    rewrite_preserving_stamp(&path, text(202).as_bytes());
+    let error = run_csv_import(
+        &s,
+        &req,
+        Some(&meta),
+        |_| panic!("the changed CSV started"),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, AppError::ImportSourceChanged));
+    assert_eq!(count(&s, "people").await, 0);
+
+    let fresh = preview_csv(&path, &req.format).unwrap();
+    assert_eq!(fresh.rows[0][1].as_deref(), Some("202"));
+    assert_eq!(fresh.source_header, req.expected_header);
+    assert_ne!(fresh.source_revision, req.source_revision);
+    req.source_revision = fresh.source_revision;
+    let report = run_csv_import(&s, &req, Some(&meta), |_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(report.rows_imported, 1);
+    assert_eq!(
+        rows(&s, "SELECT id FROM people").await,
+        vec![vec![Value::Int(202)]]
+    );
+}
+
+#[tokio::test]
+async fn a_same_size_json_edit_requires_preview_before_creating_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path()).await;
+    let path = write(dir.path(), "previewed.json", br#"[{"id":101}]"#);
+    let initial = preview_json(&path, None).unwrap();
+    assert_eq!(initial.rows[0][0].as_deref(), Some("101"));
+    assert!(initial.source_revision.is_some());
+    let mut req = JsonImportRequest {
+        import_id: "json-source-revision".into(),
+        path: path.clone(),
+        encoding: Some(initial.encoding),
+        source_revision: initial.source_revision,
+        keys: initial.keys,
+        target: ImportTarget::Create {
+            table: TableRef::new(Some("main"), "json_markers"),
+            columns: vec![ImportColumnDef {
+                name: "id".into(),
+                ty: ImportType::Integer,
+                precision: None,
+                scale: None,
+            }],
+        },
+        mapping: vec![Some("id".into())],
+        mode: InsertMode::StopOnError,
+    };
+
+    rewrite_preserving_stamp(&path, br#"[{"id":202}]"#);
+    let error = run_json_import(
+        &s,
+        &req,
+        None,
+        |_| panic!("the changed JSON started"),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, AppError::ImportSourceChanged));
+    let found = rows(
+        &s,
+        "SELECT name FROM sqlite_master WHERE name = 'json_markers'",
+    )
+    .await;
+    assert!(found.is_empty());
+
+    let fresh = preview_json(&path, req.encoding).unwrap();
+    assert_eq!(fresh.rows[0][0].as_deref(), Some("202"));
+    assert_eq!(fresh.keys, req.keys);
+    assert_ne!(fresh.source_revision, req.source_revision);
+    req.source_revision = fresh.source_revision;
+    let report = run_json_import(&s, &req, None, |_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(report.created_table);
+    assert_eq!(report.rows_imported, 1);
+    assert_eq!(
+        rows(&s, "SELECT id FROM json_markers").await,
+        vec![vec![Value::Int(202)]]
+    );
+}
 
 #[tokio::test]
 async fn imports_into_an_existing_table() {
@@ -424,6 +617,7 @@ fn dump_request(path: &str, stop_on_error: bool) -> SqlImportRequest {
     SqlImportRequest {
         import_id: "sql".into(),
         path: path.into(),
+        source_revision: None,
         stop_on_error,
     }
 }
@@ -465,6 +659,65 @@ async fn runs_a_sql_dump_statement_by_statement() {
 }
 
 #[tokio::test]
+async fn a_same_size_edit_requires_a_fresh_dump_preview_before_executing_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path()).await;
+    people(&s).await;
+    // This comment fits in the preview's character limit but occupies more than 256 KiB.
+    let prefix = format!("-- {}\n", "🦉".repeat(70_000));
+    let before = format!("{prefix}INSERT INTO people(id,name) VALUES (101,'test');\n");
+    let after = format!("{prefix}INSERT INTO people(id,name) VALUES (202,'test');\n");
+    let path = write(dir.path(), "previewed.sql", before.as_bytes());
+    let metadata = std::fs::metadata(&path).unwrap();
+    let modified = metadata.modified().unwrap();
+    let initial = preview_dump(&path, Dialect::Sqlite).unwrap();
+    assert!(initial.preview.contains("101"));
+    let mut req = dump_request(&path, true);
+    req.source_revision = Some(initial.source_revision);
+
+    std::fs::write(&path, after).unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(modified))
+        .unwrap();
+    let replaced = std::fs::metadata(&path).unwrap();
+    assert_eq!(
+        (replaced.len(), replaced.modified().unwrap()),
+        (metadata.len(), modified)
+    );
+    let result = run_sql_import(
+        &s,
+        &req,
+        CancelSlot::default(),
+        |_| panic!("the changed dump started"),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(result, Err(AppError::SqlFileChanged)));
+    assert_eq!(count(&s, "people").await, 0);
+
+    let fresh = preview_dump(&path, Dialect::Sqlite).unwrap();
+    assert!(fresh.preview.contains("202"));
+    req.source_revision = Some(fresh.source_revision);
+    let report = run_sql_import(
+        &s,
+        &req,
+        CancelSlot::default(),
+        |_| {},
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.executed, 1);
+    assert_eq!(
+        rows(&s, "SELECT id FROM people").await,
+        vec![vec![Value::Int(202)]]
+    );
+}
+
+#[tokio::test]
 async fn stop_on_error_ends_a_dump_at_the_first_error() {
     let dir = tempfile::tempdir().unwrap();
     let s = session(dir.path()).await;
@@ -477,9 +730,15 @@ async fn stop_on_error_ends_a_dump_at_the_first_error() {
     gz.write_all(b"CREATE TABLE u (v TEXT);\nINSERT INTO u VALUES ('caf\xE9');\nINSERT INTO nope VALUES (1);\nINSERT INTO u VALUES ('after');\n")
         .unwrap();
     gz.finish().unwrap();
+    let preview = preview_dump(&path.to_string_lossy(), Dialect::Sqlite).unwrap();
+    assert!(preview.compressed);
+    let req = SqlImportRequest {
+        source_revision: Some(preview.source_revision),
+        ..dump_request(&path.to_string_lossy(), true)
+    };
     let report = run_sql_import(
         &s,
-        &dump_request(&path.to_string_lossy(), true),
+        &req,
         CancelSlot::default(),
         |_| {},
         CancellationToken::new(),
@@ -508,6 +767,50 @@ async fn stop_on_error_ends_a_dump_at_the_first_error() {
     .unwrap();
     assert!(report.cancelled);
     assert_eq!(report.executed, 0);
+}
+
+#[tokio::test]
+async fn corrupt_sql_dump_reports_earlier_writes_and_rolls_back_the_open_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = session(dir.path()).await;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(
+        b"CREATE TABLE retained (id INTEGER PRIMARY KEY);\n\
+          INSERT INTO retained VALUES (1);\n\
+          BEGIN;\n\
+          INSERT INTO retained VALUES (2);\n\
+          SELECT 1;\n-- ",
+    )
+    .unwrap();
+    // Place the gzip checksum beyond the first read chunk, after the statements have run.
+    gz.write_all(&vec![b'x'; 5 * 1024 * 1024]).unwrap();
+    let mut compressed = gz.finish().unwrap();
+    let checksum = compressed.len() - 8;
+    compressed[checksum] ^= 1;
+    let path = write(dir.path(), "corrupt.sql.gz", &compressed);
+    let preview = super::dump::preview_dump(&path, crate::sqlgen::Dialect::Sqlite).unwrap();
+    assert!(preview.preview.contains("INSERT INTO retained VALUES (2)"));
+
+    let report = run_sql_import(
+        &s,
+        &dump_request(&path, false),
+        CancelSlot::default(),
+        |_| {},
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(report.stopped);
+    assert_eq!((report.executed, report.failed), (4, 0));
+    assert_eq!(report.rolled_back, Some(1));
+    assert!(report.notes[0].contains("could not read the rest of the dump"));
+    assert!(report.notes[1].contains("1 statement was undone"));
+    assert_eq!(s.in_transaction(), Some(false));
+    assert_eq!(
+        rows(&s, "SELECT id FROM retained").await,
+        vec![vec![Value::Int(1)]]
+    );
 }
 
 #[tokio::test]

@@ -107,11 +107,12 @@ describe("reference shortcuts", () => {
     expect(firstRef).toBeGreaterThan(0);
     expect(grid.slice(0, firstRef).some(isRef)).toBe(false);
     expect(grid.slice(firstRef).every(isRef)).toBe(true);
-    // The grid selects rows (TablePlus): typing never edits, ⌫ / ⌦ delete the selected rows.
+    // The grid selects rows (TablePlus): typing never edits; deletion is in the keymap so the
+    // platform's Backspace / Delete binding appears once and stays remappable.
     expect(grid.find((r) => r.label.startsWith("Edit Cell"))).toEqual({
       id: "ref:Enter",
       label: "Edit Cell (typing does not edit)",
-      keys: ["Enter", "F2"],
+      keys: ["Enter", "Tab"],
     });
     expect(grid.find((r) => r.label === "Select the Row Above / Below")?.keys).toEqual([
       "Up",
@@ -125,12 +126,13 @@ describe("reference shortcuts", () => {
     expect(grid.find((r) => r.label === "Previous / Next Cell in the Row")?.keys).toEqual([
       "Left",
       "Right",
-      "Tab",
       "Shift+Tab",
     ]);
-    expect(grid.find((r) => r.id.startsWith("ref:") && r.label === "Delete Selected Rows")).toEqual(
-      { id: "ref:Backspace", label: "Delete Selected Rows", keys: ["Backspace", "Delete"] },
-    );
+    expect(grid.find((r) => r.id === "grid.delete-rows")).toEqual({
+      id: "grid.delete-rows",
+      label: "Delete Selected Rows",
+      keys: [KEYMAP.find((d) => d.id === "grid.delete-rows")!.keys],
+    });
     expect(grid.find((r) => r.id === "grid.copy")?.label).toBe("Copy Selected Rows");
     expect(grid.map((r) => r.label)).toEqual(
       expect.arrayContaining([
@@ -164,7 +166,7 @@ describe("reference shortcuts", () => {
     expect(labels("comment")).toEqual(["Toggle Line Comment", "Toggle Block Comment"]);
     expect(labels("⌘/")).toEqual(["Toggle Line Comment"]);
     expect(labels("cell editor escape")).toEqual(["Cancel the Edit"]);
-    expect(labels("f2")).toEqual(["Edit Cell (typing does not edit)"]);
+    expect(labels("f2")).toEqual([]);
     expect(labels("ref:")).toEqual([]);
   });
 
@@ -207,11 +209,15 @@ describe("reference shortcuts", () => {
   });
 
   it("only lists built-in keys the keymap leaves alone", () => {
-    for (const r of REFERENCE_SHORTCUTS)
-      expect(findShortcut(r.keys, r.scope), `${r.scope} ${r.keys}`).toBeUndefined();
+    for (const r of REFERENCE_SHORTCUTS) {
+      if ("keys" in r)
+        expect(findShortcut(r.keys, r.scope), `${r.scope} ${r.keys}`).toBeUndefined();
+    }
     // ⌘I is Beautify in the editor now, not CodeMirror's "select parent syntax"; ⌘D stays there.
     expect(findShortcut("Mod+I", "editor")?.id).toBe("query.format");
-    expect(REFERENCE_SHORTCUTS.some((r) => r.scope === "editor" && r.keys === "Mod+I")).toBe(false);
+    expect(
+      REFERENCE_SHORTCUTS.some((r) => r.scope === "editor" && "keys" in r && r.keys === "Mod+I"),
+    ).toBe(false);
     expect(REFERENCE_SHORTCUTS).toContainEqual({
       scope: "editor",
       keys: "Mod+D",

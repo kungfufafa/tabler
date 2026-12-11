@@ -101,14 +101,17 @@ function split(cells: Record<string, Value>): {
   values: Record<string, Value>;
   exprs: Record<string, ServerExpr> | undefined;
 } {
-  let exprs: Record<string, ServerExpr> | undefined;
-  const values: Record<string, Value> = {};
+  const values: Array<[string, Value]> = [];
+  const exprs: Array<[string, ServerExpr]> = [];
   for (const [name, v] of Object.entries(cells)) {
     const e = exprOf(v);
-    if (e === null) values[name] = v;
-    else (exprs ??= {})[name] = e;
+    if (e === null) values.push([name, v]);
+    else exprs.push([name, e]);
   }
-  return { values, exprs };
+  return {
+    values: Object.fromEntries(values),
+    exprs: exprs.length ? Object.fromEntries(exprs) : undefined,
+  };
 }
 
 /** `change` with its expression cells moved from the values to `exprs` (the backend payload). */

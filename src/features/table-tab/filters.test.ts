@@ -93,6 +93,20 @@ describe("filters", () => {
     expect(rowValueError(row("name", "eq", "xyz"), users)).toBeNull();
     expect(rowValueError(row(ANY_COLUMN, "eq", "xyz"), users)).toBeNull();
   });
+  it("skips conditions on a missing column and still passes raw and Any column filters", () => {
+    const missing = [row("removed", "contains", "Ann"), row("removed", "isNull")];
+    for (const filter of missing) {
+      expect(rowValueError(filter, users)).toBe("This column is no longer available.");
+    }
+    const raw = row(RAW_SQL_COLUMN, "eq", '"removed" IS NULL');
+    const any = row(ANY_COLUMN, "contains", "Ann");
+    expect(rowValueError(raw, users)).toBeNull();
+    expect(rowValueError(any, users)).toBeNull();
+    expect(toFilterGroup([...missing, raw, any], users, "and")?.items).toEqual([
+      { kind: "raw", sql: raw.value },
+      { kind: "anyColumn", op: "contains", values: [{ t: "text", v: "Ann" }] },
+    ]);
+  });
   it("filters a binary column by its hex: bytes values, per item in a list, never as text", () => {
     const bytes = (hex: string) => parseFilterValue("bytes", hex);
     const group = toFilterGroup(
@@ -948,6 +962,55 @@ describe("filters", () => {
       const list = await screen.findByRole("listbox");
       fireEvent.click(within(list).getByRole("option", { name: /^email/ }));
       expect(onChange).toHaveBeenLastCalledWith([{ ...rows[0], column: "email", op: "eq" }], "and");
+    });
+
+    it("keeps a missing column's draft visible, blocks single Apply, and permits reassignment", async () => {
+      const onApplyRow = vi.fn();
+      const initial = [row("name", "between", "Ann", "Zoe"), row("id", "gt", "5")];
+      function Stateful({ columns }: { columns: typeof users }) {
+        const [rows, setRows] = useState(initial);
+        return createElement(FilterBar, {
+          columns,
+          rows,
+          conjunction: "and",
+          dirty: false,
+          appliedRows: initial,
+          onChange: setRows,
+          onApply: vi.fn(),
+          onApplyRow,
+          onClear: vi.fn(),
+        });
+      }
+
+      const { rerender } = render(createElement(Stateful, { columns: users }));
+      expect(screen.getAllByRole("button", { name: "Applied" })).toHaveLength(2);
+      rerender(createElement(Stateful, { columns: users.filter((c) => c.name !== "name") }));
+
+      const column = screen.getAllByRole("combobox", { name: "Filter column" })[0]!;
+      const value = screen.getAllByRole("textbox", { name: "Filter value" })[0]!;
+      const second = screen.getByRole("textbox", { name: "Second filter value" });
+      expect(column).toHaveTextContent("name");
+      expect(column).toHaveAttribute("aria-invalid", "true");
+      expect(value).toHaveValue("Ann");
+      expect(second).toHaveValue("Zoe");
+      expect(screen.getByRole("alert")).toHaveTextContent("This column is no longer available.");
+      const apply = screen.getByRole("button", { name: "Apply" });
+      expect(apply).toBeDisabled();
+      fireEvent.keyDown(value, { key: "Enter", code: "Enter" });
+      fireEvent.keyDown(second, { key: "Enter", code: "Enter" });
+      expect(onApplyRow).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Applied" })).toBeEnabled();
+
+      fireEvent.keyDown(column, { key: "Enter", code: "Enter" });
+      const list = await screen.findByRole("listbox");
+      fireEvent.click(within(list).getByRole("option", { name: /^email/ }));
+      expect(column).toHaveTextContent("email");
+      expect(column).not.toHaveAttribute("aria-invalid");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(value).toHaveValue("Ann");
+      expect(second).toHaveValue("Zoe");
+      fireEvent.keyDown(second, { key: "Enter", code: "Enter" });
+      expect(onApplyRow).toHaveBeenCalledExactlyOnceWith(initial[0]!.id);
     });
   });
 });

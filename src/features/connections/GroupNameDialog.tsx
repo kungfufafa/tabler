@@ -1,5 +1,6 @@
 import { Ban, ImagePlus, X } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { FormError } from "@/components/FormError";
 import { FormField } from "@/components/FormField";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,6 +12,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import { toIpcError } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { GROUP_IMAGE_ACCEPT, loadGroupImage } from "./groupImage";
 import {
@@ -23,8 +26,8 @@ import {
   imageOf,
   leafName,
   parentPath,
-  useGroupActions,
   useStoredGroups,
+  type GroupAppearanceChanges,
   type GroupIconId,
 } from "./groups";
 import type { GroupDialogRequest } from "./ioStore";
@@ -173,8 +176,7 @@ export function GroupImagePicker({
 /**
  * "New Group…" / "New Subgroup…" / "Rename Group…" (a name, checked against the other groups of
  * the same parent without case, and an icon or an image) and "Change Icon…" (the icon and image
- * only). `onSubmit` receives the group's full new path; the dialog saves the icon and image
- * itself.
+ * only). `onSubmit` receives the group's full path and the appearance changes together.
  */
 export function GroupNameDialog({
   request,
@@ -185,8 +187,11 @@ export function GroupNameDialog({
   request: GroupDialogRequest | null;
   /** Every existing group path. */
   groups: readonly string[];
-  /** Creates (`new`) or renames (`rename`) the group; `name` is its full path. */
-  onSubmit: (request: GroupDialogRequest, name: string) => Promise<boolean>;
+  onSubmit: (
+    request: GroupDialogRequest,
+    path: string,
+    appearance: GroupAppearanceChanges,
+  ) => Promise<boolean>;
   onClose: () => void;
 }) {
   const [last, setLast] = useState(request);
@@ -194,17 +199,26 @@ export function GroupNameDialog({
   const shown = request ?? last;
   const id = useId();
   const stored = useStoredGroups();
-  const actions = useGroupActions();
   const [name, setName] = useState("");
   const [icon, setIcon] = useState<GroupIconId | null>(null);
   const [image, setImage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [promptRetry, setPromptRetry] = useState(0);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const activeRequest = useRef<GroupDialogRequest | null>(null);
 
   const existing = shown && shown.kind !== "new" ? shown.group : null;
   const parent = shown?.kind === "new" ? shown.parent : existing ? parentPath(existing) : "";
   const savedIcon = existing ? iconOf(stored.data ?? [], existing) : null;
   const savedImage = existing ? imageOf(stored.data ?? [], existing) : null;
+
+  useLayoutEffect(() => {
+    activeRequest.current = request;
+    return () => {
+      activeRequest.current = null;
+    };
+  }, [request]);
 
   useEffect(() => {
     if (!request) return;
@@ -212,30 +226,66 @@ export function GroupNameDialog({
     setIcon(request.kind === "new" ? null : iconOf(stored.data ?? [], request.group));
     setImage(request.kind === "new" ? null : imageOf(stored.data ?? [], request.group));
     setError(null);
+    setSaveError(null);
     setBusy(false);
     // Only when a new request arrives: the saved icon is the starting value.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request]);
 
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!request) return;
+  const submitValues = async (
+    nextName: string,
+    nextIcon: GroupIconId | null,
+    imageData: string | null = null,
+    removeImage?: boolean,
+  ) => {
+    if (!request || activeRequest.current !== request) return;
     let path = existing ?? "";
     if (request.kind !== "icon") {
       const current = existing ? leafName(existing) : null;
-      const problem = groupNameError(name, childNames(groups, parent), current, parent);
+      const problem = groupNameError(nextName, childNames(groups, parent), current, parent);
       if (problem) {
         setError(problem);
+        setSaveError(null);
+        setPromptRetry((value) => value + 1);
         return;
       }
-      path = childPath(parent, name);
+      path = childPath(parent, nextName);
     }
     setBusy(true);
-    let ok = path === existing || (await onSubmit(request, path));
-    if (ok && icon !== savedIcon) ok = await actions.setIcon(path, icon);
-    if (ok && image !== savedImage) ok = await actions.setImage(path, image);
-    setBusy(false);
-    if (ok) onClose();
+    setError(null);
+    setSaveError(null);
+    try {
+      let nextImage = image;
+      if (removeImage === true) nextImage = null;
+      else if (removeImage === false) nextImage ??= savedImage;
+      if (imageData) {
+        const response = await fetch(imageData);
+        nextImage = await loadGroupImage(await response.blob());
+      }
+      if (activeRequest.current === request) setImage(nextImage);
+      const appearance = {
+        ...(nextIcon !== savedIcon ? { icon: nextIcon } : {}),
+        ...(nextImage !== savedImage ? { image: nextImage } : {}),
+      };
+      const ok = await onSubmit(request, path, appearance);
+      if (activeRequest.current !== request) return;
+      if (ok) onClose();
+      else {
+        setSaveError("Could not save the group changes.");
+        setPromptRetry((value) => value + 1);
+      }
+    } catch (failure) {
+      if (activeRequest.current !== request) return;
+      setSaveError(toIpcError(failure).message);
+      setPromptRetry((value) => value + 1);
+    } finally {
+      if (activeRequest.current === request) setBusy(false);
+    }
+  };
+
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitValues(name, icon);
   };
 
   const title =
@@ -256,47 +306,144 @@ export function GroupNameDialog({
           : "Groups sort connections on the welcome screen. Drag connections onto a group to move them.";
 
   return (
-    <Dialog open={request !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-md">
-        <form onSubmit={submit} className="flex flex-col gap-4">
-          <DialogHeader>
-            <DialogTitle className="text-sm">{title}</DialogTitle>
-            <DialogDescription className="text-xs">{description}</DialogDescription>
-          </DialogHeader>
-          {shown?.kind !== "icon" && (
-            <FormField label="Name" htmlFor={`${id}-name`} error={error}>
-              <Input
-                id={`${id}-name`}
-                aria-label="Group name"
-                value={name}
-                onChange={(e) => {
-                  setName(e.target.value);
-                  setError(null);
-                }}
-                aria-invalid={error ? true : undefined}
-                aria-describedby={error ? `${id}-name-error` : undefined}
-                autoComplete="off"
-                className="text-sm"
-                autoFocus
-              />
+    <NativePromptGate
+      requestId={request ? `group-name:${JSON.stringify(request)}:${promptRetry}` : null}
+      spec={
+        request && shown
+          ? {
+              title,
+              message: [
+                description,
+                image && image !== savedImage
+                  ? "Leave the image field empty to keep the selected image."
+                  : savedImage
+                    ? "Leave the image field empty to keep the current image."
+                    : null,
+                saveError ?? error,
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+              fields: [
+                ...(shown.kind === "icon"
+                  ? []
+                  : [
+                      {
+                        id: "name",
+                        label: "Name",
+                        type: "text" as const,
+                        value: name,
+                        required: true,
+                      },
+                    ]),
+                {
+                  id: "icon",
+                  label: "Icon",
+                  type: "select" as const,
+                  value: icon ?? "__none__",
+                  options: [
+                    { value: "__none__", label: "None" },
+                    ...GROUP_ICON_IDS.map((iconId) => ({
+                      value: iconId,
+                      label: GROUP_ICONS[iconId].label,
+                    })),
+                  ],
+                },
+                {
+                  id: "image",
+                  label: "Choose an image (optional)",
+                  type: "file" as const,
+                  accept: GROUP_IMAGE_ACCEPT,
+                },
+                ...(savedImage || image
+                  ? [
+                      {
+                        id: "removeImage",
+                        label: savedImage
+                          ? "Remove the current image"
+                          : "Remove the selected image",
+                        type: "checkbox" as const,
+                        value: image === null,
+                      },
+                    ]
+                  : []),
+              ],
+              defaultButtonId: "save",
+              buttons: [
+                { id: "cancel", label: "Cancel", variant: "outline" as const },
+                {
+                  id: "save",
+                  label:
+                    shown.kind === "rename" ? "Rename" : shown.kind === "icon" ? "Save" : "Create",
+                },
+              ],
+              width: 560,
+              height: shown.kind === "icon" ? 390 : 440,
+            }
+          : null
+      }
+      onResult={(result) => {
+        if (!request || !shown) return;
+        if (result?.buttonId !== "save") {
+          onClose();
+          return;
+        }
+        const nextName = typeof result.values.name === "string" ? result.values.name : name;
+        const iconValue = typeof result.values.icon === "string" ? result.values.icon : "__none__";
+        const nextIcon =
+          iconValue === "__none__" || !GROUP_ICON_IDS.includes(iconValue as GroupIconId)
+            ? null
+            : (iconValue as GroupIconId);
+        const fileValue = result.values.image;
+        const imageData =
+          typeof fileValue === "string" && fileValue.startsWith("data:image/") ? fileValue : null;
+        setName(nextName);
+        setIcon(nextIcon);
+        void submitValues(nextName, nextIcon, imageData, result.values.removeImage === true);
+      }}
+    >
+      <Dialog open={request !== null} onOpenChange={(open) => !open && onClose()}>
+        <DialogContent className="sm:max-w-md">
+          <form onSubmit={submit} className="flex flex-col gap-4">
+            <DialogHeader>
+              <DialogTitle className="text-sm">{title}</DialogTitle>
+              <DialogDescription className="text-xs">{description}</DialogDescription>
+            </DialogHeader>
+            {shown?.kind !== "icon" && (
+              <FormField label="Name" htmlFor={`${id}-name`} error={error}>
+                <Input
+                  id={`${id}-name`}
+                  aria-label="Group name"
+                  value={name}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    setError(null);
+                  }}
+                  aria-invalid={error ? true : undefined}
+                  aria-describedby={error ? `${id}-name-error` : undefined}
+                  autoComplete="off"
+                  className="text-sm"
+                  autoFocus
+                />
+              </FormField>
+            )}
+            <FormField label="Icon">
+              <GroupIconPicker value={icon} onChange={setIcon} />
             </FormField>
-          )}
-          <FormField label="Icon">
-            <GroupIconPicker value={icon} onChange={setIcon} />
-          </FormField>
-          <FormField label="Image">
-            <GroupImagePicker value={image} onChange={setImage} />
-          </FormField>
-          <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" size="sm" disabled={busy}>
-              {shown?.kind === "rename" ? "Rename" : shown?.kind === "icon" ? "Save" : "Create"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+            <FormField label="Image">
+              <GroupImagePicker value={image} onChange={setImage} />
+            </FormField>
+            {saveError && <FormError>{saveError}</FormError>}
+            <DialogFooter>
+              <Button type="button" variant="outline" size="sm" onClick={onClose}>
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={busy}>
+                {shown?.kind === "rename" ? "Rename" : shown?.kind === "icon" ? "Save" : "Create"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </NativePromptGate>
   );
 }

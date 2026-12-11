@@ -95,6 +95,26 @@ describe("serializeWorkspace", () => {
     ]);
     expect(ws.activeTab).toBe(2);
   });
+
+  it("saves both panes of the chosen query tabs, including clean file tabs", () => {
+    const split = { sql: "select 50;", cursor: 999, focused: true };
+    const ws = { ...live(), query: (id: string) => ({ ...buffers[id]!, split }) };
+    const all = serializeWorkspace(ws, "all");
+    expect(all.tabs.filter((t) => t.kind === "query").map((t) => t.split)).toEqual(
+      Array.from({ length: 3 }, () => ({ ...split, cursor: split.sql.length })),
+    );
+    expect(all.tabs[2]).toMatchObject({ sql: null, filePath: "/q/report.sql" });
+
+    const first = serializeWorkspace(ws, "first");
+    expect(first.tabs[1]).toHaveProperty("split.sql", split.sql);
+    expect(first.tabs[2]).not.toHaveProperty("split");
+    expect(first.activeTab).toBe(2);
+
+    const none = serializeWorkspace(ws, "none");
+    expect(none.tabs[1]).toMatchObject({ sql: null, filePath: "/q/report.sql" });
+    expect(none.tabs[1]).not.toHaveProperty("split");
+    expect(none.activeTab).toBe(1);
+  });
 });
 
 describe("applyAutoSave", () => {
@@ -118,6 +138,15 @@ describe("applyAutoSave", () => {
       tabs: [{ ...saved[1]!, sql: null }],
       activeTab: null,
     });
+  });
+
+  it("drops a clean file tab's split draft if the restore preference became more restrictive", () => {
+    const split = { sql: "select 2;", cursor: 2, focused: true };
+    const file = query({ sql: null, filePath: "/q/report.sql" });
+    const tabs = [query({ split }), { ...file, split }];
+    expect(applyAutoSave(tabs, "first", 1)).toEqual({ tabs: [tabs[0], file], activeTab: 1 });
+    expect(applyAutoSave(tabs, "none", 1)).toEqual({ tabs: [file], activeTab: 0 });
+    expect(tabs[1]).toHaveProperty("split", split);
   });
 });
 
@@ -230,6 +259,19 @@ describe("tool tabs that decide per tab", () => {
     );
     expect(seen).toEqual([null]);
   });
+});
+
+it("keeps an optional split pane and ignores an invalid split document", () => {
+  const tab = query();
+  expect(parseTab({ ...tab, split: { sql: "select 2;", cursor: 5, focused: true } })).toEqual({
+    ...tab,
+    split: { sql: "select 2;", cursor: 5, focused: true },
+  });
+  expect(parseTab({ ...tab, split: { sql: "", cursor: -2, focused: "yes" } })).toEqual({
+    ...tab,
+    split: { sql: "", cursor: 0, focused: false },
+  });
+  expect(parseTab({ ...tab, split: { sql: null } })).toEqual(tab);
 });
 
 describe("parseSession", () => {
@@ -350,20 +392,25 @@ describe("a table tab's filter bar (a window handoff)", () => {
     expect(ids[0]).toBe("a");
   });
 
-  it("is left out when no row survives, or when it is not a list", () => {
-    for (const filters of [[], [row({ op: "nope" })], "x", 4, null, {}]) {
+  it("keeps an explicitly cleared bar and leaves out malformed state", () => {
+    expect(
+      parseTab(table({ filters: [], filtersVisible: false, conjunction: "or" })),
+    ).toMatchObject({ filters: [], filtersVisible: false, conjunction: "or" });
+    for (const filters of [[row({ op: "nope" })], "x", 4, null, {}]) {
       const parsed = parseTab(table({ filters, filtersVisible: true, conjunction: "or" }));
       expect(parsed).toEqual({ kind: "table", table: users, view: "table", title: "users" });
     }
   });
 
-  it("is capped", () => {
+  it("caps handoffs at 50 filters and keeps all filters in a saved session", () => {
     const many = Array.from({ length: 80 }, (_, i) => row({ id: `r${i}` }));
     const parsed = parseTab(table({ filters: many }));
     expect(parsed?.kind === "table" && parsed.filters).toHaveLength(50);
+    const local = parseTab(table({ filters: many }), "session");
+    expect(local?.kind === "table" && local.filters).toHaveLength(80);
   });
 
-  it("is never part of the saved session itself", () => {
+  it("omits filters for a table tab without an initialized slice", () => {
     const saved = serializeWorkspace(live(), "all");
     expect(saved.tabs.filter((t) => t.kind === "table")).toEqual([
       { kind: "table", table: users, view: "table", title: "users" },

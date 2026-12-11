@@ -79,6 +79,7 @@ pub async fn run_for_profile(profile: &ConnectionProfile) -> Result<(), AppError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secrets::LoginShell;
     use crate::types::profile::{Driver, ProfileOptions, SslMode};
 
     fn profile(script: Option<&str>) -> ConnectionProfile {
@@ -160,25 +161,45 @@ mod tests {
     #[tokio::test]
     async fn a_script_can_put_the_sqlite_file_in_place() {
         let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("remote.sqlite");
-        let dest = dir.path().join("local.sqlite");
+        let src = dir.path().join("remote fixture.sqlite");
+        let dest = dir.path().join("local fixture.sqlite");
         crate::drivers::sqlite::create_database_file(&src.to_string_lossy())
             .await
             .unwrap();
-        let mut p = profile(Some(&format!(
-            "cp \"{}\" \"$TABLER_SQLITE_PATH\"",
-            src.display()
-        )));
+        let (copy, failure) = match secrets::login_shell() {
+            LoginShell::Posix(_) => (
+                format!("cp \"{}\" \"$TABLER_SQLITE_PATH\"", src.display()),
+                "echo 'bootstrap copy failed' >&2; exit 12",
+            ),
+            #[cfg(windows)]
+            LoginShell::Cmd(_) => (
+                format!("copy /b /y \"{}\" \"%TABLER_SQLITE_PATH%\"", src.display()),
+                "echo bootstrap copy failed 1>&2& exit /b 12",
+            ),
+            #[cfg(windows)]
+            LoginShell::PowerShell(_) => (
+                format!(
+                    "Copy-Item -LiteralPath '{}' -Destination $env:TABLER_SQLITE_PATH -ErrorAction Stop",
+                    src.to_string_lossy().replace('\'', "''")
+                ),
+                "[Console]::Error.WriteLine('bootstrap copy failed'); exit 12",
+            ),
+        };
+        let mut p = profile(Some(&copy));
         p.sqlite_path = Some(dest.to_string_lossy().into_owned());
         assert!(crate::drivers::sqlite::check_database_file(&p).is_err());
         run_for_profile(&p).await.unwrap();
         crate::drivers::sqlite::check_database_file(&p).unwrap();
-
-        p.options.bootstrap_script = Some("echo 'rsync: connection refused' >&2; exit 12".into());
-        let err = run_for_profile(&p).await.unwrap_err();
         assert!(
-            err.to_string().contains("rsync: connection refused"),
-            "{err}"
+            std::fs::read(&src).unwrap() == std::fs::read(&dest).unwrap(),
+            "the copied SQLite file differs from the source"
+        );
+
+        p.options.bootstrap_script = Some(failure.into());
+        let message = run_for_profile(&p).await.unwrap_err().to_string();
+        assert!(
+            message.contains("exit status 12") && message.contains("bootstrap copy failed"),
+            "{message}"
         );
         // No script: nothing to do.
         run_for_profile(&profile(Some("   "))).await.unwrap();

@@ -25,6 +25,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::digest::{Context as DigestContext, Digest, SHA256, digest};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use uuid::Uuid;
 
 use crate::error::AppError;
@@ -33,7 +35,7 @@ use crate::types::import::TextEncoding;
 use crate::types::saved_query::{
     QueryFolder, QueryFolderInput, SavedQuery, SavedQueryInput, SavedQueryLibrary,
 };
-use crate::types::sql_file::{SqlFileHead, SqlFileInfo};
+use crate::types::sql_file::{SqlFileHead, SqlFileInfo, SqlFileLink};
 
 /// Longest query / folder name accepted (as in the app DB).
 const NAME_MAX: usize = 200;
@@ -92,18 +94,27 @@ pub fn valid_keyword(keyword: Option<&str>) -> Result<Option<String>, AppError> 
 
 /// The file / folder name for a query or folder name: path separators, `:` and control
 /// characters become `-`, leading dots and spaces go (a hidden file would not be listed).
+/// On Windows, apply the naming rules for reserved characters, trailing dots, and device names.
 pub fn file_stem(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' => '-',
+            '"' | '<' | '>' | '|' | '?' | '*' if cfg!(windows) => '-',
             c if c.is_control() => '-',
             c => c,
         })
         .collect();
     let trimmed = cleaned.trim().trim_start_matches(['.', ' ']).trim_end();
+    let trimmed = if cfg!(windows) {
+        trimmed.trim_end_matches(['.', ' '])
+    } else {
+        trimmed
+    };
     if trimmed.is_empty() {
         "Untitled".to_string()
+    } else if cfg!(windows) && crate::export::tables::windows_device_stem(trimmed) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
     }
@@ -460,20 +471,177 @@ fn unique_path(dir: &Path, stem: &str, ext: &str, except: Option<&Path>) -> (Pat
     (dir.join(format!("{candidate}{ext}")), candidate)
 }
 
-/// Serialises the atomic writes of this process: every write to one file uses the same temporary
-/// file name.
+/// Serialises the atomic writes of this process.
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Writes `bytes` to `path` through a temporary file next to it (`.<name>.tabler-tmp`) that is
-/// renamed over `path` once it is complete and on disk: a crash, a full disk or a sync client
-/// never sees a truncated or half-written file, only the old content or the new one. Writing
-/// through a symlink replaces the file it points to (the link stays). The file keeps the
-/// permissions of the one it replaces, a read-only file is refused as a plain write would
-/// refuse it, and the temporary file is removed when anything fails.
+/// A raw file revision includes the length so a save can reject a changed size before hashing.
+fn sql_file_revision(bytes: u64, digest: Digest) -> String {
+    format!("v1:{bytes}:{}", URL_SAFE_NO_PAD.encode(digest.as_ref()))
+}
+
+struct RevisionReader<R> {
+    inner: R,
+    digest: DigestContext,
+    bytes: u64,
+}
+
+impl<R> RevisionReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            digest: DigestContext::new(&SHA256),
+            bytes: 0,
+        }
+    }
+
+    fn revision(self) -> String {
+        sql_file_revision(self.bytes, self.digest.finish())
+    }
+}
+
+impl<R: Read> Read for RevisionReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(out)?;
+        self.digest.update(&out[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
+fn current_sql_file_error(path: &Path, error: std::io::Error) -> AppError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            AppError::SqlFileChanged
+        }
+        _ => io_at(path)(error),
+    }
+}
+
+fn check_sql_file_revision(path: &Path, target: &Path, expected: &str) -> Result<(), AppError> {
+    let file = std::fs::File::open(target).map_err(|e| current_sql_file_error(path, e))?;
+    let before = file.metadata().map_err(io_at(path))?;
+    let expected_bytes = expected
+        .strip_prefix("v1:")
+        .and_then(|token| token.split_once(':'))
+        .and_then(|(bytes, _)| bytes.parse::<u64>().ok());
+    if !before.is_file() || Some(before.len()) != expected_bytes {
+        return Err(AppError::SqlFileChanged);
+    }
+    let mut reader = RevisionReader::new((&file).take(before.len().saturating_add(1)));
+    std::io::copy(&mut reader, &mut std::io::sink()).map_err(io_at(path))?;
+    if reader.revision() != expected {
+        return Err(AppError::SqlFileChanged);
+    }
+
+    // Re-resolve after hashing in case another program replaced the file or retargeted a link.
+    if std::fs::canonicalize(path).map_err(|e| current_sql_file_error(path, e))? != target {
+        return Err(AppError::SqlFileChanged);
+    }
+    let current = std::fs::File::open(target).map_err(|e| current_sql_file_error(path, e))?;
+    let after = current.metadata().map_err(io_at(path))?;
+    if before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+        || same_file::Handle::from_file(file).map_err(io_at(path))?
+            != same_file::Handle::from_file(current).map_err(io_at(path))?
+    {
+        return Err(AppError::SqlFileChanged);
+    }
+    Ok(())
+}
+
+fn sql_file_identity(path: &Path) -> Result<Option<same_file::Handle>, AppError> {
+    match same_file::Handle::from_path(path) {
+        Ok(handle) => Ok(Some(handle)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(io_at(path)(error)),
+    }
+}
+
+fn check_sql_preview_destination(
+    path: &Path,
+    target: &Path,
+    source: &Path,
+) -> Result<(), AppError> {
+    if path == source || target == source {
+        return Err(AppError::SqlPreviewSource);
+    }
+    if let Some(source) = sql_file_identity(source)?
+        && sql_file_identity(target)?.is_some_and(|destination| destination == source)
+    {
+        return Err(AppError::SqlPreviewSource);
+    }
+    Ok(())
+}
+
+fn linked_sql_revision<'a>(
+    path: &Path,
+    target: &Path,
+    identity: Option<&same_file::Handle>,
+    sources: &'a [SqlFileLink],
+) -> Result<Option<&'a str>, AppError> {
+    for source in sources {
+        let source_path = Path::new(&source.path);
+        if path == source_path
+            || target == source_path
+            || (identity.is_some() && sql_file_identity(source_path)?.as_ref() == identity)
+        {
+            return source
+                .revision
+                .as_deref()
+                .map(Some)
+                .ok_or(AppError::SqlFileChanged);
+        }
+    }
+    Ok(None)
+}
+
+/// Writes `bytes` to an exclusively created temporary file next to `path`. Once its contents
+/// have been flushed, rename it over `path` so readers see a complete file. Writing through a
+/// symlink replaces its target. The replacement uses the existing permissions and read-only
+/// files are refused. A failed write or rename cleans up the temporary file.
 pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    write_atomic_bytes_if_current(path, bytes, None, None, &[])
+}
+
+fn write_atomic_bytes_if_current(
+    path: &Path,
+    bytes: &[u8],
+    expected_revision: Option<&str>,
+    preview_source: Option<&Path>,
+    linked_sources: &[SqlFileLink],
+) -> Result<(), AppError> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let existing = std::fs::metadata(&target).ok();
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(resolved) => Some(resolved),
+        Err(error) if expected_revision.is_some() => {
+            return Err(current_sql_file_error(path, error));
+        }
+        Err(_) => None,
+    };
+    let target = resolved.as_deref().unwrap_or(path);
+    if let Some(source) = preview_source {
+        check_sql_preview_destination(path, target, source)?;
+    }
+    let check_links = expected_revision.is_none() && !linked_sources.is_empty();
+    let (identity, initial_link) = if check_links {
+        let identity = sql_file_identity(target)?;
+        let revision = linked_sql_revision(path, target, identity.as_ref(), linked_sources)?;
+        (identity, revision)
+    } else {
+        (None, None)
+    };
+    let expected_revision = expected_revision.or(initial_link);
+    let existing = std::fs::metadata(target).ok();
+    if expected_revision.is_some() && !existing.as_ref().is_some_and(|meta| meta.is_file()) {
+        return Err(AppError::SqlFileChanged);
+    }
     if let Some(meta) = &existing {
         if meta.is_dir() {
             return Err(AppError::Io(format!("{}: is a directory", path.display())));
@@ -486,34 +654,54 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // The temporary name adds 12 bytes to the name: a file name near the 255 byte limit of the
-    // file system (it takes that, `.sql` included) must still be writable.
-    let mut keep = name.len().min(200);
-    while !name.is_char_boundary(keep) {
-        keep -= 1;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".tabler-sql-")
+        .suffix(".tmp")
+        .make_in(dir, |candidate| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(candidate)
+        })
+        .map_err(io_at(path))?;
+    let file = staged.as_file_mut();
+    file.write_all(bytes).map_err(io_at(path))?;
+    if let Some(meta) = existing {
+        file.set_permissions(meta.permissions())
+            .map_err(io_at(path))?;
     }
-    name.truncate(keep);
-    let tmp = dir.join(format!(".{name}.tabler-tmp"));
-    let write_tmp = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        if let Some(meta) = &existing {
-            file.set_permissions(meta.permissions())?;
+    file.sync_all().map_err(io_at(path))?;
+    let mut staged_path = staged.into_temp_path();
+    let expected_revision = if check_links {
+        let current_identity = sql_file_identity(target)?;
+        if std::fs::canonicalize(path).ok() != resolved || current_identity != identity {
+            return Err(AppError::SqlFileChanged);
         }
-        file.sync_all()
+        let current_link =
+            linked_sql_revision(path, target, current_identity.as_ref(), linked_sources)?;
+        // An alias may have changed while staging. Keep the earlier protection even if that
+        // path no longer points here, and reject conflicting revisions for a newly found alias.
+        if initial_link
+            .zip(current_link)
+            .is_some_and(|(before, after)| before != after)
+        {
+            return Err(AppError::SqlFileChanged);
+        }
+        expected_revision.or(current_link)
+    } else {
+        expected_revision
     };
-    if let Err(e) = write_tmp() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(io_at(path)(e));
+    // The identity handles are only needed for comparison, never during replacement.
+    drop(identity);
+    if let Some(expected) = expected_revision {
+        check_sql_file_revision(path, target, expected)?;
     }
-    std::fs::rename(&tmp, &target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io_at(path)(e)
-    })
+    if let Some(source) = preview_source {
+        check_sql_preview_destination(path, target, source)?;
+    }
+    std::fs::rename(&staged_path, target).map_err(io_at(path))?;
+    staged_path.disable_cleanup(true);
+    Ok(())
 }
 
 /// [`write_atomic_bytes`] for text.
@@ -928,9 +1116,8 @@ pub fn add_folder(
     Ok(folder)
 }
 
-/// A file stem cut to what every file system takes: at most 100 characters and 200 bytes (a name
-/// of emoji is four bytes a character, and the temporary file of a write adds `.`, `.sql` and
-/// `.tabler-tmp` to it).
+/// A portable file stem of at most 100 characters and 200 bytes, allowing room for extensions
+/// and numeric suffixes.
 fn short_stem(stem: &str) -> String {
     let mut out = String::new();
     for (i, c) in stem.chars().enumerate() {
@@ -1120,22 +1307,49 @@ pub struct SqlText {
 /// How much of a file's start tells UTF-16 from Windows-1252.
 const SNIFF_BYTES: usize = 64 * 1024;
 
-/// Decodes the bytes of an SQL file: strict UTF-8 first, and when they are not UTF-8, UTF-16 (a
-/// byte order mark, or NUL in every other byte) or else Windows-1252, which maps every byte, so
-/// any file opens. The encoding is reported for the user: saving writes UTF-8.
+/// Decodes the bytes of an SQL file: recognize UTF-16 by its byte order mark or alternating
+/// NULs, then prefer strict UTF-8 to Windows-1252. Saving writes UTF-8.
 pub fn decode_sql_bytes(bytes: Vec<u8>) -> SqlText {
-    let bytes = match String::from_utf8(bytes) {
-        Ok(text) => {
-            return SqlText {
-                text,
-                encoding: None,
-            };
-        }
-        Err(e) => e.into_bytes(),
-    };
+    decode_sql_input(bytes, false)
+}
+
+fn decode_sql_input(mut bytes: Vec<u8>, truncated: bool) -> SqlText {
     let encoding = match detect_encoding(&bytes[..bytes.len().min(SNIFF_BYTES)]) {
-        e @ (TextEncoding::Utf16Le | TextEncoding::Utf16Be) => e,
-        _ => TextEncoding::Windows1252,
+        encoding @ (TextEncoding::Utf16Le | TextEncoding::Utf16Be) => {
+            if truncated {
+                // The preview boundary can cut either a code unit or a surrogate pair.
+                bytes.truncate(bytes.len() / 2 * 2);
+                if let Some(&pair) = bytes.last_chunk::<2>() {
+                    let last = if encoding == TextEncoding::Utf16Le {
+                        u16::from_le_bytes(pair)
+                    } else {
+                        u16::from_be_bytes(pair)
+                    };
+                    if (0xD800..=0xDBFF).contains(&last) {
+                        bytes.truncate(bytes.len() - 2);
+                    }
+                }
+            }
+            encoding
+        }
+        _ => {
+            if truncated
+                && let Err(error) = std::str::from_utf8(&bytes)
+                && error.error_len().is_none()
+            {
+                bytes.truncate(error.valid_up_to());
+            }
+            bytes = match String::from_utf8(bytes) {
+                Ok(text) => {
+                    return SqlText {
+                        text,
+                        encoding: None,
+                    };
+                }
+                Err(error) => error.into_bytes(),
+            };
+            TextEncoding::Windows1252
+        }
     };
     let mut decoded = Vec::with_capacity(bytes.len() + bytes.len() / 4);
     // Both decoders yield valid UTF-8 and reading a slice cannot fail; lossy only to be total.
@@ -1154,38 +1368,55 @@ pub fn read_sql_text(path: &Path) -> Result<String, AppError> {
 
 /// [`read_sql_text`] with the encoding it had to assume.
 pub fn read_sql_decoded(path: &Path) -> Result<SqlText, AppError> {
-    read_sql_text_limited(path, Some(EDITOR_FILE_MAX_BYTES), GZ_TEXT_MAX, || {
-        too_big_for_the_editor(path, EDITOR_FILE_MAX_BYTES)
-    })
+    decode_sql_file(path, read_editor_sql_bytes(path)?, GZ_TEXT_MAX)
 }
 
 /// The text of a file to import as a query: [`read_sql_text`] with the saved-query size limit,
 /// checked before the file is read (and while a gzip file is decompressed).
 fn read_query_source(path: &Path) -> Result<String, AppError> {
-    Ok(read_sql_text_limited(
-        path,
-        Some(QUERY_FILE_MAX_BYTES),
-        QUERY_FILE_MAX_BYTES,
-        || oversized(path),
-    )?
-    .text)
+    let bytes = read_sql_bytes_limited(path, QUERY_FILE_MAX_BYTES, || oversized(path))?;
+    Ok(decode_sql_file(path, bytes, QUERY_FILE_MAX_BYTES)?.text)
 }
 
-/// [`read_sql_decoded`] that refuses a file over `file_limit` bytes (when given) without reading
-/// it, and a gzip file that decompresses to more than `text_limit` bytes (`refusal` builds the
-/// error of either).
-fn read_sql_text_limited(
+fn open_sql_file(path: &Path) -> Result<(std::fs::File, u64), AppError> {
+    let not_a_file = || AppError::InvalidInput(format!("{} is not a file", path.display()));
+    if !std::fs::metadata(path).map_err(io_at(path))?.is_file() {
+        return Err(not_a_file());
+    }
+    let file = std::fs::File::open(path).map_err(io_at(path))?;
+    let meta = file.metadata().map_err(io_at(path))?;
+    if !meta.is_file() {
+        return Err(not_a_file());
+    }
+    Ok((file, meta.len()))
+}
+
+fn read_editor_sql_bytes(path: &Path) -> Result<Vec<u8>, AppError> {
+    read_sql_bytes_limited(path, EDITOR_FILE_MAX_BYTES, || {
+        too_big_for_the_editor(path, EDITOR_FILE_MAX_BYTES)
+    })
+}
+
+fn read_sql_bytes_limited(
     path: &Path,
-    file_limit: Option<u64>,
-    text_limit: u64,
-    refusal: impl Fn() -> AppError,
-) -> Result<SqlText, AppError> {
-    if let Some(limit) = file_limit
-        && std::fs::metadata(path).map_err(io_at(path))?.len() > limit
-    {
+    limit: u64,
+    refusal: impl FnOnce() -> AppError,
+) -> Result<Vec<u8>, AppError> {
+    let (file, len) = open_sql_file(path)?;
+    if len > limit {
         return Err(refusal());
     }
-    let bytes = std::fs::read(path).map_err(io_at(path))?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_at(path))?;
+    if bytes.len() as u64 > limit {
+        return Err(refusal());
+    }
+    Ok(bytes)
+}
+
+fn decode_sql_file(path: &Path, bytes: Vec<u8>, text_limit: u64) -> Result<SqlText, AppError> {
     let bytes = if bytes.starts_with(&GZIP_MAGIC) {
         let mut out = Vec::new();
         flate2::read::MultiGzDecoder::new(&bytes[..])
@@ -1206,36 +1437,41 @@ fn read_sql_text_limited(
     Ok(decode_sql_bytes(bytes))
 }
 
-/// Whether the file starts with the gzip magic. Reads two bytes, never the file.
-fn is_gzip_file(path: &Path) -> Result<bool, AppError> {
-    let mut magic = [0u8; 2];
-    let mut file = std::fs::File::open(path).map_err(io_at(path))?;
+/// Reads up to two bytes for gzip detection. Readers can replay the inspected bytes.
+fn sql_file_prefix(file: &mut std::fs::File) -> std::io::Result<([u8; 2], usize)> {
+    let mut prefix = [0u8; 2];
     let mut got = 0;
-    while got < magic.len() {
-        match file.read(&mut magic[got..]) {
+    while got < prefix.len() {
+        match file.read(&mut prefix[got..]) {
             Ok(0) => break,
             Ok(n) => got += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(io_at(path)(e)),
+            Err(e) => return Err(e),
         }
     }
-    Ok(got == magic.len() && magic == GZIP_MAGIC)
+    Ok((prefix, got))
 }
 
 /// The size of an SQL file and whether it is gzip-compressed, from its metadata and its first two
 /// bytes: the editor asks before it reads a file that may be huge.
 pub fn sql_file_info(path: &Path) -> Result<SqlFileInfo, AppError> {
-    let meta = std::fs::metadata(path).map_err(io_at(path))?;
-    if !meta.is_file() {
-        return Err(AppError::InvalidInput(format!(
-            "{} is not a file",
-            path.display()
-        )));
-    }
-    Ok(SqlFileInfo {
-        bytes: meta.len(),
-        compressed: is_gzip_file(path)?,
-    })
+    let (mut file, bytes) = open_sql_file(path)?;
+    let (prefix, got) = sql_file_prefix(&mut file).map_err(io_at(path))?;
+    let compressed = prefix[..got] == GZIP_MAGIC;
+    Ok(SqlFileInfo { bytes, compressed })
+}
+
+/// Finds the first linked path that resolves to the selected path. Preserve the linked path's
+/// spelling for tab lookup. Hard links keep distinct pathnames because an atomic save can replace
+/// one without replacing the other.
+pub fn match_sql_file_path(
+    path: &Path,
+    candidates: Vec<String>,
+) -> Result<Option<String>, AppError> {
+    let selected = std::fs::canonicalize(path).map_err(io_at(path))?;
+    Ok(candidates.into_iter().find(|candidate| {
+        std::fs::canonicalize(candidate).is_ok_and(|resolved| resolved == selected)
+    }))
 }
 
 /// The first `max_bytes` of an SQL file as text (`None`: all of it, as [`read_sql_decoded`]).
@@ -1245,24 +1481,31 @@ pub fn sql_file_info(path: &Path) -> Result<SqlFileInfo, AppError> {
 /// character), `truncated` says the file goes on, and a file that is not UTF-8 is decoded like
 /// [`decode_sql_bytes`].
 pub fn read_sql_head(path: &Path, max_bytes: Option<u64>) -> Result<SqlFileHead, AppError> {
-    let info = sql_file_info(path)?;
     let Some(max) = max_bytes else {
-        let whole = read_sql_decoded(path)?;
+        let bytes = read_editor_sql_bytes(path)?;
+        let total_bytes = bytes.len() as u64;
+        let compressed = bytes.starts_with(&GZIP_MAGIC);
+        let revision = sql_file_revision(total_bytes, digest(&SHA256, &bytes));
+        let whole = decode_sql_file(path, bytes, GZ_TEXT_MAX)?;
         return Ok(SqlFileHead {
             text: whole.text,
-            total_bytes: info.bytes,
+            total_bytes,
             truncated: false,
-            compressed: info.compressed,
+            compressed,
             encoding: whole.encoding.map(str::to_string),
+            revision: Some(revision),
         });
     };
-    let file = std::fs::File::open(path).map_err(io_at(path))?;
-    let source: Box<dyn Read> = if info.compressed {
-        Box::new(flate2::read::MultiGzDecoder::new(std::io::BufReader::new(
-            file,
-        )))
+    let (mut file, file_bytes) = open_sql_file(path)?;
+    let (prefix, got) = sql_file_prefix(&mut file).map_err(io_at(path))?;
+    let compressed = prefix[..got] == GZIP_MAGIC;
+    let mut raw = RevisionReader::new((&prefix[..got]).chain(file));
+    let source: Box<dyn Read> = if compressed {
+        Box::new(flate2::bufread::MultiGzDecoder::new(
+            std::io::BufReader::new(&mut raw),
+        ))
     } else {
-        Box::new(file)
+        Box::new(&mut raw)
     };
     // One byte more than asked for tells whether the file goes on.
     let mut bytes = Vec::new();
@@ -1273,23 +1516,23 @@ pub fn read_sql_head(path: &Path, max_bytes: Option<u64>) -> Result<SqlFileHead,
     let truncated = bytes.len() as u64 > max;
     if truncated {
         bytes.truncate(usize::try_from(max).unwrap_or(usize::MAX));
-        // The cut may fall inside a UTF-8 character: drop the incomplete end, it is not an error.
-        if let Err(e) = std::str::from_utf8(&bytes)
-            && e.error_len().is_none()
-        {
-            bytes.truncate(e.valid_up_to());
-        }
     }
-    let SqlText { mut text, encoding } = decode_sql_bytes(bytes);
+    let SqlText { mut text, encoding } = decode_sql_input(bytes, truncated);
     if truncated && let Some(end) = text.rfind('\n') {
         text.truncate(end + 1);
     }
+    let (total_bytes, revision) = if truncated {
+        (file_bytes, None)
+    } else {
+        (raw.bytes, Some(raw.revision()))
+    };
     Ok(SqlFileHead {
         text,
-        total_bytes: info.bytes,
+        total_bytes,
         truncated,
-        compressed: info.compressed,
+        compressed,
         encoding: encoding.map(str::to_string),
+        revision,
     })
 }
 
@@ -1297,21 +1540,149 @@ pub fn read_sql_head(path: &Path, max_bytes: Option<u64>) -> Result<SqlFileHead,
 /// atomically ([`write_atomic_bytes`]): a failure partway (full disk, crash) leaves the old
 /// content, never a truncated file.
 pub fn write_sql_text(path: &Path, content: &str) -> Result<(), AppError> {
+    let bytes = sql_text_for_path(path, content)?;
+    write_atomic_bytes(path, &bytes)
+}
+
+/// Saves an editor snapshot if its on-disk revision still matches, then returns the new revision.
+pub fn write_sql_text_versioned(
+    path: &Path,
+    content: &str,
+    expected_revision: Option<&str>,
+    preview_source: Option<&Path>,
+    linked_sources: &[SqlFileLink],
+) -> Result<String, AppError> {
+    let bytes = sql_text_for_path(path, content)?;
+    let revision = sql_file_revision(bytes.len() as u64, digest(&SHA256, &bytes));
+    write_atomic_bytes_if_current(
+        path,
+        &bytes,
+        expected_revision,
+        preview_source,
+        linked_sources,
+    )?;
+    Ok(revision)
+}
+
+fn sql_text_for_path<'a>(
+    path: &Path,
+    content: &'a str,
+) -> Result<std::borrow::Cow<'a, [u8]>, AppError> {
     let gz = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
     if !gz {
-        return write_atomic_bytes(path, content.as_bytes());
+        return Ok(std::borrow::Cow::Borrowed(content.as_bytes()));
     }
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(content.as_bytes()).map_err(io_at(path))?;
-    let bytes = encoder.finish().map_err(io_at(path))?;
-    write_atomic_bytes(path, &bytes)
+    Ok(std::borrow::Cow::Owned(
+        encoder.finish().map_err(io_at(path))?,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_path_match_keeps_the_first_spelling_and_skips_stale_or_distinct_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("query.sql");
+        let other = dir.path().join("other.sql");
+        let stale = dir.path().join("missing.sql");
+        let subdirectory = dir.path().join("subdirectory");
+        std::fs::create_dir(&subdirectory).unwrap();
+        std::fs::write(&selected, "SELECT 1;\n").unwrap();
+        std::fs::write(&other, "SELECT 1;\n").unwrap();
+
+        let other = other.to_string_lossy().into_owned();
+        let alias = subdirectory
+            .join("..")
+            .join("query.sql")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            match_sql_file_path(&selected, vec![other.clone()]).unwrap(),
+            None
+        );
+        assert_eq!(
+            match_sql_file_path(
+                &selected,
+                vec![
+                    stale.to_string_lossy().into_owned(),
+                    other,
+                    alias.clone(),
+                    selected.to_string_lossy().into_owned(),
+                ],
+            )
+            .unwrap(),
+            Some(alias)
+        );
+        assert!(match_sql_file_path(&stale, Vec::new()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sql_path_match_resolves_symbolic_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("query.sql");
+        let alias = dir.path().join("alias.sql");
+        std::fs::write(&selected, "SELECT 1;\n").unwrap();
+        std::os::unix::fs::symlink(&selected, &alias).unwrap();
+
+        let selected = selected.to_string_lossy().into_owned();
+        assert_eq!(
+            match_sql_file_path(&alias, vec![selected.clone()]).unwrap(),
+            Some(selected)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sql_path_match_respects_case_sensitive_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("query.sql");
+        let upper = dir.path().join("QUERY.SQL");
+        std::fs::write(&selected, "SELECT 1;\n").unwrap();
+        let upper_spelling = upper.to_string_lossy().into_owned();
+
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&upper)
+        {
+            Ok(mut distinct) => {
+                distinct.write_all(b"SELECT 1;\n").unwrap();
+                drop(distinct);
+                assert_eq!(
+                    match_sql_file_path(&selected, vec![upper_spelling]).unwrap(),
+                    None
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                assert_eq!(
+                    match_sql_file_path(&selected, vec![upper_spelling.clone()]).unwrap(),
+                    Some(upper_spelling)
+                );
+            }
+            Err(error) => panic!("creating the uppercase path: {error}"),
+        }
+    }
+
+    #[test]
+    fn sql_path_match_keeps_hard_link_paths_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("query.sql");
+        let hard_link = dir.path().join("hard-link.sql");
+        std::fs::write(&selected, "SELECT 1;\n").unwrap();
+        std::fs::hard_link(&selected, &hard_link).unwrap();
+
+        assert_eq!(
+            match_sql_file_path(&selected, vec![hard_link.to_string_lossy().into_owned()]).unwrap(),
+            None
+        );
+    }
 
     fn input(name: &str, sql: &str, folder: Option<Uuid>) -> SavedQueryInput {
         SavedQueryInput {
@@ -1362,6 +1733,42 @@ mod tests {
         assert_eq!(file_stem("  "), "Untitled");
         assert_eq!(path_id("folder", "a/b"), path_id("folder", "a/b"));
         assert_ne!(path_id("folder", "a/b"), path_id("query", "a/b"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_query_name_with_punctuation_saves_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let saved = save_query(root, &input("Revenue | Q4?", "SELECT 41;", None)).unwrap();
+        assert_eq!(saved.name, "Revenue - Q4-");
+        assert_eq!(saved.sql, "SELECT 41;");
+        assert_eq!(
+            path_of(root, saved.id, false).unwrap(),
+            root.join("Revenue - Q4-.sql")
+        );
+        assert_eq!(list(root).unwrap().queries[0].id, saved.id);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_folder_name_with_a_trailing_dot_can_hold_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = save_folder(root, &folder("Dashboards.", None)).unwrap();
+        let saved = save_query(root, &input("Quarterly", "SELECT 42;", Some(folder.id))).unwrap();
+        assert_eq!(folder.name, "Dashboards");
+        assert_eq!(saved.folder_id, Some(folder.id));
+        assert!(root.join("Dashboards").join("Quarterly.sql").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_query_stems_cannot_name_dos_devices() {
+        assert_eq!(file_stem("nul.report"), "_nul.report");
+        assert_eq!(file_stem("COM¹.reports"), "_COM¹.reports");
+        assert_eq!(file_stem("Lpt9"), "_Lpt9");
+        assert_eq!(file_stem("COM10"), "COM10");
     }
 
     #[test]
@@ -1727,6 +2134,35 @@ mod tests {
     }
 
     #[test]
+    fn bomless_ascii_utf16_sql_is_decoded_for_a_head_and_full_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ascii-utf16.sql");
+        let sql = "SELECT 'plain ASCII';\n";
+        for (little_endian, label) in [(true, "UTF-16 LE"), (false, "UTF-16 BE")] {
+            let bytes: Vec<_> = sql
+                .encode_utf16()
+                .flat_map(|unit| {
+                    if little_endian {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    }
+                })
+                .collect();
+            std::fs::write(&path, &bytes).unwrap();
+
+            let head = read_sql_head(&path, Some(10)).unwrap();
+            assert!(head.truncated);
+            assert_eq!(head.encoding.as_deref(), Some(label));
+            assert_eq!(head.text, "SELEC");
+            let whole = read_sql_head(&path, None).unwrap();
+            assert_eq!(whole.encoding.as_deref(), Some(label));
+            assert_eq!(whole.text, sql);
+            assert!(whole.revision.is_some());
+        }
+    }
+
+    #[test]
     fn a_gzip_head_decompresses_only_the_head() {
         let dir = tempfile::tempdir().unwrap();
         let all = numbered_lines(40_000);
@@ -2010,7 +2446,50 @@ mod tests {
     // ---- size and count limits ------------------------------------------------------------------
 
     fn sparse_file(path: &Path, len: u64) {
-        std::fs::File::create(path).unwrap().set_len(len).unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use std::os::windows::io::{AsRawHandle, RawHandle};
+            use std::ptr::null_mut;
+
+            unsafe extern "system" {
+                fn DeviceIoControl(
+                    device: RawHandle,
+                    control_code: u32,
+                    input: *mut c_void,
+                    input_size: u32,
+                    output: *mut c_void,
+                    output_size: u32,
+                    bytes_returned: *mut u32,
+                    overlapped: *mut c_void,
+                ) -> i32;
+            }
+
+            const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+            let mut bytes_returned = 0;
+            // SAFETY: The synchronous file handle stays open, bytes_returned is writable, and
+            // FSCTL_SET_SPARSE accepts no input (set the flag) and no output buffer.
+            let marked_sparse = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle(),
+                    FSCTL_SET_SPARSE,
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    0,
+                    &mut bytes_returned,
+                    null_mut(),
+                )
+            };
+            assert_ne!(
+                marked_sparse,
+                0,
+                "could not mark the SQL fixture as sparse: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        file.set_len(len).unwrap();
     }
 
     #[test]
@@ -2216,20 +2695,207 @@ mod tests {
     }
 
     #[test]
-    fn a_write_that_fails_halfway_does_not_truncate_the_file() {
+    fn saving_sql_preserves_a_foreign_file_at_the_old_staging_name() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.sql");
         std::fs::write(&path, "original").unwrap();
-        // A folder where the temporary file goes: creating it fails.
-        std::fs::create_dir(dir.path().join(".a.sql.tabler-tmp")).unwrap();
-        assert!(write_sql_text(&path, "replacement").is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
-        // The same for a gzip file.
-        let gz = dir.path().join("b.sql.gz");
-        write_sql_text(&gz, "zipped").unwrap();
-        std::fs::create_dir(dir.path().join(".b.sql.gz.tabler-tmp")).unwrap();
-        assert!(write_sql_text(&gz, "replacement").is_err());
-        assert_eq!(read_sql_text(&gz).unwrap(), "zipped");
+        let foreign = dir.path().join(".a.sql.tabler-tmp");
+        std::fs::write(&foreign, "unrelated content").unwrap();
+
+        write_sql_text(&path, "replacement").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+        assert_eq!(
+            std::fs::read_to_string(&foreign).unwrap(),
+            "unrelated content"
+        );
+        assert_eq!(entries_of(dir.path()), [".a.sql.tabler-tmp", "a.sql"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_deny_delete_keeps_the_original_and_foreign_staging_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        for name in ["a.sql", "a.sql.gz"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            let foreign_name = format!(".{name}.tabler-tmp");
+            let foreign = dir.path().join(&foreign_name);
+            write_sql_text(&path, "original").unwrap();
+            let revision = read_sql_head(&path, None).unwrap().revision.unwrap();
+            let original = std::fs::read(&path).unwrap();
+            std::fs::write(&foreign, "unrelated content").unwrap();
+            let hold = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+                .open(&path)
+                .unwrap();
+
+            assert!(std::fs::OpenOptions::new().write(true).open(&path).is_ok());
+            assert!(write_sql_text(&path, "replacement").is_err());
+            assert!(matches!(
+                write_sql_text_versioned(&path, "replacement", Some(&revision), None, &[]),
+                Err(AppError::Io(_))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(
+                std::fs::read_to_string(&foreign).unwrap(),
+                "unrelated content"
+            );
+            assert_eq!(entries_of(dir.path()), [foreign_name.as_str(), name]);
+            drop(hold);
+            write_sql_text_versioned(&path, "replacement", Some(&revision), None, &[]).unwrap();
+            assert_eq!(read_sql_text(&path).unwrap(), "replacement");
+        }
+    }
+
+    #[test]
+    fn competing_saves_from_one_revision_preserve_the_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.sql");
+        let revision = write_sql_text_versioned(&path, "SELECT 1;\n", None, None, &[]).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let attempts = std::thread::scope(|scope| {
+            let (barrier, path, revision) = (&barrier, &path, revision.as_str());
+            let attempt = |text| {
+                scope.spawn(move || {
+                    barrier.wait();
+                    (
+                        text,
+                        write_sql_text_versioned(path, text, Some(revision), None, &[]),
+                    )
+                })
+            };
+            let one = attempt("SELECT 2;\n");
+            let two = attempt("SELECT 3;\n");
+            [one.join().unwrap(), two.join().unwrap()]
+        });
+        let (winner, loser) = if attempts[0].1.is_ok() {
+            (&attempts[0], &attempts[1])
+        } else {
+            (&attempts[1], &attempts[0])
+        };
+        assert!(matches!(loser.1, Err(AppError::SqlFileChanged)));
+        let head = read_sql_head(&path, None).unwrap();
+        assert_eq!(head.text, winner.0);
+        assert_eq!(head.revision.as_ref(), Some(winner.1.as_ref().unwrap()));
+        assert_eq!(entries_of(dir.path()), ["concurrent.sql"]);
+    }
+
+    #[test]
+    fn a_preview_cannot_replace_its_source_or_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.sql");
+        let alias = dir.path().join("alias.sql");
+        let original = "SELECT 1;\nSELECT 'tail outside the preview';";
+        let draft = "SELECT 2;";
+        std::fs::write(&source, original).unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+        for destination in [&source, &alias, &dir.path().join("./original.sql")] {
+            assert!(matches!(
+                write_sql_text_versioned(destination, draft, None, Some(&source), &[]),
+                Err(AppError::SqlPreviewSource)
+            ));
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&alias).unwrap(), original);
+            assert_eq!(entries_of(dir.path()), ["alias.sql", "original.sql"]);
+        }
+
+        let copy = dir.path().join("copy.sql");
+        std::fs::write(&copy, "previous draft").unwrap();
+        write_sql_text_versioned(&copy, draft, None, Some(&source), &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), draft);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+    }
+
+    fn sql_link(path: &Path, revision: Option<String>) -> SqlFileLink {
+        SqlFileLink {
+            path: path.to_string_lossy().into_owned(),
+            revision,
+        }
+    }
+
+    #[test]
+    fn a_hard_link_uses_the_first_linked_revision_even_when_a_later_path_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.sql");
+        let alias = dir.path().join("alias.sql");
+        write_sql_text(&source, "SELECT 1;\n").unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+        let revision = read_sql_head(&source, None).unwrap().revision;
+        let mut links = [sql_link(&source, revision), sql_link(&alias, None)];
+
+        std::fs::write(&source, "SELECT 2;\n").unwrap();
+        assert!(matches!(
+            write_sql_text_versioned(&alias, "SELECT 3;\n", None, None, &links),
+            Err(AppError::SqlFileChanged)
+        ));
+        assert_eq!(read_sql_text(&source).unwrap(), "SELECT 2;\n");
+        assert_eq!(read_sql_text(&alias).unwrap(), "SELECT 2;\n");
+        assert_eq!(entries_of(dir.path()), ["alias.sql", "original.sql"]);
+
+        // A linked sibling with no revision blocks replacement when it is the first match.
+        links[0].revision = read_sql_head(&source, None).unwrap().revision;
+        links.swap(0, 1);
+        assert!(matches!(
+            write_sql_text_versioned(&alias, "SELECT 3;\n", None, None, &links),
+            Err(AppError::SqlFileChanged)
+        ));
+        links.swap(0, 1);
+        write_sql_text_versioned(&alias, "SELECT 3;\n", None, None, &links).unwrap();
+        assert_eq!(read_sql_text(&alias).unwrap(), "SELECT 3;\n");
+        assert_eq!(read_sql_text(&source).unwrap(), "SELECT 2;\n");
+    }
+
+    #[test]
+    fn distinct_overwrites_and_explicit_guards_keep_their_existing_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("original.sql");
+        let copy = dir.path().join("copy.sql");
+        // Identical bytes do not make distinct files aliases.
+        write_sql_text(&source, "SELECT 1;\n").unwrap();
+        write_sql_text(&copy, "SELECT 1;\n").unwrap();
+        let links = [sql_link(&source, None)];
+        write_sql_text_versioned(&copy, "SELECT 2;\n", None, Some(&source), &links).unwrap();
+        assert_eq!(read_sql_text(&source).unwrap(), "SELECT 1;\n");
+        assert_eq!(read_sql_text(&copy).unwrap(), "SELECT 2;\n");
+
+        let current = read_sql_head(&source, None).unwrap().revision.unwrap();
+        assert!(matches!(
+            write_sql_text_versioned(
+                &source,
+                "SELECT 3;\n",
+                Some(&current),
+                Some(&source),
+                &links
+            ),
+            Err(AppError::SqlPreviewSource)
+        ));
+        write_sql_text_versioned(&source, "SELECT 3;\n", Some(&current), None, &links).unwrap();
+        let links = [sql_link(
+            &source,
+            read_sql_head(&source, None).unwrap().revision,
+        )];
+        assert!(matches!(
+            write_sql_text_versioned(&source, "SELECT 4;\n", Some(&current), None, &links),
+            Err(AppError::SqlFileChanged)
+        ));
+        assert_eq!(read_sql_text(&source).unwrap(), "SELECT 3;\n");
+        assert_eq!(entries_of(dir.path()), ["copy.sql", "original.sql"]);
+    }
+
+    #[test]
+    fn a_missing_direct_link_does_not_get_recreated_by_save_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("deleted.sql");
+        write_sql_text(&source, "SELECT 1;\n").unwrap();
+        let link = sql_link(&source, read_sql_head(&source, None).unwrap().revision);
+        std::fs::remove_file(&source).unwrap();
+        assert!(matches!(
+            write_sql_text_versioned(&source, "SELECT 2;\n", None, None, &[link]),
+            Err(AppError::SqlFileChanged)
+        ));
+        assert!(entries_of(dir.path()).is_empty());
     }
 
     #[test]
@@ -2241,7 +2907,7 @@ mod tests {
         write_sql_text(&path, "second").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
         assert_eq!(entries_of(dir.path()).len(), 1);
-        // A multi-byte name is cut on a character boundary.
+        // The filename limit is also respected for multibyte names.
         let path = dir.path().join(format!("{}.sql", "é".repeat(125)));
         write_sql_text(&path, "x").unwrap();
         write_sql_text(&path, "y").unwrap();

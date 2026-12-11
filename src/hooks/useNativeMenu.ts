@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { actions, type ActionId } from "@/features/palette/actions";
 import { listenWindowEvent } from "@/lib/ipc/events";
 import { KEYMAP, type Scope } from "@/lib/keys/keymap";
-import { resolveScope } from "@/lib/keys/useShortcuts";
+import { isCodeMirrorSearch, resolveScope } from "@/lib/keys/useShortcuts";
 
 /**
  * Action ids the native menu bar can send (`menu:action`). Mirrors `menu_action` in
@@ -10,35 +10,54 @@ import { resolveScope } from "@/lib/keys/useShortcuts";
  */
 export const MENU_ACTIONS = [
   "settings.open",
+  "language.auto",
+  "language.en-US",
+  "language.id",
+  "language.vi",
+  "language.zh-CN",
+  "language.ja",
+  "language.fr",
+  "language.de",
   "window.new",
   "connection.new",
+  "connection.import",
   "tab.new-query",
   "query.open",
-  // File: New Workspace, New SQL Viewer (⇧⌘O), Reload Workspace (⌘R).
-  "workspace.new",
+  // File: New SQL Viewer (⇧⌘O); Connection: Reload Workspace (⌘R).
   "sqlviewer.new",
   "workspace.reload",
+  "workspace.reopen-last-closed",
   "tab.close",
-  "tab.close-all",
-  "tab.reopen",
   "backup.open",
   "restore.open",
+  "sync.open",
+  "sync.task-history",
+  "mcp.activity",
   "export.open",
   "ui.launcher",
   "palette.open",
+  "grid.jump-column",
   "palette.databases",
+  "palette.search-database",
   "palette.connections",
   "view.data",
   "view.structure",
   "ui.toggle-sidebar",
   "ui.toggle-inspector",
   "ui.toggle-console",
+  "query.font-bigger",
+  "query.font-smaller",
   "view.refresh",
   "connection.reconnect",
+  "connection.edit",
+  "grid.commit",
+  "grid.preview",
+  "grid.discard",
   "workspace.show",
   "workspace.next",
   "workspace.prev",
   "admin.process-list",
+  "diagram.open",
   "admin.users",
   "metrics.open",
   "connection.disconnect",
@@ -63,12 +82,12 @@ export const MENU_ACTIONS = [
   "grid.set-empty",
   "grid.set-default",
   "grid.set-now",
-  "grid.copy-cell",
-  "grid.copy-as",
-  "grid.quick-look",
+  "grid.copy-selected-cells",
+  "grid.paste-selected",
   // View.
   "grid.columns",
   "grid.filter",
+  "query.toggle-results",
   // Navigate.
   "tab.back",
   "tab.forward",
@@ -91,24 +110,46 @@ export const MENU_ACTIONS = [
   "app.lock",
   // The app menu (Help off macOS).
   "app.check-updates",
-  // Plugins.
+  // Tools.
   "plugins.manage",
+  "query.run-current",
+  "query.run",
 ] as const satisfies readonly ActionId[];
 
 /**
- * Menu items shown without their keys: their shortcut is context-dependent and the same keys run
- * another menu item (⌘I Beautify / Insert Row, ⌘D duplicate row / the editor's next occurrence,
- * ⇧⌘D Split Pane in the SQL editor / Split Right everywhere else, ⇧⌘C Copy Cell Value in a grid /
- * the console log elsewhere). The key goes through the page's scope resolution instead (the
- * focused area's keymap scope wins); the menu item only answers clicks. Their accelerators are
- * never synced (`installMenuAcceleratorSync`). Mirrors `PLAIN_MENU_ACTIONS`.
+ * Menu items shown without native accelerators: New / Edit Connection… and Reopen last closed
+ * workspace have no TablePlus default shortcut; the grid's selected-cell copy/paste and other
+ * context-dependent items use the renderer's scoped shortcuts. Examples are ⌘I Beautify / Insert
+ * Row, ⌘D duplicate row / the editor's next occurrence, ⇧⌘D Split Pane / Split Right, and
+ * Windows' ⇧⌘C selected-cell copy / the console log. The focused area's keymap scope wins; the
+ * menu item only answers clicks. Their accelerators are never synced (`installMenuAcceleratorSync`).
+ * Mirrors `PLAIN_MENU_ACTIONS`.
  */
 export const MENU_UNBOUND_ACTIONS: readonly MenuActionId[] = [
+  "connection.new",
+  "connection.import",
+  "connection.edit",
+  "grid.jump-column",
+  "palette.search-database",
+  "query.font-bigger",
+  "query.font-smaller",
   "grid.new-row",
   "grid.duplicate-row",
   "grid.set-default",
-  "grid.copy-cell",
+  "grid.copy-selected-cells",
+  "grid.paste-selected",
   "workspace.split-right",
+  "workspace.reopen-last-closed",
+  "sync.task-history",
+  "mcp.activity",
+  "language.auto",
+  "language.en-US",
+  "language.id",
+  "language.vi",
+  "language.zh-CN",
+  "language.ja",
+  "language.fr",
+  "language.de",
 ];
 
 export type MenuActionId = (typeof MENU_ACTIONS)[number];
@@ -142,9 +183,10 @@ function whenRegistered(id: ActionId, attempts = 30): Promise<boolean> {
  * form would open a query tab (unmounting the form), ⌘R would refresh the grid behind the Preview
  * SQL sheet, and so on. A mouse click on the menu while a dialog is open is ignored the same way.
  */
-export function menuActionAllowed(id: MenuActionId, scope: Scope): boolean {
+export function menuActionAllowed(id: MenuActionId, scope: Scope, inSearch = false): boolean {
   const defs = KEYMAP.filter((d) => d.id === id);
-  // The grid's items (Delete Rows ⌘⌫, Set Value ▸ …) act on its selection, like TablePlus's menu
+  if (inSearch && defs.length > 0 && defs.every((d) => d.scope === "editor")) return false;
+  // The grid's items (Delete Rows ⌫ / Delete, Set Value ▸ …) act on its selection, like TablePlus's menu
   // on the focused view: not while a cell editor, the filter bar, the sidebar or the SQL editor
   // has the focus, where their keys edit text or mean something else (⌘⌫ drops sidebar tables).
   const gridOnly = id.startsWith("grid.") && defs.every((d) => d.scope === "grid");
@@ -187,12 +229,13 @@ const NOT_FOR_EDITOR_ITEMS: ReadonlySet<Scope> = new Set([
 
 /**
  * Runs the action a menu item stands for, unless the focused dialog or editor suppresses it
- * (`menuActionAllowed`). "Open SQL File…" outside a query tab first opens a new query tab (on the
+ * (`menuActionAllowed`). "Open…" outside a query tab first opens a new query tab (on the
  * active connection) and then asks it for the file. Returns whether something handled it.
  */
 export async function dispatchMenuAction(id: unknown): Promise<boolean> {
   if (!isMenuAction(id)) return false;
-  if (!menuActionAllowed(id, resolveScope(document.activeElement))) return false;
+  const focus = document.activeElement;
+  if (!menuActionAllowed(id, resolveScope(focus), isCodeMirrorSearch(focus))) return false;
   if (id === "query.open" && !actions.has(id)) {
     if (!(await actions.run("tab.new-query"))) return false;
     if (!(await whenRegistered(id))) return false;
@@ -201,8 +244,8 @@ export async function dispatchMenuAction(id: unknown): Promise<boolean> {
 }
 
 /**
- * Routes the native menu bar (App / File / Edit / View / Connection / Navigate / Window items with
- * their accelerators) into the action registry. A menu accelerator only reaches here when the
+ * Routes native menu items from App / File / Edit / View / Tools / Connection / Plugins / Navigate /
+ * Window into the action registry. A menu accelerator only reaches here when the
  * page did not handle the key itself (WKWebView offers key equivalents to the page first), which
  * includes keys the page suppresses in dialogs and editors, so `dispatchMenuAction` applies those
  * rules again. Mount once.

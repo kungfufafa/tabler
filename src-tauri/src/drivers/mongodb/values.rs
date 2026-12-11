@@ -38,6 +38,9 @@ pub const TY_PREVIEW: &str = "jsonPreview";
 /// `Other` type the shared cell editor gives text typed into a cell of an `other` column whose
 /// own value was not an `Other` (a null, a string…): text whose type the editor did not know.
 pub const TY_UNKNOWN: &str = "other";
+/// `Other` types for an explicitly requested BSON integer width, as decimal text.
+pub const TY_NUMBER_INT: &str = "numberInt";
+pub const TY_NUMBER_LONG: &str = "numberLong";
 
 /// Nested values (and binaries of other subtypes) longer than this as JSON text are cut in grid
 /// cells; `fetch_cell` loads them whole.
@@ -363,6 +366,16 @@ fn other_bson(o: &OtherValue) -> Result<Bson, AppError> {
         // `float`: the shared cell editor stages a float a JavaScript number cannot hold
         // (`nan`, `inf`) as `Other{float}`.
         "double" | "float" => parse_double(&o.text).map(Bson::Double),
+        TY_NUMBER_INT => o
+            .text
+            .parse::<i32>()
+            .map(Bson::Int32)
+            .map_err(|_| AppError::InvalidInput(format!("invalid $numberInt `{}`", o.text))),
+        TY_NUMBER_LONG => o
+            .text
+            .parse::<i64>()
+            .map(Bson::Int64)
+            .map_err(|_| AppError::InvalidInput(format!("invalid $numberLong `{}`", o.text))),
         // The other types carry their Extended JSON (or are typed in shell syntax).
         _ => literal::parse_value(&o.text).map_err(|e| e.into_app(&o.text)),
     }
