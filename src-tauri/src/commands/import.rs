@@ -37,7 +37,7 @@ use crate::types::import::{
     SqlImportRequest, TextEncoding,
 };
 use crate::types::import_target::ImportExpectedTarget;
-use crate::types::profile::{ConnectionProfile, Driver};
+use crate::types::profile::ConnectionProfile;
 use crate::types::schema::{TableMeta, TableRef};
 
 /// A native window instance. Reopening a workspace may reuse its label, but not its resource table.
@@ -573,6 +573,7 @@ fn approved_dump_profile(
 async fn dump_session(
     state: &AppState,
     conn: &Connection,
+    dialect: Dialect,
     expected: Option<&ImportExpectedTarget>,
     registered: &Registration,
 ) -> Result<Arc<dyn DbSession>, AppError> {
@@ -588,9 +589,9 @@ async fn dump_session(
     } else {
         profile_on_database(&conn.profile, database)
     };
-    if profile.driver == Driver::Postgres
+    if dialect == Dialect::Postgres
         && let Some(sql) = &profile.options.startup_sql
-        && split_statements(sql, Dialect::Postgres)
+        && split_statements(sql, dialect)
             .iter()
             .any(|statement| postgres_changes_standard_strings(&statement.sql))
     {
@@ -745,7 +746,7 @@ async fn import_sql_dump_registered(
         .slot
         .clone()
         .ok_or_else(|| AppError::internal("the SQL import has no statement cancellation slot"))?;
-    let session = dump_session(state, &conn, expected_target.as_ref(), &registered).await;
+    let session = dump_session(state, &conn, dialect, expected_target.as_ref(), &registered).await;
     if let Err(error) = registered.require_active() {
         if let Ok(session) = session {
             close_dump_session(session.as_ref(), &req.import_id).await;

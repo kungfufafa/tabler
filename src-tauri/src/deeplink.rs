@@ -25,7 +25,8 @@ use uuid::Uuid;
 use crate::appdb::AppDb;
 use crate::error::AppError;
 use crate::state::AppState;
-use crate::types::profile::{ConnectionProfile, Driver};
+use crate::types::driver::Location;
+use crate::types::profile::ConnectionProfile;
 use crate::windows::WindowRegistry;
 
 /// Tells the renderer that requests are waiting (`take_pending_opens`).
@@ -232,7 +233,12 @@ pub(crate) fn match_sqlite_file_profile<'a>(
     let path = path.trim();
     let mut candidates: Vec<_> = profiles
         .iter()
-        .filter(|profile| profile.driver == Driver::Sqlite && profile.ssh.is_none())
+        .filter(|profile| {
+            let driver = profile.driver.descriptor();
+            driver.location == Location::File
+                && driver.file_extensions.contains(&"sqlite")
+                && profile.ssh.is_none()
+        })
         .filter_map(|profile| Some((profile, profile.sqlite_path.as_deref()?.trim())))
         .filter(|(_, candidate)| !candidate.is_empty())
         .collect();
@@ -850,6 +856,21 @@ mod tests {
         }
         assert!(!missing.exists());
         assert_eq!(std::fs::read(file).unwrap(), b"fixture");
+
+        for driver in [
+            crate::types::profile::Driver::Duckdb,
+            crate::types::profile::Driver::Libsql,
+        ] {
+            let wrong_driver = ConnectionProfile {
+                driver,
+                ..sqlite_profile(&file)
+            };
+            assert!(
+                match_sqlite_file_profile(file.to_str().unwrap(), &[wrong_driver], &[])
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

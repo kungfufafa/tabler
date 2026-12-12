@@ -150,6 +150,20 @@ pub async fn connect(target: ConnectTarget<'_>) -> Result<Arc<dyn DbSession>, Ap
     }
 }
 
+/// Opens the private dump writer. The PostgreSQL editor must agree with the dump splitter on
+/// ordinary strings throughout execution.
+pub(crate) async fn connect_for_sql_dump(
+    target: ConnectTarget<'_>,
+) -> Result<Arc<dyn DbSession>, AppError> {
+    match target.profile.driver {
+        Driver::Postgres => {
+            ensure_built(target.profile)?;
+            postgres::connect_for_sql_dump(target).await
+        }
+        _ => connect(target).await,
+    }
+}
+
 /// Refuses a profile of a store that speaks no SQL, for a caller that only takes SQL sessions
 /// (`connect`, the MCP pool): before its bootstrap script, password command or tunnel run.
 pub fn ensure_sql(profile: &ConnectionProfile) -> Result<(), AppError> {

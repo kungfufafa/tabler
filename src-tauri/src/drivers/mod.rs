@@ -44,6 +44,7 @@ pub mod session;
 pub mod sharing;
 pub mod sqlite;
 
+pub(crate) use registry::connect_for_sql_dump;
 pub use session::Session;
 
 // The lane drivers, each built only with its cargo feature (`registry` stands in for the others).
@@ -1358,18 +1359,6 @@ impl ConnectTarget<'_> {
 /// Opens a SQL session for `target`'s profile with its driver (see `registry::connect`).
 pub async fn connect(target: ConnectTarget<'_>) -> Result<Arc<dyn DbSession>, AppError> {
     registry::connect(target).await
-}
-
-/// Opens the private writer used by a prepared SQL dump. Its PostgreSQL editor must agree
-/// with the splitter on ordinary strings for the whole execution.
-pub(crate) async fn connect_for_sql_dump(
-    target: ConnectTarget<'_>,
-) -> Result<Arc<dyn DbSession>, AppError> {
-    if target.profile.driver == Driver::Postgres {
-        registry::ensure_built(target.profile)?;
-        return postgres::connect_for_sql_dump(target).await;
-    }
-    connect(target).await
 }
 
 /// Opens the session of `target`'s profile, SQL or native (see `registry::open`).

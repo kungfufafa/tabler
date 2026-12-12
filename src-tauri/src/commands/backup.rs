@@ -1041,8 +1041,11 @@ fn restore_reservation_target(
         verify_sync_profile_stamp(&source, Some(&sync_source.approved_connection_stamp))?;
         let source = RestoreTarget::database(&source, &sync_source.database)?;
         database.require_distinct_sync_database(&source)?;
-        if profile.driver == Driver::Mysql && sync_source.database.trim() != requested_database {
-            mapped_mysql_source = Some(sync_source.database.trim().to_owned());
+        let source_database = sync_source.database.trim();
+        if NativeDumpBackend::for_driver(profile.driver) == Some(NativeDumpBackend::Mysql)
+            && source_database != requested_database
+        {
+            mapped_mysql_source = Some(source_database.to_owned());
         }
     }
     let target = if whole_profile {
