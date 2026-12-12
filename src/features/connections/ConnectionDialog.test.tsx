@@ -1029,11 +1029,15 @@ describe("ConnectionDialog — form", () => {
       name: /^Enter the password of Local Postgres( : [^ ]+)? to continue$/,
     });
     expect(prompt).toHaveTextContent("Turning off Read-only.");
-    fireEvent.keyDown(prompt, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    await user.click(within(prompt).getByRole("button", { name: "Cancel" }));
+    const saveButton = await within(form).findByRole("button", { name: "Save" });
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(saveButton).toBeEnabled();
+    });
     expect(save).not.toHaveBeenCalled();
 
-    await user.click(within(form).getByRole("button", { name: "Save" }));
+    await user.click(saveButton);
     prompt = await screen.findByRole("alertdialog");
     // The mock backend stores "secret" for this profile.
     await user.type(within(prompt).getByLabelText("Password"), "secret{Enter}");
