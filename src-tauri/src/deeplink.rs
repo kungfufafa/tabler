@@ -855,7 +855,7 @@ mod tests {
             );
         }
         assert!(!missing.exists());
-        assert_eq!(std::fs::read(file).unwrap(), b"fixture");
+        assert_eq!(std::fs::read(&file).unwrap(), b"fixture");
 
         for driver in [
             crate::types::profile::Driver::Duckdb,
