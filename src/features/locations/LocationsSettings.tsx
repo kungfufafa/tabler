@@ -1,6 +1,7 @@
 import { FolderSearch, TriangleAlert } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -67,8 +68,8 @@ async function restartNow(): Promise<void> {
     return;
   }
   flushFileAutoSaves();
-  await flushPrefs();
-  await flushThemes();
+  const [prefsSaved, themesSaved] = await Promise.all([flushPrefs(), flushThemes()]);
+  if (!prefsSaved || !themesSaved) return;
   // The other windows (Settings is a window of its own) write their pending saves too.
   await broadcastEvent("app:flush-saves", { from: RENDERER_ID }).catch(() => undefined);
   await new Promise((resolve) => setTimeout(resolve, FLUSH_WAIT_MS));
@@ -88,7 +89,16 @@ async function restartNow(): Promise<void> {
 export function LocationsSettings() {
   const info = useLocationsStore((s) => s.info);
   const [pending, setPending] = useState<Pending | null>(null);
+  const [choosing, setChoosing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const activeChoice = useRef<AbortController | null>(null);
+  useLayoutEffect(
+    () => () => {
+      activeChoice.current?.abort();
+      activeChoice.current = null;
+    },
+    [],
+  );
   useEffect(() => {
     void loadLocations().catch((e: unknown) =>
       toast.error("Could not read the locations", { description: toIpcError(e).message }),
@@ -97,33 +107,47 @@ export function LocationsSettings() {
 
   const choose = async (kind: LocationKind, reset = false) => {
     const current = info;
-    if (!current) return;
-    const path = reset
-      ? null
-      : await pickFolder(
-          kind === "data" ? "Connections and Settings Folder" : "Queries Folder",
-          kind === "data" ? current.dataDir : current.queriesDir,
-        );
-    if (!reset && !path) return;
-    const target = path ?? (kind === "data" ? current.defaultDataDir : current.defaultQueriesDir);
-    let seen: LocationInspection;
+    if (!current || activeChoice.current || busy || pending) return;
+    const controller = new AbortController();
+    activeChoice.current = controller;
+    const { signal } = controller;
+    setChoosing(true);
     try {
-      seen = await ipc.locations.inspect(kind, target);
-    } catch (e) {
-      toast.error("Could not check the folder", { description: toIpcError(e).message });
-      return;
+      const path = reset
+        ? null
+        : await pickFolder(
+            kind === "data" ? "Connections and Settings Folder" : "Queries Folder",
+            kind === "data" ? current.dataDir : current.queriesDir,
+          ).catch((e: unknown) => {
+            if (!signal.aborted)
+              toast.error("Could not choose a folder", { description: toIpcError(e).message });
+            return null;
+          });
+      if (signal.aborted || (!reset && !path)) return;
+      const target = path ?? (kind === "data" ? current.defaultDataDir : current.defaultQueriesDir);
+      const seen = await ipc.locations.inspect(kind, target).catch((e: unknown) => {
+        if (!signal.aborted)
+          toast.error("Could not check the folder", { description: toIpcError(e).message });
+        return null;
+      });
+      if (signal.aborted || !seen) return;
+      if (seen.problem && !(reset && kind === "queries")) {
+        toast.error("That folder cannot be used", { description: seen.problem });
+        return;
+      }
+      if (seen.isCurrent) {
+        // Picking the folder in use again cancels a pending data folder change.
+        if (kind === "data" && current.pendingDataDir) await apply({ kind, path, seen }, "move");
+        else toast.message("That folder is already in use");
+        return;
+      }
+      setPending({ kind, path, seen });
+    } finally {
+      if (activeChoice.current === controller) {
+        activeChoice.current = null;
+        setChoosing(false);
+      }
     }
-    if (seen.problem && !(reset && kind === "queries")) {
-      toast.error("That folder cannot be used", { description: seen.problem });
-      return;
-    }
-    if (seen.isCurrent) {
-      // Picking the folder in use again cancels a pending data folder change.
-      if (kind === "data" && current.pendingDataDir) await apply({ kind, path, seen }, "move");
-      else toast.message("That folder is already in use");
-      return;
-    }
-    setPending({ kind, path, seen });
   };
 
   const apply = async (p: Pending, change: LocationChange) => {
@@ -165,6 +189,7 @@ export function LocationsSettings() {
   const prompt = pending ? locationPrompt(pending.kind, pending.seen) : null;
   const dataCustom = (data.configuredDataDir ?? null) !== null;
   const queriesCustom = data.configuredQueriesDir !== null;
+  const choosingDisabled = choosing || busy || pending !== null;
 
   return (
     <>
@@ -196,13 +221,18 @@ export function LocationsSettings() {
               Restart Now
             </Button>
           )}
-          <Button size="xs" variant="outline" onClick={() => void choose("data")}>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={choosingDisabled}
+            onClick={() => void choose("data")}
+          >
             Choose…
           </Button>
           <Button
             size="xs"
             variant="ghost"
-            disabled={!dataCustom && !data.pendingDataDir}
+            disabled={choosingDisabled || (!dataCustom && !data.pendingDataDir)}
             onClick={() => void choose("data", true)}
           >
             Default
@@ -233,13 +263,18 @@ export function LocationsSettings() {
             </>
           }
         >
-          <Button size="xs" variant="outline" onClick={() => void choose("queries")}>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={choosingDisabled}
+            onClick={() => void choose("queries")}
+          >
             Choose…
           </Button>
           <Button
             size="xs"
             variant="ghost"
-            disabled={!queriesCustom && !data.queriesFallback}
+            disabled={choosingDisabled || (!queriesCustom && !data.queriesFallback)}
             onClick={() => void choose("queries", true)}
           >
             Default
@@ -255,36 +290,69 @@ export function LocationsSettings() {
           </Button>
         </SettingRow>
       </SettingGroup>
-      <AlertDialog open={pending !== null} onOpenChange={(o) => !o && !busy && setPending(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">{prompt?.title}</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {prompt?.description}
-              {pending && (
-                <span className="mt-1 block font-mono break-all">{pending.seen.path}</span>
-              )}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm" disabled={busy}>
-              Cancel
-            </AlertDialogCancel>
-            {pending &&
-              prompt?.choices.map((c) => (
-                <Button
-                  key={c.change}
-                  size="sm"
-                  disabled={busy}
-                  variant={c.destructive ? "destructive" : c.primary ? "default" : "outline"}
-                  onClick={() => void apply(pending, c.change)}
-                >
-                  {c.label}
-                </Button>
-              ))}
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={pending ? `${pending.kind}:${pending.seen.path}` : null}
+        spec={
+          pending && prompt
+            ? {
+                title: prompt.title,
+                message: `${prompt.description}\n\n${pending.seen.path}`,
+                defaultButtonId:
+                  prompt.choices.find((choice) => choice.primary)?.change ?? "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  ...prompt.choices.map((choice) => ({
+                    id: choice.change,
+                    label: choice.label,
+                    variant: choice.destructive
+                      ? ("destructive" as const)
+                      : choice.primary
+                        ? ("default" as const)
+                        : ("outline" as const),
+                  })),
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const choice = result?.buttonId;
+          if (pending && prompt?.choices.some((item) => item.change === choice)) {
+            setPending(null);
+            void apply(pending, choice as LocationChange);
+          } else setPending(null);
+        }}
+      >
+        <AlertDialog open={pending !== null} onOpenChange={(o) => !o && !busy && setPending(null)}>
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">{prompt?.title}</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                {prompt?.description}
+                {pending && (
+                  <span className="mt-1 block font-mono break-all">{pending.seen.path}</span>
+                )}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm" disabled={busy}>
+                Cancel
+              </AlertDialogCancel>
+              {pending &&
+                prompt?.choices.map((c) => (
+                  <Button
+                    key={c.change}
+                    size="sm"
+                    disabled={busy}
+                    variant={c.destructive ? "destructive" : c.primary ? "default" : "outline"}
+                    onClick={() => void apply(pending, c.change)}
+                  >
+                    {c.label}
+                  </Button>
+                ))}
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </>
   );
 }

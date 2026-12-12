@@ -1,6 +1,7 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ipc, type PluginList } from "@/lib/ipc";
 import { resetMockPlugins } from "@/lib/ipc/mock/plugins";
 import { getPrefs, resetPrefsForTests } from "@/stores/prefs";
 import { PluginManager } from "./PluginManager";
@@ -12,6 +13,7 @@ beforeEach(() => {
   resetPluginsStoreForTests();
   resetMockPlugins();
 });
+afterEach(() => vi.restoreAllMocks());
 
 async function openManager() {
   render(
@@ -72,5 +74,79 @@ describe("Manage Plugins…", () => {
         "Row Counter",
       ]),
     );
+  });
+
+  it("returns to Remove after cancelling and ignores a held Escape", async () => {
+    const user = userEvent.setup();
+    await openManager();
+    await user.click(rowOf("Sandbox Demo"));
+    const remove = screen.getByRole("button", { name: "Remove" });
+    const uninstall = vi.spyOn(ipc.plugins, "remove");
+    remove.focus();
+    await user.keyboard("{Enter}");
+    const confirm = await screen.findByRole("alertdialog");
+    const cancel = within(confirm).getByRole("button", { name: "Cancel" });
+    expect(cancel).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(remove).toHaveFocus());
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(remove, { key: "Escape", code: "Escape", repeat: true });
+    expect(remove).toHaveFocus();
+    expect(screen.getByRole("dialog", { name: "Plugins" })).toBeInTheDocument();
+
+    await user.keyboard("{Enter}");
+    const reopened = await screen.findByRole("alertdialog");
+    expect(reopened).toHaveAccessibleName("Remove “Sandbox Demo”?");
+    fireEvent.keyDown(within(reopened).getByRole("button", { name: "Cancel" }), {
+      key: "Escape",
+      code: "Escape",
+      isComposing: true,
+    });
+    expect(reopened).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(remove).toHaveFocus());
+    expect(uninstall).not.toHaveBeenCalled();
+  });
+
+  it("keeps a removed plugin out of the list when an earlier Reload finishes late", async () => {
+    const user = userEvent.setup();
+    await openManager();
+    const oldList = usePluginsStore.getState().list!;
+    let finishOldReload!: (list: PluginList) => void;
+    vi.spyOn(ipc.plugins, "list").mockReturnValueOnce(
+      new Promise((resolve) => (finishOldReload = resolve)),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Reload" }));
+    await user.click(rowOf("Sandbox Demo"));
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    const confirm = await screen.findByRole("alertdialog");
+    await user.click(within(confirm).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(screen.queryByText("Sandbox Demo")).not.toBeInTheDocument());
+
+    await act(async () => finishOldReload(oldList));
+
+    expect(screen.queryByText("Sandbox Demo")).not.toBeInTheDocument();
+    expect(screen.getByText("Row Counter")).toBeInTheDocument();
+  });
+
+  it("keeps a successful Reload visible when an earlier scan fails late", async () => {
+    const user = userEvent.setup();
+    await openManager();
+    let failOldReload!: (reason: Error) => void;
+    const list = vi
+      .spyOn(ipc.plugins, "list")
+      .mockReturnValueOnce(new Promise((_, reject) => (failOldReload = reject)));
+    const reload = screen.getByRole("button", { name: "Reload" });
+
+    await user.click(reload);
+    await user.click(reload);
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(usePluginsStore.getState().loading).toBe(false));
+    await act(async () => failOldReload(new Error("Old scan failed")));
+
+    expect(screen.queryByText("Old scan failed")).not.toBeInTheDocument();
+    expect(screen.getByText("Row Counter")).toBeInTheDocument();
   });
 });

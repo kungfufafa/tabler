@@ -162,7 +162,7 @@ describe("Assistant tab", () => {
     act(() => setPref("assistantEnabled", false));
     expect(screen.queryByRole("radio", { name: "Assistant" })).not.toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "Details" })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByText("No row selected")).toBeInTheDocument();
+    expect(screen.getByText("Select a cell to inspect its row.")).toBeInTheDocument();
   });
 });
 

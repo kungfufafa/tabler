@@ -1,6 +1,12 @@
 import { ChangeSet } from "@codemirror/state";
 import { afterEach, describe, expect, it } from "vitest";
-import { anchorSubmission, dropAnchors, recordDocChanges, toCurrentDoc } from "./docAnchors";
+import {
+  anchorSubmission,
+  dropAnchors,
+  recordDocChanges,
+  toCurrentDoc,
+  trackSubmission,
+} from "./docAnchors";
 
 const TAB = "t-anchors";
 const insert = (docLength: number, at: number, text: string) =>
@@ -52,6 +58,17 @@ describe("docAnchors", () => {
     expect(toCurrentDoc(TAB, "p2", foo)).toEqual(foo);
     expect(toCurrentDoc(TAB, "p1", foo)).toBeNull();
     expect(toCurrentDoc("other-tab", "r1", foo)).toBeNull();
+  });
+
+  it("keeps the displayed run's anchor when a newer preparation is canceled", () => {
+    anchorSubmission(TAB, "run", "r1");
+    const waiting = trackSubmission(TAB);
+    recordDocChanges(TAB, insert(doc.length, 0, "-- note\n"));
+    waiting.release();
+    waiting.submit("run", "r2");
+
+    expect(toCurrentDoc(TAB, "r1", foo)).toEqual({ from: 30, to: 33 });
+    expect(toCurrentDoc(TAB, "r2", foo)).toBeNull();
   });
 
   it("clamps ranges past the end of the submitted document", () => {

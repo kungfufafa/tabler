@@ -45,8 +45,8 @@ describe("defaultSafeMode preference", () => {
       "Silent Mode · No confirmation",
       "Alert Mode 1 · Confirm every query",
       "Alert Mode 2 · Confirm queries that change data",
-      "Safe Mode 1 · Password for every query",
-      "Safe Mode 2 · Password for queries that change data",
+      "Safe Mode 1 · Verify before every query",
+      "Safe Mode 2 · Verify before queries that change data",
     ]);
     await user.click(screen.getByRole("option", { name: /^Safe Mode 2/ }));
     expect(getPrefs().defaultSafeMode).toBe("safeNonSelect");

@@ -90,6 +90,7 @@ function contentAttributes(label: string, invalid: boolean): Extension {
 export function CodeView({
   text,
   onChange,
+  allowChange,
   readOnly = false,
   wrap,
   label,
@@ -106,6 +107,8 @@ export function CodeView({
 }: {
   text: string;
   onChange?: (text: string) => void;
+  /** Rechecks an edit immediately, before a pending readOnly prop reaches CodeMirror. */
+  allowChange?: () => boolean;
   readOnly?: boolean;
   wrap: boolean;
   label: string;
@@ -129,7 +132,7 @@ export function CodeView({
    * own keymap does not get it). Not called while an input method composes text.
    */
   onKeyDown?: (event: KeyboardEvent, view: EditorView) => boolean;
-  /** The text lost the focus (not to its own search panel). */
+  /** Focus left the editor and its controls. */
   onBlur?: () => void;
   testId?: string;
 }) {
@@ -143,10 +146,10 @@ export function CodeView({
   const past = useRef(new Compartment());
   const changed = useRef(onChange);
   changed.current = onChange;
+  const allowChangeRef = useRef(allowChange);
+  allowChangeRef.current = allowChange;
   const keyed = useRef(onKeyDown);
   keyed.current = onKeyDown;
-  const blurred = useRef(onBlur);
-  blurred.current = onBlur;
 
   useEffect(() => {
     if (!host.current) return;
@@ -167,13 +170,6 @@ export function CodeView({
               keydown: (e, view) => !e.isComposing && keyed.current?.(e, view) === true,
             }),
           ),
-          EditorView.domEventObservers({
-            blur: (e, view) => {
-              const next = e.relatedTarget;
-              if (next instanceof Node && view.dom.contains(next)) return;
-              blurred.current?.();
-            },
-          }),
           keymap.of([
             ...caretKeys,
             // A field's text is exactly what was typed: ↩ adds a bare line break, and ⇥ is left to
@@ -194,6 +190,9 @@ export function CodeView({
             EditorState.readOnly.of(readOnly),
             EditorView.editable.of(!readOnly),
           ]),
+          EditorState.changeFilter.of(
+            (tr) => tr.annotation(fromProps) === true || allowChangeRef.current?.() !== false,
+          ),
           EditorView.updateListener.of((u) => {
             if (!u.docChanged) return;
             // Only what the user typed: not the document following `text`.
@@ -252,6 +251,9 @@ export function CodeView({
       ref={host}
       data-testid={testId}
       data-cm-scope={shortcutScope}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) onBlur?.();
+      }}
       className={cn(
         "border-border overflow-hidden rounded-md border text-[12px]",
         !compact && "min-h-0 flex-1 [&_.cm-editor]:h-full",

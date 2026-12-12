@@ -2301,7 +2301,12 @@ mod tests {
         };
         let sent = pg.queries();
         for sql in ["SELECT * INTO t2 FROM t", "CALL p()", "SELECT 1"] {
-            let req = request(ExportSource::Sql { sql: sql.into() });
+            let req = request(ExportSource::Sql {
+                sql: sql.into(),
+                schema: None,
+                search_path: None,
+                database_target: None,
+            });
             let err = run_export(&session, &req, None, |_| {}, CancellationToken::new())
                 .await
                 .unwrap_err();

@@ -24,6 +24,8 @@ import type { ConnectionTag } from "./bindings/ConnectionTag";
 import type { ConnectionsFilePreview } from "./bindings/ConnectionsFilePreview";
 import type { ExportConnectionsRequest } from "./bindings/ExportConnectionsRequest";
 import type { DatabaseInfo } from "./bindings/DatabaseInfo";
+import type { DatabaseTarget } from "./bindings/DatabaseTarget";
+import type { Feature } from "./bindings/Feature";
 import type { ProfileInput } from "./bindings/ProfileInput";
 import type { SchemaInfo } from "./bindings/SchemaInfo";
 import type { SecretStatus } from "./bindings/SecretStatus";
@@ -51,19 +53,24 @@ import type { ExportResultsRequest } from "./bindings/ExportResultsRequest";
 import type { ExportResultsResult } from "./bindings/ExportResultsResult";
 import type { ExportTablesProgress } from "./bindings/ExportTablesProgress";
 import type { ExportTablesRequest } from "./bindings/ExportTablesRequest";
+import type { TableScriptFlags } from "./bindings/TableScriptFlags";
 import type { ExportTablesResult } from "./bindings/ExportTablesResult";
 import type { CsvImportProgress } from "./bindings/CsvImportProgress";
 import type { CsvImportReport } from "./bindings/CsvImportReport";
 import type { CsvImportRequest } from "./bindings/CsvImportRequest";
 import type { CsvPreview } from "./bindings/CsvPreview";
 import type { CsvPreviewRequest } from "./bindings/CsvPreviewRequest";
+import type { ImportExpectedTarget } from "./bindings/ImportExpectedTarget";
 import type { SqlDumpPreview } from "./bindings/SqlDumpPreview";
 import type { SqlImportProgress } from "./bindings/SqlImportProgress";
 import type { SqlImportReport } from "./bindings/SqlImportReport";
 import type { SqlImportRequest } from "./bindings/SqlImportRequest";
+import type { TextEncoding } from "./bindings/TextEncoding";
 import type { JsonImportRequest } from "./bindings/JsonImportRequest";
 import type { JsonPreview } from "./bindings/JsonPreview";
 import type { JsonPreviewRequest } from "./bindings/JsonPreviewRequest";
+import type { JsonScanProgress } from "./bindings/JsonScanProgress";
+import type { JsonScanRequest } from "./bindings/JsonScanRequest";
 import type { BackupEvent } from "./bindings/BackupEvent";
 import type { BackupJobRequest } from "./bindings/BackupJobRequest";
 import type { BackupJobResult } from "./bindings/BackupJobResult";
@@ -71,12 +78,14 @@ import type { BackupTarget } from "./bindings/BackupTarget";
 import type { Driver } from "./bindings/Driver";
 import type { DumpBinary } from "./bindings/DumpBinary";
 import type { RestoreFileInfo } from "./bindings/RestoreFileInfo";
+import type { SyncRestoreSource } from "./bindings/SyncRestoreSource";
 import type { HistoryEntry } from "./bindings/HistoryEntry";
 import type { HistoryFilter } from "./bindings/HistoryFilter";
 import type { LocationChange } from "./bindings/LocationChange";
 import type { LocationInspection } from "./bindings/LocationInspection";
 import type { LocationKind } from "./bindings/LocationKind";
 import type { LocationsInfo } from "./bindings/LocationsInfo";
+import type { SettingsActivation } from "./bindings/SettingsActivation";
 import type { McpClient } from "./bindings/McpClient";
 import type { McpCliResult } from "./bindings/McpCliResult";
 import type { McpConfigPreview } from "./bindings/McpConfigPreview";
@@ -86,8 +95,10 @@ import type { QueryFolderInput } from "./bindings/QueryFolderInput";
 import type { SavedQuery } from "./bindings/SavedQuery";
 import type { SavedQueryInput } from "./bindings/SavedQueryInput";
 import type { SavedQueryLibrary } from "./bindings/SavedQueryLibrary";
+import type { SafeModeLevel } from "./bindings/SafeModeLevel";
 import type { SqlFileHead } from "./bindings/SqlFileHead";
 import type { SqlFileInfo } from "./bindings/SqlFileInfo";
+import type { SqlFileLink } from "./bindings/SqlFileLink";
 import type { QueryEvent } from "./bindings/QueryEvent";
 import type { RunOptions } from "./bindings/RunOptions";
 import type { StatementResult } from "./bindings/StatementResult";
@@ -145,6 +156,7 @@ import {
 } from "./sqlTrace";
 // Read lazily (inside `query.run`): the prefs store itself imports this facade.
 import { getPrefs } from "@/stores/prefs";
+import { cancellable } from "./cancellable";
 import {
   invoke,
   makeChannel,
@@ -153,6 +165,7 @@ import {
   type ErrorPayload,
 } from "./transport";
 
+export { isCancelled } from "./cancellable";
 export {
   IpcError,
   isConnectionFailure,
@@ -178,6 +191,7 @@ export type {
   ConnectionProfile,
   ConnectionTag,
   DatabaseInfo,
+  DatabaseTarget,
   ProfileInput,
   SchemaInfo,
   SecretStatus,
@@ -232,6 +246,7 @@ export type { SqliteSshEvent } from "./bindings/SqliteSshEvent";
 export type { SqliteSshSync } from "./bindings/SqliteSshSync";
 export type { SshPromptKind } from "./bindings/SshPromptKind";
 export type { SafeModeLevel } from "./bindings/SafeModeLevel";
+export type { PostgresReplayPath } from "./bindings/PostgresReplayPath";
 export type { PasswordMode } from "./bindings/PasswordMode";
 export type { SshPasswordMode } from "./bindings/SshPasswordMode";
 export type { MysqlVersion } from "./bindings/MysqlVersion";
@@ -260,6 +275,7 @@ export type {
   BackupTarget,
   DumpBinary,
   RestoreFileInfo,
+  SyncRestoreSource,
 };
 export type { BackupJobKind } from "./bindings/BackupJobKind";
 export type { BackupLogLine } from "./bindings/BackupLogLine";
@@ -328,11 +344,13 @@ export type {
   CsvImportRequest,
   CsvPreview,
   CsvPreviewRequest,
+  ImportExpectedTarget,
   ExportResultItem,
   ExportResultsRequest,
   ExportResultsResult,
   ExportTablesProgress,
   ExportTablesRequest,
+  TableScriptFlags,
   ExportTablesResult,
   SqlDumpPreview,
   SqlImportProgress,
@@ -351,12 +369,18 @@ export type { ImportTarget } from "./bindings/ImportTarget";
 export type { ImportType } from "./bindings/ImportType";
 export type { InsertMode } from "./bindings/InsertMode";
 export type { SqlImportError } from "./bindings/SqlImportError";
-export type { TextEncoding } from "./bindings/TextEncoding";
+export type { TextEncoding };
 export type { ExportEncoding } from "./bindings/ExportEncoding";
 export type { JsonLayout } from "./bindings/JsonLayout";
-export type { JsonImportRequest, JsonPreview, JsonPreviewRequest };
+export type {
+  JsonImportRequest,
+  JsonPreview,
+  JsonPreviewRequest,
+  JsonScanProgress,
+  JsonScanRequest,
+};
 export type { QueryFolder, QueryFolderInput, SavedQuery, SavedQueryInput, SavedQueryLibrary };
-export type { SqlFileHead, SqlFileInfo };
+export type { SqlFileHead, SqlFileInfo, SqlFileLink };
 export type { LocationChange, LocationInspection, LocationKind, LocationsInfo };
 export type {
   DdlOp,
@@ -446,6 +470,16 @@ function executed(sql: string | string[], fields: Partial<LogFields> = {}): LogF
   const text = Array.isArray(sql) ? sql.map((s) => s.trim().replace(/;$/, "")).join(";\n") : sql;
   return { ...fields, sql: text, meta: false };
 }
+
+/** The `queryId` argument of a cancellable command, left out where the call has none. */
+function queryIdArg(queryId: string | null): { queryId?: string } {
+  return queryId === null ? {} : { queryId };
+}
+
+type BrowseLoadOptions = {
+  signal?: AbortSignal;
+  databaseTarget?: DatabaseTarget;
+};
 
 /** A `-- …` description for a command that does not report the SQL it ran. */
 function described(text: string): LogFields {
@@ -736,6 +770,86 @@ function userName(change: UserChange): string {
   return u.host !== null ? `'${u.name}'@'${u.host}'` : u.name;
 }
 
+async function requireRestoreSourceSupport<T>(request: Promise<T>): Promise<T> {
+  try {
+    return await request;
+  } catch (error) {
+    const failure = toIpcError(error);
+    if (failure.code === "INTERNAL" && /^Command backup_[a-z_]+ not found$/.test(failure.message)) {
+      throw toIpcError({
+        code: "UNSUPPORTED",
+        message: "Restart Tabler with the latest build before restoring a dump.",
+      });
+    }
+    throw error;
+  }
+}
+
+function releaseRestoreSources(preparationId: string, beforeStart = false): Promise<void> {
+  return requireRestoreSourceSupport(
+    invoke<void>("backup_release_restore_sources", {
+      preparationId,
+      ...(beforeStart ? { beforeStart: true } : {}),
+    }),
+  );
+}
+
+async function cancellableRestoreSource<T>(
+  id: string,
+  signal: AbortSignal,
+  request: () => Promise<T>,
+): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void releaseRestoreSources(id, true).catch(() => undefined);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void request().then(
+      (result) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          // Also clean up work that resolved after the cancellation was sent.
+          void releaseRestoreSources(id).catch(() => undefined);
+        } else {
+          resolve(result);
+        }
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function inspectRestoreSource(path: string, signal?: AbortSignal): Promise<RestoreFileInfo> {
+  if (!signal) {
+    return requireRestoreSourceSupport(
+      invoke<RestoreFileInfo>("backup_inspect_restore_source", { path }),
+    );
+  }
+  const inspectionId = crypto.randomUUID();
+  return cancellableRestoreSource(inspectionId, signal, () =>
+    requireRestoreSourceSupport(
+      invoke<RestoreFileInfo>("backup_inspect_restore_source", { path, inspectionId }),
+    ),
+  );
+}
+
+function prepareRestoreSources(
+  preparationId: string,
+  sources: readonly RestoreFileInfo[],
+  signal?: AbortSignal,
+): Promise<void> {
+  const prepare = () =>
+    requireRestoreSourceSupport(
+      invoke<void>("backup_prepare_restore_sources", { preparationId, sources }),
+    );
+  return signal ? cancellableRestoreSource(preparationId, signal, prepare) : prepare();
+}
+
 /** Typed facade over every Tauri command. The renderer never calls `invoke` directly. */
 export const ipc = {
   appInfo: () => invoke<AppInfo>("app_info"),
@@ -756,7 +870,10 @@ export const ipc = {
 
   app: {
     /** Quits for real (the renderer already handled unsaved work); skips the exit guard. */
-    quit: () => invoke<void>("quit_app"),
+    requestQuit: () => invoke<void>("request_quit"),
+    activeQuit: () => invoke<string | null>("active_quit"),
+    activeSettingsQuit: () => invoke<string | null>("active_quit", { settingsClose: true }),
+    quit: (attempt: string) => invoke<void>("quit_app", { attempt }),
     /**
      * Tells the backend whether any tab holds unsaved work (a Dock / system quit is answered from
      * this without waiting for the renderer); also acknowledges `app:quit-requested`.
@@ -767,12 +884,26 @@ export const ipc = {
   windows: {
     /**
      * File ▸ New Window, "Open in New Window", Move Tab to New Window: opens a window; `handoff`
-     * (what it opens with) waits for its renderer. Resolves with the new window's label.
+     * (what it opens with) waits for its renderer. Resolves with the new window's label. A move
+     * binds the source connection and waits for the destination to prepare the tab.
      * `welcome` (macOS, no handoff): the window is asked for to show the connection list, so the
      * one Welcome window comes up (built when it is not open) instead of another plain window.
      */
-    open: (handoff: WindowHandoff | null = null, welcome = false) =>
-      invoke<string>("window_open", { handoff, welcome }),
+    open: (
+      handoff: WindowHandoff | null = null,
+      welcome = false,
+      moveId?: string,
+      sourceConnectionId?: string,
+    ) => invoke<string>("window_open", { handoff, welcome, moveId, sourceConnectionId }),
+    /** The destination reports whether it could prepare the tab and waits for the source. */
+    prepareTabMove: (moveId: string, ready: boolean) =>
+      invoke<boolean>("window_prepare_tab_move", { moveId, ready }),
+    /** The source authorizes or cancels the move, then waits for the destination to activate it. */
+    finishTabMove: (child: string, moveId: string, commit: boolean) =>
+      invoke<boolean>("window_finish_tab_move", { child, moveId, commit }),
+    /** The destination reports whether the prepared tab was activated. */
+    confirmTabMove: (moveId: string, opened: boolean) =>
+      invoke<boolean>("window_confirm_tab_move", { moveId, opened }),
     /**
      * A connection picked in this window (the Welcome window) opens in a workspace window when
      * one is open: that window is told to open the profile (`window:open-profile`) and comes to
@@ -782,18 +913,24 @@ export const ipc = {
       invoke<string | null>("window_route_profile", { profileId }),
     /** What this window was opened with (once; null for the main window and plain new ones). */
     takeHandoff: () => invoke<WindowHandoff | null>("window_take_handoff"),
+    /** Releases this window's temporary profile claim after its handoff settles. */
+    finishHandoff: () => invoke<void>("window_finish_handoff"),
     /** This window's open connections: the backend closes them when the window goes away. */
     setConnections: (connectionIds: string[]) =>
       invoke<void>("window_set_connections", { connectionIds }),
     /** This window's label ("main" for the first window). */
     label: () => invoke<string>("window_label"),
+    /** Saves native geometry before the renderer finishes closing its window. */
+    saveCloseState: (): Promise<void> => invoke<void>("window_save_close_state"),
+    /** Live workspace windows and their instance IDs, which stay the same across page reloads. */
+    sessionInstances: () => invoke<Record<string, string>>("window_session_instances"),
     /**
      * Whether this window keeps the session saved: the main window until it closes, then the
      * oldest window left (told with `window:session-owner`).
      */
     isSessionOwner: () => invoke<boolean>("window_is_session_owner"),
     /** The user kept their work in the unsaved-changes dialog: a quit under way is off. */
-    cancelQuit: () => invoke<void>("cancel_quit"),
+    cancelQuit: (attempt: string) => invoke<void>("cancel_quit", { attempt }),
     /**
      * Settings… (⌘,): opens the Settings window (one at most, like TablePlus's) or brings it to
      * the front, showing `section` (null: the section it shows). An open Settings window hears
@@ -801,12 +938,16 @@ export const ipc = {
      */
     openSettings: (section: string | null = null) =>
       invoke<void>("window_open_settings", { section }),
+    /** Closes Windows Settings after saving and returns focus to its workspace when possible. */
+    closeSettings: (expectedRevision?: number) =>
+      invoke<SettingsActivation | null>(
+        "window_close_settings",
+        expectedRevision === undefined ? undefined : { expectedRevision },
+      ),
     openConnectionPicker: () => invoke<string>("window_open_connection_picker"),
     selectConnectionKind: (kind: DatabaseKind) =>
       invoke<void>("window_select_connection_kind", { kind }),
     closeConnectionPicker: () => invoke<void>("window_close_connection_picker"),
-    hideConnectionChildren: (hidden: boolean) =>
-      invoke<void>("window_hide_connection_children", { hidden }),
     connectionPickerAction: (action: "import" | "new-group") =>
       invoke<void>("window_connection_picker_action", { action }),
     openConnectionForm: (
@@ -819,16 +960,51 @@ export const ipc = {
       invoke<string | null>("window_take_connection_form_profile_id"),
     takeConnectionFormPrefill: () => invoke<unknown>("window_take_connection_form_prefill"),
     closeConnectionForm: () => invoke<void>("window_close_connection_form"),
-    connectionFormResult: (profileId: string, connect: boolean, notice: string | null = null) =>
-      invoke<void>("window_connection_form_result", { profileId, connect, notice }),
+    connectionFormResult: (
+      profileId: string,
+      connect: boolean,
+      tested?: { formPassword: string; profileRevision: string },
+    ) => invoke<void>("window_connection_form_result", { profileId, connect, ...tested }),
     connectionFormDirty: (dirty: boolean, title: string) =>
       invoke<void>("window_connection_form_dirty", { dirty, title }),
     openExport: () => invoke<string>("window_open_export"),
+    openExportPattern: (pattern: string, context: unknown) =>
+      invoke<string>("window_open_export_pattern", { pattern, context }),
+    takeExportPattern: () => invoke<unknown | null>("window_take_export_pattern"),
+    showExportPattern: () => invoke<void>("window_show_export_pattern"),
+    focusExportPattern: () => invoke<boolean>("window_focus_export_pattern"),
+    finishExportPattern: (pattern: string | null) =>
+      invoke<void>("window_finish_export_pattern", { pattern }),
     exportMessage: (child: string, message: unknown) =>
       invoke<void>("window_export_message", { child, message }),
     closeExport: (child: string) => invoke<void>("window_close_export", { child }),
+    openBackup: (request: {
+      mode: "backup" | "restore";
+      profileId: string | null;
+      database: string | null;
+    }) => invoke<string>("window_open_backup", request),
+    takeBackupRequest: () =>
+      invoke<{
+        mode: "backup" | "restore";
+        profileId: string | null;
+        database: string | null;
+      } | null>("window_take_backup_request"),
+    requestBackupSync: () => invoke<void>("window_request_backup_sync"),
+    backupMessage: (child: string, message: unknown) =>
+      invoke<void>("window_backup_message", { child, message }),
+    requestRestoreWorkspacePeers: (request: unknown) =>
+      invoke<unknown[]>("window_restore_workspace_request", { request }),
+    replyRestoreWorkspacePeer: (requestId: string, response: unknown) =>
+      invoke<boolean>("window_restore_workspace_reply", { requestId, response }),
+    openQuickLook: (context: unknown) =>
+      invoke<{ child: string; reused: boolean }>("window_open_quick_look", { context }),
+    takeQuickLook: () => invoke<unknown | null>("window_take_quick_look"),
+    quickLookMessage: (child: string, message: unknown) =>
+      invoke<void>("window_quick_look_message", { child, message }),
+    closeQuickLook: (child: string) => invoke<void>("window_close_quick_look", { child }),
     /** The section the Settings window was opened on (once; null in any other window). */
-    takeSettingsSection: () => invoke<string | null>("window_take_settings_section"),
+    takeSettingsSection: () =>
+      invoke<SettingsActivation | string | null>("window_take_settings_section"),
   },
 
   menu: {
@@ -839,10 +1015,17 @@ export const ipc = {
     setAccelerators: (accelerators: Record<string, string | null>) =>
       invoke<void>("set_menu_accelerators", { accelerators }),
     /**
-     * Windows (no menu bar): the app menu as a popup at `x`, `y` in the window (CSS pixels), for
-     * the toolbar's ⋮ button.
+     * Windows and Linux: the app menu as a popup at `x`, `y` in the window (CSS pixels), with
+     * built-in labels from the renderer's UI language. On Windows, `importFeatures` limits the
+     * import items and `exportAvailable` controls Export for this popup only.
      */
-    popup: (x: number, y: number) => invoke<void>("popup_app_menu", { x, y }),
+    popup: (
+      x: number,
+      y: number,
+      labels?: Record<string, string>,
+      importFeatures?: readonly Feature[],
+      exportAvailable?: boolean,
+    ) => invoke<void>("popup_app_menu", { x, y, labels, importFeatures, exportAvailable }),
   },
 
   // File ▸ Open Recent: what was opened last (shared by every window); the native submenu follows.
@@ -858,6 +1041,13 @@ export const ipc = {
   settings: {
     get: () => invoke<Record<string, unknown>>("get_settings"),
     set: (key: string, value: unknown) => invoke<void>("set_setting", { key, value }),
+    compareAndSet: (expected: Record<string, unknown>, values: Record<string, unknown>) =>
+      invoke<boolean>("compare_and_set_settings", { expected, values }),
+    saveConnectionTags: (
+      expected: unknown,
+      tags: readonly { name: string; color: string }[],
+      renames: readonly [string, string][],
+    ) => invoke<boolean>("save_connection_tags", { expected, tags, renames }),
   },
 
   decoder: {
@@ -868,7 +1058,10 @@ export const ipc = {
   profiles: {
     list: () => invoke<ConnectionProfile[]>("list_profiles"),
     get: (id: string) => invoke<ConnectionProfile>("get_profile", { id }),
-    save: (input: ProfileInput) => invoke<ConnectionProfile>("save_profile", { input }),
+    save: (input: ProfileInput, preserveTag?: boolean) =>
+      invoke<ConnectionProfile>("save_profile", preserveTag ? { input, preserveTag } : { input }),
+    setSafeMode: (expected: ConnectionProfile, level: SafeModeLevel) =>
+      invoke<ConnectionProfile>("set_profile_safe_mode", { expected, level }),
     delete: (id: string) => invoke<void>("delete_profile", { id }),
     duplicate: (id: string) => invoke<ConnectionProfile>("duplicate_profile", { id }),
     reorder: (ids: string[]) => invoke<void>("reorder_profiles", { ids }),
@@ -914,12 +1107,21 @@ export const ipc = {
     /**
      * `password`: typed in the prompt of an "Ask every time" profile (never stored).
      * `databaseOverride`: open that database instead of the profile's (another workspace).
+     * `reconnectFrom`: open only if the saved profile still matches that session's source.
      */
-    connect: (profileId: string, password?: string | null, databaseOverride?: string | null) =>
+    connect: (
+      profileId: string,
+      password?: string | null,
+      databaseOverride?: string | null,
+      reconnectFrom?: string,
+      passwordTicket?: string,
+    ) =>
       invoke<ConnectionInfo>("connect", {
         profileId,
         password: password ?? null,
         databaseOverride: databaseOverride ?? null,
+        ...(reconnectFrom ? { reconnectFrom } : {}),
+        ...(passwordTicket ? { passwordTicket } : {}),
       }),
     disconnect: (connectionId: string) => invoke<void>("disconnect", { connectionId }),
     list: () => invoke<ConnectionInfo[]>("list_connections"),
@@ -945,12 +1147,27 @@ export const ipc = {
   },
 
   browse: {
-    rows: (connectionId: string, req: BrowseRequest) =>
+    /**
+     * One page of rows. Aborting `opts.signal` cancels the load on the server (`cancel_query`
+     * under a query id) and rejects at once with `CANCELLED`.
+     * `opts.databaseTarget` binds a detached view to the database that supplied its row context.
+     */
+    rows: (connectionId: string, req: BrowseRequest, opts?: BrowseLoadOptions) =>
       logged(
         connectionId,
         "data",
         () => described(`browse ${tableName(req.table)}`),
-        () => invoke<BrowsePage>("browse_table", { connectionId, req }),
+        () =>
+          cancellable(connectionId, opts?.signal, (queryId) =>
+            invoke<BrowsePage>("browse_table", {
+              connectionId,
+              req,
+              ...queryIdArg(queryId),
+              ...(opts?.databaseTarget === undefined
+                ? {}
+                : { databaseTarget: opts.databaseTarget }),
+            }),
+          ),
         (page) => executed(page.sql, { durationMs: page.durationMs, rows: page.rows.length }),
       ),
     /**
@@ -963,30 +1180,77 @@ export const ipc = {
       filter: FilterGroup | null,
       exact = false,
       estimateAbove: number | null = null,
+      opts?: { signal?: AbortSignal },
     ) =>
       logged(
         connectionId,
         "data",
         () => described(`count rows of ${tableName(table)}${filter ? " (filtered)" : ""}`),
         () =>
-          invoke<RowCount>("count_table_rows", {
-            connectionId,
-            table,
-            filter,
-            exact,
-            estimateAbove,
-          }),
+          cancellable(connectionId, opts?.signal, (queryId) =>
+            invoke<RowCount>("count_table_rows", {
+              connectionId,
+              table,
+              filter,
+              exact,
+              estimateAbove,
+              ...queryIdArg(queryId),
+            }),
+          ),
         (c) => ({
           ...(c.exact ? {} : described(`estimate the row count of ${tableName(table)}`)),
           rows: c.count,
         }),
       ),
-    cell: (connectionId: string, table: TableRef, key: RowKey, column: string) =>
+    /**
+     * One cell's full value ("Load full value"). Aborting `opts.signal` cancels the fetch like a
+     * table load (`cancel_query`, best effort on engines that cannot interrupt a single read) and
+     * rejects at once with `CANCELLED`. `opts.databaseTarget` checks the database of the row key.
+     */
+    cell: (
+      connectionId: string,
+      table: TableRef,
+      key: RowKey,
+      column: string,
+      opts?: BrowseLoadOptions,
+    ) =>
       logged(
         connectionId,
         "data",
         () => described(`fetch the full value of ${column} in ${tableName(table)}`),
-        () => invoke<Value>("fetch_cell", { connectionId, table, key, column }),
+        async () => {
+          const value = await cancellable(connectionId, opts?.signal, (queryId) =>
+            invoke<Value>("fetch_cell", {
+              connectionId,
+              table,
+              key,
+              column,
+              ...queryIdArg(queryId),
+              ...(opts?.databaseTarget === undefined
+                ? {}
+                : { databaseTarget: opts.databaseTarget }),
+            }),
+          );
+          const preview = key.kind === "allColumns" ? key.value[column] : undefined;
+          // A keyless read can find a unique row after omitting the truncated term. Check the
+          // length and decoded prefix before displaying it, in case the original row changed.
+          if (
+            preview?.t === "bytes" &&
+            preview.v.truncated &&
+            (value.t !== "bytes" ||
+              value.v.truncated ||
+              value.v.len !== preview.v.len ||
+              !atob(value.v.base64.slice(0, preview.v.base64.length)).startsWith(
+                atob(preview.v.base64),
+              ))
+          ) {
+            throw toIpcError({
+              code: "INVALID_INPUT",
+              message: "The binary value changed. Refresh the table before loading it again.",
+            });
+          }
+          return value;
+        },
       ),
   },
 
@@ -1002,6 +1266,7 @@ export const ipc = {
       sql: string,
       options: Partial<RunOptions>,
       onEvent: (e: QueryEvent) => void,
+      databaseTarget?: DatabaseTarget,
     ) => {
       const report = inBandFailureReporter("run_sql", connectionId);
       const log = runLogger(connectionId, sql, options);
@@ -1024,6 +1289,7 @@ export const ipc = {
             log.event(e);
             onEvent(e);
           }),
+          ...(databaseTarget === undefined ? {} : { databaseTarget }),
         });
       } catch (err) {
         log.rejected(err);
@@ -1032,14 +1298,25 @@ export const ipc = {
       for (const r of results) report(r.error);
       return results;
     },
-    cancel: (connectionId: string, queryId: string) =>
-      invoke<void>("cancel_query", { connectionId, queryId }),
+    cancel: (connectionId: string, queryId: string, beforeStart = false) =>
+      invoke<void>("cancel_query", {
+        connectionId,
+        queryId,
+        ...(beforeStart ? { beforeStart } : {}),
+      }),
     /**
      * Logged as the statements the backend really ran (its trace): the EXPLAIN-wrapped text, and
      * the transaction it wraps around an Analyze. The submitted statement is only described, when
      * nothing was recorded (it failed before it reached the server).
      */
-    explain: (connectionId: string, sql: string, mode: ExplainMode, queryId?: string) =>
+    explain: (
+      connectionId: string,
+      sql: string,
+      mode: ExplainMode,
+      queryId?: string,
+      schema?: string,
+      databaseTarget?: DatabaseTarget,
+    ) =>
       logged(
         connectionId,
         "query",
@@ -1048,7 +1325,14 @@ export const ipc = {
           label: explainLabel(mode),
         }),
         () =>
-          invoke<ExplainResult>("explain", { connectionId, sql, mode, queryId: queryId ?? null }),
+          invoke<ExplainResult>("explain", {
+            connectionId,
+            sql,
+            mode,
+            queryId: queryId ?? null,
+            schema: schema ?? null,
+            ...(databaseTarget === undefined ? {} : { databaseTarget }),
+          }),
         (r) => ({ durationMs: r.durationMs, rows: r.rows.length }),
       ),
   },
@@ -1067,8 +1351,23 @@ export const ipc = {
           ...filter,
         },
       }),
+    /** SQL statements issued by MCP clients (not metadata-only tool calls). */
+    listMcp: (filter: Partial<HistoryFilter> = {}) =>
+      invoke<HistoryEntry[]>("list_mcp_history", {
+        filter: {
+          profileId: null,
+          search: null,
+          limit: null,
+          beforeId: null,
+          matchCase: false,
+          wholeWord: false,
+          regex: false,
+          ...filter,
+        },
+      }),
     delete: (ids: number[]) => invoke<void>("delete_history", { ids }),
     clear: (profileId: string | null = null) => invoke<void>("clear_history", { profileId }),
+    clearMcp: () => invoke<number>("clear_mcp_history"),
     /** Deletes the history older than `before` (ISO date); returns how many entries went. */
     clearBefore: (before: string, profileId: string | null = null) =>
       invoke<number>("clear_history_before", { before, profileId }),
@@ -1118,18 +1417,26 @@ export const ipc = {
      * when it opens; only the first window of a run gets an answer other than `skipped`.
      */
     check: (launch = false) => invoke<UpdateCheck>("update_check", { launch }),
-    /** Downloads the update the last check found and verifies its signature. */
-    download: async (onProgress: (p: UpdateProgress) => void) => {
+    /** Reads the offer already found by any window, without checking the release server. */
+    available: () => invoke<UpdateCheck | null>("update_available"),
+    /** Downloads the selected offer and verifies its signature. */
+    download: async (
+      version: string,
+      offerId: string,
+      onProgress: (p: UpdateProgress) => void,
+      downloadId: string = crypto.randomUUID(),
+    ) => {
       const channel = await makeChannel<UpdateProgress>(onProgress);
-      return invoke<void>("update_download", { onProgress: channel });
+      return invoke<void>("update_download", { version, offerId, downloadId, onProgress: channel });
     },
-    /** Stops the download under way (it then rejects with `CANCELLED`). */
-    cancel: () => invoke<void>("update_cancel"),
+    /** Stops this attempt, even if Cancel reaches native before its download request. */
+    cancel: (downloadId: string) => invoke<void>("update_cancel", { downloadId }),
     /**
-     * Installs the downloaded update and restarts into it. Refused while another window has
+     * Installs the confirmed offer and restarts into it. Refused while another window has
      * unsaved work; the caller checks its own window first.
      */
-    install: () => invoke<void>("update_install"),
+    install: (version: string, offerId: string) =>
+      invoke<void>("update_install", { version, offerId }),
   },
 
   // Settings ▸ Connections ▸ MCP Server: `tabler --mcp` and registering it with MCP clients.
@@ -1148,6 +1455,9 @@ export const ipc = {
 
   /** The SQL editor's files: `.sql.gz` is decompressed on open and compressed on save. */
   sqlFiles: {
+    /** The first open pathname that resolves to the selected SQL file. */
+    matchOpenPath: (path: string, candidates: readonly string[]) =>
+      invoke<string | null>("match_sql_file_path", { path, candidates }),
     /** The whole text, for a file known to be small (a file that is not UTF-8 opens too). */
     read: (path: string) => invoke<string>("read_sql_file", { path }),
     /** Size and compression of a file, without reading it (ask before a big one is opened). */
@@ -1160,13 +1470,44 @@ export const ipc = {
     readHead: (path: string, maxBytes: number | null) =>
       invoke<SqlFileHead>("read_sql_file_head", { path, maxBytes }),
     write: (path: string, content: string) => invoke<void>("write_sql_file", { path, content }),
+    /** Protects linked file revisions even when a picked destination is an alias. */
+    writeVersioned: (
+      path: string,
+      content: string,
+      expectedRevision: string | null,
+      previewSource?: string,
+      linkedSources?: readonly SqlFileLink[],
+    ) =>
+      invoke<string>("write_sql_file_versioned", {
+        path,
+        content,
+        expectedRevision,
+        ...(previewSource ? { previewSource } : {}),
+        ...(linkedSources?.length ? { linkedSources } : {}),
+      }),
   },
 
   ddl: {
-    preview: (connectionId: string, table: TableRef | null, ops: DdlOp[]) =>
-      invoke<DdlPlan>("preview_ddl", { connectionId, table, ops }),
+    preview: (
+      connectionId: string,
+      table: TableRef | null,
+      ops: DdlOp[],
+      databaseTarget?: DatabaseTarget,
+    ) =>
+      invoke<DdlPlan>("preview_ddl", {
+        connectionId,
+        table,
+        ops,
+        ...(databaseTarget === undefined ? {} : { databaseTarget }),
+      }),
     /** A failure comes back in `DdlResult.error` (reported to `onConnectionFailure` if fatal). */
-    apply: async (connectionId: string, table: TableRef | null, ops: DdlOp[]) => {
+    apply: async (
+      connectionId: string,
+      table: TableRef | null,
+      ops: DdlOp[],
+      databaseTarget?: DatabaseTarget,
+      expectedPlan?: DdlPlan,
+    ) => {
       const request = () =>
         described(table ? `apply schema changes to ${tableName(table)}` : "apply schema changes");
       // The statements whose effects persist; a failure is logged on its own after them (the
@@ -1176,7 +1517,14 @@ export const ipc = {
         connectionId,
         "structure",
         request,
-        () => invoke<DdlResult>("apply_ddl", { connectionId, table, ops }),
+        () =>
+          invoke<DdlResult>("apply_ddl", {
+            connectionId,
+            table,
+            ops,
+            ...(databaseTarget === undefined ? {} : { databaseTarget }),
+            ...(expectedPlan === undefined ? {} : { expectedPlan }),
+          }),
         (r) => (r.executed.length > 0 ? executed(r.executed, { durationMs: r.durationMs }) : null),
       );
       const { error, durationMs } = result;
@@ -1199,6 +1547,13 @@ export const ipc = {
         () => described(`load the DDL of ${tableName(table)}`),
         () => invoke<string>("get_table_ddl", { connectionId, table }),
       ),
+    selectTop100: (connectionId: string, table: TableRef) =>
+      logged(
+        connectionId,
+        "structure",
+        () => described(`build a SELECT for ${tableName(table)}`),
+        () => invoke<string>("get_table_select_top_100", { connectionId, table }),
+      ),
   },
 
   exports: {
@@ -1216,7 +1571,8 @@ export const ipc = {
         (r) => ({ durationMs: r.durationMs, rows: r.rows }),
       );
     },
-    cancel: (exportId: string) => invoke<void>("cancel_export", { exportId }),
+    cancel: (exportId: string, beforeStart = false) =>
+      invoke<void>("cancel_export", { exportId, ...(beforeStart ? { beforeStart } : {}) }),
     /** Several tables in full (one file each, or one SQL script / workbook); `cancel` stops it. */
     runTables: async (
       connectionId: string,
@@ -1279,13 +1635,20 @@ export const ipc = {
       connectionId: string,
       req: CsvImportRequest,
       onProgress: (p: CsvImportProgress) => void,
+      expectedTarget?: ImportExpectedTarget,
     ) => {
       const channel = await makeChannel<CsvImportProgress>(onProgress);
       return logged(
         connectionId,
         "data",
         () => described(`import CSV into ${tableName(req.target.table)}`),
-        () => invoke<CsvImportReport>("import_csv", { connectionId, req, onProgress: channel }),
+        () =>
+          invoke<CsvImportReport>("import_csv", {
+            connectionId,
+            req,
+            onProgress: channel,
+            ...(expectedTarget ? { expectedTarget } : {}),
+          }),
         (r) => ({
           durationMs: r.durationMs,
           affected: r.rowsImported,
@@ -1293,40 +1656,63 @@ export const ipc = {
         }),
       );
     },
-    previewSql: (connectionId: string, path: string) =>
-      invoke<SqlDumpPreview>("preview_sql_dump", { connectionId, req: { path } }),
+    previewSql: (connectionId: string, path: string, encoding: TextEncoding | null) =>
+      invoke<SqlDumpPreview>("preview_sql_dump", { connectionId, req: { path }, encoding }),
     sql: async (
       connectionId: string,
       req: SqlImportRequest,
+      encoding: TextEncoding | null,
       onProgress: (p: SqlImportProgress) => void,
+      expectedTarget?: { database: string | null },
     ) => {
       const channel = await makeChannel<SqlImportProgress>(onProgress);
       return logged(
         connectionId,
         "query",
-        () => described(`import SQL dump ${req.path.slice(req.path.lastIndexOf("/") + 1)}`),
         () =>
-          invoke<SqlImportReport>("import_sql_dump", { connectionId, req, onProgress: channel }),
+          described(
+            `import SQL dump ${req.path.slice(Math.max(req.path.lastIndexOf("/"), req.path.lastIndexOf("\\")) + 1)}`,
+          ),
+        () =>
+          invoke<SqlImportReport>("import_sql_dump", {
+            connectionId,
+            req,
+            encoding,
+            onProgress: channel,
+            ...(expectedTarget ? { expectedTarget } : {}),
+          }),
         (r) => ({
           durationMs: r.durationMs,
           error: r.errors[0]?.message,
         }),
       );
     },
-    cancel: (importId: string) => invoke<void>("cancel_import", { importId }),
+    cancel: (importId: string, beforeStart = false) =>
+      invoke<void>("cancel_import", { importId, ...(beforeStart ? { beforeStart } : {}) }),
     /** File ▸ Import ▸ From JSON…: the keys of the first objects as columns, the first rows. */
     previewJson: (req: JsonPreviewRequest) => invoke<JsonPreview>("preview_json_import", { req }),
+    scanJson: async (req: JsonScanRequest, onProgress: (p: JsonScanProgress) => void) => {
+      const channel = await makeChannel<JsonScanProgress>(onProgress);
+      return invoke<JsonPreview>("scan_json_import", { req, onProgress: channel });
+    },
     json: async (
       connectionId: string,
       req: JsonImportRequest,
       onProgress: (p: CsvImportProgress) => void,
+      expectedTarget?: ImportExpectedTarget,
     ) => {
       const channel = await makeChannel<CsvImportProgress>(onProgress);
       return logged(
         connectionId,
         "data",
         () => described(`import JSON into ${tableName(req.target.table)}`),
-        () => invoke<CsvImportReport>("import_json", { connectionId, req, onProgress: channel }),
+        () =>
+          invoke<CsvImportReport>("import_json", {
+            connectionId,
+            req,
+            onProgress: channel,
+            ...(expectedTarget ? { expectedTarget } : {}),
+          }),
         (r) => ({
           durationMs: r.durationMs,
           affected: r.rowsImported,
@@ -1342,23 +1728,157 @@ export const ipc = {
     /** The driver's dump / restore binaries found on this Mac, newest version first per tool. */
     binaries: (driver: Driver) => invoke<DumpBinary[]>("backup_list_binaries", { driver }),
     /** Server version and databases, through an open connection or a temporary one. */
-    inspectTarget: (profileId: string) =>
-      invoke<BackupTarget>("backup_inspect_target", { profileId }),
-    /** What a restore file holds (by its first bytes). */
-    inspectFile: (path: string) => invoke<RestoreFileInfo>("backup_inspect_file", { path }),
-    run: async (req: BackupJobRequest, onEvent: (e: BackupEvent) => void) =>
-      invoke<BackupJobResult>("backup_run", {
+    inspectTarget: (profileId: string, approvedConnectionStamp?: string) =>
+      invoke<BackupTarget>("backup_inspect_target", {
+        profileId,
+        ...(approvedConnectionStamp === undefined ? {} : { approvedConnectionStamp }),
+      }),
+    /** Tables and views in one selected database, inspected through a temporary profile session. */
+    inspectDatabaseTables: (
+      profileId: string,
+      database: string,
+      approvedConnectionStamp?: string,
+    ) =>
+      invoke<TableSummary[]>("backup_inspect_database_tables", {
+        profileId,
+        database,
+        ...(approvedConnectionStamp === undefined ? {} : { approvedConnectionStamp }),
+      }),
+    /** Table requirements and partition-family pairs inspected for Sync Database. */
+    inspectDatabaseDependencies: (profileId: string, database: string) =>
+      invoke<[string, string, string, string, "requires" | "partition" | "viewUnsupported"][]>(
+        "backup_inspect_database_dependencies",
+        { profileId, database },
+      ),
+    /** Finds references from retained MySQL tables into the objects being replaced. */
+    checkMysqlReplaceForeignKeys: (
+      profileId: string,
+      database: string,
+      incomingTables: string[],
+      approvedConnectionStamp: string,
+    ) =>
+      invoke<[string, string, string, string, "requires"][]>(
+        "backup_check_mysql_replace_foreign_keys",
+        { profileId, database, incomingTables, approvedConnectionStamp },
+      ),
+    /** Private temporary path used to stage a Sync Database dump. */
+    syncTempPath: (driver: Driver) => invoke<string>("backup_sync_temp_path", { driver }),
+    /** Removes only a dump created in Tabler's private Sync temp folder. */
+    cleanupSyncDump: (path: string) => invoke<void>("backup_cleanup_sync_dump", { path }),
+    /** Detect the format of Tabler's own temporary Sync dump. */
+    inspectSyncDump: (path: string) => invoke<RestoreFileInfo>("backup_inspect_file", { path }),
+    /** The dump's format and identity for reviewing and preparing a Restore. */
+    inspectFile: inspectRestoreSource,
+    /** Pin the reviewed files before the Restore makes any database changes. */
+    prepareRestoreSources,
+    releaseRestoreSources: (preparationId: string) => releaseRestoreSources(preparationId),
+    /** The backend's opaque identity for the connection a Sync schedule approves. */
+    syncProfileStamp: (profileId: string, expectedUpdatedAt?: string) =>
+      invoke<string>("backup_sync_profile_stamp", {
+        profileId,
+        ...(expectedUpdatedAt === undefined ? {} : { expectedUpdatedAt }),
+      }),
+    /** Verify both saved Sync routes and compare their server endpoints. */
+    syncConnections: (request: {
+      sourceProfileId: string;
+      targetProfileId: string;
+      sourceUpdatedAt?: string;
+      targetUpdatedAt?: string;
+      approvedSourceStamp?: string;
+      approvedTargetStamp?: string;
+    }) =>
+      invoke<[sameServer: boolean, sourceStamp: string, targetStamp: string]>(
+        "backup_sync_connections",
+        request,
+      ),
+    /** Hold the destination across Create Database and Restore in the same workflow. */
+    reserveRestore: (
+      profileId: string,
+      database: string,
+      wholeProfile: boolean,
+      expectedUpdatedAt?: string,
+      approvedConnectionStamp?: string,
+      syncSource?: SyncRestoreSource,
+    ) =>
+      invoke<string>("backup_reserve_restore", {
+        profileId,
+        database,
+        wholeProfile,
+        ...(expectedUpdatedAt === undefined ? {} : { expectedUpdatedAt }),
+        ...(approvedConnectionStamp === undefined ? {} : { approvedConnectionStamp }),
+        ...(syncSource === undefined ? {} : { syncSource }),
+      }),
+    releaseRestore: (reservationId: string) =>
+      invoke<void>("backup_release_restore", { reservationId }),
+    /** Live sessions on the Restore target's server, including connections opened from aliases. */
+    restoreConnections: (profileId: string, database: string, reservationId?: string) =>
+      invoke<string[]>("backup_restore_connections", {
+        profileId,
+        database,
+        ...(reservationId === undefined ? {} : { reservationId }),
+      }),
+    /** Restore exactly the prepared source matching the requested path. */
+    runPreparedRestore: async (
+      req: BackupJobRequest,
+      onEvent: (e: BackupEvent) => void,
+      reservationId: string | undefined,
+      preparationId: string,
+    ) =>
+      requireRestoreSourceSupport(
+        invoke<BackupJobResult>("backup_run_prepared_restore", {
+          req,
+          onEvent: await makeChannel<BackupEvent>(onEvent),
+          ...(reservationId === undefined ? {} : { reservationId }),
+          preparationId,
+        }),
+      ),
+    run: async (
+      req: BackupJobRequest,
+      onEvent: (e: BackupEvent) => void,
+      reservationId?: string,
+      approvedConnectionStamp?: string,
+      mysqlTableNames?: string[],
+    ) => {
+      const args = {
         req,
         onEvent: await makeChannel<BackupEvent>(onEvent),
-      }),
-    cancel: (jobId: string) => invoke<void>("backup_cancel", { jobId }),
+        ...(reservationId === undefined ? {} : { reservationId }),
+        ...(approvedConnectionStamp === undefined ? {} : { approvedConnectionStamp }),
+      };
+      if (mysqlTableNames === undefined) return invoke<BackupJobResult>("backup_run", args);
+      try {
+        return await invoke<BackupJobResult>("backup_run_mysql_tables", {
+          ...args,
+          mysqlTableNames,
+        });
+      } catch (error) {
+        const failure = toIpcError(error);
+        if (
+          failure.code === "INTERNAL" &&
+          failure.message === "Command backup_run_mysql_tables not found"
+        ) {
+          throw toIpcError({
+            code: "UNSUPPORTED",
+            message:
+              "Restart Tabler with the latest build before backing up selected MySQL tables.",
+          });
+        }
+        throw error;
+      }
+    },
+    cancel: (jobId: string, beforeStart = false) =>
+      invoke<void>("backup_cancel", { jobId, ...(beforeStart ? { beforeStart } : {}) }),
     /**
-     * SQLite: copies the profile's database file to `path`; resolves with its size. SQLite over
-     * SSH copies the local copy an open connection downloaded (the cached copy), or with `fresh`
-     * (and without an open connection) downloads the file from the SSH server first.
+     * SQLite: copies the saved source at the approved revision to `path` and returns its size.
+     * For SSH, `fresh: false` requires a matching cached copy. Other SSH requests download now.
      */
-    copySqlite: (profileId: string, path: string, fresh?: boolean) =>
-      invoke<number>("backup_copy_sqlite", { profileId, path, fresh: fresh ?? null }),
+    copySqlite: (profileId: string, path: string, expectedUpdatedAt: string, fresh?: boolean) =>
+      invoke<number>("backup_copy_sqlite", {
+        profileId,
+        path,
+        expectedUpdatedAt,
+        fresh: fresh ?? null,
+      }),
     /** "Install with Homebrew…": `brew install <formula>` in a new Terminal window. */
     installWithBrew: (formula: string) => invoke<void>("backup_install_with_brew", { formula }),
   },
@@ -1459,13 +1979,18 @@ export const ipc = {
     preview: (connectionId: string, req: ApplyRequest) =>
       invoke<string[]>("preview_changes", { connectionId, req }),
     /** A failure comes back in `ApplyResult.error` (reported to `onConnectionFailure` if fatal). */
-    apply: async (connectionId: string, req: ApplyRequest) => {
+    apply: async (connectionId: string, req: ApplyRequest, expectedSql?: string[]) => {
       // One transaction: a failure rolls every statement back.
       const result = await logged(
         connectionId,
         "data",
         () => described(`apply changes to ${tableName(req.table)}`),
-        () => invoke<ApplyResult>("apply_changes", { connectionId, req }),
+        () =>
+          invoke<ApplyResult>("apply_changes", {
+            connectionId,
+            req,
+            ...(expectedSql === undefined ? {} : { expectedSql }),
+          }),
         (r) =>
           r.sql.length === 0 && !r.error
             ? null
@@ -1487,13 +2012,20 @@ export const ipc = {
   workspace: {
     preview: (connectionId: string, groups: WorkspaceGroup[]) =>
       invoke<WorkspacePlan>("preview_workspace_changes", { connectionId, groups }),
-    /** A failure comes back in `WorkspaceResult.error` (reported to `onConnectionFailure` if fatal). */
-    apply: async (connectionId: string, groups: WorkspaceGroup[]) => {
+    /** An approved plan is compared again before any SQL runs. */
+    apply: async (connectionId: string, groups: WorkspaceGroup[], expectedPlan?: WorkspacePlan) => {
+      // Tauri may resend this payload over its fallback transport after the command already ran.
+      const requestId = crypto.randomUUID();
+      const request = { requestId, connectionId, groups };
       const result = await logged(
         connectionId,
         groups.every((g) => g.kind === "rows") ? "data" : "structure",
         () => described(`commit ${groups.length} pending change group(s)`),
-        () => invoke<WorkspaceResult>("apply_workspace_changes", { connectionId, groups }),
+        () =>
+          invoke<WorkspaceResult>(
+            "apply_workspace_changes",
+            expectedPlan === undefined ? request : { ...request, expectedPlan },
+          ),
         (r) => {
           const ran = r.groups.flatMap((g) => g.executed);
           const sql = ran.length > 0 ? ran : r.groups.flatMap((g) => g.sql);
@@ -1562,17 +2094,23 @@ export const ipc = {
         () => described(`load the item overview of ${schema}`),
         () => invoke<OverviewItem[]>("get_item_overview", { connectionId, schema }),
       ),
-    preview: (connectionId: string, op: ObjectOp) =>
-      invoke<DdlPlan>("preview_object_op", { connectionId, op }),
+    preview: (connectionId: string, op: ObjectOp, databaseTarget?: DatabaseTarget) =>
+      invoke<DdlPlan>("preview_object_op", { connectionId, op, databaseTarget }),
     /** A failure comes back in `DdlResult.error` (reported to `onConnectionFailure` if fatal). */
-    apply: async (connectionId: string, op: ObjectOp) => {
+    apply: async (
+      connectionId: string,
+      op: ObjectOp,
+      databaseTarget?: DatabaseTarget,
+      expectedPlan?: DdlPlan,
+    ) => {
       const request = () => described(`apply ${op.op}`);
       const since = traceClock();
       const result = await logged(
         connectionId,
         "structure",
         request,
-        () => invoke<DdlResult>("apply_object_op", { connectionId, op }),
+        () =>
+          invoke<DdlResult>("apply_object_op", { connectionId, op, databaseTarget, expectedPlan }),
         (r) => (r.executed.length > 0 ? executed(r.executed, { durationMs: r.durationMs }) : null),
       );
       if (result.error && !traceLoggedSince(connectionId, since))
@@ -1654,12 +2192,23 @@ export const ipc = {
     previewDdl: (connectionId: string, op: AdminDdl) =>
       invoke<string[]>("admin_preview_ddl", { connectionId, op }),
     /** A failure comes back in `AdminResult.error` (reported to `onConnectionFailure` if fatal). */
-    applyDdl: (connectionId: string, op: AdminDdl) =>
+    applyDdl: (
+      connectionId: string,
+      op: AdminDdl,
+      reservationId?: string,
+      expectedDatabase?: string,
+    ) =>
       loggedAdmin(
         connectionId,
         "admin_apply_ddl",
         () => described(`${ADMIN_DDL_TEXT[op.op]} ${op.name}`),
-        () => invoke<AdminResult>("admin_apply_ddl", { connectionId, op }),
+        () =>
+          invoke<AdminResult>("admin_apply_ddl", {
+            connectionId,
+            op,
+            ...(reservationId === undefined ? {} : { reservationId }),
+            ...(expectedDatabase === undefined ? {} : { expectedDatabase }),
+          }),
       ),
     /** Not logged: Running Queries refreshes every 2 s. */
     processes: (connectionId: string) =>
@@ -1676,17 +2225,30 @@ export const ipc = {
       ),
     users: (connectionId: string, includeNologin: boolean) =>
       invoke<UserSummary[]>("admin_list_users", { connectionId, includeNologin }),
-    user: (connectionId: string, user: UserRef) =>
-      invoke<UserDetail>("admin_get_user", { connectionId, user }),
+    user: (connectionId: string, user: UserRef, databaseTarget?: DatabaseTarget) =>
+      invoke<UserDetail>("admin_get_user", {
+        connectionId,
+        user,
+        ...(databaseTarget === undefined ? {} : { databaseTarget }),
+      }),
     /** The statements of `change`, passwords masked. */
-    previewUser: (connectionId: string, change: UserChange) =>
-      invoke<string[]>("admin_preview_user", { connectionId, change }),
-    applyUser: (connectionId: string, change: UserChange) =>
+    previewUser: (connectionId: string, change: UserChange, databaseTarget?: DatabaseTarget) =>
+      invoke<string[]>("admin_preview_user", {
+        connectionId,
+        change,
+        ...(databaseTarget === undefined ? {} : { databaseTarget }),
+      }),
+    applyUser: (connectionId: string, change: UserChange, databaseTarget?: DatabaseTarget) =>
       loggedAdmin(
         connectionId,
         "admin_apply_user",
         () => described(`apply user changes to ${userName(change)}`),
-        () => invoke<AdminResult>("admin_apply_user", { connectionId, change }),
+        () =>
+          invoke<AdminResult>("admin_apply_user", {
+            connectionId,
+            change,
+            ...(databaseTarget === undefined ? {} : { databaseTarget }),
+          }),
         change.password ? [change.password] : undefined,
       ),
   },
@@ -1696,10 +2258,18 @@ export const ipc = {
   deeplink: {
     /** The queued URLs and files, oldest first (each is handed out once). */
     takePending: () => invoke<OpenRequest[]>("take_pending_opens"),
+    /** Finds the current local SQLite profile for an OS-opened database. */
+    matchSqliteFileProfile: (path: string) =>
+      invoke<ConnectionProfile | null>("match_sqlite_file_profile", { path }),
+    /** Opens an existing SQLite backup using the workspace's usual file connection flow. */
+    openSqliteBackup: (path: string) => invoke<void>("open_sqlite_backup", { path }),
     /** Temporary profiles are deleted at the next start unless marked saved (`false`). */
     markTemporary: (profileId: string, temporary: boolean) =>
       invoke<void>("mark_temporary_profile", { profileId, temporary }),
     temporaryProfiles: () => invoke<string[]>("list_temporary_profiles"),
+    /** Removes the profile only while it is temporary and has no open connections. */
+    retireTemporary: (profileId: string) =>
+      invoke<boolean>("retire_temporary_profile", { profileId }),
   },
 
   // SQLite over SSH: the downloaded copy's changes go back to the server.
@@ -1709,7 +2279,7 @@ export const ipc = {
       invoke<SqliteSshSync>("sqlite_ssh_upload", { connectionId, force }),
   },
 
-  // Plugins ▸ Manage Plugins… (⌘L): the plugins in <app data>/Plugins and the native menu.
+  // Tools ▸ Manage Plugins… (⌘L): the plugins in <app data>/Plugins and the native menu.
   plugins: {
     list: () => invoke<PluginList>("plugins_list"),
     /** Install from Folder…: copies the folder in (replacing the same identifier). */

@@ -1,11 +1,15 @@
+import { coreDialect } from "@/features/drivers/catalog";
 import type {
+  DatabaseTarget,
   ErrorPayload,
+  PostgresReplayPath,
   QueryEvent,
   ResultColumn,
   StatementResult,
   StatementSpan,
   Value,
 } from "@/lib/ipc";
+import type { OpenConnection } from "@/stores/connections";
 
 /**
  * Pure model of one `run_sql` call: statements, result sets and the overall status. Streamed
@@ -29,6 +33,8 @@ export interface StatementRun {
   error: ErrorPayload | null;
   /** Notices the statement raised, in arrival order (streamed while it runs). */
   notices?: RunNotice[];
+  /** The path this statement used when its PostgreSQL script controlled name resolution. */
+  postgresReplayPath?: PostgresReplayPath;
 }
 
 export interface ResultSetInfo {
@@ -46,6 +52,14 @@ export interface ResultSetInfo {
 
 export type RunStatus = "running" | "done" | "cancelled" | "error";
 
+export interface RunScope {
+  connection: OpenConnection;
+  schema: string | null;
+  databaseTarget: DatabaseTarget;
+  /** Set only for replay of a statement with an explicitly resolved namespace order. */
+  searchPath?: string[];
+}
+
 export interface RunState {
   /** The queryId passed to `run_sql`. */
   id: string;
@@ -53,6 +67,8 @@ export interface RunState {
   sql: string;
   /** UTF-16 offset of the submitted text in the editor document (selection / statement start). */
   baseOffset: number;
+  /** Destination actually used for this run, including the database of a maintenance session. */
+  scope?: RunScope;
   startedAt: number;
   finishedAt: number | null;
   totalMs: number | null;
@@ -77,6 +93,24 @@ export interface RunState {
    * to plain text). Their rows are buffered like the others; Messages lists them as text.
    */
   overflow?: ResultSetInfo[];
+}
+
+/** The origin of an export replay, or null when a path-changing script cannot be replayed safely. */
+export function replayScopeOf(
+  run: RunState | null,
+  statementIndex: number,
+): RunScope | null | undefined {
+  const scope = run?.scope;
+  const path = run?.statements.find((s) => s.index === statementIndex)?.postgresReplayPath;
+  if (path?.kind === "resolved" && scope) return { ...scope, searchPath: path.schemas };
+  if (
+    path ||
+    (scope &&
+      coreDialect(scope.connection.info.driver) === "postgres" &&
+      run?.sql.toLowerCase().includes("search_path"))
+  )
+    return null;
+  return scope;
 }
 
 /** Result sets that get a result tab / grid; the rest are listed as text in Messages. */
@@ -108,6 +142,31 @@ export function allResultSets(run: RunState): ResultSetInfo[] {
 export interface ResultSink {
   setColumns: (id: string, columns: ResultColumn[]) => void;
   append: (id: string, rows: Value[][]) => void;
+  rowCount: (id: string) => number;
+  drop: (id: string) => void;
+}
+
+/** A later set proves the earlier set ended. Only the canceled statement's tail is tentative. */
+function dropEmptyTails(run: RunState, indices: readonly number[], sink: ResultSink): RunState {
+  if (indices.length === 0) return run;
+  const cancelled = new Set(indices);
+  const last = new Map<number, ResultSetInfo>();
+  for (const set of allResultSets(run)) {
+    if (cancelled.has(set.statementIndex) && (last.get(set.statementIndex)?.set ?? -1) < set.set)
+      last.set(set.statementIndex, set);
+  }
+  const dropped = new Set<string>();
+  for (const set of last.values()) {
+    if (set.done || sink.rowCount(set.id) > 0) continue;
+    sink.drop(set.id);
+    dropped.add(set.id);
+  }
+  if (dropped.size === 0) return run;
+  return {
+    ...run,
+    results: run.results.filter((set) => !dropped.has(set.id)),
+    ...(run.overflow ? { overflow: run.overflow.filter((set) => !dropped.has(set.id)) } : {}),
+  };
 }
 
 export function resultId(runId: string, index: number, set: number): string {
@@ -179,9 +238,11 @@ function upsertStatement(
   return out;
 }
 
-/** The notices of a statement being replaced, for its replacement. */
-const keptNotices = (prev: StatementRun | undefined): Pick<StatementRun, "notices"> =>
-  prev?.notices ? { notices: prev.notices } : {};
+/** Metadata kept when an event replaces its statement. */
+const keptStatementContext = (prev: StatementRun | undefined) => ({
+  ...(prev?.notices && { notices: prev.notices }),
+  ...(prev?.postgresReplayPath && { postgresReplayPath: prev.postgresReplayPath }),
+});
 
 /** Appends a notice to statement `index` (a placeholder when it has not started yet). */
 function addNotice(run: RunState, index: number, notice: RunNotice): RunState {
@@ -194,6 +255,7 @@ function addNotice(run: RunState, index: number, notice: RunNotice): RunState {
       status: prev?.status ?? "running",
       result: prev?.result ?? null,
       error: prev?.error ?? null,
+      ...keptStatementContext(prev),
       notices: [...(prev?.notices ?? []), notice],
     })),
   };
@@ -214,17 +276,27 @@ function newSet(id: string, index: number, set: number, columns: ResultColumn[])
 function finishStatement(run: RunState, result: StatementResult, sink: ResultSink): RunState {
   const { index } = result;
   const failed = result.error !== null;
+  const cancelled = isCancelled(result.error);
   const statements = upsertStatement(run.statements, index, (prev) => ({
     index,
     sql: prev?.sql ?? result.sql,
     span: prev?.span ?? result.span,
-    status: failed ? (isCancelled(result.error) ? "cancelled" : "error") : "ok",
+    status: failed ? (cancelled ? "cancelled" : "error") : "ok",
     result,
     error: result.error,
-    ...keptNotices(prev),
+    ...keptStatementContext(prev),
   }));
   let next: RunState = { ...run, statements };
   let own = allResultSets(next).filter((r) => r.statementIndex === index);
+  if (
+    cancelled &&
+    own.reduce((total, set) => total + sink.rowCount(set.id), 0) >= result.rowCount
+  ) {
+    // A command reply can arrive before its final row events. Do not prune a set still owed rows.
+    const pruned = dropEmptyTails(next, [index], sink);
+    if (pruned !== next) own = allResultSets(pruned).filter((r) => r.statementIndex === index);
+    next = pruned;
+  }
   if (own.length === 0 && !failed && (result.kind === "rows" || result.kind === "explain")) {
     // A statement that produced no row events (e.g. zero rows) still gets an (empty) result tab.
     const id = resultId(run.id, index, 0);
@@ -260,7 +332,7 @@ export function applyEvent(
 ): RunState {
   switch (e.event) {
     case "started": {
-      const { index, sql, span } = e.data;
+      const { index, sql, span, postgresReplayPath } = e.data;
       return {
         ...run,
         statements: upsertStatement(run.statements, index, (prev) => ({
@@ -270,7 +342,8 @@ export function applyEvent(
           status: "running",
           result: null,
           error: null,
-          ...keptNotices(prev),
+          ...keptStatementContext(prev),
+          ...(postgresReplayPath && { postgresReplayPath }),
         })),
       };
     }
@@ -301,19 +374,21 @@ export function applyEvent(
       return finishStatement(run, e.data.result, sink);
     case "failed": {
       const { index, error } = e.data;
+      const cancelled = isCancelled(error);
+      const next = cancelled ? dropEmptyTails(run, [index], sink) : run;
       return {
-        ...run,
+        ...next,
         statements: upsertStatement(run.statements, index, (prev) => ({
           index,
           sql: prev?.sql ?? "",
           span: prev?.span ?? { start: 0, end: 0, line: 1 },
-          status: isCancelled(error) ? "cancelled" : "error",
+          status: cancelled ? "cancelled" : "error",
           result: prev?.result ?? null,
           error,
-          ...keptNotices(prev),
+          ...keptStatementContext(prev),
         })),
         ...mapSets(
-          run,
+          next,
           (r) => r.statementIndex === index,
           (r) => ({ ...r, done: true }),
         ),
@@ -328,15 +403,24 @@ export function applyEvent(
     case "done": {
       // A statement still "running" here never reported back; after Stop, it was the one stopped.
       const unfinished: StatementStatus = run.cancelling ? "cancelled" : "ok";
+      const next = run.cancelling
+        ? dropEmptyTails(
+            run,
+            run.statements
+              .filter((statement) => statement.status === "running")
+              .map((statement) => statement.index),
+            sink,
+          )
+        : run;
       const statements = run.statements.map((s) =>
         s.status === "running" ? { ...s, status: unfinished } : s,
       );
       const cancelled = statements.some((s) => s.status === "cancelled");
       return {
-        ...run,
+        ...next,
         statements,
         ...mapSets(
-          run,
+          next,
           (r) => !r.done,
           (r) => ({ ...r, done: true }),
         ),
@@ -350,18 +434,32 @@ export function applyEvent(
 }
 
 /** The `run_sql` command rejected (not connected, cancelled, internal error…). */
-export function failRun(run: RunState, error: ErrorPayload, now = Date.now()): RunState {
+export function failRun(
+  run: RunState,
+  error: ErrorPayload,
+  sink: ResultSink,
+  now = Date.now(),
+): RunState {
   if (run.status !== "running") return run;
   const cancelled = isCancelled(error);
+  const next = cancelled
+    ? dropEmptyTails(
+        run,
+        run.statements
+          .filter((statement) => statement.status === "running")
+          .map((statement) => statement.index),
+        sink,
+      )
+    : run;
   return {
-    ...run,
+    ...next,
     statements: run.statements.map((s) =>
       s.status === "running"
         ? { ...s, status: cancelled ? "cancelled" : "error", error: s.error ?? error }
         : s,
     ),
     ...mapSets(
-      run,
+      next,
       (r) => !r.done,
       (r) => ({ ...r, done: true }),
     ),

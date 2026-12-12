@@ -289,6 +289,76 @@ describe("result editability", () => {
     expect(sameTarget(a, targetFor(postsCols, POSTS, posts)!)).toBe(false);
   });
 
+  it.each<Partial<ColumnMeta>>([
+    { ordinal: 5 },
+    { dataType: "bigint" },
+    { kind: "bigInt" },
+    { baseType: "numeric" },
+    { arrayElemType: "text" },
+    { nullable: false },
+    { defaultExpr: "'unlisted'" },
+    { isGenerated: true },
+    { isAutoIncrement: true },
+    { isUnsigned: true },
+    { collation: "case_insensitive" },
+    { enumValues: ["pending", "verified"] },
+    { charMaxLen: 80 },
+    { numericPrecision: 10 },
+    { numericScale: 2 },
+    { extra: "DEFAULT_GENERATED on update CURRENT_TIMESTAMP" },
+  ])("refuses a staged target after mapped column metadata changes: %j", (change) => {
+    const cols = [col("id", [USERS, "id"]), col("mail", [USERS, "email"])];
+    const staged = targetFor(cols, USERS, users)!;
+    const fresh = targetFor(cols, USERS, {
+      ...users,
+      columns: users.columns.map((c) => (c.name === "email" ? { ...c, ...change } : c)),
+    })!;
+    expect(sameTarget(staged, fresh)).toBe(false);
+  });
+
+  it("refuses a changed key cast even when its name and result position are the same", () => {
+    const cols = [col("id", [USERS, "id"]), col("mail", [USERS, "email"])];
+    const staged = targetFor(cols, USERS, users)!;
+    const fresh = targetFor(cols, USERS, {
+      ...users,
+      columns: users.columns.map((c) => (c.name === "id" ? { ...c, dataType: "text" } : c)),
+    })!;
+    expect(sameTarget(staged, fresh)).toBe(false);
+  });
+
+  it("keeps the exact result column positions", () => {
+    const cols = [col("id", [USERS, "id"]), col("mail", [USERS, "email"]), col("expression")];
+    const staged = targetFor(cols, USERS, users)!;
+    const fresh = targetFor([cols[0]!, cols[2]!, cols[1]!], USERS, users)!;
+    expect(sameTarget(staged, fresh)).toBe(false);
+  });
+
+  it("keeps edits across cosmetic and unmapped changes and equivalent enum and base types", () => {
+    const cols = [col("id", [USERS, "id"]), col("mail", [USERS, "email"])];
+    const withEnum = {
+      ...users,
+      columns: users.columns.map((c) =>
+        c.name === "email" ? { ...c, enumValues: ["pending", "verified"] } : c,
+      ),
+    };
+    const staged = targetFor(cols, USERS, withEnum)!;
+    const fresh = targetFor(cols, USERS, {
+      ...withEnum,
+      rowEstimate: 50,
+      comment: "Renamed description",
+      columns: withEnum.columns
+        .map((c) => ({
+          ...c,
+          dataType: c.name === "name" ? "text" : c.dataType,
+          comment: "Catalog description",
+          baseType: null,
+          enumValues: c.enumValues?.slice() ?? null,
+        }))
+        .reverse(),
+    })!;
+    expect(sameTarget(staged, fresh)).toBe(true);
+  });
+
   it("builds grid columns: target columns editable with the table's traits", () => {
     const cols = [col("id", [USERS, "id"]), col("email", [USERS, "email"]), col("n")];
     cols.push(col("generated", [USERS, "generated"]));

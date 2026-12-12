@@ -33,6 +33,8 @@ pub enum UpdateCheck {
     /// A newer build is published.
     Available {
         version: String,
+        /// Identifies this signed package for the download and install requests.
+        offer_id: String,
         current_version: String,
         /// What changed, as plain text.
         notes: Option<String>,

@@ -3,6 +3,7 @@
 //! Also the "Command Line (IAM authentication)" password mode: [`run_password_command`], and the
 //! bootstrap CLI script run before connecting: [`run_bootstrap_script`].
 
+use std::borrow::Cow;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +16,9 @@ use crate::error::AppError;
 use crate::process::NoWindow as _;
 use crate::types::driver::ExtraSecret;
 use crate::types::profile::{ConnectionProfile, PasswordMode, SecretStatus};
+
+#[cfg(windows)]
+mod powershell_output;
 
 const SERVICE: &str = "tabler";
 
@@ -390,6 +394,9 @@ pub(crate) enum LoginShell {
     /// commands; `/S` makes it drop only the outer quotes and run the rest as typed.
     #[cfg(windows)]
     Cmd(String),
+    /// Windows PowerShell or PowerShell 7, with the user's profile loaded.
+    #[cfg(windows)]
+    PowerShell(String),
 }
 
 /// The user's login shell (`$SHELL`), else the platform's default one.
@@ -422,8 +429,11 @@ fn login_shell_from(shell: Option<&str>) -> LoginShell {
 fn login_shell_from(shell: Option<&str>) -> LoginShell {
     match shell {
         Some(shell) if is_existing_program(shell) => {
-            if is_cmd(shell) {
+            let name = program_stem(shell);
+            if name.eq_ignore_ascii_case("cmd") {
                 LoginShell::Cmd(shell.to_string())
+            } else if name.eq_ignore_ascii_case("powershell") || name.eq_ignore_ascii_case("pwsh") {
+                LoginShell::PowerShell(shell.to_string())
             } else {
                 LoginShell::Posix(shell.to_string())
             }
@@ -444,13 +454,12 @@ fn is_existing_program(path: &str) -> bool {
     path.is_absolute() && path.is_file()
 }
 
-/// Whether `shell` is cmd itself (a `$SHELL` naming it), which takes `/C`, not `-c`.
 #[cfg(windows)]
-fn is_cmd(shell: &str) -> bool {
+fn program_stem(shell: &str) -> &str {
     std::path::Path::new(shell)
         .file_stem()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("cmd"))
+        .unwrap_or(shell)
 }
 
 impl LoginShell {
@@ -459,7 +468,7 @@ impl LoginShell {
         match self {
             LoginShell::Posix(shell) => shell,
             #[cfg(windows)]
-            LoginShell::Cmd(cmd) => cmd,
+            LoginShell::Cmd(shell) | LoginShell::PowerShell(shell) => shell,
         }
     }
 
@@ -482,10 +491,59 @@ impl LoginShell {
                 // As typed: Rust would quote it again, and cmd does not undo that.
                 cmd.raw_arg(format!("/D /S /C \"{script}\""));
             }
+            #[cfg(windows)]
+            LoginShell::PowerShell(_) => {
+                configure_powershell_command(&mut cmd, script, true);
+            }
         }
         cmd.no_window();
         Ok(cmd)
     }
+}
+
+#[cfg(windows)]
+const POWERSHELL_SCRIPT_ENV: &str = "TABLER_INTERNAL_POWERSHELL_SCRIPT";
+
+#[cfg(windows)]
+fn encode_powershell_command(script: &str) -> String {
+    use base64::Engine as _;
+
+    let utf16le: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16le)
+}
+
+#[cfg(windows)]
+fn configure_powershell_command(
+    cmd: &mut tokio::process::Command,
+    script: &str,
+    load_profile: bool,
+) {
+    let profile_arg = if load_profile { "" } else { " -NoProfile" };
+    // Set the console code page before the chosen PowerShell starts. The child inherits the
+    // handles and receives the original script as its own -EncodedCommand, with its normal
+    // profile and command-line exit status semantics.
+    let launcher = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$start = [System.Diagnostics.ProcessStartInfo]::new()
+$start.FileName = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+$start.Arguments = '-NoLogo -NonInteractive{profile_arg} -EncodedCommand ' + $env:{POWERSHELL_SCRIPT_ENV}
+$start.UseShellExecute = $false
+$start.EnvironmentVariables.Remove('{POWERSHELL_SCRIPT_ENV}')
+$child = [System.Diagnostics.Process]::Start($start)
+$child.WaitForExit()
+exit $child.ExitCode
+"#
+    );
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+    ])
+    .arg(encode_powershell_command(&launcher))
+    .env(POWERSHELL_SCRIPT_ENV, encode_powershell_command(script));
 }
 
 /// The flags that make `shell` run a command: `-l -c` (a login shell, so the PATH and AWS profile
@@ -508,6 +566,21 @@ fn shorten(text: &str) -> String {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text.to_string(),
     }
+}
+
+fn shell_diagnostics<'a>(
+    shell: &LoginShell,
+    text: &'a str,
+    script: &str,
+    tail_was_cut: bool,
+) -> Cow<'a, str> {
+    #[cfg(windows)]
+    if matches!(shell, LoginShell::PowerShell(_)) {
+        return powershell_output::decode(text, script, tail_was_cut);
+    }
+    #[cfg(not(windows))]
+    let _ = (shell, script, tail_was_cut);
+    Cow::Borrowed(text)
 }
 
 /// The process group of a running password command: its shell and everything the shell started
@@ -620,8 +693,7 @@ async fn read_capped(mut pipe: impl tokio::io::AsyncRead + Unpin) -> (Vec<u8>, b
 }
 
 /// Runs the password command of a "Command Line (IAM authentication)" profile through the user's
-/// login shell (`$SHELL -l -c <command>`, so the PATH and AWS profile of their shell setup apply;
-/// see [`shell_flags`]; on Windows cmd unless `$SHELL` names a program, see [`login_shell_from`])
+/// login shell (see [`login_shell`]), so the PATH and AWS profile of their shell setup apply,
 /// with the app's environment, no stdin and a `timeout`, in a process group of its own that is
 /// killed when the shell ends or times out. The password is the last non-empty line of its
 /// output, trimmed (a login script that prints a greeting cannot corrupt it); it is never stored.
@@ -731,7 +803,8 @@ async fn run_captured(
             .and_then(Result::ok)
     };
     let stderr = drained(stderr).await.unwrap_or_default().0;
-    let stderr = shorten(&String::from_utf8_lossy(&stderr));
+    let stderr = String::from_utf8_lossy(&stderr);
+    let stderr = shorten(&shell_diagnostics(shell, &stderr, command, false));
     if !status.success() {
         let status = match status.code() {
             Some(code) => format!("exit status {code}"),
@@ -785,16 +858,20 @@ impl OutputFile {
 
     /// The last [`STDERR_LIMIT`] characters of what was written. Only the last [`TAIL_READ`] bytes
     /// of the file are read, whatever its size.
-    fn tail(&self) -> String {
+    fn tail(&self, shell: &LoginShell, script: &str) -> String {
         std::fs::File::open(&self.0)
-            .map(tail_of)
+            .map(|file| tail_of(file, shell, script))
             .unwrap_or_default()
     }
 }
 
 /// The last [`STDERR_LIMIT`] characters of `source`, from its last [`TAIL_READ`] bytes at most
 /// (`…` in front when text was left out).
-fn tail_of<R: std::io::Read + std::io::Seek>(mut source: R) -> String {
+fn tail_of<R: std::io::Read + std::io::Seek>(
+    mut source: R,
+    shell: &LoginShell,
+    script: &str,
+) -> String {
     use std::io::{Read as _, SeekFrom};
     let read = |source: &mut R| -> std::io::Result<(Vec<u8>, bool)> {
         let len = source.seek(SeekFrom::End(0))?;
@@ -816,6 +893,7 @@ fn tail_of<R: std::io::Read + std::io::Seek>(mut source: R) -> String {
         0
     };
     let text = String::from_utf8_lossy(&bytes[from..]);
+    let text = shell_diagnostics(shell, &text, script, cut_file);
     let text = text.trim();
     let skip = text.chars().count().saturating_sub(STDERR_LIMIT);
     let text = match text.char_indices().nth(skip) {
@@ -837,8 +915,8 @@ impl Drop for OutputFile {
     }
 }
 
-/// Runs a connection's bootstrap CLI script (b546) before connecting: `$SHELL -l -c <script>`
-/// (the login shell, as for password commands; see [`shell_flags`] and [`login_shell_from`])
+/// Runs a connection's bootstrap CLI script (b546) before connecting through the login shell,
+/// as for password commands (see [`login_shell`]),
 /// with `env` added, no stdin and a `timeout`, in a process group of its own. Its output (stdout
 /// and stderr) goes to a temporary file, so what it starts in the background (a proxy, a port
 /// forward) can keep running and writing after the script ends. A script that fails (non-zero
@@ -887,7 +965,7 @@ async fn run_bootstrap_script_in(
         Ok(status) => status,
         Err(_) => {
             group.kill();
-            let out = output.tail();
+            let out = output.tail(shell, script);
             return Err(AppError::Connect(format!(
                 "the bootstrap script did not finish within {}s{}",
                 timeout.as_secs(),
@@ -906,7 +984,7 @@ async fn run_bootstrap_script_in(
             Some(code) => format!("exit status {code}"),
             None => "killed by a signal".into(),
         };
-        let out = output.tail();
+        let out = output.tail(shell, script);
         return Err(AppError::Connect(if out.is_empty() {
             format!("the bootstrap script failed ({status})")
         } else {
@@ -1048,52 +1126,81 @@ mod tests {
 
     use super::*;
 
+    fn fixture_shell() -> LoginShell {
+        #[cfg(unix)]
+        {
+            LoginShell::Posix("/bin/sh".into())
+        }
+        #[cfg(windows)]
+        {
+            cmd()
+        }
+    }
+
     #[tokio::test]
     async fn password_command_output_is_the_password() {
+        let shell = fixture_shell();
         let t = PASSWORD_COMMAND_TIMEOUT;
+        #[cfg(unix)]
+        let (padded, last_line, pipe) = (
+            "printf '  tok3n-abc \\n'",
+            "printf 'Welcome\\n\\ns3cret\\n\\n'",
+            "X=from-var; printf '%s' \"$X\" | tr a-z A-Z",
+        );
+        #[cfg(windows)]
+        let (padded, last_line, pipe) = (
+            "echo(  tok3n-abc &rem",
+            "echo Welcome&echo(&echo s3cret&echo(",
+            r#"echo FROM-VAR|"%SystemRoot%\System32\findstr.exe" /x FROM-VAR"#,
+        );
         assert_eq!(
-            run_password_command("printf '  tok3n-abc \\n'", t)
-                .await
-                .unwrap(),
+            run_password_command_in(&shell, padded, t).await.unwrap(),
             "tok3n-abc"
         );
         // Login-script noise before the token is skipped; the last line wins.
         assert_eq!(
-            run_password_command("printf 'Welcome\\n\\ns3cret\\n\\n'", t)
-                .await
-                .unwrap(),
+            run_password_command_in(&shell, last_line, t).await.unwrap(),
             "s3cret"
         );
         // The shell's own syntax works (pipes, variables).
         assert_eq!(
-            run_password_command("X=from-var; printf '%s' \"$X\" | tr a-z A-Z", t)
-                .await
-                .unwrap(),
+            run_password_command_in(&shell, pipe, t).await.unwrap(),
             "FROM-VAR"
         );
     }
 
     #[tokio::test]
     async fn password_command_failures_carry_stderr() {
+        let shell = fixture_shell();
         let t = PASSWORD_COMMAND_TIMEOUT;
-        let err = run_password_command("printf 'token expired' >&2; exit 3", t)
+        #[cfg(unix)]
+        let (failed, empty, slow) = (
+            "printf 'token expired' >&2; exit 3",
+            "printf 'no creds' >&2",
+            "sleep 5; printf late",
+        );
+        #[cfg(windows)]
+        let (failed, empty, slow) = (
+            "echo token expired 1>&2&exit /b 3",
+            "echo no creds 1>&2",
+            r#""%SystemRoot%\System32\ping.exe" -n 6 127.0.0.1 >nul"#,
+        );
+        let err = run_password_command_in(&shell, failed, t)
             .await
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("exit status 3"), "{msg}");
         assert!(msg.contains("token expired"), "{msg}");
 
-        let err = run_password_command("printf 'no creds' >&2", t)
-            .await
-            .unwrap_err();
+        let err = run_password_command_in(&shell, empty, t).await.unwrap_err();
         assert!(err.to_string().contains("printed nothing"), "{err}");
         assert!(err.to_string().contains("no creds"), "{err}");
 
-        let err = run_password_command("   ", t).await.unwrap_err();
+        let err = run_password_command_in(&shell, "   ", t).await.unwrap_err();
         assert_eq!(err.code(), "INVALID_INPUT");
 
         let started = std::time::Instant::now();
-        let err = run_password_command("sleep 5; printf late", Duration::from_millis(300))
+        let err = run_password_command_in(&shell, slow, Duration::from_millis(300))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("did not finish"), "{err}");
@@ -1138,41 +1245,54 @@ mod tests {
         assert!(!alive(), "the sleep of the pipeline ({pid}) still runs");
     }
 
+    // The Windows job tests below exercise terminating and releasing a shell's children.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_background_job_neither_blocks_nor_outlives_the_command() {
         let started = std::time::Instant::now();
-        let out = run_password_command("sleep 30 & printf tok", PASSWORD_COMMAND_TIMEOUT)
-            .await
-            .unwrap();
+        let out = run_password_command_in(
+            &fixture_shell(),
+            "sleep 30 & printf tok",
+            PASSWORD_COMMAND_TIMEOUT,
+        )
+        .await
+        .unwrap();
         assert_eq!(out, "tok");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
     async fn bootstrap_scripts_run_before_connecting() {
+        let shell = fixture_shell();
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran");
-        // Multi-line scripts with the connection's variables.
-        let script = format!(
-            "set -e\nprintf '%s' \"$TABLER_CONNECTION\" > \"{}\"\necho done",
-            marker.display()
+        #[cfg(unix)]
+        let (script, failed) = (
+            "set -e\nprintf '%s' \"$TABLER_CONNECTION\" > \"$TABLER_TEST_MARKER\"\necho done",
+            "echo starting; echo 'proxy: port in use' >&2; exit 3",
         );
-        run_bootstrap_script(
-            &script,
-            &[("TABLER_CONNECTION", "prod".into())],
+        #[cfg(windows)]
+        let (script, failed) = (
+            r#"echo %TABLER_CONNECTION%>"%TABLER_TEST_MARKER%"&echo done"#,
+            "echo starting&echo proxy: port in use 1>&2&exit /b 3",
+        );
+        run_bootstrap_script_in(
+            &shell,
+            script,
+            &[
+                ("TABLER_CONNECTION", "prod".into()),
+                ("TABLER_TEST_MARKER", marker.to_string_lossy().into_owned()),
+            ],
             BOOTSTRAP_SCRIPT_TIMEOUT,
         )
         .await
         .unwrap();
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "prod");
+        let contents = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(contents.trim_end_matches(['\r', '\n']), "prod");
         // A failure aborts with the end of its output (stdout and stderr).
-        let err = run_bootstrap_script(
-            "echo starting; echo 'proxy: port in use' >&2; exit 3",
-            &[],
-            BOOTSTRAP_SCRIPT_TIMEOUT,
-        )
-        .await
-        .unwrap_err();
+        let err = run_bootstrap_script_in(&shell, failed, &[], BOOTSTRAP_SCRIPT_TIMEOUT)
+            .await
+            .unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("exit status 3") && msg.contains("proxy: port in use"),
@@ -1180,7 +1300,7 @@ mod tests {
         );
         assert!(msg.contains("starting"), "{msg}");
         // Empty: nothing runs.
-        run_bootstrap_script("  ", &[], BOOTSTRAP_SCRIPT_TIMEOUT)
+        run_bootstrap_script_in(&shell, "  ", &[], BOOTSTRAP_SCRIPT_TIMEOUT)
             .await
             .unwrap();
     }
@@ -1308,7 +1428,10 @@ mod tests {
     #[test]
     fn windows_takes_shell_only_when_it_names_a_program() {
         let cmd = cmd();
-        assert!(is_cmd(cmd.program()), "{cmd:?}");
+        assert!(
+            program_stem(cmd.program()).eq_ignore_ascii_case("cmd"),
+            "{cmd:?}"
+        );
         // Empty, Git Bash's MSYS path, a bare name, a file that is not there: cmd.
         for shell in ["", "  ", "/usr/bin/bash", "bash", r"C:\nowhere\bash.exe"] {
             assert_eq!(login_shell_from(Some(shell)), cmd, "{shell}");
@@ -1327,6 +1450,154 @@ mod tests {
         std::fs::write(&own, b"").unwrap();
         let own = own.to_string_lossy().into_owned();
         assert_eq!(login_shell_from(Some(&own)), LoginShell::Cmd(own.clone()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_recognizes_both_powershell_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["PowerShell.EXE", "pwsh.exe"] {
+            let path = dir.path().join(name);
+            let shell = path.to_str().unwrap();
+            assert_eq!(login_shell_from(Some(shell)), cmd());
+            std::fs::write(&path, b"").unwrap();
+            assert_eq!(
+                login_shell_from(Some(shell)),
+                LoginShell::PowerShell(shell.to_owned())
+            );
+        }
+        assert_eq!(login_shell_from(Some("pwsh.exe")), cmd());
+    }
+
+    #[cfg(windows)]
+    fn windows_powershell_fixture() -> std::path::PathBuf {
+        let system_root = std::env::var_os("SystemRoot").expect("Windows system root");
+        std::path::Path::new(&system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    }
+
+    #[cfg(windows)]
+    async fn powershell_fixture_output(
+        exe: &std::path::Path,
+        script: &str,
+    ) -> std::process::Output {
+        let mut child = tokio::process::Command::new(exe);
+        // Exercise the same launcher without loading the user's profile in the inner process.
+        configure_powershell_command(&mut child, script, false);
+        child
+            .no_window()
+            .env("TABLER_TEST_CONNECTION", "prod")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        tokio::time::timeout(PASSWORD_COMMAND_TIMEOUT, child.output())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_runs_multiline_commands_with_quotes_and_returns_exit_status() {
+        let exe = windows_powershell_fixture();
+        let script = format!(
+            r#"using namespace System.Text
+param([string]$label = $env:TABLER_TEST_CONNECTION)
+if ($env:{POWERSHELL_SCRIPT_ENV}) {{ exit 8 }}
+$token = 'tabler ''quote'' "value" & $money 🧪'
+[Console]::WriteLine($label + ': ' + $token)
+return
+exit 9
+"#
+        );
+        let out = powershell_fixture_output(&exe, &script).await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::str::from_utf8(&out.stdout).unwrap().trim(),
+            "prod: tabler 'quote' \"value\" & $money 🧪"
+        );
+
+        let script = "[Console]::Error.WriteLine('token expired 🧪')\nexit 7";
+        let out = powershell_fixture_output(&exe, script).await;
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(
+            std::str::from_utf8(&out.stderr).unwrap().trim(),
+            "token expired 🧪"
+        );
+
+        let out = powershell_fixture_output(
+            &exe,
+            r#"& "$env:SystemRoot\System32\cmd.exe" /d /c 'exit /b 7'"#,
+        )
+        .await;
+        assert_eq!(out.status.code(), Some(1));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_runs_a_script_longer_than_the_cmd_command_line_limit() {
+        let script = format!(
+            "# {}\n[Console]::WriteLine('long script ran')",
+            "x".repeat(9_500)
+        );
+        let out = powershell_fixture_output(&windows_powershell_fixture(), &script).await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::str::from_utf8(&out.stdout).unwrap().trim(),
+            "long script ran"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_failure_diagnostics_use_the_message_without_echoing_source() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let pwsh = std::env::split_paths(&path)
+            .map(|dir| dir.join("pwsh.exe"))
+            .find(|exe| exe.is_file());
+        for exe in std::iter::once(windows_powershell_fixture()).chain(pwsh) {
+            let shell = LoginShell::PowerShell(exe.to_string_lossy().into_owned());
+            let script = "[Console]::WriteLine('private fixture output')\n\
+                [Console]::Error.WriteLine('native diagnostic')\n\
+                Write-Error 'proxy déjà 雪 🧪 & <offline> : retry'\nexit 12";
+            let result = powershell_fixture_output(&exe, script).await;
+            assert_eq!(result.status.code(), Some(12));
+            assert_eq!(
+                std::str::from_utf8(&result.stdout).unwrap().trim(),
+                "private fixture output"
+            );
+            let stderr = std::str::from_utf8(&result.stderr).unwrap();
+            assert!(stderr.contains("#< CLIXML"), "{stderr}");
+            let message = shorten(&shell_diagnostics(&shell, stderr, script, false));
+            assert!(
+                message.contains("proxy déjà 雪 🧪 & <offline> : retry"),
+                "{message}"
+            );
+            assert!(message.contains("native diagnostic"), "{message}");
+            assert!(!message.contains("private fixture output"), "{message}");
+            assert!(!message.contains("#< CLIXML"), "{message}");
+
+            let script = "[Console]::WriteLine('starting bootstrap')\n\
+                throw 'bootstrap déjà 雪 🧪 & <offline>'";
+            let result = powershell_fixture_output(&exe, script).await;
+            assert_eq!(result.status.code(), Some(1));
+            let mut combined = result.stdout;
+            combined.extend_from_slice(&result.stderr);
+            let message = tail_of(std::io::Cursor::new(combined), &shell, script);
+            assert!(message.contains("starting bootstrap"), "{message}");
+            assert!(
+                message.contains("bootstrap déjà 雪 🧪 & <offline>"),
+                "{message}"
+            );
+            assert!(!message.contains("[Console]::WriteLine"), "{message}");
+            assert!(!message.contains("#< CLIXML"), "{message}");
+        }
     }
 
     #[cfg(windows)]
@@ -1455,13 +1726,14 @@ mod tests {
 
     #[test]
     fn the_tail_of_a_huge_output_reads_only_its_end() {
+        let shell = fixture_shell();
         // 40 GiB: reading it all (the old `fs::read`) would not finish.
         let mut source = Endless {
             len: 40 << 30,
             pos: 0,
             read: 0,
         };
-        let tail = tail_of(&mut source);
+        let tail = tail_of(&mut source, &shell, "");
         assert!(source.read <= TAIL_READ, "{} bytes read", source.read);
         assert!(tail.starts_with('…'), "{tail}");
         assert!(tail.ends_with("proxy: port in use"), "{tail}");
@@ -1469,20 +1741,21 @@ mod tests {
 
         // Short output is returned whole, trimmed, without the ellipsis.
         assert_eq!(
-            tail_of(std::io::Cursor::new(b"  one\ntwo \n\n")),
+            tail_of(std::io::Cursor::new(b"  one\ntwo \n\n"), &shell, ""),
             "one\ntwo"
         );
-        assert_eq!(tail_of(std::io::Cursor::new(b"")), "");
-        assert_eq!(tail_of(std::io::Cursor::new(b" \n ")), "");
+        assert_eq!(tail_of(std::io::Cursor::new(b""), &shell, ""), "");
+        assert_eq!(tail_of(std::io::Cursor::new(b" \n "), &shell, ""), "");
         // More than STDERR_LIMIT characters: the last ones, with the ellipsis.
         let long = format!("{}END", "x".repeat(2 * STDERR_LIMIT));
-        let tail = tail_of(std::io::Cursor::new(long.as_bytes()));
+        let tail = tail_of(std::io::Cursor::new(long.as_bytes()), &shell, "");
         assert_eq!(tail.chars().count(), STDERR_LIMIT + 1);
         assert!(tail.starts_with("…x") && tail.ends_with("xEND"), "{tail}");
     }
 
     #[test]
     fn a_tail_that_starts_inside_a_character_drops_it() {
+        let shell = fixture_shell();
         // 20000 two-byte characters and a byte: the read starts on the second byte of one.
         let text = format!("{}a", "é".repeat(20_000));
         assert_eq!(
@@ -1490,13 +1763,13 @@ mod tests {
             1,
             "the read must cut a character"
         );
-        let tail = tail_of(std::io::Cursor::new(text.as_bytes()));
+        let tail = tail_of(std::io::Cursor::new(text.as_bytes()), &shell, "");
         assert!(!tail.contains('\u{FFFD}'), "{tail}");
         assert!(tail.starts_with("…é") && tail.ends_with("éa"), "{tail}");
         // Four-byte characters, any alignment.
         for pad in 0..4 {
             let text = format!("{}{}", "z".repeat(pad), "\u{1F600}".repeat(10_000));
-            let tail = tail_of(std::io::Cursor::new(text.as_bytes()));
+            let tail = tail_of(std::io::Cursor::new(text.as_bytes()), &shell, "");
             assert!(!tail.contains('\u{FFFD}'), "pad {pad}: {tail}");
             assert_eq!(tail.chars().count(), STDERR_LIMIT + 1, "pad {pad}");
         }
@@ -1518,7 +1791,7 @@ mod tests {
         out.write_all(b"fatal: port in use\n").unwrap();
         out.flush().unwrap();
         let started = std::time::Instant::now();
-        let tail = output.tail();
+        let tail = output.tail(&fixture_shell(), "");
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "{:?}",
@@ -1543,13 +1816,32 @@ mod tests {
 
     #[tokio::test]
     async fn output_is_capped() {
+        let shell = fixture_shell();
         let t = PASSWORD_COMMAND_TIMEOUT;
-        let err = run_password_command("head -c 70000 /dev/zero | tr '\\0' a", t)
+        let dir = tempfile::tempdir().unwrap();
+        let stdout = dir.path().join("stdout.txt");
+        let stderr = dir.path().join("stderr.txt");
+        std::fs::write(&stdout, vec![b'a'; 70_000]).unwrap();
+        std::fs::write(&stderr, vec![b'e'; 200_000]).unwrap();
+        #[cfg(unix)]
+        let read = |path: &std::path::Path| {
+            format!(
+                "cat {}",
+                crate::backup::args::shell_quote(&path.to_string_lossy())
+            )
+        };
+        #[cfg(windows)]
+        let read = |path: &std::path::Path| format!("type \"{}\"", path.display());
+        let err = run_password_command_in(&shell, &read(&stdout), t)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("more than 64 KiB"), "{err}");
         // A flood on stderr is read (the command does not block on it) and shortened.
-        let err = run_password_command("head -c 200000 /dev/zero | tr '\\0' e >&2; exit 1", t)
+        #[cfg(unix)]
+        let command = format!("{} >&2; exit 1", read(&stderr));
+        #[cfg(windows)]
+        let command = format!("{} 1>&2&exit /b 1", read(&stderr));
+        let err = run_password_command_in(&shell, &command, t)
             .await
             .unwrap_err();
         let msg = err.to_string();

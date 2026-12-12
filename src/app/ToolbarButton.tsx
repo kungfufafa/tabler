@@ -112,6 +112,7 @@ export function ToolbarButton({
   label,
   action,
   onClick,
+  onPointerDown,
   disabled,
   disabledReason,
   pressed,
@@ -122,6 +123,7 @@ export function ToolbarButton({
   label: string;
   action: ActionId;
   onClick?: () => void;
+  onPointerDown?: ComponentProps<"button">["onPointerDown"];
   disabled?: boolean;
   disabledReason?: string;
   pressed?: boolean;
@@ -140,14 +142,25 @@ export function ToolbarButton({
       <Button
         variant="ghost"
         size="icon-sm"
+        data-action={action}
         aria-label={label}
         aria-pressed={pressed}
         disabled={disabled}
         onClick={onClick ?? (() => void actions.run(action))}
-        className={cn(TOOLBAR_BUTTON, text && "w-auto gap-1 px-2.5 text-xs font-medium", className)}
+        onPointerDown={onPointerDown}
+        className={cn(
+          TOOLBAR_BUTTON,
+          text &&
+            "w-auto gap-1 px-2.5 text-xs font-medium @max-3xl/toolbar:w-8 @max-3xl/toolbar:gap-0 @max-3xl/toolbar:px-0",
+          className,
+        )}
       >
         {children}
-        {text && <span data-slot="toolbar-text">{text}</span>}
+        {text && (
+          <span data-slot="toolbar-text" className="@max-3xl/toolbar:hidden">
+            {text}
+          </span>
+        )}
       </Button>
     </ToolbarTip>
   );

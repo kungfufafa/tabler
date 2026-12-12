@@ -221,16 +221,22 @@ pub struct SslOpts {
     skip_domain_validation: bool,
     accept_invalid_certs: bool,
     tls_hostname_override: Option<Cow<'static, str>>,
+    /// TABLER PATCH: override the DNS name sent in the TLS ClientHello independently of the
+    /// hostname used for certificate identity checks.
+    tls_sni_servername: Option<Cow<'static, str>>,
+    /// TABLER PATCH: an inclusive, continuous range of TLS protocol versions represented as
+    /// tenths (10 = TLS 1.0). Older versions are routed to the platform TLS connector.
+    tls_protocol_versions: Option<Vec<u16>>,
     /// TABLER PATCH: negotiate through the platform's TLS library (TLS 1.0 and up) instead of
     /// rustls (TLS 1.2 and up). Needs the `legacy-tls` feature; ignored without it.
     legacy_tls: bool,
 }
 
 impl SslOpts {
-    /// TABLER PATCH. Connect through the platform's TLS library (macOS Secure Transport) with
-    /// TLS 1.0 as the minimum version, for servers that offer nothing newer than TLS 1.0 / 1.1.
-    /// With the `legacy-tls` feature only (ignored otherwise). The client identity is not used:
-    /// Secure Transport takes PKCS#12 identities, not the PEM pair [`ClientIdentity`] holds.
+    /// TABLER PATCH. Connect through the platform's TLS library (Windows SChannel, macOS Secure
+    /// Transport, or OpenSSL) for TLS 1.0 / 1.1 servers. With the `legacy-tls` feature only
+    /// (ignored otherwise). The client identity is not used: the platform connector takes
+    /// PKCS#12 identities, not the PEM pair [`ClientIdentity`] holds.
     pub fn with_legacy_tls(mut self, legacy_tls: bool) -> Self {
         self.legacy_tls = legacy_tls;
         self
@@ -239,6 +245,17 @@ impl SslOpts {
     /// TABLER PATCH. See [`SslOpts::with_legacy_tls`].
     pub fn legacy_tls(&self) -> bool {
         self.legacy_tls
+    }
+
+    /// Restrict the handshake to the selected inclusive protocol range.
+    pub fn with_tls_protocol_versions(mut self, versions: Option<Vec<u16>>) -> Self {
+        self.tls_protocol_versions = versions;
+        self
+    }
+
+    /// Selected inclusive TLS protocol range, if the profile explicitly configured one.
+    pub fn tls_protocol_versions(&self) -> Option<&[u16]> {
+        self.tls_protocol_versions.as_deref()
     }
 
     #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
@@ -329,6 +346,16 @@ impl SslOpts {
         self
     }
 
+    /// Override the server name sent in the TLS ClientHello (SNI) without changing the hostname
+    /// used to verify the server certificate.
+    pub fn with_danger_tls_sni_servername<T: Into<Cow<'static, str>>>(
+        mut self,
+        servername: Option<T>,
+    ) -> Self {
+        self.tls_sni_servername = servername.map(Into::into);
+        self
+    }
+
     #[cfg(any(feature = "native-tls-tls", feature = "rustls-tls"))]
     pub fn client_identity(&self) -> Option<&ClientIdentity> {
         self.client_identity.as_ref()
@@ -352,6 +379,10 @@ impl SslOpts {
 
     pub fn tls_hostname_override(&self) -> Option<&str> {
         self.tls_hostname_override.as_deref()
+    }
+
+    pub fn tls_sni_servername(&self) -> Option<&str> {
+        self.tls_sni_servername.as_deref()
     }
 }
 

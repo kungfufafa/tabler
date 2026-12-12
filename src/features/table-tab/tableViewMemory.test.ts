@@ -44,6 +44,27 @@ describe("table view memory", () => {
     expect(recallColumnLayout("k")).toEqual(layout);
   });
 
+  it("merges column updates with a default order saved by another window", () => {
+    rememberColumnLayout("users", layout, 1);
+    expect(recallDefaultOrder("users")).toBe("none");
+    localStorage.setItem(
+      TABLE_VIEW_KEY,
+      JSON.stringify({
+        users: { columns: layout, order: "pkDesc", at: 2 },
+        tags: { columns: layout, at: 2 },
+      }),
+    );
+    const resized = { ...layout, widths: { name: 180 } };
+    rememberColumnLayout("users", resized, 3);
+
+    expect(recallDefaultOrder("users")).toBe("pkDesc");
+    expect(recallColumnLayout("tags")).toEqual(layout);
+    expect(JSON.parse(localStorage.getItem(TABLE_VIEW_KEY)!)).toEqual({
+      users: { columns: resized, order: "pkDesc", at: 3 },
+      tags: { columns: layout, at: 2 },
+    });
+  });
+
   it("drops invalid entries and the oldest beyond the cap", () => {
     localStorage.setItem(
       TABLE_VIEW_KEY,

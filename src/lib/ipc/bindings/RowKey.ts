@@ -4,4 +4,4 @@ import type { Value } from "./Value";
 /**
  * Identifies one existing row for UPDATE/DELETE/fetch_cell.
  */
-export type RowKey = { "kind": "pk", "value": { [key in string]: Value } } | { "kind": "rowid", "value": number } | { "kind": "allColumns", "value": { [key in string]: Value } };
+export type RowKey = { "kind": "pk", "value": { [key in string]: Value } } | { "kind": "rowid", "value": number | string } | { "kind": "allColumns", "value": { [key in string]: Value } };

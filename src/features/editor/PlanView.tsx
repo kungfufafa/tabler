@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { writeClipboard } from "@/features/datagrid/clipboard";
 import { formatDuration } from "@/lib/format/time";
 import { appliesPartially, useCaps } from "@/lib/caps";
+import { useUiText } from "@/lib/i18n/messages";
 import type { Dialect } from "@/lib/ipc";
 import type { PlanState } from "@/stores/queryTabs";
 import { useTabsStore } from "@/stores/tabs";
@@ -47,6 +48,7 @@ export function PlanView({
   /** Null: another engine's dialect (no core copy formats). */
   dialect: Dialect | null;
 }) {
+  const t = useUiText();
   const title = plan.mode === "analyze" ? "EXPLAIN ANALYZE" : "EXPLAIN";
   // Whether the session rolls an analyzed statement back: it runs in a transaction only where
   // the session's writes are all or nothing (`TxMode`).
@@ -90,7 +92,7 @@ export function PlanView({
           <QuietLoading aria-label="Explaining" />
         ) : plan.status === "cancelled" ? (
           <div className="text-warning p-3 text-xs">
-            {plan.error?.message ?? "The explain was canceled."}
+            {t(plan.error?.message ?? "The explain was canceled.")}
           </div>
         ) : plan.error ? (
           <div className="p-3">
@@ -107,6 +109,9 @@ export function PlanView({
           </pre>
         ) : plan.result ? (
           <StaticGrid
+            tabId={tabId}
+            gridId={plan.id}
+            connectionId={connectionId ?? null}
             columns={plan.result.columns}
             rows={plan.result.rows}
             label="Plan"

@@ -265,7 +265,7 @@ pub enum WorkspaceGroup {
 }
 
 /// What one group would run (`preview_workspace_changes`).
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct GroupPlan {
@@ -278,7 +278,7 @@ pub struct GroupPlan {
     pub error: Option<ErrorPayload>,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct WorkspacePlan {

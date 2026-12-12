@@ -3,7 +3,7 @@ import { profileToUrl } from "@/features/connections/url";
 import { writeClipboard } from "@/features/datagrid/clipboard";
 import { ipc, toIpcError, type ConnectionProfile } from "@/lib/ipc";
 import { getPrefs, setPref } from "@/stores/prefs";
-import { passwordSecret, passwordTitle, promptTarget } from "./guard";
+import { passwordSecret, passwordTitle, promptTarget, reportUnverifiedSafeMode } from "./guard";
 import { effectiveLevel, isPasswordLevel } from "./levels";
 import { requestSafetyPrompt } from "./store";
 
@@ -52,11 +52,12 @@ export async function confirmRevealPassword(profile: ConnectionProfile): Promise
   const level = effectiveLevel(profile.options.safeMode);
   if (!isPasswordLevel(level) && !getPrefs().safeModeTouchId) return true;
   const secret = await passwordSecret(profile);
+  if (!secret) return reportUnverifiedSafeMode(profile.id, "credential");
   return requestSafetyPrompt({
     kind: "password",
     secret,
     target,
-    title: passwordTitle(secret, target.name),
+    title: passwordTitle(secret, target.name, target.database),
     description: "Copy as URL includes the connection's password.",
     statements: [],
     confirmLabel: "Copy",

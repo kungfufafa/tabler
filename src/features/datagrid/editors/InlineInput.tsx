@@ -8,7 +8,7 @@ import { mergeDatePart, splitDatePart } from "@/lib/values";
 import type { GridColumn } from "../types";
 import type { EditorExit } from "./registry";
 import { commitTabSoon, isSaveKey } from "./saveKey";
-import { useGrabFocus, type CaretPlacement } from "./useGrabFocus";
+import { preserveDraftOnBlur, useGrabFocus, type CaretPlacement } from "./useGrabFocus";
 
 /** Single-line inline input (text, numbers, typed JSON) — with a calendar button for dates. */
 export function InlineInput({
@@ -16,6 +16,7 @@ export function InlineInput({
   text,
   error,
   caret,
+  readOnly = false,
   calendar,
   onTextChange,
   onCommit,
@@ -27,6 +28,7 @@ export function InlineInput({
   text: string;
   error: string | null;
   caret: CaretPlacement;
+  readOnly?: boolean;
   /** Shows the date picker (date / timestamp columns). */
   calendar?: boolean;
   onTextChange: (text: string) => void;
@@ -51,6 +53,7 @@ export function InlineInput({
       <input
         ref={ref}
         value={text}
+        readOnly={readOnly}
         title={error ?? undefined}
         aria-label={`Edit ${col.name}`}
         aria-invalid={error ? true : undefined}
@@ -60,7 +63,7 @@ export function InlineInput({
           if (e.nativeEvent.isComposing) return;
           if (isSaveKey(e.nativeEvent)) {
             e.preventDefault();
-            if ((onSave ? onSave() : onCommit("blur")) !== false) commitTabSoon();
+            if (!e.repeat) commitTabSoon(() => (onSave ? onSave() : onCommit("blur")));
           } else if (e.key === "Enter" && e.altKey) {
             e.preventDefault();
             const el = e.currentTarget;
@@ -76,8 +79,8 @@ export function InlineInput({
             onCancel();
           }
         }}
-        onBlur={() => {
-          if (!pickerOpen.current) onCommit("blur");
+        onBlur={(event) => {
+          if (!pickerOpen.current && !preserveDraftOnBlur(event)) onCommit("blur");
         }}
         spellCheck={false}
         autoComplete="off"
@@ -89,7 +92,7 @@ export function InlineInput({
           error ? "border-error" : "border-brand",
         )}
       />
-      {calendar && (
+      {calendar && !readOnly && (
         <DatePicker
           text={text}
           inputRef={ref}

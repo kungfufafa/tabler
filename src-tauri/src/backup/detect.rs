@@ -70,7 +70,15 @@ pub fn inspect_file(path: &Path) -> Result<RestoreFileInfo, AppError> {
     }
     let file = File::open(path)
         .map_err(|e| AppError::Io(format!("cannot open {}: {e}", path.display())))?;
-    let (kind, gzip) = detect_stream(file).map_err(|e| {
+    inspect_reader(path, meta.len(), file)
+}
+
+pub(super) fn inspect_reader(
+    path: &Path,
+    size: u64,
+    reader: impl Read,
+) -> Result<RestoreFileInfo, AppError> {
+    let (kind, gzip) = detect_stream(reader).map_err(|e| {
         AppError::InvalidInput(format!(
             "{} could not be read as a dump: {e}",
             path.display()
@@ -82,9 +90,10 @@ pub fn inspect_file(path: &Path) -> Result<RestoreFileInfo, AppError> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        size: meta.len(),
+        size,
         kind,
         gzip,
+        revision: None,
     })
 }
 
@@ -166,6 +175,7 @@ mod tests {
         assert!(!info.gzip);
         assert_eq!(info.name, "app.dump");
         assert_eq!(info.size, 8);
+        assert_eq!(info.revision, None);
         let gz_path = dir.path().join("app.sql.gz");
         std::fs::write(&gz_path, gz(b"CREATE TABLE t (id int);\n")).unwrap();
         let info = inspect_file(&gz_path).unwrap();

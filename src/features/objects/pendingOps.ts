@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { create } from "zustand";
+import { blockWhileCommitting } from "@/features/commit/store";
 import { routineItemKey, sequenceItemKey, tableItemKey } from "@/features/sidebar/groups";
 import { ipc, type ObjectOp, type RoutineRef, type TableRef } from "@/lib/ipc";
 
@@ -166,6 +167,11 @@ export function stageObjectOp(
 
 /** Takes one op out of the pending list (the sheet's ×). */
 export function unstageObjectOp(connectionId: string, id: string): void {
+  if (blockWhileCommitting(connectionId)) return;
+  removeObjectOp(connectionId, id);
+}
+
+function removeObjectOp(connectionId: string, id: string): void {
   setOps(connectionId, (ops) =>
     ops.some((o) => o.id === id) ? ops.filter((o) => o.id !== id) : ops,
   );
@@ -302,7 +308,7 @@ async function doneTargets(
 
 /** After the workspace commit applied `o`: it leaves the pending list. */
 export function settleCommittedOp(connectionId: string, o: PendingObjectOp): void {
-  unstageObjectOp(connectionId, o.id);
+  removeObjectOp(connectionId, o.id);
 }
 
 /**
@@ -328,7 +334,7 @@ export async function settleFailedOp(
   };
   const rest = withTargets(o.op, (key) => !done.has(key));
   if (opTargets(rest).length === 0) {
-    unstageObjectOp(connectionId, o.id);
+    removeObjectOp(connectionId, o.id);
     return committed;
   }
   let statements = o.statements;

@@ -47,7 +47,7 @@ Left → right, after the traffic-light inset:
    is open the pill reads "No connection" (muted). While reconnecting / lost, the pill shows that
    state (warning tint) — replaces the old banner's prominence, but keep the banner too.
 6. Right side: **Refresh** (⌘R), **Open Anything** (⌘P, magnifier icon), and the **panel toggles**:
-   left sidebar, bottom console (⇧⌘C), right sidebar (⇧⌘I) — three small "panel" icons in one
+   left sidebar, bottom console (⌃⌘C), right sidebar (⇧⌘I) — three small "panel" icons in one
    segmented group, highlighted when the panel is open.
    Everything is `data-tauri-drag-region` where empty. In the launcher (no workspace) the toolbar
    shows only the traffic-light inset, the title "Tabler" and nothing else.
@@ -89,10 +89,11 @@ Drag-to-reorder, middle-click close, context menu, dirty dot — keep everything
   tree with **collapsible section headers** (disclosure triangle, bold 11px, count): Recent,
   Pinned, Tables, Views, Materialized views — collapse state remembered per section. Rows are 22px,
   table icon + name; the row estimate shows muted on the right.
-- **History**: the query history list (today in the SQL editor's ⌘H sheet) as a sidebar list:
+- **History**: the query history list as a sidebar list, alongside the full History sheet opened
+  from the SQL editor's History button or More Query Actions menu:
   search, newest first, each entry = first line of SQL (monospace, truncated) + relative time;
   a click only selects the entry, a double-click (or ↩) opens it in a new SQL tab and never runs
-  it (running is Run in New Tab in the menu or ⌘↩ on the selected row). ⌘H still opens the sheet.
+  it (running is Run in New Tab in the menu or ⌘↩ on the selected row).
 - **Bottom bar** (32px, same height as the main bottom bar): a settings (⚙) menu button (show
   Recent / show row counts toggles), a `+` menu (New Table…, New Query), and the **schema picker**
   (PostgreSQL schemas / SQLite attached DBs) as a compact dropdown. The database is switched with
@@ -132,11 +133,13 @@ With nothing selected: "No row selected" centred.
 
 ### Bottom console
 
-The console log panel (⇧⌘C) docks under the main area across main + right sidebar width, as now.
+The console log panel (⌃⌘C) docks under the main area across main + right sidebar width, as now.
 
 ## 2. Flows
 
-1. **Launch → Welcome**: the launcher becomes a TablePlus-like welcome screen: a left column
+1. **Launch → previous workspaces** by default, like TablePlus. When there is no saved workspace,
+   the **At launch** preference can show the Welcome screen or open a chosen connection. The
+   Welcome screen has a left column
    (240px) with the app name, version and three actions (Create a new connection…, New connection
    from URL…, Import… disabled until B2), and the connection **list** on the right: search field
    (⌘F) on top, groups as collapsible headers, each connection a 44px row: a driver badge (rounded
@@ -182,16 +185,18 @@ audit" pass; the TablePlus behaviour is the target.
    cells (a faint row tint) and ⇧↓ selected a cell range in one column.
 2. **Delete / ⌫ delete the selected rows** (staged, red). Tabler cleared the cell and started
    editing it — the most misleading difference.
-3. **Typing does not edit.** Only ↩, F2 or a double-click start editing (Space toggles the row
+3. **Typing does not edit.** Only ↩, ⇥ or a double-click start editing (Space toggles the row
    details). Tabler started editing with the typed character, so a stray key changed data.
-4. **⌘C copies the selected rows** (TSV of the visible columns; "Copy Cell Value" is in the context
-   menu). Tabler copied the selected cells.
+4. **⌘C copies selected rows** as TSV of visible columns. **⇧⌘C copies selected cells** in the
+   rectangular cell range; Tabler now gives this action its TablePlus shortcut.
 5. **⌘V pastes rows as new rows** when the clipboard holds whole rows (as many fields as visible
-   columns); anything else pastes into the focused cell.
+   columns); narrower blocks paste from the focused cell. **⇧⌘V** pastes from the selected range's
+   top-left, never writes outside that range, and reports clipboard values that did not fit.
 6. **Bottom bar: "N of M rows selected"** when rows are selected.
-7. **Context menu in TablePlus order:** Open Row Details (␣), Copy, Copy Rows As ▸, Copy Cell
-   Value, Copy Column Name, Paste, Set Value ▸, Quick Filter ▸, Insert Row, Duplicate, Delete;
-   "Discard Changes" only on rows that have staged changes.
+7. **Context menu in TablePlus Windows 27.2 order:** Quick Look Editor, Set Value, Refresh, Paste,
+   Paste to Selected Cells, Add Row, Duplicate, Copy Rows / Copy Rows As, Copy Selected Cells /
+   Copy Selected Cells As, Copy All Column Values, Quick Filter, Import, Export Current Page,
+   Delete Rows.
 
 ### Tabs, sidebar, toolbar
 

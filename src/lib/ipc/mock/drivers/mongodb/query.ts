@@ -4,7 +4,7 @@ import type { FilterNode } from "../../../bindings/FilterNode";
 import type { SortSpec } from "../../../bindings/SortSpec";
 import type { Value } from "../../../bindings/Value";
 import { mockError } from "../../transport";
-import { MISSING, type Doc } from "./data";
+import { fieldValue, type Doc } from "./data";
 
 /**
  * What the mock server does with documents: compares values in MongoDB's type order, reads the
@@ -17,7 +17,7 @@ const isMissing = (v: Value | undefined): boolean =>
   v === undefined || (v.t === "other" && v.v.ty === "missing");
 
 /** A number the value holds (ints, doubles, longs, decimals); null for any other. */
-function numberOf(v: Value): number | null {
+export function numberOf(v: Value): number | null {
   switch (v.t) {
     case "int":
     case "float":
@@ -25,6 +25,8 @@ function numberOf(v: Value): number | null {
     case "bigInt":
     case "decimal":
       return Number(v.v);
+    case "other":
+      return v.v.ty === "numberInt" || v.v.ty === "numberLong" ? Number(v.v.text) : null;
     default:
       return null;
   }
@@ -180,7 +182,7 @@ export function filterMatches(doc: Doc, group: FilterGroup | null): boolean {
   const each = (node: FilterNode): boolean => {
     switch (node.kind) {
       case "condition":
-        return conditionMatches(doc[node.column] ?? MISSING, node);
+        return conditionMatches(fieldValue(doc, node.column), node);
       case "group":
         return filterMatches(doc, node);
       case "raw":
@@ -230,11 +232,12 @@ function litJson(v: Lit): unknown {
       return null;
     case "other": {
       const value = litValue(v);
-      return value.t === "other" && value.v.ty === "objectId"
-        ? { $oid: value.v.text }
-        : value.t === "timestampTz"
-          ? { $date: value.v }
-          : valueText(value);
+      if (value.t === "other") {
+        if (value.v.ty === "objectId") return { $oid: value.v.text };
+        if (value.v.ty === "numberInt" || value.v.ty === "numberLong")
+          return { [`$${value.v.ty}`]: value.v.text };
+      }
+      return value.t === "timestampTz" ? { $date: value.v } : valueText(value);
     }
   }
 }
@@ -277,6 +280,9 @@ export function litValue(v: Lit): Value {
           return { t: "timestampTz", v: new Date(s ?? Date.now()).toISOString() };
         case "$date":
           return { t: "timestampTz", v: new Date(wrapped(v)).toISOString() };
+        case "$numberInt":
+        case "$numberLong":
+          return { t: "other", v: { ty: v.name.slice(1), text: wrapped(v) } };
         case "NumberLong":
         case "Long":
           return Number.isSafeInteger(Number(s))
@@ -335,7 +341,7 @@ export function queryMatches(doc: Doc, query: Extract<Lit, { k: "doc" }>): boole
     }
     if (key.startsWith("$"))
       return mockError("UNSUPPORTED", `unsupported: the mock does not run ${key}`);
-    const cell = doc[key] ?? MISSING;
+    const cell = fieldValue(doc, key);
     const isOps =
       cond.k === "doc" && cond.entries.length > 0 && cond.entries.every(([k]) => k.startsWith("$"));
     if (!isOps) return fieldEquals(cell, cond);
@@ -399,7 +405,7 @@ export function sortDocs(docs: Doc[], sort: readonly SortSpec[]): Doc[] {
   ];
   return docs.slice().sort((a, b) => {
     for (const [k, dir] of keys) {
-      const c = compareValues(a[k] ?? MISSING, b[k] ?? MISSING);
+      const c = compareValues(fieldValue(a, k), fieldValue(b, k));
       if (c !== 0) return c * dir;
     }
     return 0;
@@ -433,6 +439,8 @@ export function valueJson(v: Value): string {
     case "json":
       return v.v;
     case "other":
+      if (v.v.ty === "numberInt" || v.v.ty === "numberLong")
+        return `{"$${v.v.ty}": ${JSON.stringify(v.v.text)}}`;
       return v.v.ty === "objectId" ? `{"$oid": ${JSON.stringify(v.v.text)}}` : v.v.text;
     default:
       return JSON.stringify(valueText(v));

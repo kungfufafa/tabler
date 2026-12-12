@@ -20,7 +20,6 @@ import {
   CircleMinus,
   CirclePlay,
   CircleSlash2,
-  ClipboardCopy,
   ClipboardPaste,
   ClipboardType,
   Columns2,
@@ -80,7 +79,6 @@ import {
   SquareChevronRight,
   SquareFunction,
   Sparkles,
-  SquareX,
   Table2,
   TableProperties,
   TextAlignStart,
@@ -93,8 +91,13 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
+import { databaseLabel } from "@/app/connectionLabels";
+import type { PendingFileConnectionChoice } from "@/features/deeplink/store";
+import type { ImportKind } from "@/features/import/store";
 import type {
+  ConnectionInfo,
   ConnectionProfile,
+  ConnectionTag,
   DatabaseInfo,
   Driver,
   RoutineKind,
@@ -194,6 +197,10 @@ export interface PaletteItem {
    * views). Shared by many items, so a partial query must not pull them all in.
    */
   tags?: string[];
+  /** A connection's environment tag, shown as a pill after the label. */
+  tag?: ConnectionTag;
+  /** A read-only connection: shown with a lock. */
+  readOnly?: boolean;
   /** Right-aligned muted text (row estimate, connection name, …). */
   meta?: string;
   /** What the object is ("table", "view", "schema", …), shown on the right in Open Anything. */
@@ -205,12 +212,18 @@ export interface PaletteItem {
   dirty?: boolean;
   /** The item reflects the current state (active tab, active connection, current theme). */
   current?: boolean;
+  /** Visible as status only until its operation settles. */
+  disabled?: boolean;
+  /** Revalidates a displayed destination before closing the palette. */
+  destinationAvailable?: () => boolean;
   /** May return a promise; rejections surface as a toast. */
-  run: () => unknown;
+  run: (choice?: PendingFileConnectionChoice | null) => unknown;
+  /** Takes the waiting SQL files at selection time, before the picker closes. */
+  acceptsWaitingSqlFiles?: boolean;
   /** What ↩ does, shown in the footer ("Open", "Connect", "Run", …). */
   verb: string;
   /** ⌘↩ / ⌘-click alternative, e.g. open a table in a new tab instead of the preview tab. */
-  runAlt?: () => void;
+  runAlt?: () => unknown;
   altLabel?: string;
   /**
    * Never recorded as recently used nor listed first as recent (destructive commands such as
@@ -629,7 +642,7 @@ export function tableItems(
   tables: readonly TableSummary[],
   ctx: {
     profileId: string;
-    open: (table: TableSummary, options: OpenTableOptions) => void;
+    open: (table: TableSummary, options: OpenTableOptions) => boolean | void;
     /** Several schemas are listed: each row shows its schema instead of the row estimate. */
     showSchema?: boolean;
   },
@@ -710,9 +723,31 @@ export function savedQueryItems(
     icon: { type: "action", icon: FileCode },
     run: () => ctx.open(q),
     verb: "Open",
-    runAlt: () => void ctx.run(q),
+    runAlt: () => ctx.run(q),
     altLabel: "Run",
   }));
+}
+
+/**
+ * What an open tab's right-hand meta names its connection: the connection's name, or
+ * "name / database" when more than one workspace of that profile is open (tabs of different
+ * databases of one server would look alike). Empty when only one connection is open.
+ */
+export function tabConnectionLabels(
+  conns: readonly Pick<
+    ConnectionInfo,
+    "connectionId" | "profileId" | "name" | "driver" | "currentDatabase"
+  >[],
+): Map<string, string> {
+  const perProfile = new Map<string, number>();
+  for (const c of conns) perProfile.set(c.profileId, (perProfile.get(c.profileId) ?? 0) + 1);
+  const labels = new Map<string, string>();
+  if (conns.length < 2) return labels;
+  for (const c of conns) {
+    const database = (perProfile.get(c.profileId) ?? 0) > 1 ? databaseLabel(c) : "";
+    labels.set(c.connectionId, database ? `${c.name} / ${database}` : c.name);
+  }
+  return labels;
 }
 
 export function tabItems(
@@ -722,7 +757,7 @@ export function tabItems(
     isDirty?: (tab: Tab) => boolean;
     /** Connection name for the right-hand meta; omitted when only one connection is open. */
     connectionName?: (connectionId: string) => string | null;
-    activate: (tab: Tab) => void;
+    activate: (tab: Tab) => boolean;
   },
 ): PaletteItem[] {
   return tabs.map((tab) => ({
@@ -747,10 +782,13 @@ export function connectionItems(
     openByProfile: ReadonlyMap<string, string>;
     /** Profiles with a connect in flight. */
     connecting?: ReadonlySet<string>;
+    /** A profile with open workspaces, all switching database or disconnecting. */
+    transitioning?: ReadonlyMap<string, string>;
     activeConnectionId: string | null;
-    summary: (p: ConnectionProfile) => string;
-    connect: (p: ConnectionProfile) => void;
-    switchTo: (connectionId: string) => void;
+    summary: (p: ConnectionProfile, connectionId: string | null) => string;
+    connect: (p: ConnectionProfile, choice?: PendingFileConnectionChoice | null) => void;
+    switchTo: (connectionId: string, choice?: PendingFileConnectionChoice | null) => boolean;
+    switchDestinationAvailable?: (connectionId: string) => boolean;
     /** The row's right-click menu (Open in New Window). */
     menu?: (p: ConnectionProfile) => PaletteMenuEntry[];
   },
@@ -758,14 +796,17 @@ export function connectionItems(
   return profiles.map((p) => {
     const connectionId = ctx.openByProfile.get(p.id) ?? null;
     const active = connectionId !== null && connectionId === ctx.activeConnectionId;
-    const pending = connectionId === null && (ctx.connecting?.has(p.id) ?? false);
+    const pending =
+      ctx.transitioning?.get(p.id) ?? (ctx.connecting?.has(p.id) ? "Connecting…" : null);
     const base = {
       key: `conn:${enc(p.id)}`,
       group: "connections",
       label: p.name,
-      detail: ctx.summary(p) || undefined,
+      detail: ctx.summary(p, connectionId) || undefined,
       keywords: [p.driver, p.group ?? "", p.database ?? "", p.host ?? ""].filter(Boolean),
       kind: "connection",
+      ...(p.options.tag ? { tag: p.options.tag } : {}),
+      ...(p.options.readOnly ? { readOnly: true } : {}),
       icon: { type: "connection", color: p.color, driver: p.driver },
       ...(ctx.menu ? { menu: ctx.menu(p) } : {}),
     } satisfies Partial<PaletteItem>;
@@ -774,12 +815,29 @@ export function connectionItems(
         ...base,
         meta: active ? undefined : "Connected",
         current: active,
-        run: () => ctx.switchTo(connectionId),
+        acceptsWaitingSqlFiles: true,
+        ...(ctx.switchDestinationAvailable && {
+          destinationAvailable: () => ctx.switchDestinationAvailable!(connectionId),
+        }),
+        run: (choice) =>
+          choice === undefined ? ctx.switchTo(connectionId) : ctx.switchTo(connectionId, choice),
         verb: "Switch",
       };
     // Already on its way: a second connect would open a duplicate session.
-    if (pending) return { ...base, meta: "Connecting…", run: () => {}, verb: "Connecting…" };
-    return { ...base, run: () => ctx.connect(p), verb: "Connect" };
+    if (pending)
+      return {
+        ...base,
+        meta: pending,
+        disabled: true,
+        run: () => false,
+        verb: pending,
+      };
+    return {
+      ...base,
+      acceptsWaitingSqlFiles: true,
+      run: (choice) => (choice === undefined ? ctx.connect(p) : ctx.connect(p, choice)),
+      verb: "Connect",
+    };
   });
 }
 
@@ -896,8 +954,7 @@ export function createItem(
 const ACTION_ICONS: Partial<Record<ActionId, LucideIcon>> = {
   "tab.new-query": Plus,
   "tab.close": X,
-  "tab.close-all": SquareX,
-  "tab.reopen": RotateCcw,
+  "tab.reopen-closed": RotateCcw,
   "tab.next": ChevronRight,
   "tab.prev": ChevronLeft,
   "palette.open": Search,
@@ -918,6 +975,7 @@ const ACTION_ICONS: Partial<Record<ActionId, LucideIcon>> = {
   "grid.discard": Eraser,
   "grid.filter": Funnel,
   "grid.columns": Columns3Cog,
+  "grid.jump-column": Search,
   "grid.new-row": Plus,
   "grid.delete-rows": Trash2,
   "grid.duplicate-row": CopyPlus,
@@ -929,9 +987,10 @@ const ACTION_ICONS: Partial<Record<ActionId, LucideIcon>> = {
   "grid.redo": Redo2,
   "grid.toggle-detail": PanelRightOpen,
   "grid.copy": Copy,
-  "grid.copy-as": ClipboardCopy,
+  "grid.copy-selected-cells": ClipboardType,
   "grid.copy-cell": ClipboardType,
   "grid.paste": ClipboardPaste,
+  "grid.paste-selected": ClipboardPaste,
   "query.run": Play,
   "query.run-current": CirclePlay,
   "query.cancel": Square,
@@ -972,6 +1031,10 @@ const ACTION_ICONS: Partial<Record<ActionId, LucideIcon>> = {
   "ui.prev-pane": ArrowLeftToLine,
   "backup.open": DatabaseBackup,
   "restore.open": ArchiveRestore,
+  "sync.open": DatabaseBackup,
+  "sync.schedules": History,
+  "sync.task-history": History,
+  "mcp.activity": Activity,
   "diagram.open": Network,
   "import.csv": FileUp,
   "import.json": FileJson,
@@ -1003,32 +1066,42 @@ export function isListedAction(id: ActionId): boolean {
 
 export interface ActionContext {
   hasConnection: boolean;
+  exportAvailable?: boolean;
+  importKinds?: readonly ImportKind[];
+  switchingDatabase?: boolean;
+  canReopenClosedTab?: boolean;
   tabCount: number;
-  closedCount: number;
+  history?: { back: boolean; forward: boolean };
 }
 
 /**
  * The tab actions' handlers are registered for the app's lifetime; hide them while they would do
- * nothing (no tab to close, nothing to reopen, no connection for a new query).
+ * nothing (no tab to close, no ready connection for a new query).
  */
 export function actionApplies(id: ActionId, ctx: ActionContext): boolean {
   switch (id) {
     case "tab.new-query":
-      return ctx.hasConnection;
+      return ctx.hasConnection && !ctx.switchingDatabase;
     // Without a table or result tab, ⇧⌘E exports several tables of the current schema.
     case "export.open":
+      return ctx.exportAvailable === true;
     case "import.csv":
+      return ctx.importKinds?.includes("csv") === true;
     case "import.json":
+      return ctx.importKinds?.includes("json") === true;
     case "import.sql":
-      return ctx.hasConnection;
+      return ctx.importKinds?.includes("sql") === true;
     case "tab.close":
-    case "tab.close-all":
       return ctx.tabCount > 0;
+    case "tab.reopen-closed":
+      return ctx.canReopenClosedTab === true;
     case "tab.next":
     case "tab.prev":
       return ctx.tabCount > 1;
-    case "tab.reopen":
-      return ctx.closedCount > 0;
+    case "tab.back":
+      return ctx.history?.back === true;
+    case "tab.forward":
+      return ctx.history?.forward === true;
     default:
       return true;
   }

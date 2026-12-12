@@ -734,6 +734,26 @@ impl DbSession for CassandraSession {
         ))
     }
 
+    async fn table_meta_at_verified_database(
+        &self,
+        table: &TableRef,
+        database: Option<&str>,
+    ) -> Result<TableMeta, AppError> {
+        if table
+            .schema
+            .as_deref()
+            .is_some_and(|schema| !schema.is_empty())
+        {
+            return self.table_meta(table).await;
+        }
+        // The editor can run USE after verification. Keep metadata and the subsequent row
+        // lookup bound to the verified keyspace rather than the session's new default.
+        let keyspace = database
+            .ok_or_else(|| AppError::InvalidInput("Cassandra: choose a keyspace first".into()))?;
+        self.table_meta(&TableRef::new(Some(keyspace), &table.name))
+            .await
+    }
+
     async fn view_definition(&self, table: &TableRef) -> Result<Option<String>, AppError> {
         let meta = self.table_meta(table).await?;
         Ok((meta.kind == TableKind::MaterializedView)

@@ -50,7 +50,9 @@ export function announceFileDone(notice: DoneNotice, background?: boolean): void
   );
   const { path } = notice;
   if (path !== null && getPrefs().exportRevealPopup) {
-    useDoneStore.setState({ shown: notice, last: notice });
+    // Each completion has its own popup even if two exports return the same title and path.
+    const popup = { ...notice };
+    useDoneStore.setState({ shown: popup, last: popup });
     return;
   }
   toast.success(notice.title, {

@@ -37,7 +37,13 @@ import {
   type RefreshMode,
 } from "./model";
 import { chartMapping } from "./results";
-import { runKey, updateObject, updateObjects, useMetricsStore } from "./store";
+import {
+  boardRuntime,
+  updateObject,
+  updateObjects,
+  useMetricsStore,
+  type BoardScope,
+} from "./store";
 
 const FIRST = "\u0000first";
 const SLOTS = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -253,7 +259,7 @@ function SwatchRow({
  * and the objects it refreshes.
  */
 export function Inspector({
-  boardId,
+  scope,
   object,
   objects,
   dialect,
@@ -262,7 +268,7 @@ export function Inspector({
   onDelete,
   onClose,
 }: {
-  boardId: string;
+  scope: BoardScope;
   object: BoardObject;
   objects: readonly BoardObject[];
   dialect: Dialect;
@@ -271,7 +277,9 @@ export function Inspector({
   onDelete: () => void;
   onClose: () => void;
 }) {
-  const result = useMetricsStore((s) => s.runs[runKey(boardId, object.id)]?.result ?? null);
+  const { boardId } = scope;
+  const run = useMetricsStore((s) => boardRuntime(s, scope).runs[object.id]);
+  const result = run?.result ?? null;
   const set = (patch: Partial<BoardObject>) => updateObject(boardId, object.id, patch);
   const info = KIND_INFO[object.kind];
   const columns = result?.columns ?? [];
@@ -626,7 +634,9 @@ export function Inspector({
             variant="outline"
             title={`${object.kind === "button" ? "Click" : "Run"} (${formatCombo("Mod+Enter")})`}
             onClick={onRun}
-            disabled={object.sql.trim() === ""}
+            disabled={
+              object.sql.trim() === "" || (object.kind === "button" && run?.status === "running")
+            }
           >
             <Play />
             {object.kind === "button" ? "Click" : "Run"}

@@ -1,6 +1,7 @@
 import { Copy, FileDown, FileUp, Pencil, Plus, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
 import { toast } from "sonner";
+import { create } from "zustand";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -12,6 +13,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { NativePromptOwner } from "@/features/dialogs/nativePromptOwner";
 import {
   NumberField,
   SectionShell,
@@ -20,7 +22,8 @@ import {
   SettingRow,
 } from "@/features/settings/controls";
 import { useSystemDark } from "@/hooks/useTheme";
-import { setPref, usePrefs, EDITOR_FONT_SIZE_RANGE } from "@/stores/prefs";
+import { capturePickerFocus } from "@/lib/pickerFocus";
+import { DEFAULT_PREFS, EDITOR_FONT_SIZE_RANGE, setPref, usePrefs } from "@/stores/prefs";
 import { isThemePref, useUiStore, type ThemePref } from "@/stores/ui";
 import {
   DEFAULT_EDITOR_LINE_HEIGHT,
@@ -45,6 +48,7 @@ import { gridRowHeight, paddingPreset } from "./gridMetrics";
 import { EditorPreview, GridPreview } from "./previews";
 import { resolveSelection, type ThemeSelection } from "./selection";
 import {
+  CUSTOM_THEME_LIMIT_ERROR,
   deleteCustomTheme,
   exportThemeToFile,
   importThemeFromFile,
@@ -173,18 +177,57 @@ function ThemeSelect() {
   );
 }
 
-type EditorState = { title: string; draft: ThemeDraft; editing: string | null } | null;
+type EditorState = {
+  title: string;
+  draft: ThemeDraft;
+  editing: string | null;
+  restoreFocus: () => void;
+} | null;
+
+// Appearance can be unmounted while its native picker or file I/O is still running.
+const useThemeFilePending = create<boolean>(() => false);
+
+async function runThemeFileAction(
+  opener: HTMLElement,
+  action: () => Promise<void>,
+  trackPrompt: (() => () => void) | null,
+): Promise<void> {
+  if (useThemeFilePending.getState()) return;
+  const restoreFocus = capturePickerFocus(opener, opener.closest('[role="dialog"]'));
+  // An OS picker has no DOM dialog for Settings to detect before following another window's request.
+  const releasePrompt = trackPrompt?.();
+  useThemeFilePending.setState(true);
+  try {
+    await action();
+  } finally {
+    useThemeFilePending.setState(false);
+    releasePrompt?.();
+    restoreFocus();
+  }
+}
 
 /** Settings ▸ Appearance ▸ Theme: the choice, and New / Import / Edit / Duplicate / Export / Delete. */
 function ThemeGroup({ selection }: { selection: ThemeSelection }) {
   const customs = useThemes((s) => s.themes);
   const [editor, setEditor] = useState<EditorState>(null);
+  const filePending = useThemeFilePending();
+  const trackPrompt = useContext(NativePromptOwner);
   const colorOverrides = usePrefs((p) => p.colorOverrides);
   const custom = selection.custom;
   const label = themeLabel(selection.key as ThemePref, customs);
 
-  const edit = (draft: ThemeDraft, title: string, editing: string | null) =>
-    setEditor({ draft, title, editing });
+  const edit = (
+    opener: HTMLButtonElement,
+    draft: ThemeDraft,
+    title: string,
+    editing: string | null,
+  ) =>
+    setEditor({
+      draft,
+      title,
+      editing,
+      restoreFocus: capturePickerFocus(opener, opener.closest('[role="dialog"]')),
+    });
 
   const onImport = async () => {
     try {
@@ -222,11 +265,18 @@ function ThemeGroup({ selection }: { selection: ThemeSelection }) {
         <Button
           variant="outline"
           size="xs"
-          onClick={() => edit(newThemeDraft(), "New Theme", null)}
+          onClick={(event) => edit(event.currentTarget, newThemeDraft(), "New Theme", null)}
         >
           <Plus /> New Theme…
         </Button>
-        <Button variant="outline" size="xs" onClick={() => void onImport()}>
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          aria-disabled={filePending}
+          className="aria-disabled:opacity-50"
+          onClick={(event) => void runThemeFileAction(event.currentTarget, onImport, trackPrompt)}
+        >
           <FileUp /> Import Theme…
         </Button>
         <span className="bg-border mx-1 h-4 w-px" aria-hidden />
@@ -234,10 +284,11 @@ function ThemeGroup({ selection }: { selection: ThemeSelection }) {
           variant="outline"
           size="xs"
           disabled={!custom}
-          onClick={() =>
+          onClick={(event) =>
             custom &&
             edit(
-              { name: custom.name, base: custom.base, tokens: selection.tokens },
+              event.currentTarget,
+              { name: custom.name, base: custom.base, tokens: custom.tokens },
               `Edit “${custom.name}”`,
               custom.id,
             )
@@ -248,8 +299,9 @@ function ThemeGroup({ selection }: { selection: ThemeSelection }) {
         <Button
           variant="outline"
           size="xs"
-          onClick={() =>
+          onClick={(event) =>
             edit(
+              event.currentTarget,
               draftFromSelection(selection, colorOverrides[selection.key], label),
               "Duplicate Theme",
               null,
@@ -258,7 +310,14 @@ function ThemeGroup({ selection }: { selection: ThemeSelection }) {
         >
           <Copy /> Duplicate…
         </Button>
-        <Button variant="outline" size="xs" onClick={() => void onExport()}>
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          aria-disabled={filePending}
+          className="aria-disabled:opacity-50"
+          onClick={(event) => void runThemeFileAction(event.currentTarget, onExport, trackPrompt)}
+        >
           <FileDown /> Export Theme…
         </Button>
         <Button
@@ -281,10 +340,13 @@ function ThemeGroup({ selection }: { selection: ThemeSelection }) {
           title={editor.title}
           initial={editor.draft}
           onClose={() => setEditor(null)}
+          restoreFocus={editor.restoreFocus}
           onSave={(draft) => {
-            if (editor.editing) saveThemeEdit(editor.editing, draft);
-            else saveNewTheme(draft);
-            setEditor(null);
+            if (editor.editing) {
+              saveThemeEdit(editor.editing, draft);
+              return null;
+            }
+            return saveNewTheme(draft) ? null : CUSTOM_THEME_LIMIT_ERROR;
           }}
         />
       )}
@@ -497,6 +559,7 @@ function ResetRow({ selection }: { selection: ThemeSelection }) {
         size="xs"
         onClick={() => {
           setPref("editorFontFamily", "");
+          setPref("editorFontSize", DEFAULT_PREFS.editorFontSize);
           setPref("editorLineHeight", DEFAULT_EDITOR_LINE_HEIGHT);
           setPref("gridFontFamily", "");
           setPref("gridFontSize", DEFAULT_GRID_FONT_SIZE);

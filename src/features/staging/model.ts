@@ -1,3 +1,4 @@
+import { isMissing } from "@/features/documents/formats";
 import type { Value } from "@/lib/ipc";
 import { valuesEqual } from "@/lib/values";
 import {
@@ -57,23 +58,41 @@ function withChange(
  */
 function editedRow(
   cur: RowChange | undefined,
-  col: number,
+  col: CellEdit["col"],
   value: Value,
   original: Value[] | undefined,
+  columnName?: string,
 ): RowChange | undefined | null {
   if (cur?.status === "deleted") return null;
-  if (cur?.status === "inserted") {
-    const patch = new Map(cur.patch);
-    patch.set(col, value);
-    return { ...cur, patch, error: undefined };
+  const inserted = cur?.status === "inserted";
+  // A named-only patch is independent of the page's columns. Its first indexed edit takes
+  // its original values from the current page, which may have sampled more fields since.
+  const orig = cur?.patch.size ? (cur.original ?? original) : (original ?? cur?.original);
+  if (!inserted && !orig) return null;
+  const patch = new Map(cur?.patch);
+  let documentPatch = cur?.documentPatch;
+  if (typeof col === "string") {
+    const fields = new Map(documentPatch);
+    if (isMissing(value)) fields.delete(col);
+    else fields.set(col, value);
+    documentPatch = fields;
+  } else {
+    if (columnName !== undefined && documentPatch?.has(columnName)) {
+      const fields = new Map(documentPatch);
+      fields.delete(columnName);
+      documentPatch = fields;
+    }
+    if (inserted || !valuesEqual(value, orig?.[col] ?? { t: "null" })) patch.set(col, value);
+    else patch.delete(col);
   }
-  const orig = cur?.original ?? original;
-  if (!orig) return null;
-  const patch = new Map(cur?.patch ?? []);
-  if (valuesEqual(value, orig[col] ?? { t: "null" })) patch.delete(col);
-  else patch.set(col, value);
-  if (patch.size === 0) return undefined;
-  return { status: "updated", original: orig, patch, error: undefined };
+  if (!inserted && patch.size === 0 && !documentPatch?.size) return undefined;
+  return {
+    status: inserted ? "inserted" : "updated",
+    ...(orig && !inserted ? { original: orig } : {}),
+    patch,
+    ...(documentPatch?.size ? { documentPatch } : {}),
+    error: undefined,
+  };
 }
 
 /** Stages a cell edit. Reverting to the original value removes the patch entry. */
@@ -83,8 +102,9 @@ export function setCell(
   col: number,
   value: Value,
   original: Value[] | undefined,
+  columnName?: string,
 ): StagingState {
-  const next = editedRow(s.changes.get(rowKey), col, value, original);
+  const next = editedRow(s.changes.get(rowKey), col, value, original, columnName);
   if (next === null) return s;
   return withChange(s, rowKey, next);
 }
@@ -95,9 +115,9 @@ export function setCell(
  */
 export function setCells(s: StagingState, edits: readonly CellEdit[]): StagingState {
   const next = new Map<string, RowChange | undefined>();
-  for (const { rowKey, col, value, original } of edits) {
+  for (const { rowKey, col, value, original, columnName } of edits) {
     const cur = next.has(rowKey) ? next.get(rowKey) : s.changes.get(rowKey);
-    const edited = editedRow(cur, col, value, original);
+    const edited = editedRow(cur, col, value, original, columnName);
     if (edited === null) continue;
     next.set(rowKey, edited);
   }
@@ -148,7 +168,12 @@ export function deleteRows(
     } else if (cur?.status !== "deleted") {
       const orig = cur?.original ?? original;
       if (!orig) continue;
-      next.set(rowKey, { status: "deleted", original: orig, patch: cur?.patch ?? new Map() });
+      next.set(rowKey, {
+        status: "deleted",
+        original: orig,
+        patch: cur?.patch ?? new Map(),
+        ...(cur?.documentPatch ? { documentPatch: cur.documentPatch } : {}),
+      });
     }
   }
   return withChanges(s, next, insertOrder);
@@ -170,7 +195,7 @@ export function revertCell(s: StagingState, rowKey: string, col: number): Stagin
   if (!cur || cur.status !== "updated") return s;
   const patch = new Map(cur.patch);
   patch.delete(col);
-  return patch.size === 0
+  return patch.size === 0 && !cur.documentPatch?.size
     ? withChange(s, rowKey, undefined)
     : withChange(s, rowKey, { ...cur, patch });
 }
@@ -276,4 +301,23 @@ export function canRedo(s: StagingState): boolean {
 
 export function pendingCount(s: StagingState): number {
   return s.changes.size;
+}
+
+/** A sampled grid cell can display a value staged before its name became a column. */
+export function stagedColumnValue(
+  change: RowChange | undefined,
+  index: number,
+  name: string,
+): Value | undefined {
+  return change?.patch.get(index) ?? change?.documentPatch?.get(name);
+}
+
+/** Named-only document patches can survive a different sample of the same collection. */
+export function stagingUsesColumnPositions(s: StagingState): boolean {
+  const usesPositions = (change: RowChange | undefined) =>
+    change !== undefined && (change.status !== "updated" || change.patch.size > 0);
+  return (
+    [...s.changes.values()].some(usesPositions) ||
+    [...s.undo, ...s.redo].some((step) => step.rows.some(({ before }) => usesPositions(before)))
+  );
 }

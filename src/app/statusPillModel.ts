@@ -4,10 +4,7 @@ import type { OpenConnection } from "@/stores/connections";
 import { isTableTab, type Tab } from "@/stores/tabs";
 import { databaseLabel, serverLabel, TAG_STYLE } from "./connectionLabels";
 
-/**
- * How eagerly a segment gives up its width when the pill is too narrow: the middle parts (SSH /
- * TLS, connection name, database, schema) truncate first, the server and the visible object last.
- */
+/** Identifies each segment so the pill can prioritize connection identity in a small space. */
 export type SegmentRole =
   "state" | "server" | "transport" | "name" | "database" | "schema" | "object";
 

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-/** The tab whose title is being edited in place (Rename Tab…, or a double-click on a query tab). */
+/** The tab whose title is being edited in place (Rename Tab, or a double-click on a query tab). */
 export const useTabRenameStore = create<{ renamingId: string | null }>()(() => ({
   renamingId: null,
 }));

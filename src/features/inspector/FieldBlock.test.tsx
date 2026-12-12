@@ -1,12 +1,17 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { EditorSelection, EditorState } from "@codemirror/state";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { holdRestoreEdits, releaseRestoreEdits, resetCommitStore } from "@/features/commit/store";
 import { sortKeysStorageKey } from "@/features/datagrid/quicklook/jsonPrefs";
 import type { GridColumn } from "@/features/datagrid/types";
+import { CellDraftTableContext } from "@/features/datagrid/useDraftWork";
+import * as nativePrompt from "@/features/dialogs/nativePrompt";
 import { actions } from "@/features/palette/actions";
 import type { Value } from "@/lib/ipc";
 import { formatCombo } from "@/lib/keys/combo";
 import { KeyboardProvider } from "@/lib/keys/useShortcuts";
+import type { TableDraftTarget } from "@/stores/tabs";
 import { cmContent, cmDoc, cmType, cmView, polyfillLayout } from "./cmTestUtils";
 import { FieldBlock } from "./FieldBlock";
 
@@ -31,19 +36,26 @@ const col = (kind: GridColumn["kind"], extra: Partial<GridColumn> = {}): GridCol
   ...extra,
 });
 
-function mount(column: GridColumn, value: Value, onEdit?: (v: Value) => void) {
+function mount(
+  column: GridColumn,
+  value: Value,
+  onEdit?: (v: Value) => boolean | void,
+  target: TableDraftTarget | null = null,
+) {
   render(
     <KeyboardProvider>
-      <FieldBlock
-        col={column}
-        value={value}
-        rowKey="pk:1"
-        focused={false}
-        hidden={false}
-        changed={false}
-        onEdit={onEdit}
-        onViewCell={vi.fn()}
-      />
+      <CellDraftTableContext.Provider value={target}>
+        <FieldBlock
+          col={column}
+          value={value}
+          rowKey="pk:1"
+          focused={false}
+          hidden={false}
+          changed={false}
+          onEdit={onEdit}
+          onViewCell={vi.fn()}
+        />
+      </CellDraftTableContext.Provider>
     </KeyboardProvider>,
   );
   return screen.getByRole("textbox", { name: "doc" });
@@ -54,6 +66,34 @@ async function openMenu() {
   fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
   return screen.findByRole("menu");
 }
+
+it("prevents Details CodeMirror from accepting a transaction as Restore acquires its hold", () => {
+  const target = {
+    connectionId: "reports",
+    database: "reports",
+    table: { schema: "public", name: "records" },
+  };
+  const onEdit = vi.fn();
+  const box = mount(col("text"), { t: "text", v: "before" }, onEdit, target);
+  const view = cmView("doc");
+  try {
+    act(() => {
+      holdRestoreEdits("restore", [target.connectionId]);
+      expect(view.state.readOnly).toBe(false);
+      view.dispatch({ changes: { from: 0, to: 6, insert: "late input" } });
+      fireEvent.keyDown(box, { key: "Enter" });
+    });
+    expect(view.state.doc.toString()).toBe("before");
+    expect(onEdit).not.toHaveBeenCalled();
+
+    act(() => releaseRestoreEdits("restore"));
+    cmType("doc", "after Restore");
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(onEdit).toHaveBeenCalledExactlyOnceWith({ t: "text", v: "after Restore" });
+  } finally {
+    act(resetCommitStore);
+  }
+});
 
 describe("FieldBlock JSON", () => {
   const json: Value = { t: "json", v: '{"a":1,"b":[true,null]}' };
@@ -137,7 +177,9 @@ describe("FieldBlock JSON", () => {
 
   it("⌘S stages the field first, then commits the tab once; a broken draft blocks the commit", async () => {
     const order: string[] = [];
-    const onEdit = vi.fn(() => order.push("edit"));
+    const onEdit = vi.fn(() => {
+      order.push("edit");
+    });
     const commit = vi.fn(() => void order.push("commit"));
     const off = actions.register("grid.commit", commit);
     const querySave = vi.fn();
@@ -190,6 +232,72 @@ describe("FieldBlock JSON", () => {
     }
   });
 
+  it.each(["save", "set-null"])(
+    "ignores a native JSON %s from the prior row and opens the current row's value",
+    async (buttonId) => {
+      const prompts: {
+        spec: nativePrompt.NativePromptSpec;
+        signal: AbortSignal | undefined;
+        handlers: nativePrompt.NativePromptHandlers | undefined;
+        finish: (result: nativePrompt.NativePromptResult | null) => void;
+      }[] = [];
+      vi.spyOn(nativePrompt, "supportsNativePromptWindows").mockReturnValue(true);
+      const open = vi
+        .spyOn(nativePrompt, "openNativePrompt")
+        .mockImplementation(
+          (spec, signal, handlers) =>
+            new Promise((finish) => prompts.push({ spec, signal, handlers, finish })),
+        );
+      const firstEdit = vi.fn();
+      const currentEdit = vi.fn();
+      const column = col("json");
+      const field = (
+        rowKey: string,
+        value: string,
+        onEdit: (v: Value) => void,
+        focused = false,
+      ) => (
+        <FieldBlock
+          col={column}
+          value={{ t: "json", v: value }}
+          rowKey={rowKey}
+          focused={focused}
+          hidden={false}
+          changed={false}
+          onEdit={onEdit}
+          onViewCell={() => undefined}
+        />
+      );
+      const { rerender } = render(field("pk:1", '{"row":1}', firstEdit));
+      await openMenu();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Edit JSON…" }));
+      await waitFor(() => expect(open).toHaveBeenCalledOnce());
+      const old = prompts[0]!;
+      const draft = '{"row":1,"draft":true}';
+      act(() => old.handlers?.onValuesChange?.({ json: draft }));
+
+      rerender(field("pk:2", '{"row":2}', currentEdit));
+      await act(async () => old.finish({ buttonId, values: { json: draft } }));
+
+      expect(firstEdit).not.toHaveBeenCalled();
+      expect(currentEdit).not.toHaveBeenCalled();
+      expect(old.signal?.aborted).toBe(true);
+      expect(open).toHaveBeenCalledOnce();
+
+      await openMenu();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Edit JSON…" }));
+      await waitFor(() => expect(open).toHaveBeenCalledTimes(2));
+      const current = prompts[1]!;
+      expect(current.spec.fields?.[0]?.value).toBe('{\n  "row": 2\n}');
+
+      rerender(field("pk:2", '{"row":2}', currentEdit, true));
+      const edited = '{"row":2,"fresh":true}';
+      await act(async () => current.finish({ buttonId: "save", values: { json: edited } }));
+      expect(currentEdit).toHaveBeenCalledExactlyOnceWith({ t: "json", v: edited });
+      expect(open).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("allows multiple carets (⌘-click, ⌃⇧↑ / ⌃⇧↓) and has search and replace (⌘F)", () => {
     const box = mount(col("json"), json, vi.fn());
     const view = cmView("doc");
@@ -219,6 +327,39 @@ describe("FieldBlock JSON", () => {
     expect(document.querySelector(".cm-search")).not.toBeNull();
     fireEvent.keyDown(box, { key: "Escape", code: "Escape" });
     expect(view.state.doc.toString()).toBe('{"a": 2}');
+  });
+
+  it("keeps a Details draft when the Escape that closes Find repeats", () => {
+    const onEdit = vi.fn();
+    const box = mount(col("json"), json, onEdit);
+    render(<div data-scope="grid" tabIndex={0} data-testid="grid" />);
+    cmType("doc", '{"a": 9}');
+    fireEvent.keyDown(box, { key: "f", code: "KeyF", ctrlKey: true });
+    const search = document.querySelector<HTMLInputElement>(".cm-search input");
+    expect(search).not.toBeNull();
+
+    act(() => search?.focus());
+    fireEvent.keyDown(search!, { key: "Escape", code: "Escape", repeat: true });
+    expect(search).toHaveFocus();
+    fireEvent.keyDown(search!, { key: "Escape", code: "Escape" });
+    expect(document.querySelector(".cm-search")).toBeNull();
+    expect(cmDoc("doc")).toBe('{"a": 9}');
+    expect(box).toHaveFocus();
+
+    fireEvent.keyDown(box, { key: "Escape", code: "Escape", repeat: true });
+    expect(cmDoc("doc")).toBe('{"a": 9}');
+    expect(box).toHaveFocus();
+    expect(onEdit).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(box, { key: "Escape", code: "Escape" });
+    expect(cmDoc("doc")).toBe(pretty);
+    expect(box).toHaveFocus();
+    expect(onEdit).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(box, { key: "Escape", code: "Escape", repeat: true });
+    expect(box).toHaveFocus();
+    fireEvent.keyDown(box, { key: "Escape", code: "Escape" });
+    expect(screen.getByTestId("grid")).toHaveFocus();
   });
 
   it("is in the cell editor's keyboard scope while editable (the SQL editor's keys stay away)", () => {
@@ -368,7 +509,9 @@ describe("FieldBlock text-like kinds are CodeMirror fields", () => {
 
   it("⌘S stages a one-line text first, then commits the tab", async () => {
     const order: string[] = [];
-    const onEdit = vi.fn(() => order.push("edit"));
+    const onEdit = vi.fn(() => {
+      order.push("edit");
+    });
     const commit = vi.fn(() => void order.push("commit"));
     const off = actions.register("grid.commit", commit);
     try {
@@ -378,6 +521,33 @@ describe("FieldBlock text-like kinds are CodeMirror fields", () => {
       await waitFor(() => expect(commit).toHaveBeenCalledTimes(1));
       expect(order).toEqual(["edit", "commit"]);
       expect(onEdit).toHaveBeenCalledWith({ t: "text", v: "Budi" });
+    } finally {
+      off();
+    }
+  });
+
+  it("keeps the draft for retry when staging from ⌘S is rejected", async () => {
+    const onEdit = vi.fn().mockReturnValueOnce(false);
+    const commit = vi.fn();
+    const off = actions.register("grid.commit", commit);
+    try {
+      const box = mount(text(), { t: "text", v: "Eko" }, onEdit);
+      const pressSave = (repeat = false) =>
+        fireEvent.keyDown(box, { key: "s", code: "KeyS", ctrlKey: true, repeat });
+      const typed: Value = { t: "text", v: "Budi" };
+      cmType("doc", typed.v);
+
+      expect(pressSave()).toBe(false);
+      expect(pressSave(true)).toBe(false);
+      expect(onEdit).toHaveBeenCalledExactlyOnceWith(typed);
+      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+      expect(commit).not.toHaveBeenCalled();
+      expect(cmDoc("doc")).toBe(typed.v);
+      expect(screen.getByText(/to stage/)).toBeInTheDocument();
+
+      expect(pressSave()).toBe(false);
+      expect(onEdit).toHaveBeenNthCalledWith(2, typed);
+      await waitFor(() => expect(commit).toHaveBeenCalledTimes(1));
     } finally {
       off();
     }
@@ -413,19 +583,27 @@ describe("FieldBlock text-like kinds are CodeMirror fields", () => {
       return (v: Value, key: string) => r.rerender(view(v, key));
     }
 
-    it("a JSON field that follows the selected row: row 1, row 2, ⌘Z, leave", () => {
+    it("a JSON field that follows the selected row: row 1, row 2, ⌘Z, leave", async () => {
       const onEdit = vi.fn();
-      const show = mountRow(col("json"), { t: "json", v: '{"row":1}' }, "pk:1", onEdit);
-      const box = screen.getByRole("textbox", { name: "doc" });
-      show({ t: "json", v: '{"row":2}' }, "pk:2");
-      expect(cmDoc("doc")).toBe('{\n  "row": 2\n}');
-      box.focus();
-      undoKey(box);
-      expect(cmDoc("doc")).toBe('{\n  "row": 2\n}');
-      expect(screen.queryByText(/to stage/)).not.toBeInTheDocument();
-      fireEvent.blur(box);
-      fireEvent.keyDown(box, { key: "s", code: "KeyS", ctrlKey: true });
-      expect(onEdit).not.toHaveBeenCalled();
+      const commit = vi.fn();
+      const off = actions.register("grid.commit", commit);
+      try {
+        const show = mountRow(col("json"), { t: "json", v: '{"row":1}' }, "pk:1", onEdit);
+        const box = screen.getByRole("textbox", { name: "doc" });
+        show({ t: "json", v: '{"row":2}' }, "pk:2");
+        expect(cmDoc("doc")).toBe('{\n  "row": 2\n}');
+        box.focus();
+        undoKey(box);
+        expect(cmDoc("doc")).toBe('{\n  "row": 2\n}');
+        expect(screen.queryByText(/to stage/)).not.toBeInTheDocument();
+        fireEvent.blur(box);
+        fireEvent.keyDown(box, { key: "s", code: "KeyS", ctrlKey: true });
+        // Save still commits staged tab work without staging another field edit.
+        await waitFor(() => expect(commit).toHaveBeenCalledOnce());
+        expect(onEdit).not.toHaveBeenCalled();
+      } finally {
+        off();
+      }
     });
 
     it("a text field: an edit in row 1 is not undone into row 2", () => {
@@ -480,6 +658,39 @@ describe("FieldBlock text-like kinds are CodeMirror fields", () => {
       expect(cmDoc("doc")).toBe("Eko");
     });
   });
+});
+
+it("keeps an empty enum choice distinct from DEFAULT and NULL", async () => {
+  const user = userEvent.setup();
+  const column = col("enum", { enumValues: ["", "active"], hasDefault: true });
+  const onEdit = vi.fn();
+  const empty: Value = { t: "enum", v: "" };
+  const field = (value: Value) => (
+    <FieldBlock
+      col={column}
+      value={value}
+      rowKey="pk:1"
+      focused={false}
+      hidden={false}
+      changed={false}
+      onEdit={onEdit}
+      onViewCell={vi.fn()}
+    />
+  );
+  const { rerender } = render(field({ t: "default" }));
+  const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "doc" });
+  expect(select).toHaveDisplayValue("DEFAULT");
+  expect(select.value).not.toBe("");
+
+  await user.selectOptions(select, within(select).getByRole("option", { name: "Empty string" }));
+  expect(onEdit).toHaveBeenCalledExactlyOnceWith(empty);
+  rerender(field(empty));
+  expect(select).toHaveDisplayValue("Empty string");
+
+  await user.selectOptions(select, within(select).getByRole("option", { name: "NULL" }));
+  expect(onEdit).toHaveBeenLastCalledWith({ t: "null" });
+  rerender(field({ t: "null" }));
+  expect(select).toHaveDisplayValue("NULL");
 });
 
 describe("FieldBlock JSON ▸ Sort keys", () => {

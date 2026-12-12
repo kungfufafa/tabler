@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
-use super::connections::{connect_password, connect_timeout, renderer_prompts, stored_tunnel_auth};
+use super::connections::{
+    connect_password, connect_timeout, renderer_prompts, same_source_settings, stored_tunnel_auth,
+};
 use crate::drivers::sqlite::Cipher;
 use crate::error::AppError;
 use crate::state::AppState;
@@ -206,14 +208,14 @@ pub async fn localize(
     Ok((local, PendingCopy(Some(remote))))
 }
 
-/// The local copy an open connection of the profile downloaded at connect, if one is open.
-pub async fn cached_copy(state: &AppState, profile_id: Uuid) -> Option<std::path::PathBuf> {
+/// The local copy an open connection downloaded from the same source as this profile.
+async fn cached_copy(state: &AppState, profile: &ConnectionProfile) -> Option<std::path::PathBuf> {
     let open: Vec<Uuid> = state
         .connections
         .read()
         .await
         .values()
-        .filter(|c| c.profile.id == profile_id)
+        .filter(|c| same_source_settings(c.source_profile(), profile))
         .map(|c| c.id)
         .collect();
     open.into_iter()
@@ -221,10 +223,8 @@ pub async fn cached_copy(state: &AppState, profile_id: Uuid) -> Option<std::path
         .map(|remote| remote.local_path().to_path_buf())
 }
 
-/// The file a backup of a SQLite over SSH profile copies: the local copy an open connection of
-/// the profile downloaded at connect (unless `fresh`), else the remote file downloaded now for the
-/// backup (read-only; removed when the returned copy is dropped). `window` is asked the SSH
-/// server's questions.
+/// Use the requested cached copy, or download a fresh read-only copy and remove it once the backup
+/// finishes. `window` is asked the SSH server's questions.
 pub async fn backup_source(
     app: &AppHandle,
     state: &AppState,
@@ -232,7 +232,13 @@ pub async fn backup_source(
     fresh: bool,
     window: Option<&str>,
 ) -> Result<(std::path::PathBuf, PendingCopy), AppError> {
-    if !fresh && let Some(path) = cached_copy(state, profile.id).await {
+    if !fresh {
+        let path = cached_copy(state, profile).await.ok_or_else(|| {
+            AppError::InvalidInput(
+                "No cached copy matches the saved connection. Download a fresh copy or reconnect."
+                    .into(),
+            )
+        })?;
         return Ok((path, PendingCopy::default()));
     }
     let mut download = profile.clone();
@@ -317,7 +323,13 @@ mod tests {
     async fn no_open_connection_means_no_cached_copy() {
         let appdb = AppDb::open_in_memory().unwrap();
         let state = AppState::new(appdb.clone(), Secrets::new(Backend::File, appdb));
-        // Nothing is open: the backup downloads the file itself.
-        assert_eq!(cached_copy(&state, Uuid::new_v4()).await, None);
+        let source: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(),
+            "name": "SQLite backup source",
+            "driver": "sqlite",
+            "sqlitePath": "/qa/source.sqlite"
+        }))
+        .unwrap();
+        assert_eq!(cached_copy(&state, &source).await, None);
     }
 }

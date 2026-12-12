@@ -2,13 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEditorState } from "@/features/editor/editorStates";
 import { useImportStore } from "@/features/import/store";
 import { useGroupDialogStore } from "@/features/sidebar/groups";
-import { ipc, type TableMeta } from "@/lib/ipc";
+import { ipc, type ConnectionInfo, type RoutineSummary, type TableMeta } from "@/lib/ipc";
+import { useConnectionsStore } from "@/stores/connections";
 import { usePinsStore, resetPins } from "@/stores/pins";
-import { useTabsStore } from "@/stores/tabs";
+import { registerWindowWork, useTabsStore } from "@/stores/tabs";
+import { useUiStore } from "@/stores/ui";
 import {
   copyLaravelMigrations,
   importInto,
   openNewObject,
+  openRoutine,
   runNew,
   scriptOf,
   togglePins,
@@ -113,4 +116,161 @@ describe("object actions", () => {
   it("joins statements into a script", () => {
     expect(scriptOf(["DROP TABLE a", "DROP TABLE b;"])).toBe("DROP TABLE a;\nDROP TABLE b;");
   });
+});
+
+describe("opening a routine definition", () => {
+  const connection: ConnectionInfo = {
+    connectionId: CTX.connectionId,
+    profileId: "p1",
+    name: "Local",
+    color: null,
+    driver: "postgres",
+    serverVersion: "17.6",
+    currentDatabase: "original",
+    currentUser: "tabler",
+    tunnel: null,
+    readOnly: false,
+  };
+  const routine: RoutineSummary = {
+    schema: "public",
+    name: "format_label",
+    kind: "function",
+    arguments: "value text",
+    identityArguments: "value text",
+    returnType: "text",
+    language: "sql",
+    comment: null,
+  };
+
+  beforeEach(() => {
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    useConnectionsStore.getState().add(connection);
+    useTabsStore.setState({ tabs: [], activeId: null, closed: [], closeRequest: null });
+    useUiStore.setState({ view: "workspace" });
+  });
+  afterEach(() => {
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    useUiStore.setState({ view: "launcher" });
+    vi.restoreAllMocks();
+  });
+
+  it("opens a fresh same-name definition after switching databases while the old read is pending", async () => {
+    let finishOriginal!: (sql: string) => void;
+    let finishCurrent!: (sql: string) => void;
+    const define = vi
+      .spyOn(ipc.objects, "routineDefinition")
+      .mockReturnValueOnce(new Promise((resolve) => (finishOriginal = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (finishCurrent = resolve)));
+    const openingOriginal = openRoutine(CTX, routine);
+    const { setInfo, setSwitchingDatabase } = useConnectionsStore.getState();
+    setSwitchingDatabase(CTX.connectionId, true);
+    setInfo({ ...connection, currentDatabase: "current" });
+    setSwitchingDatabase(CTX.connectionId, false);
+    const openingCurrent = openRoutine(CTX, routine);
+    finishOriginal("SELECT 'old definition';");
+    await openingOriginal;
+
+    expect(useTabsStore.getState().tabs).toHaveLength(0);
+    expect(define).toHaveBeenCalledTimes(2);
+    const repeated = openRoutine(CTX, routine);
+    expect(define).toHaveBeenCalledTimes(2);
+
+    finishCurrent("SELECT 'current definition';");
+    await Promise.all([openingCurrent, repeated]);
+    const tabs = useTabsStore.getState().tabs;
+    expect(tabs).toHaveLength(1);
+    expect(getEditorState(tabs[0]!.id)?.doc.toString()).toBe("SELECT 'current definition';");
+  });
+
+  it("keeps the current inspector when a definition tab is reused or opened anew", async () => {
+    const define = vi.spyOn(ipc.objects, "routineDefinition").mockResolvedValue("SELECT 1;");
+    await openRoutine(CTX, routine);
+    const tabs = useTabsStore.getState();
+    const existing = tabs.activeId;
+    const current = tabs.openTable(CTX.connectionId, users);
+    const stage = vi.fn(() => false);
+    const stop = registerWindowWork(() => [
+      {
+        id: "draft",
+        title: "Edit of field",
+        tabId: current,
+        count: 1,
+        surface: "inspector",
+        stage,
+      },
+    ]);
+    try {
+      await openRoutine(CTX, routine);
+      expect(useTabsStore.getState().activeId).toBe(current);
+      expect(define).toHaveBeenCalledOnce();
+      await openRoutine(CTX, routine, true);
+      expect(useTabsStore.getState().activeId).toBe(current);
+      expect(useTabsStore.getState().tabs).toHaveLength(2);
+      expect(stage).toHaveBeenCalledTimes(2);
+
+      stage.mockReturnValue(true);
+      await openRoutine(CTX, routine);
+      expect(useTabsStore.getState().activeId).toBe(existing);
+      expect(useTabsStore.getState().tabs).toHaveLength(2);
+      expect(define).toHaveBeenCalledTimes(2);
+      expect(stage).toHaveBeenCalledTimes(3);
+    } finally {
+      stop();
+    }
+  });
+
+  it.each(["older first", "newer first"] as const)(
+    "opens the latest sidebar definition when reads finish %s",
+    async (order) => {
+      let finishFirst!: (sql: string) => void;
+      let finishSecond!: (sql: string) => void;
+      vi.spyOn(ipc.objects, "routineDefinition")
+        .mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)))
+        .mockReturnValueOnce(new Promise((resolve) => (finishSecond = resolve)));
+      const other = { ...routine, name: "other_label" };
+      const first = openRoutine(CTX, routine);
+      const second = openRoutine(CTX, other);
+      if (order === "older first") {
+        finishFirst("SELECT 'older definition';");
+        await first;
+        finishSecond("SELECT 'selected definition';");
+      } else {
+        finishSecond("SELECT 'selected definition';");
+        await second;
+        finishFirst("SELECT 'older definition';");
+      }
+      await Promise.all([first, second]);
+
+      const { tabs, activeId } = useTabsStore.getState();
+      expect(tabs).toEqual([expect.objectContaining({ id: activeId, title: other.name })]);
+      expect(getEditorState(activeId!)?.doc.toString()).toBe("SELECT 'selected definition';");
+    },
+  );
+
+  it.each(["launcher", "other workspace", "another tab in the same workspace"] as const)(
+    "keeps focus after leaving for the %s while a definition is read",
+    async (destination) => {
+      let finish!: (sql: string) => void;
+      vi.spyOn(ipc.objects, "routineDefinition").mockReturnValueOnce(
+        new Promise((resolve) => (finish = resolve)),
+      );
+      const opening = openRoutine(CTX, routine);
+      let nextTab: string | null = null;
+      if (destination === "launcher") useUiStore.setState({ view: "launcher" });
+      else if (destination === "other workspace") {
+        useConnectionsStore.getState().add({ ...connection, connectionId: "c2", profileId: "p2" });
+        nextTab = useTabsStore.getState().newQuery("c2");
+      } else {
+        nextTab = useTabsStore.getState().newQuery(CTX.connectionId);
+      }
+      finish("SELECT 'superseded definition';");
+      await opening;
+
+      expect(useTabsStore.getState().activeId).toBe(nextTab);
+      expect(useTabsStore.getState().tabs.filter((tab) => tab.title === routine.name)).toEqual([]);
+      expect(useUiStore.getState().view).toBe(
+        destination === "launcher" ? "launcher" : "workspace",
+      );
+    },
+  );
 });

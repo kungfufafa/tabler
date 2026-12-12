@@ -1,6 +1,14 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { DatabaseBackup, FileUp, Undo2 } from "lucide-react";
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { DatabaseBackup, FileUp, TriangleAlert, Undo2 } from "lucide-react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import { FormError } from "@/components/FormError";
 import { FormField } from "@/components/FormField";
@@ -15,8 +23,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { useProfiles } from "@/features/connections/useConnections";
-import { ipc, toIpcError, type ConnectionProfile, type RestoreFileInfo } from "@/lib/ipc";
+import { profileKeys, useProfiles } from "@/features/connections/useConnections";
+import {
+  ipc,
+  toIpcError,
+  type BackupTarget,
+  type ConnectionProfile,
+  type DumpBinary,
+  type RestoreFileInfo,
+} from "@/lib/ipc";
+import { capturePickerFocus } from "@/lib/pickerFocus";
 import { cn } from "@/lib/utils";
 import { ConnectionList } from "./ConnectionList";
 import { DatabaseList } from "./DatabaseList";
@@ -40,6 +56,7 @@ import {
   saveBackupOptions,
   saveLastDir,
   saveRestoreOptions,
+  wholeRestoreProfile,
   type BackupOptions,
   type DumpDriver,
   type RestoreOptions,
@@ -50,17 +67,21 @@ import { backupFileName } from "./pattern";
 import { PatternField } from "./PatternField";
 import { pickBackupFolder, pickRestoreFile } from "./pickers";
 import { RunPanel } from "./RunPanel";
+import type { RestoreWorkspace } from "./restoreWorkspaceBridge";
 import { SqlitePanel } from "./SqlitePanel";
 import {
+  beginBackupPreparation,
   cancelJob,
   closeBackup,
   dismissRun,
+  endBackupPreparation,
+  isBackupPreparationCurrent,
   releaseBackupWindow,
   startJob,
   useBackupStore,
   type BackupRequest,
 } from "./store";
-import { useBackupTarget, useDumpBinaries } from "./useBackupData";
+import { backupKeys, useBackupTarget, useDumpBinaries } from "./useBackupData";
 import { VersionPicker } from "./VersionPicker";
 
 const NO_PROFILES: ConnectionProfile[] = [];
@@ -85,22 +106,85 @@ function Footer({ children, left }: { children: ReactNode; left?: ReactNode }) {
   );
 }
 
+function focusStart(button: HTMLButtonElement | null) {
+  const target = button?.disabled ? button.form : button;
+  if (target) capturePickerFocus(target, target.closest('[role="dialog"]'))();
+}
+
 const RESTORE_TOOLS: RestoreTool[] = ["psql", "pg_restore", "mysql"];
 
 /** The window's form: connections | databases | options (backup or restore). */
-function BackupForm({ request }: { request: BackupRequest }) {
+export function BackupForm({
+  request,
+  workspace,
+  requiresWorkspace,
+}: {
+  request: BackupRequest;
+  workspace?: RestoreWorkspace;
+  requiresWorkspace?: boolean;
+}) {
   const mode = request.mode;
   const qc = useQueryClient();
   const run = useBackupStore((s) => s.run);
+  const cancelFeedback = useBackupStore((s) => s.cancelFeedback);
+  const session = useBackupStore((s) => s.session);
+  const preparing = useBackupStore((s) => s.preparation !== null);
+  const startButton = useRef<HTMLButtonElement>(null);
+  const backButton = useRef<HTMLButtonElement>(null);
+  const doneButton = useRef<HTMLButtonElement>(null);
+  const runningSession = useRef<number | null>(null);
+  const runStatus = run?.status;
+  const [cancelFileInspection, setCancelFileInspection] = useState<(() => void) | null>(null);
+  const [pendingFocus, setPendingFocus] = useState<{ session: number; restore: () => void } | null>(
+    null,
+  );
+  useLayoutEffect(() => {
+    if (preparing || !pendingFocus) return;
+    // Wait for the settings and their controls to become interactive.
+    setPendingFocus(null);
+    const current = useBackupStore.getState();
+    if (
+      current.session === pendingFocus.session &&
+      current.request &&
+      !current.preparation &&
+      !current.run
+    )
+      pendingFocus.restore();
+  }, [pendingFocus, preparing]);
+  useLayoutEffect(() => {
+    const back = backButton.current;
+    if ((run?.status !== "failed" && run?.status !== "canceled") || !back) return;
+    // React can reuse the focused Cancel button when the footer switches to Done.
+    if (back.ownerDocument.activeElement === doneButton.current)
+      back.focus({ preventScroll: true });
+    else capturePickerFocus(back, back.closest('[role="dialog"]'))();
+  }, [run?.jobId, run?.status]);
+  useLayoutEffect(() => {
+    const returnedToSettings = !runStatus && runningSession.current === session;
+    runningSession.current = runStatus === "running" ? session : null;
+    if (!returnedToSettings || preparing) return;
+    const current = useBackupStore.getState();
+    if (current.session === session && current.request && !current.run)
+      focusStart(startButton.current);
+  }, [preparing, runStatus, session]);
   const profilesQuery = useProfiles();
   const profiles = profilesQuery.data ?? NO_PROFILES;
   const dumpable = useMemo(() => profiles.filter((p) => isDumpDriver(p.driver)), [profiles]);
   const [profileId, setProfileId] = useState<string | null>(request.profileId);
-  const profile = profiles.find((p) => p.id === profileId) ?? dumpable[0] ?? null;
+  const profile =
+    profileId === null ? (dumpable[0] ?? null) : (profiles.find((p) => p.id === profileId) ?? null);
+  const selectedProfileId = profile?.id ?? null;
   const driver: DumpDriver | null = profile && isDumpDriver(profile.driver) ? profile.driver : null;
   const target = useBackupTarget(driver ? profile : null);
   const binaries = useDumpBinaries(driver);
-  const [dbChoice, setDbChoice] = useState<{ profileId: string; name: string } | null>(null);
+  const [dbChoices, setDbChoices] = useState(
+    () =>
+      new Map<string, string>(
+        request.profileId !== null && request.database !== null
+          ? [[request.profileId, request.database]]
+          : [],
+      ),
+  );
 
   const [backupOpts, setBackupOpts] = useState<Record<DumpDriver, BackupOptions>>(() => ({
     postgres: loadBackupOptions("postgres"),
@@ -113,30 +197,36 @@ function BackupForm({ request }: { request: BackupRequest }) {
   });
   const [file, setFile] = useState<RestoreFileInfo | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const now = useClock();
 
   const databases = target.data?.databases ?? [];
+  const dbChoice = selectedProfileId === null ? null : (dbChoices.get(selectedProfileId) ?? null);
   const database = (() => {
     if (!profile || !target.data) return null;
-    if (dbChoice?.profileId === profile.id && databases.includes(dbChoice.name))
-      return dbChoice.name;
-    if (
-      request.profileId === profile.id &&
-      request.database &&
-      databases.includes(request.database)
-    )
-      return request.database;
+    if (dbChoice !== null) return databases.includes(dbChoice) ? dbChoice : null;
     const current = target.data.currentDatabase;
     if (current && databases.includes(current)) return current;
     return databases[0] ?? null;
   })();
+  // Once a target is shown, inventory refreshes must not move the job to another target.
+  useEffect(() => {
+    if (selectedProfileId === null) return;
+    if (profileId === null) setProfileId((previous) => previous ?? selectedProfileId);
+    if (database !== null && dbChoice === null) {
+      setDbChoices((previous) =>
+        previous.has(selectedProfileId)
+          ? previous
+          : new Map(previous).set(selectedProfileId, database),
+      );
+    }
+  }, [database, dbChoice, profileId, selectedProfileId]);
 
   if (profile && profile.driver === "sqlite") {
     return (
       <SqlitePanel
         profile={profile}
         mode={mode}
+        session={session}
         onChooseOther={dumpable[0] ? () => setProfileId(dumpable[0]!.id) : null}
       />
     );
@@ -194,91 +284,206 @@ function BackupForm({ request }: { request: BackupRequest }) {
   };
 
   const running = run !== null;
+  const targetProblem =
+    profilesQuery.isSuccess && profileId !== null && profile === null
+      ? "The selected connection is no longer available. Choose a connection."
+      : target.isSuccess && dbChoice !== null && database === null
+        ? `${dbChoice} is no longer available. Choose another database.`
+        : null;
   const problem: string | null = (() => {
+    if (targetProblem) return targetProblem;
     if (!driver || !profile) return null;
+    if (binaries.isError)
+      return "Could not confirm the available tools. Select Rescan for binaries.";
     if (mode === "backup") return backupProblem(driver, flags);
+    if (profile.options.readOnly)
+      return "This target connection is read-only. Choose a writable connection.";
     return fileError ?? restoreFileProblem(driver, file);
   })();
   const canStart =
     !running &&
-    !busy &&
+    !preparing &&
     profile !== null &&
     driver !== null &&
+    target.isSuccess &&
+    target.fetchStatus === "idle" &&
+    binaries.isSuccess &&
+    binaries.fetchStatus === "idle" &&
     database !== null &&
     binary !== null &&
     binary.tool === tool &&
     problem === null &&
     (mode === "backup" || file !== null);
 
-  const chooseFile = async () => {
-    let path: string | null;
+  const chooseFile = async (opener: HTMLButtonElement) => {
+    const restoreFocus = capturePickerFocus(opener, opener.closest('[data-slot="dialog-content"]'));
+    const preparation = beginBackupPreparation(session);
+    if (!preparation) return;
+    let unsubscribe: (() => void) | undefined;
     try {
-      path = await pickRestoreFile(file ? dirname(file.path) : loadLastDir());
+      const path = await pickRestoreFile(file ? dirname(file.path) : loadLastDir()).catch(
+        (e: unknown) => {
+          if (isBackupPreparationCurrent(preparation))
+            toast.error("Could not open the file dialog", { description: toIpcError(e).message });
+          return null;
+        },
+      );
+      if (!isBackupPreparationCurrent(preparation)) return;
+      if (!path) return;
+      const controller = new AbortController();
+      unsubscribe = useBackupStore.subscribe((state) => {
+        if (state.preparation !== preparation) controller.abort();
+      });
+      setCancelFileInspection(() => () => {
+        if (!isBackupPreparationCurrent(preparation)) return;
+        setPendingFocus({ session, restore: restoreFocus });
+        setCancelFileInspection(null);
+        endBackupPreparation(preparation);
+      });
+      const inspected = await ipc.backup.inspectFile(path, controller.signal);
+      if (isBackupPreparationCurrent(preparation)) {
+        setFile(inspected);
+        setFileError(null);
+      }
     } catch (e) {
-      toast.error("Could not open the file dialog", { description: toIpcError(e).message });
-      return;
+      if (isBackupPreparationCurrent(preparation)) {
+        // Keep the last reviewed file and its options visible while another selection is required.
+        const message = toIpcError(e).message;
+        setFileError(file ? `${message} Choose a dump file to continue.` : message);
+      }
+    } finally {
+      unsubscribe?.();
+      if (isBackupPreparationCurrent(preparation)) {
+        setCancelFileInspection(null);
+        setPendingFocus({ session, restore: restoreFocus });
+      }
+      endBackupPreparation(preparation);
     }
-    if (!path) return;
-    try {
-      setFile(await ipc.backup.inspectFile(path));
-      setFileError(null);
-    } catch (e) {
-      setFile(null);
-      setFileError(toIpcError(e).message);
-    }
+  };
+
+  const hasConfirmedDatabase = (selected: ConnectionProfile, database: string) => {
+    const currentProfiles = qc.getQueryData<ConnectionProfile[]>(profileKeys.all);
+    const inventory = qc.getQueryState<BackupTarget>(
+      backupKeys.target(selected.id, selected.updatedAt),
+    );
+    return (
+      currentProfiles?.some(
+        (item) =>
+          item.id === selected.id &&
+          item.driver === selected.driver &&
+          item.updatedAt === selected.updatedAt,
+      ) === true &&
+      inventory?.status === "success" &&
+      inventory.fetchStatus === "idle" &&
+      inventory.data?.databases.includes(database) === true
+    );
+  };
+
+  const hasConfirmedTool = (driver: DumpDriver, selected: DumpBinary) => {
+    const inventory = qc.getQueryState<DumpBinary[]>(backupKeys.binaries(driver));
+    return (
+      inventory?.status === "success" &&
+      inventory.fetchStatus === "idle" &&
+      inventory.data?.some(
+        (item) =>
+          item.tool === selected.tool &&
+          item.path === selected.path &&
+          item.versionOutput === selected.versionOutput,
+      ) === true
+    );
   };
 
   const start = async () => {
     if (!canStart || !profile || !driver || !database || !binary) return;
-    if (mode === "backup" && backup) {
-      setBusy(true);
-      let dir: string | null;
-      try {
-        dir = await pickBackupFolder(loadLastDir());
-      } catch (e) {
-        toast.error("Could not open the folder dialog", { description: toIpcError(e).message });
-        return;
-      } finally {
-        setBusy(false);
+    if (!hasConfirmedDatabase(profile, database) || !hasConfirmedTool(driver, binary)) return;
+    const button = startButton.current;
+    const restoreFocus = capturePickerFocus(button, button?.closest('[role="dialog"]'));
+    const preparation = beginBackupPreparation(session);
+    if (!preparation) return;
+    try {
+      if (mode === "backup" && backup) {
+        const dir = await pickBackupFolder(loadLastDir()).catch((e: unknown) => {
+          if (isBackupPreparationCurrent(preparation))
+            toast.error("Could not open the folder dialog", { description: toIpcError(e).message });
+          return null;
+        });
+        if (!isBackupPreparationCurrent(preparation)) return;
+        if (!dir) {
+          setPendingFocus({ session, restore: restoreFocus });
+          return;
+        }
+        // Inventory can refresh while the native folder picker is open.
+        if (!hasConfirmedDatabase(profile, database)) {
+          setPendingFocus({ session, restore: restoreFocus });
+          toast.error("Could not confirm the backup source", {
+            description: "Review the connection and database, then start the backup again.",
+          });
+          return;
+        }
+        if (!hasConfirmedTool(driver, binary)) {
+          setPendingFocus({ session, restore: restoreFocus });
+          toast.error("Could not confirm the backup tool", {
+            description: "Review the selected version, then start the backup again.",
+          });
+          return;
+        }
+        saveLastDir(dir);
+        saveBackupOptions(driver, { ...backup, binaryPath: binary.path });
+        const name = backupFileName(
+          backup.pattern,
+          { connection: profile.name, database, tag: profile.options.tag, date: new Date() },
+          ext,
+        );
+        await startJob(
+          {
+            mode,
+            profile,
+            database,
+            binaryPath: binary.path,
+            flags,
+            gzip,
+            path: `${dir.replace(/\/+$/, "")}/${name}`,
+            queryClient: qc,
+          },
+          preparation,
+        );
+      } else if (mode === "restore" && file && tool) {
+        saveRestoreOptions(tool as RestoreTool, { flags, binaryPath: binary.path });
+        const dir = dirname(file.path);
+        if (dir) saveLastDir(dir);
+        await startJob(
+          {
+            mode,
+            profile,
+            database,
+            binaryPath: binary.path,
+            flags,
+            gzip: false,
+            source: file,
+            onSourceProblem: setFileError,
+            queryClient: qc,
+            workspace,
+            requiresWorkspace,
+          },
+          preparation,
+        );
       }
-      if (!dir) return;
-      saveLastDir(dir);
-      saveBackupOptions(driver, { ...backup, binaryPath: binary.path });
-      const name = backupFileName(
-        backup.pattern,
-        { connection: profile.name, database, tag: profile.options.tag, date: new Date() },
-        ext,
-      );
-      void startJob({
-        mode,
-        profile,
-        database,
-        binaryPath: binary.path,
-        flags,
-        gzip,
-        path: `${dir.replace(/\/+$/, "")}/${name}`,
-        queryClient: qc,
-      });
-    } else if (mode === "restore" && file && tool) {
-      saveRestoreOptions(tool as RestoreTool, { flags, binaryPath: binary.path });
-      const dir = dirname(file.path);
-      if (dir) saveLastDir(dir);
-      void startJob({
-        mode,
-        profile,
-        database,
-        binaryPath: binary.path,
-        flags,
-        gzip: false,
-        path: file.path,
-        queryClient: qc,
-      });
+    } finally {
+      endBackupPreparation(preparation);
     }
   };
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
     void start();
+  };
+
+  const returnToSettings = () => {
+    setPendingFocus({
+      session,
+      restore: () => focusStart(startButton.current),
+    });
+    dismissRun();
   };
 
   if (run) {
@@ -288,7 +493,16 @@ function BackupForm({ request }: { request: BackupRequest }) {
         <Footer
           left={
             run.status === "running" ? null : (
-              <Button type="button" variant="outline" size="sm" onClick={dismissRun}>
+              <Button
+                ref={backButton}
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={returnToSettings}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && event.repeat) event.preventDefault();
+                }}
+              >
                 <Undo2 /> Back
               </Button>
             )
@@ -300,12 +514,16 @@ function BackupForm({ request }: { request: BackupRequest }) {
               variant="outline"
               size="sm"
               onClick={() => void cancelJob()}
-              disabled={run.cancelling}
+              disabled={run.cancelling || run.refreshing}
             >
-              Cancel {run.mode === "backup" ? "Backup" : "Restore"}
+              {run.refreshing
+                ? "Refreshing database…"
+                : run.mode === "backup"
+                  ? "Cancel Backup"
+                  : "Cancel Restore"}
             </Button>
           ) : (
-            <Button type="button" size="sm" onClick={closeBackup}>
+            <Button ref={doneButton} type="button" size="sm" onClick={closeBackup}>
               Done
             </Button>
           )}
@@ -318,33 +536,41 @@ function BackupForm({ request }: { request: BackupRequest }) {
   const startLabel = mode === "backup" ? "Start Backup…" : "Start Restore";
   return (
     <form
+      tabIndex={-1}
       onSubmit={onSubmit}
       onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+        if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+        if (e.repeat && e.target === startButton.current) e.preventDefault();
+        if (e.metaKey || e.ctrlKey) {
           e.preventDefault();
-          void start();
+          if (!e.repeat) void start();
         }
       }}
       className="flex min-h-0 flex-1 flex-col"
     >
-      <div className="grid min-h-0 flex-1 grid-cols-[200px_210px_minmax(0,1fr)]">
+      <div inert={preparing} className="grid min-h-0 flex-1 grid-cols-[200px_210px_minmax(0,1fr)]">
         <ConnectionList
           profiles={dumpable}
           selectedId={profile?.id ?? null}
           onSelect={(id) => {
             setProfileId(id);
+            if (id === profile?.id) return;
             setFile(null);
             setFileError(null);
           }}
         />
         <DatabaseList
+          key={selectedProfileId}
           databases={databases}
           selected={database}
           current={target.data?.currentDatabase ?? null}
           loading={profile !== null && target.isPending}
+          fetching={target.isFetching}
           error={targetError}
-          onSelect={(name) => profile && setDbChoice({ profileId: profile.id, name })}
-          onRetry={() => void target.refetch()}
+          onSelect={(name) =>
+            profile && setDbChoices((previous) => new Map(previous).set(profile.id, name))
+          }
+          onRetry={() => target.refetch({ cancelRefetch: false })}
         />
         <div className="flex min-h-0 flex-col">
           <ColumnHeader
@@ -359,10 +585,12 @@ function BackupForm({ request }: { request: BackupRequest }) {
             Options
           </ColumnHeader>
           {!profile ? (
-            <p className="text-muted-foreground px-3 py-3 text-xs">
-              Backup and restore run pg_dump / mysqldump. Add a PostgreSQL or MySQL connection
-              first; SQLite databases are backed up by copying their file.
-            </p>
+            targetProblem ? null : (
+              <p className="text-muted-foreground px-3 py-3 text-xs">
+                Backup and restore run pg_dump / mysqldump. Add a PostgreSQL or MySQL connection
+                first; SQLite databases are backed up by copying their file.
+              </p>
+            )
           ) : (
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3">
               {mode === "restore" && (
@@ -383,7 +611,7 @@ function BackupForm({ request }: { request: BackupRequest }) {
                       type="button"
                       variant="outline"
                       size="xs"
-                      onClick={() => void chooseFile()}
+                      onClick={(event) => void chooseFile(event.currentTarget)}
                     >
                       <FileUp /> Choose File…
                     </Button>
@@ -448,21 +676,57 @@ function BackupForm({ request }: { request: BackupRequest }) {
       </div>
       <Footer
         left={
-          problem ? (
+          preparing && cancelFileInspection ? (
+            <span role="status" className="text-muted-foreground text-xs">
+              Checking dump file…
+            </span>
+          ) : problem ? (
             <FormError clamp title={problem}>
               {problem}
             </FormError>
-          ) : mode === "restore" && file && database ? (
-            <span className="text-muted-foreground block truncate text-xs">
-              Restores {basename(file.path)} into <span className="font-mono">{database}</span>
-            </span>
-          ) : null
+          ) : (
+            <div className="space-y-1">
+              {cancelFeedback && (
+                <div
+                  role={cancelFeedback.warning ? "alert" : "status"}
+                  className={cn(
+                    "flex items-start gap-1.5 text-xs",
+                    cancelFeedback.warning ? "text-warning" : "text-muted-foreground",
+                  )}
+                >
+                  {cancelFeedback.warning && (
+                    <TriangleAlert aria-hidden className="mt-px size-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {cancelFeedback.title}. {cancelFeedback.description}
+                  </span>
+                </div>
+              )}
+              {mode === "restore" && file && database && (
+                <span className="text-muted-foreground block truncate text-xs">
+                  {wholeRestoreProfile(file.kind, flags) ? (
+                    "This dump can target another database on this server."
+                  ) : (
+                    <>
+                      Restores {basename(file.path)} into{" "}
+                      <span className="font-mono">{database}</span>
+                    </>
+                  )}
+                </span>
+              )}
+            </div>
+          )
         }
       >
+        {preparing && cancelFileInspection && (
+          <Button type="button" variant="outline" size="sm" onClick={cancelFileInspection}>
+            Cancel file check
+          </Button>
+        )}
         <Button type="button" variant="outline" size="sm" onClick={closeBackup}>
           Cancel
         </Button>
-        <Button type="submit" size="sm" disabled={!canStart}>
+        <Button ref={startButton} type="submit" size="sm" disabled={!canStart}>
           {startLabel}
           <KbdHint combo="Mod+Enter" />
         </Button>
@@ -472,7 +736,7 @@ function BackupForm({ request }: { request: BackupRequest }) {
 }
 
 /** The Backup / Restore window; opened with `openBackup` (store.ts), rendered by `BackupHost`. */
-export function BackupDialog() {
+export function BackupDialog({ workspace }: { workspace?: RestoreWorkspace }) {
   const open = useBackupStore((s) => s.request !== null);
   const shown = useBackupStore((s) => s.shown);
   const session = useBackupStore((s) => s.session);
@@ -498,7 +762,7 @@ export function BackupDialog() {
               : "Load a dump file into a database with psql, pg_restore or mysql."}
           </DialogDescription>
         </DialogHeader>
-        {shown && <BackupForm key={session} request={shown} />}
+        {shown && <BackupForm key={session} request={shown} workspace={workspace} />}
       </DialogContent>
     </Dialog>
   );

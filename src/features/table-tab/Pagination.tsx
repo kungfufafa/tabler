@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Settings2 } from "lucide-react";
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -10,12 +10,15 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { keepCellEditorFocused } from "@/features/datagrid/useDraftWork";
 import { formatCount } from "@/lib/format/time";
+import { useUiText } from "@/lib/i18n/messages";
 import type { RowCount } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { PAGE_SIZES } from "@/stores/prefs";
 import { BAR_HOVER, BarIconButton, BarTooltip } from "./BarParts";
 import { DEFAULT_ORDERS, type DefaultOrder } from "./tableViewMemory";
+import { hasNextOffsetPage } from "./useTableRows";
 
 const ORDER_LABELS: Record<DefaultOrder, string> = {
   none: "None",
@@ -56,6 +59,7 @@ export function Pagination({
   count,
   onChange,
   onCountExact,
+  exactCounting = false,
   defaultOrder,
   onDefaultOrderChange,
   hasPrimaryKey = true,
@@ -68,6 +72,7 @@ export function Pagination({
   count: RowCount | null;
   onChange: (next: PageChange) => void;
   onCountExact: () => void;
+  exactCounting?: boolean;
   /** Paging by cursor instead of offset (Previous / Next only). */
   cursor?: CursorPaging | null;
   /** "Count rows exactly" is offered (a session that cannot count has none). */
@@ -78,20 +83,41 @@ export function Pagination({
   /** Without a primary key there is no key order to choose. */
   hasPrimaryKey?: boolean;
 }) {
+  const t = useUiText();
   const total = count?.count ?? null;
+  const exactTotal = count?.exact ? count.count : null;
   const page = cursor ? cursor.page : Math.floor(offset / limit) + 1;
-  const pages = total !== null && !cursor ? Math.max(1, Math.ceil(total / limit)) : null;
-  const hasNext = cursor
-    ? cursor.hasNext
-    : total !== null
-      ? offset + limit < total
-      : pageRows === limit;
+  const pages = exactTotal !== null && !cursor ? Math.max(1, Math.ceil(exactTotal / limit)) : null;
+  const hasNext = cursor ? cursor.hasNext : hasNextOffsetPage(offset, limit, pageRows, count);
   const atFirst = cursor ? cursor.page <= 1 : offset === 0;
+  const pageLabel = t("Page {page}").replace("{page}", page.toLocaleString());
+  const pageStatus =
+    pages !== null && page <= pages
+      ? t("Page {page} of {pages}")
+          .replace("{page}", page.toLocaleString())
+          .replace("{pages}", pages.toLocaleString())
+      : pageLabel;
+  const rowLabel = (count: number, estimated = false) =>
+    t(count === 1 && !estimated ? "{count} row" : "{count} rows").replace(
+      "{count}",
+      formatCount(count, estimated),
+    );
   const id = useId();
   const [open, setOpen] = useState(false);
+  const editorBeforeOpen = useRef<HTMLElement | null>(null);
   const [draft, setDraft] = useState({ limit: String(limit), offset: String(offset) });
+  const draftLimit = Number(draft.limit);
+  const lastPageOffset =
+    exactTotal !== null && !cursor
+      ? Math.max(0, Math.ceil(exactTotal / draftLimit) - 1) * draftLimit
+      : null;
   const openChange = (next: boolean) => {
-    if (next) setDraft({ limit: String(limit), offset: String(offset) });
+    if (next) {
+      const editor = document.activeElement;
+      editorBeforeOpen.current =
+        editor instanceof HTMLElement && editor.closest('[data-scope="grid-edit"]') ? editor : null;
+      setDraft({ limit: String(limit), offset: String(offset) });
+    }
     setOpen(next);
   };
   /** Closes the popover first: the change may ask about pending edits in a dialog. */
@@ -105,16 +131,17 @@ export function Pagination({
   const submit = (e: FormEvent) => {
     e.preventDefault();
     // By cursor only the page size changes (from the first page).
-    if (cursor) return go({ offset: 0, limit: Number(draft.limit) });
+    if (cursor) return go({ offset: 0, limit: draftLimit });
     if (!offsetValid) return;
-    go({ offset: Math.floor(offsetValue), limit: Number(draft.limit) });
+    go({ offset: Math.floor(offsetValue), limit: draftLimit });
   };
   return (
     <div className="border-border bg-surface flex h-7 shrink-0 items-center gap-1 rounded-md border @max-sm:gap-0">
       <BarIconButton
-        label="Previous page"
+        label={t("Previous page")}
         action="grid.prev-page"
         disabled={atFirst}
+        onPointerDown={keepCellEditorFocused}
         onClick={() =>
           cursor ? cursor.onTurn(-1) : onChange({ offset: Math.max(0, offset - limit), limit })
         }
@@ -122,18 +149,19 @@ export function Pagination({
         <ChevronLeft />
       </BarIconButton>
       <Popover open={open} onOpenChange={openChange}>
-        <BarTooltip label={cursor ? "Page size" : "Page size and offset"}>
+        <BarTooltip label={t(cursor ? "Page size" : "Page size and offset")}>
           <PopoverTrigger asChild>
             <Button
               variant="ghost"
               size="xs"
-              aria-label="Pagination settings"
+              aria-label={t("Pagination settings")}
+              onPointerDown={keepCellEditorFocused}
               className={cn(
                 "text-muted-foreground hover:text-foreground min-w-6 px-1 transition-colors",
                 BAR_HOVER,
               )}
             >
-              <span className="tabular-nums @max-lg:hidden">Page {page.toLocaleString()}</span>
+              <span className="tabular-nums @max-lg:hidden">{pageLabel}</span>
               <Settings2 />
             </Button>
           </PopoverTrigger>
@@ -141,23 +169,31 @@ export function Pagination({
         <PopoverContent
           side="top"
           align="end"
-          aria-label="Pagination"
-          className="w-64 gap-3 p-3 text-xs"
+          aria-label={t("Pagination")}
+          className="w-max max-w-[calc(100vw-1.5rem)] gap-3 p-3 text-xs sm:min-w-64"
+          data-preserve-cell-draft
+          onInteractOutside={(event) => {
+            if (!event.defaultPrevented) editorBeforeOpen.current = null;
+          }}
+          onCloseAutoFocus={(event) => {
+            const editor = editorBeforeOpen.current;
+            editorBeforeOpen.current = null;
+            if (!editor?.isConnected) return;
+            event.preventDefault();
+            editor.focus({ preventScroll: true });
+          }}
         >
           <div className="text-muted-foreground flex items-center justify-between gap-2 tabular-nums">
-            <span className="text-foreground font-medium">
-              Page {page.toLocaleString()}
-              {pages !== null ? ` of ${pages.toLocaleString()}` : ""}
-            </span>
+            <span className="text-foreground font-medium">{pageStatus}</span>
             {total !== null && (
-              <span title={count?.exact ? "Exact row count" : "Estimated row count"}>
-                {formatCount(total, !count?.exact)} rows
+              <span title={t(count?.exact ? "Exact row count" : "Estimated row count")}>
+                {rowLabel(total, !count?.exact)}
               </span>
             )}
           </div>
           <form onSubmit={submit} className="grid grid-cols-[auto_1fr] items-center gap-2">
             <label htmlFor={`${id}-limit`} className="text-muted-foreground">
-              Limit
+              {t("Limit")}
             </label>
             <Select
               value={draft.limit}
@@ -166,7 +202,7 @@ export function Pagination({
               <SelectTrigger
                 id={`${id}-limit`}
                 size="sm"
-                aria-label="Limit"
+                aria-label={t("Limit")}
                 className="w-full text-xs"
               >
                 <SelectValue />
@@ -174,7 +210,7 @@ export function Pagination({
               <SelectContent>
                 {pageSizes(limit).map((n) => (
                   <SelectItem key={n} value={String(n)} className="text-xs tabular-nums">
-                    {n.toLocaleString()} rows
+                    {rowLabel(n)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -182,7 +218,7 @@ export function Pagination({
             {!cursor && (
               <>
                 <label htmlFor={`${id}-offset`} className="text-muted-foreground">
-                  Offset
+                  {t("Offset")}
                 </label>
                 <Input
                   id={`${id}-offset`}
@@ -197,56 +233,63 @@ export function Pagination({
                 />
               </>
             )}
-            <div className="col-span-2 flex items-center gap-1">
+            <div className="col-span-2 flex flex-wrap items-center gap-1">
               {!cursor && (
                 <>
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
-                    disabled={offset === 0}
-                    onClick={() => go({ offset: 0, limit })}
+                    disabled={offset === 0 && draftLimit === limit}
+                    onClick={() => go({ offset: 0, limit: draftLimit })}
                   >
                     <ChevronsLeft />
-                    First Page
+                    {t("First Page")}
                   </Button>
                   <Button
                     type="button"
                     variant="outline"
                     size="xs"
-                    disabled={pages === null || page >= pages}
-                    onClick={() => pages !== null && go({ offset: (pages - 1) * limit, limit })}
+                    disabled={
+                      lastPageOffset === null || (offset === lastPageOffset && draftLimit === limit)
+                    }
+                    onClick={() =>
+                      lastPageOffset !== null && go({ offset: lastPageOffset, limit: draftLimit })
+                    }
                   >
-                    Last Page
+                    {t("Last Page")}
                     <ChevronsRight />
                   </Button>
                 </>
               )}
               <span className="flex-1" />
               <Button type="submit" size="xs" disabled={!cursor && !offsetValid}>
-                Go
+                {t("Go")}
               </Button>
             </div>
           </form>
           {onDefaultOrderChange && (
             <div className="border-border grid grid-cols-[auto_1fr] items-center gap-x-2 border-t pt-2">
               <label htmlFor={`${id}-order`} className="text-muted-foreground">
-                Default order
+                {t("Default order")}
               </label>
               <Select
                 value={defaultOrder ?? "none"}
                 disabled={!hasPrimaryKey}
-                onValueChange={(v) => onDefaultOrderChange(v as DefaultOrder)}
+                onValueChange={(v) => {
+                  setOpen(false);
+                  onDefaultOrderChange(v as DefaultOrder);
+                }}
               >
                 <SelectTrigger
                   id={`${id}-order`}
                   size="sm"
-                  aria-label="Default content order"
-                  title={
+                  aria-label={t("Default content order")}
+                  title={t(
                     hasPrimaryKey
                       ? "How rows are ordered while no column is sorted (this table)"
-                      : "This table has no primary key"
-                  }
+                      : "This table has no primary key",
+                  )}
                   className="w-full text-xs"
                 >
                   <SelectValue />
@@ -254,7 +297,7 @@ export function Pagination({
                 <SelectContent>
                   {DEFAULT_ORDERS.map((o) => (
                     <SelectItem key={o} value={o} className="text-xs">
-                      {ORDER_LABELS[o]}
+                      {t(ORDER_LABELS[o])}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -268,22 +311,23 @@ export function Pagination({
                 variant="ghost"
                 size="xs"
                 className="-ml-1"
-                disabled={count?.exact === true}
+                disabled={count?.exact === true || exactCounting}
                 onClick={() => {
                   setOpen(false);
                   onCountExact();
                 }}
               >
-                Count Rows Exactly
+                {t("Count Rows Exactly")}
               </Button>
             </div>
           )}
         </PopoverContent>
       </Popover>
       <BarIconButton
-        label="Next page"
+        label={t("Next page")}
         action="grid.next-page"
         disabled={!hasNext}
+        onPointerDown={keepCellEditorFocused}
         onClick={() => (cursor ? cursor.onTurn(1) : onChange({ offset: offset + limit, limit }))}
       >
         <ChevronRight />

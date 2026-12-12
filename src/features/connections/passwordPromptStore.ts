@@ -104,24 +104,30 @@ export async function askConnectionPassword(
  * Passwords typed in the connection form's prompt (Test) for the Connect that follows, so the
  * form does not ask twice. One use each, by profile id.
  */
-const handedOver = new Map<string, string>();
+const handedOver = new Map<string, { password: string; claim?: symbol }>();
 
 export function handOverPassword(profileId: string, password: string): void {
-  handedOver.set(profileId, password);
+  if (!handedOver.get(profileId)?.claim) handedOver.set(profileId, { password });
 }
 
-/** Forgets a handed-over password the Connect did not use (the profile was already open). */
+/** Forgets an unused handoff when a duplicate Open is rejected or the profile is already open. */
 export function dropHandedOverPassword(profileId: string): void {
-  handedOver.delete(profileId);
+  if (!handedOver.get(profileId)?.claim) handedOver.delete(profileId);
 }
 
-/** Whether the connection form handed a password over for the profile's next Connect. */
-export function hasHandedOverPassword(profileId: string): boolean {
-  return handedOver.has(profileId);
+/** Reserves the password for an accepted Open until its mutation consumes it or settles. */
+export function claimHandedOverPassword(profileId: string): (() => void) | null {
+  const entry = handedOver.get(profileId);
+  if (!entry || entry.claim) return null;
+  const claim = Symbol();
+  entry.claim = claim;
+  return () => {
+    if (handedOver.get(profileId)?.claim === claim) handedOver.delete(profileId);
+  };
 }
 
 export function takeHandedOverPassword(profileId: string): string | undefined {
-  const password = handedOver.get(profileId);
+  const entry = handedOver.get(profileId);
   handedOver.delete(profileId);
-  return password;
+  return entry?.password;
 }

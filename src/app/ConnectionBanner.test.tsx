@@ -1,7 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { applyEncoding } from "@/features/connections/encoding";
+import { CellEditor } from "@/features/datagrid/CellEditor";
+import { CellDraftTabContext } from "@/features/datagrid/useDraftWork";
 import { actions } from "@/features/palette/actions";
 import { useConnectionEvents } from "@/hooks/useConnectionEvents";
 import { ipc, type ConnectionInfo } from "@/lib/ipc";
@@ -34,11 +39,12 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function renderBanner() {
+function renderBanner(surface?: ReactNode) {
   return render(
     <QueryClientProvider client={new QueryClient()}>
       <TooltipProvider>
         <ConnectionBanner />
+        {surface}
       </TooltipProvider>
     </QueryClientProvider>,
   );
@@ -63,6 +69,37 @@ function renderApp(withBanner: boolean) {
 
 // "Reconnect", or "Reconnecting…" while its attempt runs.
 const reconnectButton = () => screen.getByRole("button", { name: /^Reconnect/ });
+
+function GridEdit({ tabId }: { tabId: string }) {
+  const [editing, setEditing] = useState(true);
+  if (!editing) return null;
+  return (
+    <CellDraftTabContext.Provider value={tabId}>
+      <CellEditor
+        col={{
+          id: "quantity",
+          name: "quantity",
+          kind: "int",
+          dataType: "integer",
+          nullable: false,
+          isPk: false,
+          hasDefault: false,
+          isAutoInc: false,
+          editable: true,
+          align: "right",
+        }}
+        previous={{ t: "int", v: 5 }}
+        initialText="5"
+        left={0}
+        top={0}
+        width={120}
+        height={28}
+        onCommit={() => setEditing(false)}
+        onCancel={() => setEditing(false)}
+      />
+    </CellDraftTabContext.Provider>
+  );
+}
 
 describe("ConnectionBanner", () => {
   beforeEach(() => {
@@ -113,6 +150,7 @@ describe("ConnectionBanner", () => {
     const connect = vi
       .spyOn(ipc.connections, "connect")
       .mockImplementation((profileId) => opened[profileId as "pa" | "pb"].promise);
+    vi.spyOn(ipc.connections, "sameSource").mockResolvedValue(true);
     vi.spyOn(ipc.connections, "disconnect").mockResolvedValue(undefined);
     renderBanner();
 
@@ -138,6 +176,110 @@ describe("ConnectionBanner", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
+  it.each(["the same session", "a verified replacement"] as const)(
+    "returns keyboard focus to the grid after a failed reconnect retries on %s",
+    async (destination) => {
+      const replacement = destination === "a verified replacement";
+      const conns = useConnectionsStore.getState();
+      conns.add(info("a", "pa"));
+      conns.setStatus("a", "lost", "network timeout");
+      const ping = vi
+        .spyOn(ipc.connections, "ping")
+        .mockResolvedValueOnce("lost")
+        .mockResolvedValueOnce(replacement ? "lost" : "connected");
+      const connect = vi
+        .spyOn(ipc.connections, "connect")
+        .mockRejectedValueOnce(new Error("connection refused"))
+        .mockResolvedValueOnce(info("a2", "pa"));
+      vi.spyOn(ipc.connections, "sameSource").mockResolvedValue(true);
+      vi.spyOn(ipc.connections, "disconnect").mockResolvedValue(undefined);
+      renderBanner(<div aria-label="Data grid" data-scope="grid" role="grid" tabIndex={0} />);
+      const user = userEvent.setup();
+      reconnectButton().focus();
+
+      await user.keyboard("{Enter}");
+      await vi.waitFor(() => expect(reconnectButton()).toBeEnabled());
+      expect(connect).toHaveBeenCalledOnce();
+      expect(screen.getByRole("status")).toHaveTextContent("connection refused");
+      expect(reconnectButton()).toHaveFocus();
+
+      await user.keyboard("{Enter}");
+      await vi.waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+      expect(useConnectionsStore.getState().activeId).toBe(replacement ? "a2" : "a");
+      expect(ping).toHaveBeenCalledTimes(2);
+      expect(connect).toHaveBeenCalledTimes(replacement ? 2 : 1);
+      await vi.waitFor(() => expect(screen.getByRole("grid", { name: "Data grid" })).toHaveFocus());
+    },
+  );
+
+  it("keeps a raw cell draft focused when a click on Reconnect recovers the same session", async () => {
+    const conns = useConnectionsStore.getState();
+    conns.add(info("a", "pa"));
+    conns.setStatus("a", "lost", "network timeout");
+    const tabId = useTabsStore.getState().openTable("a", { schema: "public", name: "items" });
+    const ping = vi.spyOn(ipc.connections, "ping").mockResolvedValue("connected");
+    const connect = vi.spyOn(ipc.connections, "connect");
+    renderBanner(<GridEdit tabId={tabId} />);
+    const input = screen.getByRole("textbox", { name: "Edit quantity" });
+    fireEvent.change(input, { target: { value: "invalid amount" } });
+    expect(input).toHaveFocus();
+
+    await userEvent.setup().click(reconnectButton());
+    await vi.waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+    expect(ping).toHaveBeenCalledExactlyOnceWith("a");
+    expect(connect).not.toHaveBeenCalled();
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("invalid amount");
+  });
+
+  it("leaves focus with another control selected while reconnecting", async () => {
+    const conns = useConnectionsStore.getState();
+    conns.add(info("a", "pa"));
+    conns.setStatus("a", "lost", "network timeout");
+    const ping = deferred<"connected">();
+    vi.spyOn(ipc.connections, "ping").mockReturnValue(ping.promise);
+    renderBanner(
+      <>
+        <div aria-label="Data grid" data-scope="grid" role="grid" tabIndex={0} />
+        <button type="button">Another control</button>
+      </>,
+    );
+    const user = userEvent.setup();
+    reconnectButton().focus();
+    await user.keyboard("{Enter}");
+    const other = screen.getByRole("button", { name: "Another control" });
+    try {
+      expect(reconnectButton()).toBeDisabled();
+      other.focus();
+    } finally {
+      await act(async () => ping.resolve("connected"));
+    }
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(other).toHaveFocus();
+  });
+
+  it("does not move focus to another workspace's grid when a background retry finishes", async () => {
+    const conns = useConnectionsStore.getState();
+    conns.add(info("a", "pa"));
+    conns.add(info("b", "pb"), { activate: false });
+    conns.setStatus("a", "lost", "network timeout");
+    const ping = deferred<"connected">();
+    vi.spyOn(ipc.connections, "ping").mockReturnValue(ping.promise);
+    renderBanner(<div aria-label="Data grid" data-scope="grid" role="grid" tabIndex={0} />);
+    reconnectButton().focus();
+    await userEvent.setup().keyboard("{Enter}");
+    try {
+      expect(reconnectButton()).toBeDisabled();
+      act(() => conns.setActive("b"));
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    } finally {
+      await act(async () => ping.resolve("connected"));
+    }
+    await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    expect(useConnectionsStore.getState().activeId).toBe("b");
+    expect(screen.getByRole("grid", { name: "Data grid" })).not.toHaveFocus();
+  });
+
   describe("⇧⌘R (connection.reconnect)", () => {
     it("is a forced reconnect: a new session although the ping answers", async () => {
       const live = await ipc.connections.connect("p-local-pg");
@@ -155,6 +297,56 @@ describe("ConnectionBanner", () => {
       );
       expect(ping).not.toHaveBeenCalled();
       expect(useConnectionsStore.getState().order).toHaveLength(1);
+    });
+
+    it("blocks Reconnect for the encoding change's connection until the apply settles", async () => {
+      const current = await ipc.connections.connect("p-local-pg");
+      const other = await ipc.connections.connect("p-shop-mysql");
+      const conns = useConnectionsStore.getState();
+      conns.add(other);
+      conns.add(current);
+      const held = deferred<ConnectionInfo>();
+      const apply = vi.spyOn(ipc.connections, "setEncoding").mockReturnValueOnce(held.promise);
+      const connect = vi.spyOn(ipc.connections, "connect");
+      renderApp(false);
+
+      const changing = applyEncoding(new QueryClient(), current.connectionId, "LATIN1");
+      try {
+        expect(apply).toHaveBeenCalledExactlyOnceWith(current.connectionId, "LATIN1");
+        await act(() => actions.run("connection.reconnect"));
+        expect(connect).not.toHaveBeenCalled();
+        expect(useConnectionsStore.getState().byId[current.connectionId]).toBeDefined();
+
+        act(() => conns.setActive(other.connectionId));
+        await act(() => actions.run("connection.reconnect"));
+        await vi.waitFor(() =>
+          expect(useConnectionsStore.getState().byId[other.connectionId]).toBeUndefined(),
+        );
+        expect(connect).toHaveBeenCalledExactlyOnceWith(
+          other.profileId,
+          undefined,
+          other.currentDatabase,
+          other.connectionId,
+        );
+      } finally {
+        await act(async () => {
+          held.resolve({ ...current, readOnly: true });
+          await changing;
+        });
+      }
+
+      expect(useConnectionsStore.getState().byId[current.connectionId]?.info.readOnly).toBe(true);
+      act(() => conns.setActive(current.connectionId));
+      await act(() => actions.run("connection.reconnect"));
+      await vi.waitFor(() =>
+        expect(useConnectionsStore.getState().byId[current.connectionId]).toBeUndefined(),
+      );
+      expect(connect).toHaveBeenLastCalledWith(
+        current.profileId,
+        undefined,
+        current.currentDatabase,
+        current.connectionId,
+      );
     });
 
     it("works where no banner is mounted (the connection manager) and without a connection", async () => {

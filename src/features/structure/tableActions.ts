@@ -160,6 +160,10 @@ export interface FkDraft {
   onDelete: string;
 }
 
+export function foreignKeyTableLabel(ref: TableRef, sourceSchema: string | null): string {
+  return ref.schema && ref.schema !== sourceSchema ? `${ref.schema}.${ref.name}` : ref.name;
+}
+
 export function validateForeignKey(
   draft: FkDraft,
 ): { ok: true; fk: FkDef } | { ok: false; errors: string[] } {

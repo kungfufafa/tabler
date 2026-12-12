@@ -3,6 +3,7 @@ import { create } from "zustand";
 import { ipc, type AssistantProvider, type SafeModeLevel } from "@/lib/ipc";
 import { broadcastEvent, RENDERER_ID } from "@/lib/ipc/events";
 import { EMPTY_OVERRIDES, isKeymapOverrides, type KeymapOverrides } from "@/lib/keys/overrides";
+import { UI_LANGUAGES, type UiLanguage } from "@/lib/i18n/languages";
 import {
   DEFAULT_TOOLBAR_ITEMS,
   isToolbarItems,
@@ -55,6 +56,7 @@ export const PREFS_KEY = "prefs";
 /** localStorage mirror for instant startup (the app DB copy wins once loaded). */
 export const PREFS_LOCAL_KEY = "tabler.prefs";
 export const SAVE_DEBOUNCE_MS = 300;
+const FILE_AUTOSAVE_INTENT_KEY = "tabler.editor-file-autosave-intent";
 
 /** Interface text size in px; the root font-size is scaled so rem-based UI follows. */
 export const UI_FONT_SIZES = { small: 12, default: 13, large: 14 } as const;
@@ -162,6 +164,8 @@ export const AUTO_LOCK_MINUTES = [0, 1, 5, 15, 30, 60] as const;
 export type AutoLockMinutes = (typeof AUTO_LOCK_MINUTES)[number];
 
 export interface Prefs {
+  /** General ▸ Application: the UI language, or Auto from the Windows display language. */
+  uiLanguage: UiLanguage;
   /** Interface text size (Small 12px / Default 13px / Large 14px). */
   uiFontSize: UiFontSize;
   /** Rows per page for newly opened table tabs. */
@@ -313,12 +317,14 @@ export interface Prefs {
   assistantCodexPath: string;
   /** Codex reasoning effort. */
   assistantCodexEffort: string;
+  assistantCopilotModel: string;
+  assistantCopilotPath: string;
   /**
    * General ▸ Sidebar ▸ "Lazy load schema items": the default for connections whose form leaves it
    * unset; the sidebar then lists the schemas and loads one's items when it is expanded.
    */
   sidebarLazyLoad: boolean;
-  /** Plugins ▸ Manage Plugins…: per plugin, enabled / permissions granted / links confirmed. */
+  /** Tools ▸ Manage Plugins…: per plugin, enabled / permissions granted / links confirmed. */
   pluginStates: PluginStates;
   /** Settings ▸ Appearance ▸ SQL editor: font family ("" = the system monospace) and line height. */
   editorFontFamily: string;
@@ -344,6 +350,7 @@ export interface Prefs {
 }
 
 export const DEFAULT_PREFS: Readonly<Prefs> = Object.freeze({
+  uiLanguage: "auto",
   uiFontSize: "default",
   pageSize: 300,
   confirmCommit: false,
@@ -381,7 +388,8 @@ export const DEFAULT_PREFS: Readonly<Prefs> = Object.freeze({
   gridLoadingWallpaper: false,
   geometryToWkt: true,
   reopenWorkspaces: true,
-  startupAction: "welcome",
+  // TablePlus reopens the previously open workspaces by default; Welcome remains selectable.
+  startupAction: "workspaces",
   startupProfileId: "",
   startupPromptForm: false,
   autoSaveQueryTabs: "all",
@@ -424,6 +432,8 @@ export const DEFAULT_PREFS: Readonly<Prefs> = Object.freeze({
   assistantCodexModel: "default",
   assistantCodexPath: "",
   assistantCodexEffort: "medium",
+  assistantCopilotModel: "default",
+  assistantCopilotPath: "",
   sidebarLazyLoad: false,
   pluginStates: EMPTY_PLUGIN_STATES,
   editorFontFamily: "",
@@ -453,6 +463,7 @@ const intIn =
 const isBool = (v: unknown): boolean => typeof v === "boolean";
 
 const VALID: { [K in keyof Prefs]: (v: unknown) => boolean } = {
+  uiLanguage: oneOf(UI_LANGUAGES),
   uiFontSize: oneOf(Object.keys(UI_FONT_SIZES)),
   pageSize: oneOf(PAGE_SIZES),
   confirmCommit: isBool,
@@ -533,6 +544,8 @@ const VALID: { [K in keyof Prefs]: (v: unknown) => boolean } = {
   assistantCodexModel: isModelName,
   assistantCodexPath: isCliPath,
   assistantCodexEffort: oneOf(CODEX_EFFORTS),
+  assistantCopilotModel: isModelName,
+  assistantCopilotPath: isCliPath,
   sidebarLazyLoad: isBool,
   pluginStates: isPluginStates,
   editorFontFamily: isFontFamily,
@@ -549,7 +562,7 @@ const VALID: { [K in keyof Prefs]: (v: unknown) => boolean } = {
   autoCheckUpdates: isBool,
 };
 
-function assign<K extends keyof Prefs>(target: Prefs, key: K, value: unknown): void {
+function assign<K extends keyof Prefs>(target: Partial<Prefs>, key: K, value: unknown): void {
   target[key] = value as Prefs[K];
 }
 
@@ -589,13 +602,88 @@ function writeLocal(prefs: Prefs): void {
   }
 }
 
+interface FileAutoSaveIntent {
+  scope: string;
+  enabled: boolean;
+  id: string;
+}
+
+// Native WebViews receive the same scope before the renderer starts. Each app process uses one
+// app DB for its lifetime, so a previous run's intent cannot override the next DB's preferences.
+let fileAutoSaveScope =
+  (globalThis as { __TABLER_SETTINGS_SESSION__?: string }).__TABLER_SETTINGS_SESSION__ ?? null;
+let fileAutoSaveSequence = 0;
+
+export function fileAutoSaveIntentStorageKey(scope: string): string {
+  return `${FILE_AUTOSAVE_INTENT_KEY}:${scope}`;
+}
+
+/** Read the latest intent even if this renderer has yet to handle the storage event. */
+export function getFileAutoSaveIntent(): FileAutoSaveIntent | null {
+  if (!fileAutoSaveScope) return null;
+  try {
+    const raw = localStorage.getItem(fileAutoSaveIntentStorageKey(fileAutoSaveScope));
+    if (!raw) return null;
+    const intent = JSON.parse(raw) as Partial<FileAutoSaveIntent> | null;
+    if (
+      intent?.scope === fileAutoSaveScope &&
+      typeof intent.enabled === "boolean" &&
+      typeof intent.id === "string" &&
+      intent.id !== ""
+    )
+      return intent as FileAutoSaveIntent;
+  } catch {
+    // When storage is unavailable, the saved preference and its normal event still apply.
+  }
+  return null;
+}
+
+function publishFileAutoSaveIntent(enabled: boolean): FileAutoSaveIntent | null {
+  if (!fileAutoSaveScope) return null;
+  const intent = {
+    scope: fileAutoSaveScope,
+    enabled,
+    id: `${RENDERER_ID}:${++fileAutoSaveSequence}`,
+  };
+  try {
+    localStorage.setItem(fileAutoSaveIntentStorageKey(intent.scope), JSON.stringify(intent));
+    return intent;
+  } catch {
+    return null;
+  }
+}
+
+function withFileAutoSaveIntent(prefs: Prefs, intent: FileAutoSaveIntent | null): Prefs {
+  return intent && intent.enabled !== prefs.editorAutoSaveFiles
+    ? { ...prefs, editorAutoSaveFiles: intent.enabled }
+    : prefs;
+}
+
+/** Adopt the choice from the other WebView without writing it to the app DB again. */
+export function syncFileAutoSaveIntent(): void {
+  const { prefs, fileAutoSaveIntentId } = usePrefsStore.getState();
+  const intent = getFileAutoSaveIntent();
+  const next = withFileAutoSaveIntent(prefs, intent);
+  const id = intent?.id ?? null;
+  if (next !== prefs || id !== fileAutoSaveIntentId)
+    usePrefsStore.setState({ prefs: next, fileAutoSaveIntentId: id });
+}
+
+export function isFileAutoSaveIntentStorageKey(key: string | null): boolean {
+  return fileAutoSaveScope !== null && key === fileAutoSaveIntentStorageKey(fileAutoSaveScope);
+}
+
 // --- persistence --------------------------------------------------------------
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let saveQueue = Promise.resolve(true);
+let retryFailedSave = false;
 let loadPromise: Promise<void> | null = null;
-let editedBeforeLoad = false;
-/** The preferences as last saved to (or read from) the app DB: a save tells the others the rest. */
-let lastSaved: Prefs | null = null;
+let pendingPrefs: Partial<Prefs> = {};
+let receivedBeforeLoad: Partial<Prefs> = {};
+// Retain the exact JSON for the first compare-and-set attempt, including older partial records.
+let storedSnapshot: unknown;
+const MAX_SAVE_ATTEMPTS = 8;
 
 /** The keys whose values differ between `before` and `after`, with their `after` values. */
 export function changedPrefs(before: Readonly<Prefs>, after: Readonly<Prefs>): Partial<Prefs> {
@@ -604,25 +692,62 @@ export function changedPrefs(before: Readonly<Prefs>, after: Readonly<Prefs>): P
   return out as Partial<Prefs>;
 }
 
-async function saveNow(): Promise<void> {
-  const prefs = usePrefsStore.getState().prefs;
+async function saveNow(): Promise<boolean> {
   try {
-    await ipc.settings.set(PREFS_KEY, prefs);
+    if (loadPromise) await loadPromise;
+    for (let attempt = 0; attempt < MAX_SAVE_ATTEMPTS; attempt++) {
+      if (storedSnapshot === undefined)
+        storedSnapshot = (await ipc.settings.get())[PREFS_KEY] ?? null;
+      const raw = storedSnapshot;
+      const stored = sanitizePrefs(raw);
+      const queued = pendingPrefs;
+      const prefs = withFileAutoSaveIntent(
+        sanitizePrefs(queued, raw === null ? getPrefs() : stored),
+        getFileAutoSaveIntent(),
+      );
+      const changed = changedPrefs(stored, prefs);
+      const hasChanges = Object.keys(changed).length > 0;
+      // A queued value matching our cache may still differ from the live AppDb value.
+      if (hasChanges || Object.keys(queued).length > 0) {
+        if (!(await ipc.settings.compareAndSet({ [PREFS_KEY]: raw }, { [PREFS_KEY]: prefs }))) {
+          storedSnapshot = undefined;
+          continue;
+        }
+        storedSnapshot = prefs;
+      }
+      if (hasChanges)
+        void broadcastEvent("prefs:changed", { from: RENDERER_ID, changed }).catch((err: unknown) =>
+          console.warn("[prefs] could not tell the other windows", err),
+        );
+      // Edits made while this write was outstanding still belong to the next save.
+      const remaining = { ...pendingPrefs };
+      for (const key of PREF_KEYS)
+        if (Object.hasOwn(queued, key) && queued[key] === remaining[key]) delete remaining[key];
+      pendingPrefs = remaining;
+
+      // Adopt a newer shared autosave choice even if its storage event hasn't arrived yet.
+      const latest = getFileAutoSaveIntent();
+      if (!latest || latest.enabled === prefs.editorAutoSaveFiles) return true;
+    }
+    throw new Error("Preferences changed in another window. Try saving again.");
   } catch (err) {
     console.warn("[prefs] save failed", err);
     toast.error("Could not save preferences", {
       id: "prefs-save",
       description: err instanceof Error ? err.message : String(err),
     });
-    return;
+    return false;
   }
-  const changed = changedPrefs(lastSaved ?? DEFAULT_PREFS, prefs);
-  lastSaved = prefs;
-  // The other windows apply the change now (`applyPrefsFromOtherWindow`), not at their restart.
-  if (Object.keys(changed).length > 0)
-    void broadcastEvent("prefs:changed", { from: RENDERER_ID, changed }).catch((err: unknown) =>
-      console.warn("[prefs] could not tell the other windows", err),
-    );
+}
+
+function queueSave(): void {
+  // Take each snapshot when its write can start so a slower write cannot replace newer values.
+  const queued = saveQueue.then(saveNow);
+  saveQueue = queued;
+  retryFailedSave = false;
+  void queued.then((saved) => {
+    if (saveQueue === queued) retryFailedSave = !saved;
+  });
 }
 
 /**
@@ -630,55 +755,80 @@ async function saveNow(): Promise<void> {
  * saving them again. Edits of this window that are still waiting to be saved keep their keys.
  */
 export function applyPrefsFromOtherWindow(changed: unknown): void {
-  const current = usePrefsStore.getState().prefs;
-  const next = sanitizePrefs(changed, current);
-  lastSaved = sanitizePrefs(changed, lastSaved ?? DEFAULT_PREFS);
-  if (samePrefs(next, current)) return;
-  usePrefsStore.setState({ prefs: next });
-  writeLocal(next);
+  const { prefs: current, loaded, fileAutoSaveIntentId } = usePrefsStore.getState();
+  const received = sanitizePrefs(changed, current);
+  if (!loaded && changed !== null && typeof changed === "object") {
+    const fields = changed as Record<string, unknown>;
+    for (const key of PREF_KEYS)
+      if (Object.hasOwn(fields, key) && VALID[key](fields[key]))
+        assign(receivedBeforeLoad, key, received[key]);
+  }
+  const intent = getFileAutoSaveIntent();
+  const next = withFileAutoSaveIntent({ ...received, ...pendingPrefs }, intent);
+  const id = intent?.id ?? null;
+  const unchanged = samePrefs(next, current);
+  if (!unchanged || id !== fileAutoSaveIntentId)
+    usePrefsStore.setState({ prefs: unchanged ? current : next, fileAutoSaveIntentId: id });
+  if (!unchanged) writeLocal(next);
 }
 
 function scheduleSave(): void {
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    void saveNow();
+    queueSave();
   }, SAVE_DEBOUNCE_MS);
 }
 
-/** Writes a pending (debounced) save right away, e.g. when the window is going away. */
-export function flushPrefs(): Promise<void> {
-  if (saveTimer === null) return Promise.resolve();
-  clearTimeout(saveTimer);
-  saveTimer = null;
-  return saveNow();
+/** Writes pending edits now. A later flush can retry a settled failure. */
+export async function flushPrefs(): Promise<boolean> {
+  if (saveTimer === null && retryFailedSave) queueSave();
+  for (;;) {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      queueSave();
+    }
+    const queued = saveQueue;
+    const saved = await queued;
+    if (queued === saveQueue && saveTimer === null) return saved;
+  }
 }
 
 /**
- * Reads the app DB copy once per session (later calls return the same promise). Edits made
- * before it resolves win over the stored copy; a localStorage-only copy (first run, or the
- * in-memory mock backend) is pushed to the app DB.
+ * Shares the initial app DB read. Edits made before it resolves keep their keys, and an app DB
+ * without preferences can adopt a localStorage-only copy.
  */
 export function loadPrefs(): Promise<void> {
   loadPromise ??= (async () => {
-    let stored: unknown;
     try {
-      stored = (await ipc.settings.get())[PREFS_KEY];
+      storedSnapshot = (await ipc.settings.get())[PREFS_KEY] ?? null;
     } catch (err) {
       console.warn("[prefs] load failed; using local copy", err);
+      receivedBeforeLoad = {};
+      syncFileAutoSaveIntent();
       usePrefsStore.setState({ loaded: true });
       return;
     }
+    syncFileAutoSaveIntent();
     const current = usePrefsStore.getState().prefs;
-    if (editedBeforeLoad || stored === undefined || stored === null) {
-      usePrefsStore.setState({ loaded: true });
-      if (!editedBeforeLoad && !samePrefs(current, DEFAULT_PREFS)) scheduleSave();
-      return;
-    }
-    const prefs = sanitizePrefs(stored);
-    lastSaved = prefs;
+    const newer = receivedBeforeLoad;
+    receivedBeforeLoad = {};
+    // Another window can save after this read starts but before its older snapshot arrives.
+    const stored = storedSnapshot === null ? current : sanitizePrefs(storedSnapshot);
+    const prefs = withFileAutoSaveIntent(
+      sanitizePrefs({ ...newer, ...pendingPrefs }, stored),
+      getFileAutoSaveIntent(),
+    );
     usePrefsStore.setState({ prefs: samePrefs(prefs, current) ? current : prefs, loaded: true });
     writeLocal(prefs);
+    if (
+      storedSnapshot === null &&
+      Object.keys(pendingPrefs).length === 0 &&
+      Object.keys(newer).length === 0 &&
+      !samePrefs(prefs, DEFAULT_PREFS)
+    )
+      scheduleSave();
   })();
   return loadPromise;
 }
@@ -687,6 +837,8 @@ export function loadPrefs(): Promise<void> {
 
 interface PrefsState {
   prefs: Prefs;
+  /** Changes even if rapid off/on arrives with the same final boolean value. */
+  fileAutoSaveIntentId: string | null;
   /** True once the app DB copy has been read (or failed to load). */
   loaded: boolean;
   setPref: <K extends keyof Prefs>(key: K, value: Prefs[K]) => void;
@@ -695,15 +847,22 @@ interface PrefsState {
 }
 
 export const usePrefsStore = create<PrefsState>()((set, get) => ({
-  prefs: sanitizePrefs(readLocal()),
+  prefs: withFileAutoSaveIntent(sanitizePrefs(readLocal()), getFileAutoSaveIntent()),
+  fileAutoSaveIntentId: getFileAutoSaveIntent()?.id ?? null,
   loaded: false,
   setPref: (key, value) => get().patchPrefs({ [key]: value } as Partial<Prefs>),
   patchPrefs: (patch) => {
-    const current = get().prefs;
+    let intent = getFileAutoSaveIntent();
+    const current = withFileAutoSaveIntent(get().prefs, intent);
     const next = sanitizePrefs(patch, current);
-    if (samePrefs(next, current)) return;
-    if (!get().loaded) editedBeforeLoad = true;
-    set({ prefs: next });
+    if (samePrefs(next, current)) {
+      syncFileAutoSaveIntent();
+      return;
+    }
+    if (next.editorAutoSaveFiles !== current.editorAutoSaveFiles)
+      intent = publishFileAutoSaveIntent(next.editorAutoSaveFiles);
+    pendingPrefs = { ...pendingPrefs, ...changedPrefs(current, next) };
+    set({ prefs: next, fileAutoSaveIntentId: intent?.id ?? null });
     writeLocal(next);
     scheduleSave();
   },
@@ -727,8 +886,18 @@ export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
 export function resetPrefsForTests(prefs: Readonly<Prefs> = DEFAULT_PREFS): void {
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = null;
+  saveQueue = Promise.resolve(true);
+  retryFailedSave = false;
   loadPromise = null;
-  editedBeforeLoad = false;
-  lastSaved = null;
-  usePrefsStore.setState({ prefs: { ...prefs }, loaded: false });
+  pendingPrefs = {};
+  receivedBeforeLoad = {};
+  storedSnapshot = undefined;
+  fileAutoSaveScope = null;
+  usePrefsStore.setState({ prefs: { ...prefs }, fileAutoSaveIntentId: null, loaded: false });
+}
+
+/** Test-only: simulate the scope injected into a native WebView. */
+export function setFileAutoSaveScope(scope: string | null): void {
+  fileAutoSaveScope = scope;
+  syncFileAutoSaveIntent();
 }

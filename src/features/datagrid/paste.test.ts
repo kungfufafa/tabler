@@ -8,7 +8,14 @@ import {
   resetCopyMarkersForTests,
   sniffCsvPaste,
 } from "./clipboard";
-import { holdsWholeRows, pastedRows, pastedValue, planPaste, type PasteTarget } from "./paste";
+import {
+  holdsWholeRows,
+  pastedRows,
+  pastedValue,
+  planPaste,
+  planPasteWithinRange,
+  type PasteTarget,
+} from "./paste";
 import type { GridColumn } from "./types";
 
 /** Targets without their block coordinates. */
@@ -102,6 +109,39 @@ describe("planPaste", () => {
       { r: 4, c: 1, text: "1" },
       { r: 4, c: 2, text: "2" },
     ]);
+  });
+});
+
+describe("planPasteWithinRange", () => {
+  it("starts at the selected range's top-left and skips clipboard values outside it", () => {
+    const plan = planPasteWithinRange(
+      [
+        ["a", "b", "c"],
+        ["d", "e", "f"],
+        ["g", "h", "i"],
+      ],
+      rect(4, 1, 5, 2),
+      10,
+      4,
+    );
+    expect(cells(plan.targets)).toEqual([
+      { r: 4, c: 1, text: "a" },
+      { r: 4, c: 2, text: "b" },
+      { r: 5, c: 1, text: "d" },
+      { r: 5, c: 2, text: "e" },
+    ]);
+    expect(plan.skippedValues).toBe(5);
+  });
+
+  it("fills every selected cell when the clipboard has one value", () => {
+    const plan = planPasteWithinRange([["x"]], rect(1, 1, 2, 2), 10, 5);
+    expect(cells(plan.targets)).toEqual([
+      { r: 1, c: 1, text: "x" },
+      { r: 1, c: 2, text: "x" },
+      { r: 2, c: 1, text: "x" },
+      { r: 2, c: 2, text: "x" },
+    ]);
+    expect(plan.skippedValues).toBe(0);
   });
 });
 

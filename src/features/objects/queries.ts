@@ -67,7 +67,7 @@ export function useOverview(connectionId: string, schema: string | null, enabled
 }
 
 /**
- * `view.refresh` (⌘R / ⌥⌘R, the toolbar's Refresh, View ▸ Refresh) reloads the open tab, and with
+ * `view.refresh` (⌘R / ⌥⌘R, the toolbar's Refresh, Connection ▸ Reload Current Tab) reloads the open tab, and with
  * it the sidebar: the table list, routines and sequences of `schema` are refetched (of every
  * schema with `allSchemas`, the lazy-loaded tree). Observes the action rather than handling it, so
  * whichever tab handles the refresh keeps doing so.

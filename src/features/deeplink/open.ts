@@ -20,31 +20,34 @@ import {
   profileKeys,
   withHostKeyTrust,
 } from "@/features/connections/useConnections";
-import { notAvailableFor, sessionKind } from "@/features/drivers/catalog";
-import { editorOf } from "@/features/editor/language";
-import { baseName, readSqlFileGuarded } from "@/features/editor/files";
-import { openFileInNewQueryTab } from "@/features/editor/openSql";
+import { profileDatabaseName } from "@/features/drivers/catalog";
+import { baseName } from "@/features/editor/files";
+import { useLockStore } from "@/features/lock/store";
 import { usePaletteStore } from "@/features/palette/store";
-import { filterMemoryKey } from "@/features/table-tab/filterMemory";
+import { filterMemoryKey, rememberFilterState } from "@/features/table-tab/filterMemory";
 import { recallColumnLayout } from "@/features/table-tab/tableViewMemory";
 import { handoffTab } from "@/features/tabs/windowHandoff";
+import { beginWorkspaceActivation, showWorkspace } from "@/features/tabs/workspaces";
 import { profileLazyLoad, setLazyLoad, supportsLazyLoad } from "@/features/sidebar/lazyLoad";
 import { ipc, toIpcError, type ConnectionInfo, type ConnectionProfile } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
 import { getPrefs } from "@/stores/prefs";
-import { useQueryTabsStore } from "@/stores/queryTabs";
+import { pendingStartupRestore } from "@/stores/sessionRestore";
 import { newFilterRow, useTableTabsStore, type FilterRowSpec } from "@/stores/tableTabs";
-import { useTabsStore } from "@/stores/tabs";
-import { useUiStore } from "@/stores/ui";
+import { isTableTab, useTabsStore } from "@/stores/tabs";
+import { openSqlFile } from "./openSqlFiles";
 import { filterRowOf, type OpenPlan } from "./route";
 import {
   askApplyFilter,
+  enqueuePendingFile,
   forgetTemporary,
+  PENDING_SQL_FILES_NOTICE,
   rememberTemporary,
-  setPendingFile,
   useDeepLinkStore,
   type TemporaryConnection,
 } from "./store";
+
+export { openSqlFile } from "./openSqlFiles";
 
 /**
  * Carries out the plans of `route.ts`: connects (a saved or a temporary connection, the URL's
@@ -67,6 +70,20 @@ export const isEncryptedDatabaseError = (e: unknown): boolean =>
   ENCRYPTED_DATABASE.test(errorText(e).trim());
 const isWrongKeyError = (e: unknown): boolean => WRONG_KEY.test(errorText(e).trim());
 
+function isLiveLinkConnection(connectionId: string, profile: ConnectionProfile): boolean {
+  const { byId, disconnecting } = useConnectionsStore.getState();
+  const connection = byId[connectionId];
+  const database = profileDatabaseName(profile);
+  return (
+    connection?.status === "connected" &&
+    !connection.switchingDatabase &&
+    !disconnecting.includes(connectionId) &&
+    connection.info.profileId === profile.id &&
+    connection.info.driver === profile.driver &&
+    (!database || connection.info.currentDatabase === database)
+  );
+}
+
 /**
  * Opens `profileId`: its open connection when there is one, else a connect with the URL's
  * password (for this session only; an "Ask every time" profile without one asks). The URL's SSH
@@ -83,16 +100,37 @@ export async function connectProfile(
   password: string | null,
   sshPassword: string | null,
 ): Promise<string | null> {
-  const open = openConnectionOf(profileId);
+  const profile = (await profiles(qc)).find((p) => p.id === profileId);
+  return connectResolvedProfile(qc, profileId, profile, password, sshPassword);
+}
+
+/** Claims the profile and begins connecting before yielding to another opener. */
+async function connectResolvedProfile(
+  qc: QueryClient,
+  profileId: string,
+  profile: ConnectionProfile | undefined,
+  password: string | null,
+  sshPassword: string | null,
+  isCurrent?: () => boolean,
+): Promise<string | null> {
+  if (isCurrent?.() === false) return null;
+  // A link to a database opens that database's workspace (a profile matches a URL by database).
+  const startupProfile = isCurrent ? profile : undefined;
+  const { activeId, order } = useConnectionsStore.getState();
+  const matches = startupProfile && ((id: string) => isLiveLinkConnection(id, startupProfile));
+  const open = matches
+    ? activeId && matches(activeId)
+      ? activeId
+      : [...order].reverse().find(matches)
+    : openConnectionOf(profileId, profile?.database, true);
   if (open) {
-    useConnectionsStore.getState().setActive(open);
-    useUiStore.getState().setView("workspace");
+    if (!isCurrent) showWorkspace(open);
     return open;
   }
   const palette = usePaletteStore.getState();
   if (!palette.beginConnect(profileId)) return null;
-  const profile = (await profiles(qc)).find((p) => p.id === profileId);
   const name = profile?.name ?? null;
+  const database = startupProfile?.database?.trim();
   try {
     if (sshPassword) presetSshPassword(profileId, sshPassword);
     const mode = profile?.options.passwordMode ?? "keychain";
@@ -108,8 +146,15 @@ export async function connectProfile(
     let info: ConnectionInfo;
     for (;;) {
       try {
-        info = await withHostKeyTrust(profileId, "connect", name, () =>
-          ipc.connections.connect(profileId, typed),
+        info = await withHostKeyTrust(
+          profileId,
+          "connect",
+          name,
+          () =>
+            database
+              ? ipc.connections.connect(profileId, typed, database)
+              : ipc.connections.connect(profileId, typed),
+          isCurrent,
         );
         break;
       } catch (e) {
@@ -130,8 +175,8 @@ export async function connectProfile(
         keyPrompted = true;
       }
     }
-    useConnectionsStore.getState().add(info);
-    useUiStore.getState().setView("workspace");
+    useConnectionsStore.getState().add(info, { activate: false });
+    if (!isCurrent) showWorkspace(info.connectionId);
     void qc.invalidateQueries({ queryKey: profileKeys.all });
     return info.connectionId;
   } catch (e) {
@@ -141,6 +186,51 @@ export async function connectProfile(
   } finally {
     clearSshPassword(profileId);
     usePaletteStore.getState().endConnect(profileId);
+  }
+}
+
+/** Wait for startup to finish any in-place database switch before following the link. */
+async function openProfileAfterStartup(
+  qc: QueryClient,
+  plan: Extract<OpenPlan, { kind: "profile" }>,
+  startupRestore: Promise<void>,
+  resolvedProfile?: ConnectionProfile,
+): Promise<void> {
+  const activation = beginWorkspaceActivation();
+  const lockCount = useLockStore.getState().lockCount;
+  const isCurrent = () => {
+    const lock = useLockStore.getState();
+    return activation.isCurrent() && lock.status === "unlocked" && lock.lockCount === lockCount;
+  };
+  try {
+    const profile = resolvedProfile ?? (await profiles(qc)).find((p) => p.id === plan.profileId);
+    if (!profile || !isCurrent()) return;
+    if (plan.lazyLoad !== null) applyLazyLoad(profile, plan.lazyLoad);
+
+    let pending: Promise<void> | undefined = startupRestore;
+    while (pending && isCurrent()) {
+      await pending;
+      pending = pendingStartupRestore(plan.profileId);
+    }
+    if (!isCurrent()) return;
+    const connectionId = await connectResolvedProfile(
+      qc,
+      plan.profileId,
+      profile,
+      plan.password,
+      plan.sshPassword,
+      isCurrent,
+    );
+    if (!connectionId || !isCurrent()) return;
+    if (!isLiveLinkConnection(connectionId, profile)) {
+      toast.error("Could not open the link", {
+        description: "The database named by the link is unavailable.",
+      });
+      return;
+    }
+    if (showWorkspace(connectionId)) navigate(connectionId, plan.target);
+  } finally {
+    activation.cancel();
   }
 }
 
@@ -177,29 +267,28 @@ function linkFilterRows(filter: UrlFilter | null, trusted: boolean): FilterRowSp
  */
 export function navigate(connectionId: string, target: UrlTarget | null): void {
   if (!target) return;
+  const table = target.table ? { schema: target.schema, name: target.table } : null;
+  const tabId = table
+    ? useTabsStore.getState().navigateTable(connectionId, table, "table", {
+        changesFilters: target.filter !== null,
+      })
+    : null;
+  if (table && tabId === null) return;
   if (target.schema) useConnectionsStore.getState().setCurrentSchema(connectionId, target.schema);
-  if (!target.table) return;
-  const tabId = useTabsStore
-    .getState()
-    .openTable(connectionId, { schema: target.schema, name: target.table }, "table");
-  if (!target.filter) return;
+  if (!table || !tabId || !target.filter) return;
   const conn = useConnectionsStore.getState().byId[connectionId];
   const rows = linkFilterRows(target.filter, conn?.info.readOnly === true);
   if (!rows) return;
-  const layout = recallColumnLayout(
-    conn
-      ? filterMemoryKey(conn.info.profileId, conn.info.currentDatabase, {
-          schema: target.schema,
-          name: target.table,
-        })
-      : null,
-  );
+  const key = conn ? filterMemoryKey(conn.info.profileId, conn.info.currentDatabase, table) : null;
+  const layout = recallColumnLayout(key);
   useTableTabsStore.getState().update(tabId, {
     filters: rows,
     filtersVisible: true,
     offset: 0,
     ...(layout ? { columnState: layout } : {}),
   });
+  const slice = useTableTabsStore.getState().slices[tabId];
+  if (key && slice?.filters === rows) rememberFilterState(key, slice);
   const waiting = rows.find((r) => !r.enabled);
   if (waiting) void confirmRawFilter(connectionId, tabId, waiting, target);
 }
@@ -232,13 +321,19 @@ async function confirmRawFilter(
     unchecked();
     return;
   }
-  if (!useTabsStore.getState().tabs.some((t) => t.id === tabId)) return;
-  const current = useTableTabsStore.getState().slices[tabId]?.filters.find((f) => f.id === row.id);
+  const tab = useTabsStore.getState().tabs.find((t) => t.id === tabId);
+  if (!isTableTab(tab) || tab.connectionId !== connectionId) return;
+  const before = useTableTabsStore.getState().slices[tabId];
+  const current = before?.filters.find((f) => f.id === row.id);
   if (!current || current.value !== row.value) return;
   useTableTabsStore.getState().update(tabId, (s) => ({
     filters: s.filters.map((f) => (f.id === row.id ? { ...f, enabled: true } : f)),
     offset: 0,
   }));
+  const after = useTableTabsStore.getState().slices[tabId];
+  const info = useConnectionsStore.getState().byId[connectionId]?.info;
+  if (info && after && after !== before)
+    rememberFilterState(filterMemoryKey(info.profileId, info.currentDatabase, tab.table), after);
 }
 
 /** The form values of a temporary connection: nothing it was given is stored. */
@@ -305,10 +400,14 @@ export async function createTemporary(
 
 /** Deletes a temporary profile (its connection closed, or its connect failed). */
 export async function dropTemporary(qc: QueryClient, profileId: string): Promise<void> {
-  forgetTemporary(profileId);
   try {
-    await ipc.profiles.delete(profileId);
-    await ipc.deeplink.markTemporary(profileId, false);
+    if (await ipc.deeplink.retireTemporary(profileId)) {
+      forgetTemporary(profileId);
+      // A link can retry before the profile list refetches, even without a list mounted.
+      qc.setQueryData<ConnectionProfile[]>(profileKeys.all, (list) =>
+        list?.filter((profile) => profile.id !== profileId),
+      );
+    }
   } catch (e) {
     console.warn("[deeplink] could not remove a temporary connection", e);
   }
@@ -352,66 +451,65 @@ export async function saveTemporary(qc: QueryClient, profileId: string): Promise
   }
 }
 
-/** Opens an `.sql` file in a query tab of the connection (its tab when it is open already). */
-export async function openSqlFile(connectionId: string, path: string): Promise<void> {
-  const already = Object.entries(useQueryTabsStore.getState().slices).find(
-    ([id, s]) => s.filePath === path && useTabsStore.getState().tabs.some((t) => t.id === id),
-  );
-  if (already) {
-    useTabsStore.getState().activate(already[0]);
-    useUiStore.getState().setView("workspace");
-    return;
-  }
-  let file: Awaited<ReturnType<typeof readSqlFileGuarded>>;
-  try {
-    // A big file asks first; the head of one opens as a copy that is not linked to the file.
-    file = await readSqlFileGuarded(path, { connectionId });
-  } catch (e) {
-    toast.error("Could not open the file", { description: errorText(e) });
-    return;
-  }
-  // Cancelled, or handed to the SQL import wizard.
-  if (!file) return;
-  const conn = useConnectionsStore.getState().byId[connectionId];
-  const editor = editorOf(conn?.info);
-  if (!editor) {
-    toast.error("Could not open the file", {
-      description: conn ? notAvailableFor(sessionKind(conn.info), "The SQL editor") : undefined,
-    });
-    return;
-  }
-  openFileInNewQueryTab(connectionId, path, file, editor.dialect);
-  useConnectionsStore.getState().setActive(connectionId);
-  useUiStore.getState().setView("workspace");
-}
-
-/** How long an `.sql` file waits for the user to pick a connection. */
-export const PENDING_FILE_TTL_MS = 5 * 60_000;
-
 /** Carries out one plan. */
-export async function runPlan(qc: QueryClient, plan: OpenPlan): Promise<void> {
+export async function runPlan(
+  qc: QueryClient,
+  plan: OpenPlan,
+  { allowMissingProfileRetry = false } = {},
+): Promise<"profileMissing" | void> {
   switch (plan.kind) {
     case "error":
       toast.error("Could not open the link", { description: plan.message });
       return;
-    case "sqlFile":
-      if (plan.connectionId) {
+    case "sqlFile": {
+      const { pendingFiles, fileConnectionChoices } = useDeepLinkStore.getState();
+      if (plan.connectionId && pendingFiles.length === 0 && fileConnectionChoices.length === 0) {
         await openSqlFile(plan.connectionId, plan.path);
         return;
       }
-      // No connection yet: the file opens in the one the user picks (palette, ⇧⌘K).
-      setPendingFile({ path: plan.path, since: Date.now() });
-      toast.info(`Choose a connection for “${baseName(plan.path)}”`);
-      usePaletteStore.getState().toggle("connections");
+      const files = enqueuePendingFile(plan.path);
+      toast.info(
+        files.length === 1
+          ? `Choose a connection for “${baseName(plan.path)}”`
+          : `Choose a connection for ${files.length} SQL files`,
+        { id: PENDING_SQL_FILES_NOTICE },
+      );
+      const palette = usePaletteStore.getState();
+      if (!palette.open || palette.mode !== "connections") palette.openPalette("connections");
       return;
+    }
     case "profile":
     case "temporary": {
       let profileId: string;
+      let profile: ConnectionProfile | undefined;
       let created = false;
       if (plan.kind === "profile") {
         profileId = plan.profileId;
-        // The link's `lazyload` is the sidebar setting of that saved connection.
-        if (plan.lazyLoad !== null) await applyLazyLoad(qc, profileId, plan.lazyLoad);
+        const startup = plan.isolated ? undefined : pendingStartupRestore(profileId);
+        if (startup) {
+          await openProfileAfterStartup(qc, plan, startup, plan.resolvedProfile);
+          return;
+        }
+        profile = plan.resolvedProfile ?? (await profiles(qc)).find((p) => p.id === profileId);
+        const pending = plan.isolated ? undefined : pendingStartupRestore(profileId);
+        if (pending) {
+          if (profile) await openProfileAfterStartup(qc, plan, pending, profile);
+          return;
+        }
+        if (profile && plan.lazyLoad !== null) applyLazyLoad(profile, plan.lazyLoad);
+        if (!plan.isolated) {
+          const connectionId = await connectResolvedProfile(
+            qc,
+            profileId,
+            profile,
+            plan.password,
+            plan.sshPassword,
+          );
+          if (connectionId && useConnectionsStore.getState().activeId === connectionId) {
+            navigate(connectionId, plan.target);
+          }
+          return;
+        }
       } else {
         const saved = await createTemporary(
           qc,
@@ -421,14 +519,14 @@ export async function runPlan(qc: QueryClient, plan: OpenPlan): Promise<void> {
           plan.lazyLoad,
         );
         if (!saved) return;
+        profile = saved;
         profileId = saved.id;
         created = true;
       }
       if (plan.isolated) {
         // windowMode=isolated: the connection opens in a window of its own (it connects there);
         // the table and the link's row filter travel with the handoff.
-        const readOnly =
-          (await profiles(qc)).find((p) => p.id === profileId)?.options.readOnly === true;
+        const readOnly = profile?.options.readOnly === true;
         const filters = linkFilterRows(plan.target?.filter ?? null, readOnly);
         const tab = plan.target?.table
           ? handoffTab(
@@ -451,7 +549,19 @@ export async function runPlan(qc: QueryClient, plan: OpenPlan): Promise<void> {
             tab,
           });
         } catch (e) {
-          toast.error("Could not open a new window", { description: errorText(e) });
+          const error = toIpcError(e);
+          // Recreating an endpoint from its URL must preserve any protection it had.
+          if (
+            allowMissingProfileRetry &&
+            error.code === "NOT_FOUND" &&
+            plan.kind === "profile" &&
+            plan.retryMissingTemporary &&
+            profile?.options.safeMode === "silent" &&
+            !profile.options.readOnly
+          )
+            return "profileMissing";
+          toast.error("Could not open a new window", { description: error.message });
+          if (created) await dropTemporary(qc, profileId);
           return;
         }
         // A raw condition arrives unchecked there (the new window cannot ask on this one's behalf).
@@ -462,14 +572,21 @@ export async function runPlan(qc: QueryClient, plan: OpenPlan): Promise<void> {
           });
         return;
       }
-      const connectionId = await connectProfile(qc, profileId, plan.password, plan.sshPassword);
+      const connectionId = await connectResolvedProfile(
+        qc,
+        profileId,
+        profile,
+        plan.password,
+        plan.sshPassword,
+      );
       if (!connectionId) {
         if (created) await dropTemporary(qc, profileId);
         return;
       }
-      navigate(connectionId, plan.target);
+      if (useConnectionsStore.getState().activeId === connectionId)
+        navigate(connectionId, plan.target);
       if (created) {
-        const name = (await profiles(qc)).find((p) => p.id === profileId)?.name ?? "the connection";
+        const name = profile?.name ?? "the connection";
         toast(`Opened “${name}” from a link`, {
           description: "It is not saved: it goes away when you disconnect.",
           duration: 15_000,
@@ -486,12 +603,7 @@ export async function runPlan(qc: QueryClient, plan: OpenPlan): Promise<void> {
  * one the sidebar's own toggle keeps), when the connection's driver has it. A temporary
  * connection takes it as its option instead (`createTemporary`).
  */
-export async function applyLazyLoad(
-  qc: QueryClient,
-  profileId: string,
-  value: boolean,
-): Promise<void> {
-  const profile = (await profiles(qc)).find((p) => p.id === profileId);
-  if (!profile || !supportsLazyLoad(profile.driver)) return;
-  setLazyLoad(profileId, value, profileLazyLoad(profile));
+function applyLazyLoad(profile: ConnectionProfile, value: boolean): void {
+  if (!supportsLazyLoad(profile.driver)) return;
+  setLazyLoad(profile.id, value, profileLazyLoad(profile));
 }

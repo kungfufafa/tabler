@@ -54,14 +54,20 @@ const errorMessage = (e: unknown) =>
       ? String(e.message)
       : String(e);
 
-/** Reloads the installed plugins (Manage Plugins… ▸ Reload, after installs and removals). */
-export async function refreshPlugins(): Promise<void> {
+let latestPluginScan = 0;
+
+/** Reloads the installed plugins. Only the latest scan updates the UI and plugin menus. */
+export async function refreshPlugins(): Promise<PluginList | null> {
+  const scan = ++latestPluginScan;
   usePluginsStore.setState({ loading: true });
   try {
     const list = await ipc.plugins.list();
-    usePluginsStore.setState({ list, loading: false, error: null });
+    if (scan === latestPluginScan) usePluginsStore.setState({ list, loading: false, error: null });
+    return list;
   } catch (e) {
-    usePluginsStore.setState({ loading: false, error: errorMessage(e) });
+    if (scan === latestPluginScan)
+      usePluginsStore.setState({ loading: false, error: errorMessage(e) });
+    return null;
   }
 }
 
@@ -204,11 +210,10 @@ export async function installPluginFromFolder(): Promise<void> {
     // What is installed now (read again: the Plugins folder can change outside the app), to tell an
     // update from another plugin with the same identifier. A list that could not be read is no
     // evidence of what was installed.
-    await refreshPlugins();
-    const { list: before, error } = usePluginsStore.getState();
+    const before = await refreshPlugins();
     const installed = await ipc.plugins.install(path);
     const m = installed.manifest;
-    const old = (error === null ? before : null)?.plugins.find((p) =>
+    const old = before?.plugins.find((p) =>
       sameIdentifier(p.manifest.identifier, m.identifier),
     )?.manifest;
     // Only the same plugin (author and name) inherits what was granted. A stored state with no
@@ -290,6 +295,7 @@ export function closeDummyData(): void {
 
 /** Test-only: back to an empty store. */
 export function resetPluginsStoreForTests(): void {
+  latestPluginScan++;
   usePluginsStore.setState({
     list: null,
     loading: false,

@@ -95,7 +95,10 @@ fn csv_request(
             quote: "\"".into(),
             encoding: Some(TextEncoding::Utf8),
             header: true,
+            include_blank_lines: None,
         },
+        expected_header: None,
+        source_revision: None,
         target,
         mapping: mapping.iter().map(|m| Some(m.to_string())).collect(),
         empty_as_null: true,
@@ -135,6 +138,7 @@ async fn import_dump(
     let req = SqlImportRequest {
         import_id: "fix-dump".into(),
         path,
+        source_revision: None,
         stop_on_error,
     };
     run_sql_import(

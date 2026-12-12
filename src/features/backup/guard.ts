@@ -17,18 +17,12 @@ export function safeModeMayAsk(profile: ConnectionProfile, request: GuardRequest
   return writes(request) || level === "alert" || level === "safe";
 }
 
-/**
- * Opens a connection of the profile for the safe-mode check without changing the workspace: it
- * joins the open connections, the active one (and the welcome screen) stay as they were.
- */
+/** Registers a connection for the Safe Mode check in the background. */
 async function openForGuard(profile: ConnectionProfile): Promise<string> {
-  const store = useConnectionsStore.getState();
-  const previous = store.activeId;
   const info = await withHostKeyTrust(profile.id, "connect", profile.name, () =>
     ipc.connections.connect(profile.id),
   );
-  useConnectionsStore.getState().add(info);
-  if (previous) useConnectionsStore.getState().setActive(previous);
+  useConnectionsStore.getState().add(info, { activate: false });
   return info.connectionId;
 }
 
@@ -36,13 +30,15 @@ async function openForGuard(profile: ConnectionProfile): Promise<string> {
  * Runs the connection's safe-mode check before a backup or restore (`guardExecution` needs an
  * open connection): through the profile's open connection, or one opened for it when its level
  * can ask (a silent profile needs none). A write (a restore) on a read-only connection is refused
- * outright, open or not. Resolves false when the user declined; rejects when the connection could
- * not be opened.
+ * outright, open or not. Resolves false when the user declined or the operation stopped before
+ * confirmation could begin. Rejects when opening the connection fails.
  */
 export async function guardJob(
   profile: ConnectionProfile,
   request: GuardRequest,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  if (signal?.aborted) return false;
   if (profile.options.readOnly && writes(request)) {
     toast.error(READ_ONLY_MESSAGE, {
       id: `safe-mode-read-only:${profile.id}`,
@@ -51,7 +47,10 @@ export async function guardJob(
     return false;
   }
   const open = openConnectionOf(profile.id);
-  if (open) return guardExecution(open, request);
-  if (!safeModeMayAsk(profile, request)) return true;
-  return guardExecution(await openForGuard(profile), request);
+  if (!open && !safeModeMayAsk(profile, request)) return true;
+  const connectionId = open || (await openForGuard(profile));
+  if (signal?.aborted) return false;
+  return signal
+    ? guardExecution(connectionId, request, signal)
+    : guardExecution(connectionId, request);
 }

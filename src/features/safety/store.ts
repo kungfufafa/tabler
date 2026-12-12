@@ -1,12 +1,15 @@
 import { toast } from "sonner";
 import { create } from "zustand";
 import { hasSingleHost } from "@/features/export/singleHost";
+import { useLockStore } from "@/features/lock/store";
 import type { ConnectionTag, Driver, SafeModeLevel } from "@/lib/ipc";
 
 /** The connection a prompt is about, as the dialog shows it. */
 export interface PromptTarget {
   profileId: string;
   name: string;
+  /** The database (and, for a file database, its file name) the connection is on. */
+  database: string | null;
   driver: Driver;
   tag: ConnectionTag | null;
   level: SafeModeLevel;
@@ -54,11 +57,22 @@ export const SAFETY_HOST = "safe-mode-prompt";
 let nextId = 0;
 const resolvers = new Map<number, (ok: boolean) => void>();
 
+/** An app lock invalidates a pending safety decision, including across unlock. */
+export function watchSafetyLock(decline: () => void): () => void {
+  return useLockStore.subscribe((lock, previous) => {
+    if (lock.status === "locked" || lock.lockCount !== previous.lockCount) decline();
+  });
+}
+
 /**
  * Queues a safe-mode prompt (one dialog at a time, in call order) and resolves with the answer:
- * true = go ahead. Without a mounted `SafetyHost` nobody could answer, so it resolves false.
+ * true = go ahead. Cancellation or no mounted `SafetyHost` resolves false.
  */
-export function requestSafetyPrompt(request: SafetyPromptRequest): Promise<boolean> {
+export function requestSafetyPrompt(
+  request: SafetyPromptRequest,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted || useLockStore.getState().status === "locked") return Promise.resolve(false);
   if (!hasSingleHost(SAFETY_HOST)) {
     toast.error("Safe mode could not ask for confirmation", {
       id: "safe-mode-no-host",
@@ -68,7 +82,14 @@ export function requestSafetyPrompt(request: SafetyPromptRequest): Promise<boole
   }
   const id = ++nextId;
   return new Promise((resolve) => {
-    resolvers.set(id, resolve);
+    const onAbort = () => answerSafetyPrompt(id, false);
+    const stopWatchingLock = watchSafetyLock(onAbort);
+    resolvers.set(id, (ok) => {
+      stopWatchingLock();
+      signal?.removeEventListener("abort", onAbort);
+      resolve(ok);
+    });
+    signal?.addEventListener("abort", onAbort, { once: true });
     useSafetyPromptStore.setState((s) => ({
       queue: [...s.queue, { ...request, id } as SafetyPrompt],
     }));

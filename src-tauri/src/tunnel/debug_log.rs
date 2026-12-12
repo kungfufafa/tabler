@@ -116,7 +116,7 @@ pub fn help_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Submenu<R>> {
     ] = HELP_LINKS;
     let changelog = MenuItemBuilder::with_id(changelog_id, changelog_label).build(app)?;
     let report = MenuItemBuilder::with_id(report_id, report_label).build(app)?;
-    let help = SubmenuBuilder::new(app, "Help")
+    let help = SubmenuBuilder::with_id(app, tauri::menu::HELP_SUBMENU_ID, "Help")
         .item(&changelog)
         .separator()
         .item(&debug)

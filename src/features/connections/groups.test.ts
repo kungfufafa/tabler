@@ -30,11 +30,13 @@ import {
   planRenameGroup,
   rebasePath,
   sanitizeGroups,
+  saveGroup,
   splitPath,
   storableGroups,
   withIcon,
   type GroupRecord,
 } from "./groups";
+import { profileKeys } from "./useConnections";
 import { remapCollapsed } from "./store";
 
 const pg = SEED_PROFILES[0]!;
@@ -363,6 +365,18 @@ describe("applying a group plan", () => {
   }
   const rename = () =>
     planRenameGroup([rec("Clients", "briefcase")], PROFILES, "Clients", "Customers");
+
+  it("rejects an invalid image before changing groups or connections", async () => {
+    const { qc, moves, save } = setup(() => false);
+    qc.setQueryData(profileKeys.all, PROFILES);
+    await expect(
+      saveGroup(qc, { kind: "rename", group: "Clients" }, "Customers", {
+        image: "https://example.com/not-a-group-image.png",
+      }),
+    ).rejects.toThrow("That is not an image Tabler can keep");
+    expect(moves).toEqual([]);
+    expect(save).not.toHaveBeenCalled();
+  });
 
   it("moves the connections, then saves the groups", async () => {
     const { qc, moves, save } = setup(() => false);

@@ -3,8 +3,8 @@ import type { ConnectionsFilePreview } from "../bindings/ConnectionsFilePreview"
 import type { ExportConnectionsRequest } from "../bindings/ExportConnectionsRequest";
 import type { SkippedConnection } from "../bindings/SkippedConnection";
 import { profile } from "./fixtures";
-import { mockProfiles, mockSecrets } from "./handlers";
-import { mockError, mockInvoke, registerMock } from "./transport";
+import { mockProfiles, mockSecrets, profileUpdatedAt, writeMockProfile } from "./handlers";
+import { mockEmit, mockError, mockInvoke, registerMock } from "./transport";
 
 /**
  * Mocks of the connection list's import / export and group commands. Exported files live in
@@ -246,6 +246,11 @@ export function resetMockConnectionFiles(): void {
   seedDemoFile();
 }
 
+/** Test helper: open a file produced independently of the current exporter. */
+export function seedMockConnectionFile(path: string, file: MockFile): void {
+  files.set(path, file);
+}
+
 const wrongPassword = () =>
   mockError("INVALID_INPUT", "The file password is wrong, or the file was modified");
 
@@ -277,14 +282,21 @@ function withoutPasswordCommand(p: ConnectionProfile): ConnectionProfile {
   };
 }
 
+function withoutBootstrapScript(profile: ConnectionProfile): ConnectionProfile {
+  return { ...profile, options: { ...profile.options, bootstrapScript: null } };
+}
+
 registerMock("move_profiles_to_group", ({ ids, group }) => {
   const g = typeof group === "string" && group.trim() !== "" ? group.trim() : null;
   const out: ConnectionProfile[] = [];
   for (const id of ids as string[]) {
     const p = mockProfiles.get(id);
     if (!p) continue;
-    const moved = { ...p, group: g, updatedAt: new Date().toISOString() };
-    mockProfiles.set(id, moved);
+    const moved = p.group === g ? p : { ...p, group: g, updatedAt: profileUpdatedAt(p.updatedAt) };
+    if (moved !== p) {
+      writeMockProfile(moved);
+      mockEmit("profile:changed", id);
+    }
     out.push(moved);
   }
   return out;
@@ -301,7 +313,7 @@ registerMock("export_connections", async ({ request }) => {
     .sort((a, b) => a.sortOrder - b.sortOrder)
     .map((p): MockFileEntry => ({
       // The password command travels like a password (only with them, encrypted).
-      profile: req.includePasswords ? p : withoutPasswordCommand(p),
+      profile: withoutBootstrapScript(req.includePasswords ? p : withoutPasswordCommand(p)),
       password: req.includePasswords ? (mockSecrets.get(p.id) ?? null) : null,
       sshSecrets: req.includeSshSecrets && p.ssh !== null,
     }));
@@ -334,13 +346,18 @@ registerMock("inspect_connections_file", ({ path, password }): ConnectionsFilePr
     encrypted: file.password !== null,
     needsPassword: false,
     groups: file.groups.map((g) => g.path),
-    connections: file.connections.map((c) => ({
-      profile: c.profile,
-      duplicateName: names.some((n) => sameName(n, c.profile.name)),
-      hasPassword: c.password !== null,
-      hasSshSecrets: c.sshSecrets,
-      notes: c.notes ?? [],
-    })),
+    connections: file.connections.map((c) => {
+      const notes = [...(c.notes ?? [])];
+      if (c.profile.options.bootstrapScript?.trim())
+        notes.push("Bootstrap shell script omitted from the imported profile.");
+      return {
+        profile: withoutBootstrapScript(c.profile),
+        duplicateName: names.some((n) => sameName(n, c.profile.name)),
+        hasPassword: c.password !== null,
+        hasSshSecrets: c.sshSecrets,
+        notes,
+      };
+    }),
     skipped: file.skipped ?? [],
   };
 });
@@ -360,7 +377,7 @@ registerMock("import_connections", async ({ path, password, ids, keepPasswordCom
       // `plan_import`: a password command comes in only when the user kept it.
       const kept = keep.has(c.profile.id) && !!c.profile.options.passwordCommand?.trim();
       const p: ConnectionProfile = {
-        ...(kept ? c.profile : withoutPasswordCommand(c.profile)),
+        ...withoutBootstrapScript(kept ? c.profile : withoutPasswordCommand(c.profile)),
         id: crypto.randomUUID(),
         sortOrder: ++order,
         createdAt: now,
@@ -371,14 +388,20 @@ registerMock("import_connections", async ({ path, password, ids, keepPasswordCom
       if (c.password !== null) mockSecrets.set(p.id, c.password);
       return p;
     });
-  // `merge_imported_groups`: the imported connections' groups, plus the file's empty groups when
-  // importing everything, merged by path with their icons.
-  const used = imported.flatMap((p) => p.group ?? []);
-  if (imported.length === file.connections.length) used.push(...file.groups.map((g) => g.path));
-  const known = await storedGroups();
-  const merged = known.map((g) => ({ ...g }));
-  addPaths(merged, used, file.groups);
-  if (JSON.stringify(merged) !== JSON.stringify(known))
-    await mockInvoke("set_setting", { key: GROUPS_SETTING, value: merged });
-  return imported;
+  try {
+    // `merge_imported_groups`: the imported connections' groups, plus the file's empty groups when
+    // importing everything, merged by path with their icons.
+    const used = imported.flatMap((p) => p.group ?? []);
+    if (imported.length === file.connections.length) used.push(...file.groups.map((g) => g.path));
+    const known = await storedGroups();
+    const merged = known.map((g) => ({ ...g }));
+    addPaths(merged, used, file.groups);
+    if (JSON.stringify(merged) !== JSON.stringify(known))
+      await mockInvoke("set_setting", { key: GROUPS_SETTING, value: merged });
+    return imported;
+  } finally {
+    // Refresh the catalog even if its group settings could not be updated.
+    const last = imported.at(-1);
+    if (last) mockEmit("profile:changed", last.id);
+  }
 });

@@ -1,8 +1,8 @@
 import { create } from "zustand";
-import { useTabsStore } from "@/stores/tabs";
+import { retainedTabs, useTabsStore } from "@/stores/tabs";
 import type { FindOptions } from "./model";
 
-/** The find bar of a query tab's results (⌘F in the results, or the header's search icon). */
+/** A tab's grid find bar (query results, or Table ▸ Columns ▸ Search and Replace). */
 export interface FindState extends FindOptions {
   open: boolean;
   text: string;
@@ -11,6 +11,8 @@ export interface FindState extends FindOptions {
   replacing: boolean;
   /** Bumped by every `openFind`: the bar focuses (and selects) its field again. */
   focusSeq: number;
+  /** The last request fulfilled, even if the bar remounts for a different result. */
+  focusedSeq: number;
 }
 
 export const CLOSED_FIND: Readonly<FindState> = Object.freeze({
@@ -22,6 +24,7 @@ export const CLOSED_FIND: Readonly<FindState> = Object.freeze({
   wholeWord: false,
   regex: false,
   focusSeq: 0,
+  focusedSeq: 0,
 });
 
 interface FindStore {
@@ -48,6 +51,14 @@ export function openFind(tabId: string, opts: { replace?: boolean } = {}): void 
   });
 }
 
+/** Handles a focus request once across mounts of the bar. */
+export function takeFindFocus(tabId: string, seq: number): boolean {
+  const current = stateOf(tabId);
+  if (!current.open || current.focusSeq !== seq || current.focusedSeq === seq) return false;
+  setFind(tabId, { focusedSeq: seq });
+  return true;
+}
+
 export function closeFind(tabId: string): void {
   if (stateOf(tabId).open) setFind(tabId, { open: false });
 }
@@ -69,13 +80,13 @@ export function dropFind(keep: (tabId: string) => boolean): void {
 
 let installed = false;
 
-/** Drops the find bar state of query tabs once they close (once, app-wide). */
+/** Drops the find bar state of tabs once they close (once, app-wide). */
 export function installFindLifecycle(): void {
   if (installed) return;
   installed = true;
   useTabsStore.subscribe((s, prev) => {
-    if (s.tabs === prev.tabs) return;
-    const open = new Set(s.tabs.map((t) => t.id));
+    if (s.tabs === prev.tabs && s.transferring === prev.transferring) return;
+    const open = new Set(retainedTabs(s).map((t) => t.id));
     dropFind((id) => open.has(id));
   });
 }

@@ -18,6 +18,7 @@ export function ViewDefinitionPane({
   kind,
   dialect,
   editable,
+  draft,
   resetKey,
   onStage,
   onReview,
@@ -27,6 +28,8 @@ export function ViewDefinitionPane({
   kind: TableKind;
   dialect: Dialect;
   editable: boolean;
+  /** The staged statement, kept when switching away from the Structure tab. */
+  draft?: string;
   /** Changes when the staged edit was discarded or applied: the editor shows `original` again. */
   resetKey: number;
   onStage: (ops: DdlOp[]) => void;
@@ -70,7 +73,7 @@ export function ViewDefinitionPane({
       </p>
       <StructureSqlEditor
         key={`${table.schema ?? ""}.${table.name}:${original ?? ""}`}
-        value={original ?? ""}
+        value={draft ?? original ?? ""}
         resetKey={resetKey}
         onChange={onChange}
         dialect={dialect}

@@ -91,7 +91,7 @@ key {"kind":"rowid","value":42}
     sql: "SELECT \"payload\"::text FROM \"app\".\"users\" WHERE rowid = $1 LIMIT 1"
     params: [{"t":"int","v":42}]
     preview: "SELECT \"payload\"::text FROM \"app\".\"users\" WHERE rowid = 42 LIMIT 1"
-key {"kind":"rowid","value":9007199254740993}
+key {"kind":"rowid","value":"9007199254740993"}
   where: "rowid = $1"
   suffix: ""
   params: [{"t":"bigInt","v":"9007199254740993"}]
@@ -222,7 +222,7 @@ key {"kind":"rowid","value":42}
     sql: "SELECT `payload` FROM `app`.`users` WHERE rowid = ? LIMIT 1"
     params: [{"t":"int","v":42}]
     preview: "SELECT `payload` FROM `app`.`users` WHERE rowid = 42 LIMIT 1"
-key {"kind":"rowid","value":9007199254740993}
+key {"kind":"rowid","value":"9007199254740993"}
   where: "rowid = ?"
   suffix: ""
   params: [{"t":"bigInt","v":"9007199254740993"}]
@@ -353,7 +353,7 @@ key {"kind":"rowid","value":42}
     sql: "SELECT \"payload\", CASE WHEN typeof(\"payload\") = 'blob' THEN hex(\"payload\") END FROM \"app\".\"users\" WHERE rowid = ?1 LIMIT 1"
     params: [{"t":"int","v":42}]
     preview: "SELECT \"payload\", CASE WHEN typeof(\"payload\") = 'blob' THEN hex(\"payload\") END FROM \"app\".\"users\" WHERE rowid = 42 LIMIT 1"
-key {"kind":"rowid","value":9007199254740993}
+key {"kind":"rowid","value":"9007199254740993"}
   where: "rowid = ?1"
   suffix: ""
   params: [{"t":"bigInt","v":"9007199254740993"}]

@@ -120,6 +120,7 @@ async fn a_sql_dump_import_records_the_statements_it_ran() {
         &SqlImportRequest {
             import_id: "fx3-trace".into(),
             path: dump.to_string_lossy().into_owned(),
+            source_revision: None,
             stop_on_error: false,
         },
         CancelSlot::default(),

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use tauri::{AppHandle, State, Webview};
 use uuid::Uuid;
 
@@ -6,7 +8,7 @@ use crate::error::AppError;
 use crate::shell::QuitState;
 use crate::types::app::AppInfo;
 use crate::types::driver::KindId;
-use crate::types::window::WindowHandoff;
+use crate::types::window::{SettingsActivation, WindowHandoff};
 use crate::windows::{self, WindowRegistry};
 
 #[tauri::command]
@@ -25,34 +27,44 @@ pub fn app_info(app: AppHandle) -> AppInfo {
     }
 }
 
-/// Quits for real once every window agrees: the calling window has nothing unsaved left (or its
-/// user chose to discard it). With other windows still asking their user, the quit waits for them
-/// (each answers with `quit_app`, or closes once its work was discarded; `cancel_quit` calls it
-/// off).
+#[tauri::command]
+pub fn request_quit(app: AppHandle) {
+    windows::request_quit(&app);
+}
+
+#[tauri::command]
+pub fn active_quit(
+    registry: State<'_, WindowRegistry>,
+    settings_close: Option<bool>,
+) -> Option<Uuid> {
+    if settings_close.unwrap_or_default() {
+        registry.active_settings_quit()
+    } else {
+        registry.active_quit()
+    }
+}
+
+/// Answers the current quit as a clean window. Other windows agree or close after handling
+/// their own drafts. Settings writes before the app makes its final decision.
 #[tauri::command]
 pub fn quit_app(
     app: AppHandle,
     webview: Webview,
-    quit: State<'_, QuitState>,
     registry: State<'_, WindowRegistry>,
+    attempt: Uuid,
 ) {
-    if !registry.ready_to_quit(webview.label(), &windows::open_labels(&app)) {
-        log::info!(
-            "quit: window {} is ready, waiting for the others",
-            webview.label()
-        );
-        return;
+    if let Some(id) = registry.ready_to_quit(attempt, webview.label(), &windows::open_labels(&app))
+    {
+        windows::exit_after_settings(&app, id);
     }
-    log::info!("quit confirmed by the renderer");
-    quit.confirm();
-    // The Settings window writes what it still has to save first (it has nothing to ask).
-    windows::exit_after_settings(&app);
 }
 
 /// The user kept their work in the unsaved-changes dialog: a quit under way is off.
 #[tauri::command]
-pub fn cancel_quit(registry: State<'_, WindowRegistry>) {
-    registry.cancel_quit();
+pub fn cancel_quit(app: AppHandle, registry: State<'_, WindowRegistry>, attempt: Uuid) {
+    if registry.cancel_quit(attempt) {
+        windows::notify_quit_cancelled(&app, attempt);
+    }
 }
 
 /// A window reports whether any of its tabs holds unsaved work, so a Dock / system quit can be
@@ -60,32 +72,110 @@ pub fn cancel_quit(registry: State<'_, WindowRegistry>) {
 /// `app:quit-requested`.
 #[tauri::command]
 pub fn set_unsaved(
+    app: AppHandle,
     webview: Webview,
     unsaved: bool,
     quit: State<'_, QuitState>,
     registry: State<'_, WindowRegistry>,
 ) {
-    quit.set_unsaved(registry.set_unsaved(webview.label(), unsaved));
+    let (any_unsaved, cancelled) = registry.set_unsaved(webview.label(), unsaved);
+    quit.set_unsaved(any_unsaved);
+    if let Some(attempt) = cancelled {
+        windows::notify_quit_cancelled(&app, attempt);
+    }
 }
 
-/// File ▸ New Window (⌘N), "Open in New Window", Move Tab to New Window: opens a window like the
-/// main one; `handoff` (what it opens with) waits for its renderer. Returns the new window's label.
+/// Opens a workspace and returns its label. A tab move waits for the destination's preflight.
 /// Async: building a window from a synchronous command can deadlock (WebView2).
 /// Android and iOS: refused, Tabler is one window there (`windows::one_window`).
 #[tauri::command]
 pub async fn window_open(
     app: AppHandle,
+    webview: Webview,
     handoff: Option<WindowHandoff>,
     welcome: Option<bool>,
+    move_id: Option<Uuid>,
+    source_connection_id: Option<Uuid>,
 ) -> Result<String, AppError> {
     #[cfg(mobile)]
     {
-        let _ = (app, handoff, welcome);
+        let _ = (
+            app,
+            webview,
+            handoff,
+            welcome,
+            move_id,
+            source_connection_id,
+        );
         Err(windows::one_window())
     }
     #[cfg(desktop)]
-    windows::open_window(&app, handoff, welcome.unwrap_or(false))
-        .map_err(|e| AppError::Internal(e.to_string()))
+    {
+        let welcome = welcome.unwrap_or(false);
+        if let Some(move_id) = move_id {
+            let handoff = handoff.filter(|_| !welcome).ok_or_else(|| {
+                AppError::InvalidInput("A tab move needs a workspace handoff".into())
+            })?;
+            let source_connection_id = source_connection_id.ok_or_else(|| {
+                AppError::InvalidInput("A tab move needs a source connection".into())
+            })?;
+            return windows::open_tab_move_window(
+                &app,
+                webview.label(),
+                move_id,
+                source_connection_id,
+                handoff,
+            )
+            .await;
+        }
+        windows::open_window(&app, handoff, welcome).await
+    }
+}
+
+/// Reports preflight from the tentative destination and waits for the decision.
+#[tauri::command]
+pub async fn window_prepare_tab_move(
+    app: AppHandle,
+    webview: Webview,
+    move_id: Uuid,
+    ready: bool,
+) -> bool {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, move_id, ready);
+        false
+    }
+    #[cfg(desktop)]
+    windows::prepare_tab_move(&app, webview.label(), move_id, ready).await
+}
+
+/// Commits or aborts a move from its source workspace. A commit waits for the opened tab.
+#[tauri::command]
+pub async fn window_finish_tab_move(
+    app: AppHandle,
+    webview: Webview,
+    child: String,
+    move_id: Uuid,
+    commit: bool,
+) -> bool {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, child, move_id, commit);
+        false
+    }
+    #[cfg(desktop)]
+    windows::finish_tab_move(&app, webview.label(), &child, move_id, commit).await
+}
+
+/// Confirms whether the destination activated the tab, releasing the waiting source.
+#[tauri::command]
+pub fn window_confirm_tab_move(
+    registry: State<'_, WindowRegistry>,
+    webview: Webview,
+    move_id: Uuid,
+    opened: bool,
+) -> bool {
+    registry.confirm_tab_move(webview.label(), move_id, opened)
 }
 
 /// Settings… (⌘,): opens the Settings window, or brings it to the front, on `section` (none: the
@@ -103,8 +193,24 @@ pub async fn window_open_settings(
         Err(windows::one_window())
     }
     #[cfg(desktop)]
-    windows::open_settings_window(&app, Some(webview.label()), section)
+    windows::open_settings_window(&app, &webview, section)
+        .await
         .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn window_close_settings(
+    app: AppHandle,
+    webview: Webview,
+    expected_revision: Option<u32>,
+) -> Result<Option<SettingsActivation>, AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, expected_revision);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::close_settings_window(&app, &webview, expected_revision).await
 }
 
 #[tauri::command]
@@ -117,7 +223,152 @@ pub async fn window_open_export(app: AppHandle, webview: Webview) -> Result<Stri
         Err(windows::one_window())
     }
     #[cfg(desktop)]
-    windows::open_export_window(&app, webview.label())
+    windows::open_export_window(&app, &webview)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Opens a standalone native Backup or Restore window with its initial connection and database.
+#[tauri::command]
+pub async fn window_open_backup(
+    app: AppHandle,
+    webview: Webview,
+    mode: String,
+    profile_id: Option<String>,
+    database: Option<String>,
+) -> Result<String, AppError> {
+    if mode != "backup" && mode != "restore" {
+        return Err(AppError::InvalidInput(
+            "Unknown Backup or Restore mode".into(),
+        ));
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, mode, profile_id, database);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::open_backup_window(
+        &app,
+        &webview,
+        &mode,
+        serde_json::json!({ "mode": mode, "profileId": profile_id, "database": database }),
+    )
+    .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Delivers the one-shot initial request to a native Backup or Restore child window.
+#[tauri::command]
+pub fn window_take_backup_request(
+    webview: Webview,
+    registry: State<'_, WindowRegistry>,
+) -> Option<serde_json::Value> {
+    windows::take_backup_request(&webview, &registry)
+}
+
+/// Relays a message between a Backup or Restore child and the workspace that opened it.
+#[tauri::command]
+pub fn window_backup_message(
+    app: AppHandle,
+    webview: Webview,
+    child: String,
+    message: serde_json::Value,
+) -> Result<(), AppError> {
+    windows::send_backup_message(&app, &webview, &child, message)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Collects a Restore check or refresh response from every other live workspace.
+#[tauri::command]
+pub async fn window_restore_workspace_request(
+    webview: Webview,
+    request: serde_json::Value,
+) -> Result<Vec<serde_json::Value>, AppError> {
+    crate::restore_workspace::request(&webview, request).await
+}
+
+/// Accepts one reply per request from the native webview instance that was asked.
+#[tauri::command]
+pub fn window_restore_workspace_reply(
+    webview: Webview,
+    request_id: Uuid,
+    response: serde_json::Value,
+) -> bool {
+    crate::restore_workspace::reply(&webview, request_id, response)
+}
+
+/// The Backup / Restore child asks its workspace host to show Sync Database.
+#[tauri::command]
+pub fn window_request_backup_sync(app: AppHandle, webview: Webview) -> Result<(), AppError> {
+    windows::request_backup_sync(&app, webview.label())
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+// Window creation from a synchronous Tauri command can deadlock on Windows.
+pub async fn window_open_quick_look(
+    app: AppHandle,
+    webview: Webview,
+    context: serde_json::Value,
+) -> Result<windows::QuickLookOpenResult, AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, context);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::open_quick_look_window(&app, webview.label(), context)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub fn window_take_quick_look(
+    webview: Webview,
+    registry: State<'_, WindowRegistry>,
+) -> Option<serde_json::Value> {
+    webview
+        .label()
+        .starts_with(windows::QUICK_LOOK_WINDOW_PREFIX)
+        .then(|| registry.take_quick_look(webview.label()))
+        .flatten()
+}
+
+#[tauri::command]
+pub fn window_quick_look_message(
+    app: AppHandle,
+    webview: Webview,
+    child: String,
+    message: serde_json::Value,
+) -> Result<(), AppError> {
+    windows::send_quick_look_message(&app, webview.label(), &child, message)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub fn window_close_quick_look(
+    app: AppHandle,
+    webview: Webview,
+    child: String,
+) -> Result<(), AppError> {
+    windows::close_quick_look_window(&app, webview.label(), &child)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Opens the filename editor off the WebView2 event loop so the child can initialize on Windows.
+#[tauri::command]
+pub async fn window_open_export_pattern(
+    app: AppHandle,
+    webview: Webview,
+    pattern: String,
+    context: serde_json::Value,
+) -> Result<String, AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, pattern, context);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::open_export_pattern_window(&app, webview.label(), pattern, context)
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 
@@ -151,23 +402,6 @@ pub fn window_select_connection_kind(
     }
     #[cfg(desktop)]
     windows::select_connection_kind(&app, webview.label(), kind)
-        .map_err(|e| AppError::Internal(e.to_string()))
-}
-
-/// Hides or shows the calling window's connection picker and form children.
-#[tauri::command]
-pub fn window_hide_connection_children(
-    app: AppHandle,
-    webview: Webview,
-    hidden: bool,
-) -> Result<(), AppError> {
-    #[cfg(mobile)]
-    {
-        let _ = (app, webview, hidden);
-        Err(windows::one_window())
-    }
-    #[cfg(desktop)]
-    windows::set_connection_children_hidden(&app, webview.label(), hidden)
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 
@@ -267,16 +501,30 @@ pub fn window_connection_form_result(
     webview: Webview,
     profile_id: Uuid,
     connect: bool,
-    notice: Option<String>,
+    form_password: Option<String>,
+    profile_revision: Option<String>,
 ) -> Result<(), AppError> {
     #[cfg(mobile)]
     {
-        let _ = (app, webview, profile_id, connect, notice);
+        let _ = (
+            app,
+            webview,
+            profile_id,
+            connect,
+            form_password,
+            profile_revision,
+        );
         Err(windows::one_window())
     }
     #[cfg(desktop)]
-    windows::send_connection_form_result(&app, webview.label(), profile_id, connect, notice)
-        .map_err(|e| AppError::Internal(e.to_string()))
+    windows::send_connection_form_result(
+        &app,
+        webview.label(),
+        profile_id,
+        connect,
+        form_password,
+        profile_revision,
+    )
 }
 
 /// Reports unsaved edits in a native connection form to its owner window.
@@ -309,6 +557,57 @@ pub fn window_export_message(
 }
 
 #[tauri::command]
+pub fn window_take_export_pattern(
+    webview: Webview,
+    registry: State<'_, WindowRegistry>,
+) -> Option<serde_json::Value> {
+    webview
+        .label()
+        .starts_with(windows::EXPORT_PATTERN_WINDOW_PREFIX)
+        .then(|| registry.take_export_pattern(webview.label()))
+        .flatten()
+}
+
+#[tauri::command]
+pub fn window_show_export_pattern(app: AppHandle, webview: Webview) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::show_export_pattern_window(&app, webview.label())
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
+pub fn window_focus_export_pattern(app: AppHandle, webview: Webview) -> bool {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview);
+        false
+    }
+    #[cfg(desktop)]
+    windows::focus_export_pattern_window(&app, webview.label())
+}
+
+#[tauri::command]
+pub fn window_finish_export_pattern(
+    app: AppHandle,
+    webview: Webview,
+    pattern: Option<String>,
+) -> Result<(), AppError> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, webview, pattern);
+        Err(windows::one_window())
+    }
+    #[cfg(desktop)]
+    windows::finish_export_pattern_window(&app, webview.label(), pattern)
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+#[tauri::command]
 pub fn window_close_export(
     app: AppHandle,
     webview: Webview,
@@ -319,8 +618,8 @@ pub fn window_close_export(
     if registry.export_peer(webview.label(), &child).as_deref() != Some(child.as_str()) {
         return Err(AppError::Internal("invalid export window owner".into()));
     }
-    // Unpaired before it is destroyed (the event comes later): the owner may open another at once.
-    registry.forget_export(&child);
+    // Tauri queues destruction. Keep the pair until Destroyed so failed closes can be retried,
+    // and a later open can wait for the exact old child to retire.
     if let Some(window) = app.get_webview_window(&child) {
         window
             .destroy()
@@ -329,15 +628,12 @@ pub fn window_close_export(
     Ok(())
 }
 
-/// The section the Settings window was opened on (once; `None` in any other window).
+/// The section the Settings window was opened on (once), and its current activation on Windows.
 #[tauri::command]
-pub fn window_take_settings_section(
+pub async fn window_take_settings_section(
     webview: Webview,
-    registry: State<'_, WindowRegistry>,
-) -> Option<String> {
-    (webview.label() == windows::SETTINGS_WINDOW)
-        .then(|| registry.take_settings_section())
-        .flatten()
+) -> Result<windows::SettingsRequest, AppError> {
+    Ok(windows::take_settings_section_for(&webview).await)
 }
 
 /// A connection picked in this window (the Welcome window) opens in a workspace window when one
@@ -354,7 +650,21 @@ pub fn window_take_handoff(
     webview: Webview,
     registry: State<'_, WindowRegistry>,
 ) -> Option<WindowHandoff> {
-    registry.take_handoff(webview.label())
+    let instance = crate::restore_workspace::instance_id(&webview);
+    registry.take_handoff(webview.label(), instance)
+}
+
+/// Releases an ordinary handoff that this renderer took and has finished opening.
+#[tauri::command]
+pub async fn window_finish_handoff(
+    app: AppHandle,
+    webview: Webview,
+    registry: State<'_, WindowRegistry>,
+) -> Result<(), AppError> {
+    let instance = crate::restore_workspace::instance_id(&webview);
+    let profile_id = registry.finish_profile_handoff(webview.label(), instance);
+    windows::retire_released_handoff(&app, profile_id);
+    Ok(())
 }
 
 /// This window's open connections (closed with the window).
@@ -371,6 +681,15 @@ pub fn window_set_connections(
 #[tauri::command]
 pub fn window_label(webview: Webview) -> String {
     webview.label().to_string()
+}
+
+/// The live workspace labels and their native instance IDs. Reloads keep the same ID.
+#[tauri::command]
+pub fn window_session_instances(app: AppHandle) -> BTreeMap<String, String> {
+    crate::restore_workspace::live_instances(&app)
+        .into_iter()
+        .map(|(label, id)| (label, id.to_string()))
+        .collect()
 }
 
 /// Whether this window keeps the session saved: the main window until it closes, then the oldest

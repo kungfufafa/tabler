@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from "react";
 import type { ColumnState } from "@/features/datagrid/types";
-import type { SortSpec } from "@/lib/ipc";
+import type { ColumnMeta, SortSpec } from "@/lib/ipc";
+import { createTableMemory } from "./tableMemory";
 
 /**
  * What TablePlus remembers per table besides its filters (b204, b296, b632): the column layout
@@ -23,9 +24,6 @@ export interface TableView {
   at: number;
 }
 
-type Store = Record<string, TableView>;
-
-let memory: Store | null = null;
 const listeners = new Set<() => void>();
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -52,30 +50,7 @@ function validEntry(v: unknown): v is TableView {
   );
 }
 
-function load(): Store {
-  if (memory) return memory;
-  const out: Store = {};
-  try {
-    const raw = globalThis.localStorage?.getItem(TABLE_VIEW_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : null;
-    if (isObject(parsed))
-      for (const [key, entry] of Object.entries(parsed)) if (validEntry(entry)) out[key] = entry;
-  } catch {
-    // Unreadable storage: start empty.
-  }
-  memory = out;
-  return out;
-}
-
-function save(store: Store): void {
-  memory = store;
-  try {
-    globalThis.localStorage?.setItem(TABLE_VIEW_KEY, JSON.stringify(store));
-  } catch {
-    // Storage unavailable or full: the in-memory copy still serves this session.
-  }
-  listeners.forEach((l) => l());
-}
+const { load, save, reset } = createTableMemory(TABLE_VIEW_KEY, validEntry);
 
 /** `patch` merged into the table's entry (an entry left with nothing to remember is dropped). */
 function remember(key: string, patch: Partial<Omit<TableView, "at">>, now = Date.now()): void {
@@ -96,6 +71,7 @@ function remember(key: string, patch: Partial<Omit<TableView, "at">>, now = Date
         .forEach((k) => delete store[k]);
   }
   save(store);
+  listeners.forEach((l) => l());
 }
 
 const emptyLayout = (c: ColumnState) =>
@@ -139,6 +115,29 @@ export function defaultOrderSort(order: DefaultOrder, primaryKey: readonly strin
   return primaryKey.map((column) => ({ column, dir, nulls: null }));
 }
 
+/** Keep explicit sort terms that a table's current schema can resolve. */
+export function sortForColumns(
+  sort: SortSpec[],
+  columns: readonly ColumnMeta[] | undefined,
+): SortSpec[] {
+  if (!columns || sort.length === 0) return sort;
+  const names = new Set(columns.map((column) => column.name));
+  return sort.every((term) => names.has(term.column))
+    ? sort
+    : sort.filter((term) => names.has(term.column));
+}
+
+/** The order applied to the table's rows in the grid and in exports from its tab. */
+export function tableContentSort(
+  sort: SortSpec[],
+  order: DefaultOrder,
+  primaryKey: readonly string[],
+  canSort: boolean,
+): SortSpec[] {
+  if (!canSort) return [];
+  return sort.length > 0 ? sort : defaultOrderSort(order, primaryKey);
+}
+
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
@@ -158,11 +157,6 @@ export function useDefaultOrder(key: string | null): [DefaultOrder, (order: Defa
 
 /** Test-only: forget everything (memory and storage). */
 export function resetTableViewMemoryForTests(): void {
-  memory = null;
-  try {
-    globalThis.localStorage?.removeItem(TABLE_VIEW_KEY);
-  } catch {
-    // ignore
-  }
+  reset();
   listeners.forEach((l) => l());
 }

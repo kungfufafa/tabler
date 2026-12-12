@@ -4,6 +4,7 @@
 // so the table list and metadata follow; routines, sequences and comments live here.
 import type { ColumnDef } from "../bindings/ColumnDef";
 import type { ConnectionInfo } from "../bindings/ConnectionInfo";
+import type { DatabaseTarget } from "../bindings/DatabaseTarget";
 import type { DdlOp } from "../bindings/DdlOp";
 import type { DdlPlan } from "../bindings/DdlPlan";
 import type { DdlResult } from "../bindings/DdlResult";
@@ -19,6 +20,7 @@ import type { TableKind } from "../bindings/TableKind";
 import type { TableMeta } from "../bindings/TableMeta";
 import type { TableRef } from "../bindings/TableRef";
 import type { TableSummary } from "../bindings/TableSummary";
+import { OBJECT_PLAN_CHANGED, sameDdlPlan } from "../ddlPlan";
 // The DDL mock registers apply_ddl / list_tables / get_table, which this file calls.
 import "./ddl";
 import { mockLaneSession } from "./handlers";
@@ -151,8 +153,19 @@ async function connectionOf(connectionId: unknown): Promise<ConnectionInfo | nul
   return all.find((c) => c.connectionId === connectionId) ?? null;
 }
 
-async function requireConnection(connectionId: unknown): Promise<ConnectionInfo> {
-  return (await connectionOf(connectionId)) ?? mockError("NOT_CONNECTED", "not connected");
+async function requireConnection(
+  connectionId: unknown,
+  target?: DatabaseTarget,
+): Promise<ConnectionInfo> {
+  const connection =
+    (await connectionOf(connectionId)) ?? mockError("NOT_CONNECTED", "not connected");
+  if (target && connection.currentDatabase !== target.database) {
+    mockError(
+      "INVALID_INPUT",
+      "The database changed. Reopen the object operation in the database you want to change.",
+    );
+  }
+  return connection;
 }
 
 const routineId = (schema: string | null, name: string, args: string) =>
@@ -423,21 +436,29 @@ registerMock("get_item_overview", async ({ connectionId, schema }) => {
   });
 });
 
-registerMock("preview_object_op", async ({ connectionId, op }) => {
-  const c = await requireConnection(connectionId);
+registerMock("preview_object_op", async ({ connectionId, op, databaseTarget }) => {
+  const c = await requireConnection(connectionId, databaseTarget as DatabaseTarget | undefined);
   return planOf(c, op as ObjectOp);
 });
 
 /** Runs one DDL op through the DDL mock; its error (if any) fails the whole operation. */
 async function ddl(c: ConnectionInfo, table: TableRef, ops: DdlOp[]): Promise<DdlResult> {
-  return mockInvoke<DdlResult>("apply_ddl", { connectionId: c.connectionId, table, ops });
+  return mockInvoke<DdlResult>("apply_ddl", {
+    connectionId: c.connectionId,
+    table,
+    ops,
+    databaseTarget: { database: c.currentDatabase },
+  });
 }
 
-registerMock("apply_object_op", async ({ connectionId, op }) => {
-  const c = await requireConnection(connectionId);
+registerMock("apply_object_op", async ({ connectionId, op, databaseTarget, expectedPlan }) => {
+  const c = await requireConnection(connectionId, databaseTarget as DatabaseTarget | undefined);
   if (c.readOnly) mockError("UNSUPPORTED", "this connection is read-only");
   const o = op as ObjectOp;
   const p = await planOf(c, o);
+  if (expectedPlan != null && !sameDdlPlan(expectedPlan as DdlPlan, p)) {
+    mockError(OBJECT_PLAN_CHANGED.code, OBJECT_PLAN_CHANGED.message);
+  }
   const started = performance.now();
   const done = (
     error: DdlResult["error"] = null,

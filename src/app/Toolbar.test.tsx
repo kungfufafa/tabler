@@ -9,9 +9,11 @@ import { actions, type ActionId } from "@/features/palette/actions";
 import { useConnectionDialog } from "@/features/connections/store";
 import { SafetyHost } from "@/features/safety/SafetyHost";
 import { emptyStaging, insertRow } from "@/features/staging/model";
+import { useConnectionEvents } from "@/hooks/useConnectionEvents";
 import { useStructureStore } from "@/features/structure/store";
 import { resetUpdaterStore, useUpdaterStore } from "@/features/updater/store";
 import { ipc, type ConnectionInfo, type ConnectionProfile } from "@/lib/ipc";
+import { mockEmit } from "@/lib/ipc/mock/transport";
 import { getPrefs, resetPrefsForTests, setPref } from "@/stores/prefs";
 import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
 import { useTabsStore } from "@/stores/tabs";
@@ -230,6 +232,15 @@ describe("pillModel", () => {
 });
 
 describe("Toolbar", () => {
+  it("keeps Windows caption buttons accessible while a moved tab is being prepared", () => {
+    titleBar.overlay = false;
+    titleBar.own = true;
+    const { container } = wrap(<Toolbar launcher={false} windowOnly />);
+    expect(container.querySelector('[data-slot="app-menu"]')).toBeNull();
+    expect(container.querySelector('[data-slot="toolbar-items"]')).toBeNull();
+    expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
+  });
+
   it("shows only the title in the launcher", () => {
     wrap(<Toolbar launcher />);
     expect(screen.getByText("Tabler")).toBeInTheDocument();
@@ -259,16 +270,12 @@ describe("Toolbar", () => {
   it("is the title bar on Windows: the app menu after the sidebar toggle, the window buttons last", () => {
     titleBar.overlay = false;
     titleBar.own = true;
-    const popup = vi.spyOn(ipc.menu, "popup").mockResolvedValue();
     const launcher = wrap(<Toolbar launcher />);
     expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual([
-      "Menu",
       "Minimize",
       "Maximize",
       "Close",
     ]);
-    fireEvent.click(screen.getByRole("button", { name: "Menu" }));
-    expect(popup).toHaveBeenCalledTimes(1);
     launcher.unmount();
     useConnectionsStore.getState().add(info("a"));
     const { container } = wrap(<Toolbar launcher={false} />);
@@ -398,6 +405,33 @@ describe("Toolbar", () => {
     for (const spy of spies) expect(spy).toHaveBeenCalledTimes(1);
   });
 
+  it("disables the SQL button only for the workspace that is switching databases", () => {
+    const connections = useConnectionsStore.getState();
+    connections.add(info("a"));
+    connections.add(info("b"));
+    connections.setSwitchingDatabase("a", true);
+    connections.setActive("a");
+    setPref("toolbarItems", ["databases"]);
+    const newQuery = spyAction("tab.new-query");
+    wrap(<Toolbar launcher={false} />);
+    const button = screen.getByRole("button", { name: "New query" });
+
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(newQuery).not.toHaveBeenCalled();
+
+    act(() => connections.setActive("b"));
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+    expect(newQuery).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      connections.setActive("a");
+      connections.setSwitchingDatabase("a", false);
+    });
+    expect(button).toBeEnabled();
+  });
+
   it("shows the safe-mode level; its menu lists the five levels and the read-only note", async () => {
     vi.mocked(ipc.profiles.list).mockResolvedValue([
       { id: "p-a", name: "Conn a", options: { safeMode: "alertNonSelect" } } as ConnectionProfile,
@@ -415,8 +449,8 @@ describe("Toolbar", () => {
       "Silent Mode · No confirmationSend queries to the server without any warnings",
       "Alert Mode 1 · Confirm every queryWarn before sending queries to the server",
       "Alert Mode 2 · Confirm queries that change dataWarn before sending queries to the server, except SELECT/EXPLAIN/SHOW queries",
-      "Safe Mode 1 · Password for every queryPrompt for password before sending queries to the server",
-      "Safe Mode 2 · Password for queries that change dataPrompt for password before sending queries to the server, except SELECT/EXPLAIN/SHOW queries",
+      "Safe Mode 1 · Verify before every queryRequire verification before sending queries to the server",
+      "Safe Mode 2 · Verify before queries that change dataRequire verification before sending queries to the server, except SELECT/EXPLAIN/SHOW queries",
     ]);
     expect(radios.map((r) => r.getAttribute("aria-checked"))).toEqual([
       "false",
@@ -440,6 +474,39 @@ describe("Toolbar", () => {
     expect(document.querySelector("[data-slot=read-only-dot]")).toBeNull();
   });
 
+  it("updates the Safe Mode lock and menu when another window saves its profile", async () => {
+    function WorkspaceToolbar() {
+      useConnectionEvents();
+      return <Toolbar launcher={false} />;
+    }
+
+    const profile = {
+      id: "p-a",
+      name: "Conn a",
+      options: { safeMode: "alertNonSelect" },
+    } as ConnectionProfile;
+    vi.mocked(ipc.profiles.list).mockResolvedValue([profile]);
+    useConnectionsStore.getState().add(info("a"));
+    wrap(<WorkspaceToolbar />);
+    expect(await screen.findByRole("button", { name: "Safe mode: Alert Mode 2" })).toBeEnabled();
+
+    vi.mocked(ipc.profiles.list).mockResolvedValue([
+      { ...profile, options: { ...profile.options, safeMode: "safe" } },
+    ]);
+    act(() => mockEmit("profile:changed", profile.id));
+
+    const lock = await screen.findByRole("button", { name: "Safe mode: Safe Mode 1" });
+    fireEvent.keyDown(lock, { key: "Enter" });
+    expect(await screen.findByRole("menuitemradio", { name: /^Safe Mode 1/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(screen.getByRole("menuitemradio", { name: /^Alert Mode 2/ })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+  });
+
   it("choosing a level saves the connection's profile", async () => {
     const profile = {
       id: "p-a",
@@ -448,21 +515,20 @@ describe("Toolbar", () => {
     } as ConnectionProfile;
     vi.mocked(ipc.profiles.list).mockResolvedValue([profile]);
     vi.spyOn(ipc.profiles, "get").mockResolvedValue(profile);
-    const save = vi.spyOn(ipc.profiles, "save").mockImplementation(async (input) => {
-      vi.mocked(ipc.profiles.list).mockResolvedValue([input.profile]);
-      return input.profile;
-    });
+    const save = vi
+      .spyOn(ipc.profiles, "setSafeMode")
+      .mockImplementation(async (expected, level) => {
+        const saved = { ...expected, options: { ...expected.options, safeMode: level } };
+        vi.mocked(ipc.profiles.list).mockResolvedValue([saved]);
+        return saved;
+      });
     useConnectionsStore.getState().add(info("a"));
     wrap(<Toolbar launcher={false} />);
     const lock = await screen.findByRole("button", { name: "Safe mode: Silent Mode" });
     fireEvent.keyDown(lock, { key: "Enter" });
     fireEvent.click(await screen.findByRole("menuitemradio", { name: /^Alert Mode 1/ }));
     await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-    expect(save.mock.calls[0]![0]).toMatchObject({
-      profile: { id: "p-a", options: { safeMode: "alert" } },
-      password: null,
-      clearPassword: false,
-    });
+    expect(save).toHaveBeenCalledWith(profile, "alert");
     expect(await screen.findByRole("button", { name: "Safe mode: Alert Mode 1" })).toHaveAttribute(
       "data-level",
       "alert",
@@ -485,7 +551,12 @@ describe("Toolbar", () => {
     const verify = vi
       .spyOn(ipc.safety, "verifyPassword")
       .mockImplementation(async (_id, password) => password === "pw");
-    const save = vi.spyOn(ipc.profiles, "save").mockImplementation(async (i) => i.profile);
+    const save = vi
+      .spyOn(ipc.profiles, "setSafeMode")
+      .mockImplementation(async (expected, level) => ({
+        ...expected,
+        options: { ...expected.options, safeMode: level },
+      }));
     useConnectionsStore.getState().add(info("a"));
     wrap(
       <>
@@ -498,7 +569,7 @@ describe("Toolbar", () => {
     fireEvent.keyDown(lock, { key: "Enter" });
     fireEvent.click(await screen.findByRole("menuitemradio", { name: /^Silent Mode/ }));
     const dialog = await screen.findByRole("alertdialog", {
-      name: "Enter the password of Conn a to continue",
+      name: /^Enter the password of Conn a( : [^ ]+)? to continue$/,
     });
     const field = within(dialog).getByLabelText("Password");
     fireEvent.change(field, { target: { value: "nope" } });
@@ -509,7 +580,7 @@ describe("Toolbar", () => {
     fireEvent.submit(field.closest("form")!);
     await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(verify).toHaveBeenLastCalledWith("p-a", "pw");
-    expect(save.mock.calls[0]![0].profile.options.safeMode).toBe("silent");
+    expect(save).toHaveBeenCalledWith(profile, "silent");
   });
 
   it("moves keyboard focus from the menu into name authorization and submits there", async () => {
@@ -522,7 +593,12 @@ describe("Toolbar", () => {
     } as ConnectionProfile;
     vi.mocked(ipc.profiles.list).mockResolvedValue([profile]);
     vi.spyOn(ipc.profiles, "get").mockResolvedValue(profile);
-    const save = vi.spyOn(ipc.profiles, "save").mockImplementation(async (i) => i.profile);
+    const save = vi
+      .spyOn(ipc.profiles, "setSafeMode")
+      .mockImplementation(async (expected, level) => ({
+        ...expected,
+        options: { ...expected.options, safeMode: level },
+      }));
     useConnectionsStore.getState().add(info("a"));
     useConnectionDialog.setState({ open: false, profile: null, prefill: null });
     wrap(
@@ -548,7 +624,7 @@ describe("Toolbar", () => {
     expect(field).toHaveFocus();
     await user.keyboard("Conn a{Enter}");
     await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-    expect(save.mock.calls[0]![0].profile.options.safeMode).toBe("silent");
+    expect(save).toHaveBeenCalledWith(profile, "silent");
     expect(useConnectionDialog.getState().open).toBe(false);
   });
 
@@ -600,6 +676,10 @@ describe("Toolbar", () => {
     const pill = await screen.findByRole("button", {
       name: /^PRODUCTION │ PostgreSQL 17\.6 : TLS : Conn a/,
     });
+    fireEvent.focus(pill);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "PRODUCTION │ PostgreSQL 17.6 : TLS : Conn a : tabler_dev",
+    );
     fireEvent.click(pill);
     const details = await screen.findByRole("dialog");
     expect(details).toHaveTextContent("db.example.com:5432");
@@ -682,7 +762,7 @@ describe("Toolbar", () => {
     expect(pill).toHaveTextContent("SQLite 3.51.1 : Tabler Sample : sample.sqlite", {
       normalizeWhitespace: false,
     });
-    const role = (r: string) => pill.querySelector(`[data-role=${r}] > :last-child`);
+    const role = (r: string) => pill.querySelector(`[data-role=${r}] > .truncate`);
     expect(role("name")).toHaveClass("uppercase");
     expect(role("database")).toHaveClass("uppercase");
     expect(role("server")).not.toHaveClass("uppercase");
@@ -700,37 +780,42 @@ describe("Toolbar", () => {
     expect(pill.style.getPropertyValue("--pill-fg")).not.toBe("");
   });
 
-  it("on Windows: the info button checks for updates, amber only when one is available", () => {
-    titleBar.overlay = false;
-    titleBar.own = true;
-    const check = spyAction("app.check-updates");
-    useConnectionsStore.getState().add(info("a"));
-    wrap(<Toolbar launcher={false} />);
-    const button = screen.getByRole("button", { name: "Check for updates" });
-    expect(button).toHaveClass("text-muted-foreground");
-    expect(button).not.toHaveClass("text-warning");
-    // It gives way in a narrow window.
-    expect(button.closest("[data-slot=toolbar-info]")).toHaveClass("@max-3xl/toolbar:hidden");
-    fireEvent.click(button);
-    expect(check).toHaveBeenCalledTimes(1);
-    act(() =>
-      useUpdaterStore.setState({
-        phase: {
-          kind: "available",
-          update: {
-            state: "available",
-            version: "9.9.9",
-            currentVersion: "0.1.0",
-            notes: null,
-            date: null,
-            downloaded: false,
-          },
-        },
-      }),
-    );
-    expect(screen.getByRole("button", { name: "Update available" })).toHaveClass("text-warning");
-    act(() => resetUpdaterStore());
-  });
+  it.each([false, true])(
+    "on Windows: reopens the cached update after Later without checking again (downloaded: %s)",
+    (downloaded) => {
+      titleBar.overlay = false;
+      titleBar.own = true;
+      const check = spyAction("app.check-updates");
+      useConnectionsStore.getState().add(info("a"));
+      wrap(<Toolbar launcher={false} />);
+      const button = screen.getByRole("button", { name: "Check for updates" });
+      expect(button).toHaveClass("text-muted-foreground");
+      expect(button).not.toHaveClass("text-warning");
+      // It gives way in a narrow window.
+      expect(button.closest("[data-slot=toolbar-info]")).toHaveClass("@max-3xl/toolbar:hidden");
+      fireEvent.click(button);
+      expect(check).toHaveBeenCalledTimes(1);
+      const update = {
+        state: "available" as const,
+        version: "9.9.9",
+        offerId: "qa-update-offer",
+        currentVersion: "0.1.0",
+        notes: null,
+        date: null,
+        downloaded,
+      };
+      act(() => useUpdaterStore.setState({ availableUpdate: update, phase: { kind: "closed" } }));
+      const availableButton = screen.getByRole("button", { name: "Update available" });
+      expect(availableButton).toHaveClass("text-warning");
+      fireEvent.click(availableButton);
+      expect(useUpdaterStore.getState().phase).toEqual({
+        kind: downloaded ? "ready" : "available",
+        update,
+      });
+      expect(check).toHaveBeenCalledTimes(1);
+      act(() => resetUpdaterStore());
+    },
+  );
 
   it("explains a greyed-out button in its tooltip", async () => {
     useConnectionsStore.getState().add(info("a", { driver: "sqlite" }));
@@ -793,7 +878,10 @@ describe("Toolbar", () => {
     } as ConnectionProfile;
     vi.mocked(ipc.profiles.list).mockResolvedValue([profile]);
     vi.spyOn(ipc.profiles, "get").mockResolvedValue(profile);
-    vi.spyOn(ipc.profiles, "save").mockImplementation(async (input) => input.profile);
+    vi.spyOn(ipc.profiles, "setSafeMode").mockImplementation(async (expected, level) => ({
+      ...expected,
+      options: { ...expected.options, safeMode: level },
+    }));
     useConnectionsStore.getState().add(info("a"));
     wrap(<Toolbar launcher={false} />);
     const lock = await screen.findByRole("button", { name: "Safe mode: Silent Mode" });
@@ -833,6 +921,34 @@ describe("customisable toolbar", () => {
     expect(order()[0]).toBe("Open anything");
     expect(order().at(-1)).toBe("Refresh");
     expect(document.querySelector("[data-slot=status-pill]")).not.toBeNull();
+  });
+
+  it("scrolls an overfilled custom toolbar without putting caption controls in its scroll area", () => {
+    titleBar.overlay = false;
+    titleBar.own = true;
+    useConnectionsStore.getState().add(info("a"));
+    setPref("toolbarDisplay", "iconAndText");
+    const spaces = Array.from({ length: 20 }, () => "space" as const);
+    setPref("toolbarItems", ["sidebar", "status", "actions", ...spaces, "refresh", "panels"]);
+    const { container } = wrap(<Toolbar launcher={false} />);
+    const strip = container.querySelector<HTMLElement>("[data-slot=toolbar-items]")!;
+    let contentWidth = 830;
+    Object.defineProperties(strip, {
+      clientWidth: { value: 510 },
+      scrollWidth: { get: () => contentWidth },
+    });
+
+    fireEvent.wheel(strip, { deltaY: 120 });
+    expect(strip.scrollLeft).toBe(120);
+    fireEvent.wheel(strip, { deltaX: 60, deltaY: 10 });
+    expect(strip.scrollLeft).toBe(120);
+    contentWidth = 510;
+    strip.scrollLeft = 0;
+    fireEvent.wheel(strip, { deltaY: 120 });
+    expect(strip.scrollLeft).toBe(0);
+    expect(strip).toHaveClass("overflow-x-auto");
+    expect(strip).toContainElement(screen.getByRole("button", { name: "Refresh" }));
+    expect(strip).not.toContainElement(screen.getByRole("button", { name: "Close" }));
   });
 
   it("shows the Metrics Board only while something handles it", () => {

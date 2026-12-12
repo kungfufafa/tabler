@@ -19,6 +19,7 @@ use super::json::{self, Json};
 
 pub const TY_MISSING: &str = "missing";
 pub const TY_IP: &str = "ip";
+pub const TY_ARRAY_PROJECTION: &str = "esArrayProjection";
 
 /// The cell of a field the document does not have.
 pub fn missing() -> Value {
@@ -27,6 +28,10 @@ pub fn missing() -> Value {
 
 pub fn is_missing(v: &Value) -> bool {
     matches!(v, Value::Other(OtherValue { ty, .. }) if ty == TY_MISSING)
+}
+
+pub fn is_array_projection(v: &Value) -> bool {
+    matches!(v, Value::Other(OtherValue { ty, .. }) if ty == TY_ARRAY_PROJECTION)
 }
 
 /// Significant digits a decimal literal may have and still read back exactly from a double.
@@ -186,6 +191,20 @@ impl<'p> Paths<'p> {
 }
 
 impl Located<'_, '_, '_> {
+    fn crosses_array(&self, mut node: usize) -> bool {
+        if self.found[node].crossed {
+            return true;
+        }
+        node = self.paths.parents[node];
+        while node != ROOT {
+            if self.found[node].passes_array {
+                return true;
+            }
+            node = self.paths.parents[node];
+        }
+        false
+    }
+
     /// The cell of `path` (one of the paths located): through an array of objects, or where
     /// several keys match, every value as a JSON array.
     pub fn value(&self, path: &str, es_type: Option<&str>) -> Value {
@@ -195,18 +214,33 @@ impl Located<'_, '_, '_> {
         let Some(f) = self.found.get(node) else {
             return missing();
         };
-        let mut crossed = f.crossed;
-        let mut up = self.paths.parents.get(node).copied().unwrap_or(ROOT);
-        while !crossed && up != ROOT {
-            crossed = self.found.get(up).is_some_and(|q| q.passes_array);
-            up = self.paths.parents.get(up).copied().unwrap_or(ROOT);
-        }
-        match (f.values.as_slice(), crossed) {
+        match (f.values.as_slice(), self.crosses_array(node)) {
             ([], _) => missing(),
             ([one], false) => to_value(one, es_type),
             (many, _) => {
                 Value::Json(Json::Arr(many.iter().map(|v| (*v).clone()).collect()).to_text())
             }
+        }
+    }
+
+    fn browse_value(&self, path: &str, es_type: &str) -> Value {
+        let Some(&node) = self.paths.slots.get(path) else {
+            return missing();
+        };
+        let crossed = self.crosses_array(node);
+        if es_type == catalog::ARRAY_COLUMN_TYPE {
+            return match self.found[node].values.as_slice() {
+                [array @ Json::Arr(_)] if !crossed => to_value(array, None),
+                _ => missing(),
+            };
+        }
+        let value = self.value(path, Some(es_type));
+        if !crossed {
+            return value;
+        }
+        match value {
+            Value::Json(text) => Value::other(TY_ARRAY_PROJECTION, text),
+            _ => Value::other(TY_ARRAY_PROJECTION, "[]"),
         }
     }
 }
@@ -236,7 +270,7 @@ pub fn hit_rows(hits: &[Json], columns: &[crate::types::schema::ColumnMeta]) -> 
                     }
                     path => source
                         .as_ref()
-                        .map_or_else(missing, |s| s.value(path, Some(c.data_type.as_str()))),
+                        .map_or_else(missing, |s| s.browse_value(path, &c.data_type)),
                 })
                 .collect()
         })
@@ -301,6 +335,9 @@ pub fn to_json(v: &Value, field: &str, es_type: Option<&str>) -> Result<Json, Ap
         ),
         Value::Other(o) if o.ty == TY_MISSING => {
             return Err(refuse("a missing field has no value to write"));
+        }
+        Value::Other(o) if o.ty == TY_ARRAY_PROJECTION => {
+            return Err(refuse("edit the complete array instead"));
         }
         Value::Other(o) => text_as(&o.text, es_type),
     })

@@ -14,8 +14,8 @@ export class PluginCancelled extends Error {
 }
 
 export interface ExecuteOptions {
-  /** Called with the id of the run before it starts (to cancel it on a time-out). */
-  onStart?: (queryId: string) => void;
+  /** Tracks the query from dispatch until it settles. Returns its cleanup. */
+  onStart?: (queryId: string) => (() => void) | undefined;
   /** Wraps the Safe Mode prompt (the plugin's time-out pauses while the user answers). */
   userWait?: <T>(p: Promise<T>) => Promise<T>;
   /** True once the command was stopped: a query the user confirmed late is not sent. */
@@ -50,24 +50,20 @@ export async function executeSql(
   // The command may have been stopped while the Safe Mode prompt was open (its dialogs are not
   // dismissed with the run): confirming it late must not send the SQL.
   if (options.isStopped?.()) throw new PluginCancelled("The command was stopped");
-  const queryId = `plugin-${crypto.randomUUID()}`;
-  options.onStart?.(queryId);
+  const queryId = crypto.randomUUID();
   /** First result set of each statement. */
   const sets = new Map<number, { columns: string[]; rows: Value[][] }>();
-  const results: StatementResult[] = await ipc.query.run(
-    connectionId,
-    queryId,
-    sql,
-    { stopOnError: true, origin: "plugin" },
-    (e) => {
+  const finish = options.onStart?.(queryId);
+  const results: StatementResult[] = await ipc.query
+    .run(connectionId, queryId, sql, { stopOnError: true, origin: "plugin" }, (e) => {
       if (e.event === "columns" && e.data.set === 0)
         sets.set(e.data.index, { columns: e.data.columns.map((c) => c.name), rows: [] });
       else if (e.event === "rows" && e.data.set === 0) {
         const set = sets.get(e.data.index);
         if (set) for (const row of e.data.rows) set.rows.push(row);
       }
-    },
-  );
+    })
+    .finally(finish);
   const failed = results.find((r) => r.error);
   if (failed?.error) throw new Error(failed.error.message);
   const withRows = [...results].reverse().find((r) => sets.has(r.index));

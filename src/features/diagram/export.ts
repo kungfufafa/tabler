@@ -1,4 +1,5 @@
 import { createElement } from "react";
+import { dirname } from "@/features/export/options";
 import { ipc, isMock, type DiagramRelation, type DiagramTable } from "@/lib/ipc";
 import { DiagramScene } from "./DiagramScene";
 import type { LineStyle } from "./geometry";
@@ -165,30 +166,53 @@ export async function svgToPngBase64(
   return url.slice(url.indexOf(",") + 1);
 }
 
-/** Folder of the previous export, to start the next save panel in. */
-let lastDir: string | null = null;
+const EXPORT_DIRECTORY_KEY = "tabler.diagram.export.lastDir";
+
+function lastExportDirectory(): string | null {
+  try {
+    const dir = localStorage.getItem(EXPORT_DIRECTORY_KEY);
+    return dir?.trim() && !dir.includes("\u0000") ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+function pathInDirectory(dir: string, fileName: string): string {
+  const separator = dir.includes("\\") ? "\\" : "/";
+  return `${dir.replace(/[\\/]+$/, "")}${separator}${fileName}`;
+}
 
 /** Asks where to save: the native save panel, or `window.prompt` in the browser mock. */
 export async function pickDiagramPath(
   fileName: string,
   ext: "svg" | "png",
 ): Promise<string | null> {
+  const lastDir = lastExportDirectory();
   let picked: string | null;
   if (isMock) {
-    picked = window.prompt("Export diagram as", `${lastDir ?? "/Users/me/Downloads"}/${fileName}`);
+    picked = window.prompt(
+      "Export diagram as",
+      pathInDirectory(lastDir ?? "/Users/me/Downloads", fileName),
+    );
   } else {
     const { save } = await import("@tauri-apps/plugin-dialog");
     picked = await save({
       title: "Export Diagram",
-      defaultPath: lastDir ? `${lastDir}/${fileName}` : fileName,
+      defaultPath: lastDir ? pathInDirectory(lastDir, fileName) : fileName,
       filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
       canCreateDirectories: true,
     });
   }
   const path = picked?.trim();
   if (!path) return null;
-  const slash = path.lastIndexOf("/");
-  if (slash > 0) lastDir = path.slice(0, slash);
+  const directory = dirname(path);
+  if (directory) {
+    try {
+      localStorage.setItem(EXPORT_DIRECTORY_KEY, directory);
+    } catch {
+      // Storage may be disabled or full. The selected export path still works.
+    }
+  }
   return path;
 }
 

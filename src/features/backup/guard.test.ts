@@ -15,8 +15,8 @@ vi.mock("@/features/safety/guard", () => guard);
 const RESTORE = { kind: "operation", label: "Restore app.dump into app", write: true } as const;
 const BACKUP = { kind: "operation", label: "Backup app", write: false } as const;
 
-function openConnection(profile: ConnectionProfile, readOnly: boolean): string {
-  const info: ConnectionInfo = {
+function connectionInfo(profile: ConnectionProfile, readOnly: boolean): ConnectionInfo {
+  return {
     connectionId: `c-${profile.id}`,
     profileId: profile.id,
     name: profile.name,
@@ -28,6 +28,10 @@ function openConnection(profile: ConnectionProfile, readOnly: boolean): string {
     tunnel: null,
     readOnly,
   };
+}
+
+function openConnection(profile: ConnectionProfile, readOnly: boolean): string {
+  const info = connectionInfo(profile, readOnly);
   useConnectionsStore.getState().add(info);
   return info.connectionId;
 }
@@ -39,6 +43,7 @@ beforeEach(() => {
 afterEach(() => {
   toast.error.mockReset();
   guard.guardExecution.mockClear();
+  vi.restoreAllMocks();
 });
 
 describe("guardJob", () => {
@@ -73,4 +78,59 @@ describe("guardJob", () => {
     expect(guard.guardExecution).toHaveBeenCalledWith(id, RESTORE);
     expect(toast.error).not.toHaveBeenCalled();
   });
+
+  it("skips connecting if the signal already aborted", async () => {
+    const local = await ipc.profiles.get("p-local-pg");
+    const profile = { ...local, options: { ...local.options, safeMode: "alert" as const } };
+    const connect = vi
+      .spyOn(ipc.connections, "connect")
+      .mockResolvedValue(connectionInfo(profile, false));
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(guardJob(profile, RESTORE, controller.signal)).resolves.toBe(false);
+    expect(connect).not.toHaveBeenCalled();
+    expect(guard.guardExecution).not.toHaveBeenCalled();
+  });
+
+  it.each(["peer workspace", "no workspace"] as const)(
+    "registers an aborted Safe Mode connection in the background with %s selected",
+    async (selection) => {
+      const local = await ipc.profiles.get("p-local-pg");
+      const profile = { ...local, options: { ...local.options, safeMode: "alert" as const } };
+      const info = connectionInfo(profile, false);
+      const peer = selection === "peer workspace" ? "c-peer" : null;
+      if (peer) {
+        const current = connectionInfo(await ipc.profiles.get("p-prod-pg"), true);
+        const store = useConnectionsStore.getState();
+        store.add(current);
+        store.add({ ...current, connectionId: peer, currentDatabase: "analytics" });
+        store.setActive(current.connectionId);
+      }
+      let connected!: (value: ConnectionInfo) => void;
+      const pending = new Promise<ConnectionInfo>((resolve) => (connected = resolve));
+      const connect = vi.spyOn(ipc.connections, "connect").mockReturnValue(pending);
+      const controller = new AbortController();
+
+      const allowed = guardJob(profile, RESTORE, controller.signal);
+      expect(connect).toHaveBeenCalledExactlyOnceWith(profile.id);
+      if (peer) useConnectionsStore.getState().setActive(peer);
+      controller.abort();
+      connected(info);
+
+      await expect(allowed).resolves.toBe(false);
+      expect(guard.guardExecution).not.toHaveBeenCalled();
+      expect(useConnectionsStore.getState().byId[info.connectionId]?.info).toEqual(info);
+      expect(useConnectionsStore.getState().activeId).toBe(peer);
+
+      const retry = new AbortController();
+      await expect(guardJob(profile, RESTORE, retry.signal)).resolves.toBe(true);
+      expect(connect).toHaveBeenCalledOnce();
+      expect(guard.guardExecution).toHaveBeenCalledExactlyOnceWith(
+        info.connectionId,
+        RESTORE,
+        retry.signal,
+      );
+    },
+  );
 });

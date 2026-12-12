@@ -3,7 +3,7 @@ import { activeGridMenuContext, type GridMenuContext } from "@/features/datagrid
 import type { GridColumn } from "@/features/datagrid/types";
 import type { TableKind, TableSummary, Value } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
-import { useInspectorStore } from "@/stores/inspector";
+import { currentInspectedCell } from "@/stores/inspector";
 import { isTableTab, useTabsStore } from "@/stores/tabs";
 import { editorSql } from "./editorText";
 import type { PluginContextKind, PluginInvocation, PluginItem, PluginRowData } from "./types";
@@ -52,7 +52,7 @@ function applyGrid(inv: PluginInvocation, grid: GridMenuContext): void {
 
 /** The focused row of the right sidebar (a grid that is not the active one reported it). */
 function applyInspector(inv: PluginInvocation): void {
-  const row = useInspectorStore.getState().cell?.row;
+  const row = currentInspectedCell()?.row;
   if (!row) return;
   inv.clickedRow = rowOf(row.columns, row.cells);
   inv.clickedColumn = row.focused;

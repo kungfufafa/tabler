@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { Suspense } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useChartViews } from "@/features/charts/store";
 import { resetExportStore } from "@/features/export/store";
@@ -17,6 +18,7 @@ import { flushResultVersions } from "@/stores/resultData";
 import { useTabsStore, type Tab } from "@/stores/tabs";
 import { getEditorView } from "../editorStates";
 import { QueryTab } from "../QueryTab";
+import * as findModel from "./model";
 import { useFindStore } from "./store";
 
 const toast = vi.hoisted(() => ({
@@ -99,7 +101,9 @@ function setup() {
   const utils = render(
     <QueryClientProvider client={qc}>
       <TooltipProvider>
-        <QueryTab tab={tab} />
+        <Suspense fallback={null}>
+          <QueryTab tab={tab} />
+        </Suspense>
       </TooltipProvider>
     </QueryClientProvider>,
   );
@@ -116,7 +120,7 @@ function setup() {
     await act(() => actions.run(action));
     act(() => flushResultVersions());
   };
-  return { id, run, ...utils };
+  return { id, type, run, ...utils };
 }
 
 const findBar = () => screen.getByRole("search", { name: "Find in result" });
@@ -138,6 +142,10 @@ describe("find in results", { timeout: 20_000 }, () => {
     fireEvent.keyDown(field, { key: "Enter" });
     expect(counter()).toHaveTextContent("2 of 5");
     await waitFor(() => expect(useInspectorStore.getState().cell?.rowIndex).toBe(1));
+    fireEvent.keyDown(field, { key: "G", code: "KeyG", ctrlKey: true, shiftKey: true });
+    expect(counter()).toHaveTextContent("1 of 5");
+    fireEvent.keyDown(field, { key: "g", code: "KeyG", ctrlKey: true });
+    expect(counter()).toHaveTextContent("2 of 5");
     fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
     fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
     expect(counter()).toHaveTextContent("5 of 5");
@@ -148,6 +156,120 @@ describe("find in results", { timeout: 20_000 }, () => {
     expect(screen.queryByRole("search", { name: "Find in result" })).not.toBeInTheDocument();
   });
 
+  it("keeps SQL editor focus when a rerun restores the results Find bar", async () => {
+    const { id, run } = setup();
+    const sql = "select id, email from users limit 5";
+    await run(sql);
+    await act(() => actions.run("grid.filter"));
+    const field = () => within(findBar()).getByRole<HTMLInputElement>("textbox", { name: "Find" });
+    fireEvent.change(field(), { target: { value: "EXAMPLE" } });
+    await waitFor(() => expect(counter()).toHaveTextContent("1 of 5"));
+
+    const dispatch = ipc.query.run;
+    let release!: () => void;
+    const beforeRows = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const deferred = vi.spyOn(ipc.query, "run").mockImplementationOnce(async (...args) => {
+      await beforeRows;
+      return dispatch(...args);
+    });
+    const editor = getEditorView(id)!.contentDOM;
+    act(() => editor.focus());
+    let done: Promise<boolean> | undefined;
+    act(() => {
+      done = actions.run("query.run");
+    });
+    try {
+      await waitFor(() => expect(deferred).toHaveBeenCalledTimes(1));
+      expect(screen.queryByRole("search", { name: "Find in result" })).toBeNull();
+      expect(editor).toHaveFocus();
+
+      await act(async () => {
+        release();
+        await done;
+        flushResultVersions();
+      });
+      expect(field()).toHaveValue("EXAMPLE");
+      expect(editor).toHaveFocus();
+
+      await act(() => actions.run("grid.filter"));
+      expect(field()).toHaveFocus();
+      expect([field().selectionStart, field().selectionEnd]).toEqual([0, 7]);
+    } finally {
+      await act(async () => {
+        release();
+        await done;
+      });
+      deferred.mockRestore();
+    }
+  });
+
+  it("selects the first match when an open Find receives its first matching result rows", async () => {
+    const { type } = setup();
+    const dispatch = ipc.query.run;
+    let release!: () => void;
+    const waitingForRows = new Promise<void>((resolve) => (release = resolve));
+    const deferred = vi
+      .spyOn(ipc.query, "run")
+      .mockImplementationOnce(async (connectionId, queryId, sql, options, onEvent, target) => {
+        const held: Parameters<typeof onEvent>[0][] = [];
+        const result = await dispatch(
+          connectionId,
+          queryId,
+          sql,
+          options,
+          (event) => {
+            if (event.event === "started" || event.event === "columns") onEvent(event);
+            else held.push(event);
+          },
+          target,
+        );
+        await waitingForRows;
+        held.forEach(onEvent);
+        return result;
+      });
+    act(() => useInspectorStore.getState().set(null));
+    type("select id, email from users limit 5");
+    let done!: Promise<boolean>;
+    act(() => {
+      done = actions.run("query.run");
+    });
+
+    try {
+      await screen.findByRole("tab", { name: /^Result 1/ });
+      await act(() => actions.run("grid.filter"));
+      const field = within(findBar()).getByRole("textbox", { name: "Find" });
+      fireEvent.change(field, { target: { value: "example.com" } });
+      await waitFor(() => expect(counter()).toHaveTextContent("No matches"));
+      expect(field).toHaveFocus();
+
+      await act(async () => {
+        release();
+        await done;
+        flushResultVersions();
+      });
+      expect(counter()).toHaveTextContent("1 of 5");
+      await waitFor(() =>
+        expect(useInspectorStore.getState().cell).toMatchObject({
+          rowIndex: 0,
+          column: { name: "email" },
+          value: { t: "text", v: "ayu0@example.com" },
+        }),
+      );
+      expect(field).toHaveFocus();
+      fireEvent.keyDown(field, { key: "Enter" });
+      expect(counter()).toHaveTextContent("2 of 5");
+      await waitFor(() => expect(useInspectorStore.getState().cell?.rowIndex).toBe(1));
+    } finally {
+      await act(async () => {
+        release();
+        await done;
+      });
+      deferred.mockRestore();
+    }
+  });
+
   it("stages Replace All in an editable result, undone in one step", async () => {
     const { id, run } = setup();
     await run("select id, email from users limit 5");
@@ -155,7 +277,7 @@ describe("find in results", { timeout: 20_000 }, () => {
     await waitFor(() =>
       expect(useResultsStore.getState().editability[resultId]?.kind).toBe("editable"),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Find in Result" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Find in result$/i }));
     const bar = findBar();
     fireEvent.change(within(bar).getByRole("textbox", { name: "Find" }), {
       target: { value: "example.com" },
@@ -178,6 +300,70 @@ describe("find in results", { timeout: 20_000 }, () => {
     expect(pendingForTab(useResultsStore.getState(), id)).toBe(0);
   });
 
+  it("never navigates or replaces matches for a term the Find field no longer displays", async () => {
+    const { id, run } = setup();
+    await run("select id, email from users limit 5");
+    const resultId = getQueryTab(id).run!.results[0]!.id;
+    await waitFor(() =>
+      expect(useResultsStore.getState().editability[resultId]?.kind).toBe("editable"),
+    );
+    await act(() => actions.run("grid.filter"));
+    const bar = within(findBar());
+    const search = bar.getByRole("textbox", { name: "Find" });
+    fireEvent.change(search, { target: { value: "example" } });
+    fireEvent.click(bar.getByRole("button", { name: "Show Replace" }));
+    const replacement = bar.getByRole("textbox", { name: "Replace" });
+    fireEvent.change(replacement, { target: { value: "updated" } });
+    await waitFor(() => expect(counter()).toHaveTextContent("1 of 5"));
+    const nextTerm = "dewi3";
+    expect(screen.getByText(`${nextTerm}@example.com`)).toBeVisible();
+    await waitFor(() => expect(useInspectorStore.getState().cell?.rowIndex).toBe(0));
+
+    const originalCompile = findModel.compileQuery;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let blocked = true;
+    const compile = vi.spyOn(findModel, "compileQuery").mockImplementation((query) => {
+      if (blocked && query.text === nextTerm) throw held;
+      return originalCompile(query);
+    });
+    try {
+      await act(async () => fireEvent.change(search, { target: { value: nextTerm } }));
+      expect(search).toHaveValue(nextTerm);
+      expect(compile).toHaveBeenCalledWith(expect.objectContaining({ text: nextTerm }));
+
+      replacement.focus();
+      fireEvent.keyDown(replacement, { key: "Enter", ctrlKey: true });
+      expect(pendingForTab(useResultsStore.getState(), id)).toBe(0);
+      expect(replacement).toHaveFocus();
+      expect(bar.getByRole("button", { name: "Replace All" })).toBeDisabled();
+      expect(bar.getByRole("button", { name: "Next Match" })).toBeDisabled();
+      search.focus();
+      fireEvent.keyDown(search, { key: "Enter" });
+      expect(counter()).toBeEmptyDOMElement();
+      expect(useInspectorStore.getState().cell?.rowIndex).toBe(0);
+      replacement.focus();
+
+      await act(async () => {
+        blocked = false;
+        release();
+      });
+      await waitFor(() => expect(counter()).toHaveTextContent("1 of 1"));
+      expect(replacement).toHaveFocus();
+      await waitFor(() => expect(useInspectorStore.getState().cell?.rowIndex).toBe(3));
+      fireEvent.keyDown(replacement, { key: "Enter", ctrlKey: true });
+      const changes = useResultsStore.getState().edits[resultId]!.staging.changes;
+      expect(changes.size).toBe(1);
+      expect([...changes.values()].flatMap((change) => [...change.patch.values()])).toEqual([
+        { t: "text", v: "updated@example.com" },
+      ]);
+    } finally {
+      blocked = false;
+      release();
+      compile.mockRestore();
+    }
+  });
+
   it("replaces one match at a time and moves on", async () => {
     const { id, run } = setup();
     await run("select id, email from users limit 5");
@@ -195,6 +381,41 @@ describe("find in results", { timeout: 20_000 }, () => {
     fireEvent.click(within(bar).getByRole("button", { name: "Replace" }));
     expect(pendingForTab(useResultsStore.getState(), id)).toBe(1);
     await waitFor(() => expect(counter()).toHaveTextContent("1 of 4"));
+    await waitFor(() => expect(useInspectorStore.getState().cell?.rowIndex).toBe(1));
+  });
+
+  it("keeps result Find and Replace open without staging changes during IME composition", async () => {
+    const { id, run } = setup();
+    await run("select id, email from users limit 5");
+    const resultId = getQueryTab(id).run!.results[0]!.id;
+    await waitFor(() =>
+      expect(useResultsStore.getState().editability[resultId]?.kind).toBe("editable"),
+    );
+    await act(() => actions.run("grid.filter"));
+    const bar = findBar();
+    const search = within(bar).getByRole("textbox", { name: "Find" });
+    fireEvent.change(search, { target: { value: "example" } });
+    fireEvent.click(within(bar).getByRole("button", { name: "Show Replace" }));
+    const replacement = within(bar).getByRole("textbox", { name: "Replace" });
+    fireEvent.change(replacement, { target: { value: "新" } });
+    await waitFor(() => expect(counter()).toHaveTextContent("1 of 5"));
+    replacement.focus();
+
+    fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+    const match = counter().textContent;
+    fireEvent.keyDown(replacement, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(replacement, { key: "Escape", isComposing: true });
+    expect({
+      match,
+      changes: pendingForTab(useResultsStore.getState(), id),
+      open: bar.isConnected,
+    }).toEqual({ match: "1 of 5", changes: 0, open: true });
+    expect(replacement).toHaveFocus();
+
+    fireEvent.keyDown(replacement, { key: "Enter" });
+    expect(pendingForTab(useResultsStore.getState(), id)).toBe(1);
+    fireEvent.keyDown(replacement, { key: "Escape" });
+    expect(bar).not.toBeInTheDocument();
   });
 
   it("searches only the columns the grid shows (Hide Column)", async () => {
@@ -261,7 +482,7 @@ describe("find in results", { timeout: 20_000 }, () => {
     const { run } = setup();
     await run("select 1 as n");
     await screen.findByRole("toolbar", { name: "Result" });
-    fireEvent.click(screen.getByRole("button", { name: "Find in Result" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Find in result$/i }));
     const bar = findBar();
     fireEvent.change(within(bar).getByRole("textbox", { name: "Find" }), {
       target: { value: "1" },
@@ -288,7 +509,7 @@ describe("comment-driven charts", { timeout: 20_000 }, () => {
     expect(document.querySelector('[data-scope="grid"]')).not.toBeNull();
     fireEvent.click(screen.getByRole("radio", { name: /Chart/ }));
     // Find switches back to the grid.
-    fireEvent.click(screen.getByRole("button", { name: "Find in Result" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Find in result$/i }));
     expect(screen.getByRole("radio", { name: /Grid/ })).toHaveAttribute("aria-checked", "true");
     expect(findBar()).toBeInTheDocument();
   });

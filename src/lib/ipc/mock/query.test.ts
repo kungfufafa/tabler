@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ipc, type QueryEvent, type ResultColumn } from "@/lib/ipc";
 import { resetMockQueryState } from "./query";
+import { mockHandler, registerMock } from "./transport";
 
 const ids: Record<"pg" | "mysql", string> = { pg: "", mysql: "" };
 
@@ -52,6 +53,52 @@ describe("mock run_sql column origins", () => {
   });
 });
 
+describe("mock Metrics cancellation", () => {
+  const write = {
+    parts: ["UPDATE users SET role = 'editor'"],
+    values: [],
+    allowWrites: true,
+    maxRows: 10,
+  };
+
+  it("consumes a before-start cancel once for the same connection", async () => {
+    const id = crypto.randomUUID();
+    await ipc.query.cancel(ids.pg, id, true);
+    await expect(ipc.metrics.run(ids.mysql, id, write)).resolves.toMatchObject({ affected: 1 });
+    await expect(ipc.metrics.run(ids.pg, id, write)).rejects.toMatchObject({ code: "CANCELLED" });
+    await expect(ipc.metrics.run(ids.pg, id, write)).resolves.toMatchObject({ affected: 1 });
+  });
+
+  it("honors a running cancel while Metrics is still looking up its connection", async () => {
+    const id = crypto.randomUUID();
+    let reportStarted!: () => void;
+    let continueLookup!: () => void;
+    const started = new Promise<void>((resolve) => {
+      reportStarted = resolve;
+    });
+    const lookup = new Promise<void>((resolve) => {
+      continueLookup = resolve;
+    });
+    const list = mockHandler("list_connections")!;
+    registerMock("list_connections", async (args) => {
+      reportStarted();
+      await lookup;
+      return list(args);
+    });
+    try {
+      const run = ipc.metrics.run(ids.pg, id, write);
+      const cancelled = expect(run).rejects.toMatchObject({ code: "CANCELLED" });
+      await started;
+      await ipc.query.cancel(ids.pg, id);
+      continueLookup();
+      await cancelled;
+    } finally {
+      continueLookup();
+      registerMock("list_connections", list);
+    }
+  });
+});
+
 describe("mock SQL file commands", () => {
   const DIR = "/Users/me/mock-files";
 
@@ -86,6 +133,36 @@ describe("mock SQL file commands", () => {
       totalBytes: text.length,
       truncated: true,
     });
+  });
+
+  it("checks the first matching linked revision when the picker selects an existing SQL file", async () => {
+    const path = `${DIR}/linked.sql`;
+    const copy = `${DIR}/separate.sql`;
+    const original = await ipc.sqlFiles.writeVersioned(path, "select 1;", null);
+    const current = await ipc.sqlFiles.writeVersioned(path, "select 2;", original);
+    const links = [
+      { path, revision: current },
+      { path, revision: original },
+    ];
+
+    const revision = await ipc.sqlFiles.writeVersioned(path, "select 3;", null, undefined, links);
+    expect(await ipc.sqlFiles.read(path)).toBe("select 3;");
+    for (const linkedSources of [
+      links,
+      [
+        { path, revision: null },
+        { path, revision },
+      ],
+    ]) {
+      await expect(
+        ipc.sqlFiles.writeVersioned(path, "stale draft", null, undefined, linkedSources),
+      ).rejects.toMatchObject({ payload: { code: "SQL_FILE_CHANGED" } });
+      expect(await ipc.sqlFiles.read(path)).toBe("select 3;");
+    }
+
+    await ipc.sqlFiles.write(copy, "previous separate copy");
+    await ipc.sqlFiles.writeVersioned(copy, "new separate copy", null, undefined, links);
+    expect(await ipc.sqlFiles.read(copy)).toBe("new separate copy");
   });
 
   it("pretends to hold a huge dump that only opens as a head", async () => {

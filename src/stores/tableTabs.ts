@@ -5,6 +5,7 @@ import { emptyStaging } from "@/features/staging/model";
 import type { StagingState } from "@/features/staging/types";
 import type { Conjunction, FilterOp, RowCount, SortSpec } from "@/lib/ipc";
 import { getPrefs } from "./prefs";
+import { useTabsStore } from "./tabs";
 
 export interface FilterRowSpec {
   id: string;
@@ -25,12 +26,18 @@ export interface PageInfo {
   rows: number;
   durationMs: number;
   sql: string;
+  /** Successful browse that supplied this page, even when its previews are unchanged. */
+  browseRevision?: string;
+  /** Zero-based position of the first loaded row, including pages reached by cursor. */
+  offset?: number;
 }
 
 export interface TableTabState {
   sort: SortSpec[];
   filters: FilterRowSpec[];
   conjunction: Conjunction;
+  /** The unapplied filter bar input for this open tab. */
+  filterDraft: { rows: FilterRowSpec[]; conjunction: Conjunction } | null;
   filtersVisible: boolean;
   limit: number;
   offset: number;
@@ -49,11 +56,12 @@ export interface TableTabState {
   refreshToken: number;
   staging: StagingState;
   /**
-   * The page's column names (in order) when the first pending edit was staged; null without
-   * pending edits. Staged edits address columns by position, so a commit against a page whose
-   * columns differ (the structure changed meanwhile) is refused.
+   * The page's column names (in order) before the first edit in staging or its undo/redo history.
+   * Staged edits address columns by position, so changes to the layout can invalidate them.
    */
   stagedOn: string | null;
+  /** The types and row identity when the first pending row edit was staged. */
+  stagedShape?: string | null;
 }
 
 export function newFilterRow(column: string, op: FilterOp = "eq", value = ""): FilterRowSpec {
@@ -65,6 +73,7 @@ function initial(init?: Partial<TableTabState>): TableTabState {
     sort: [],
     filters: [],
     conjunction: "and",
+    filterDraft: null,
     filtersVisible: false,
     limit: getPrefs().pageSize,
     offset: 0,
@@ -101,9 +110,23 @@ export const useTableTabsStore = create<TableTabsStore>()((set, get) => ({
   },
   update: (tabId, patch) =>
     set((st) => {
+      if (useTabsStore.getState().transferring?.tab.id === tabId) return st;
       const cur = st.slices[tabId] ?? initial();
       const next = typeof patch === "function" ? patch(cur) : patch;
-      return { slices: { ...st.slices, [tabId]: { ...cur, ...next } } };
+      const updated = { ...cur, ...next };
+      // Apply, Clear, quick filters, and filter-restoring actions replace what the bar edits.
+      const filtersChanged =
+        updated.filters !== cur.filters || updated.conjunction !== cur.conjunction;
+      if (filtersChanged && next.filterDraft === undefined) updated.filterDraft = null;
+      // An explicit first-page request can leave the filters and page size unchanged.
+      if (
+        filtersChanged ||
+        updated.sort !== cur.sort ||
+        updated.limit !== cur.limit ||
+        next.offset === 0
+      )
+        updated.cursorPages = null;
+      return { slices: { ...st.slices, [tabId]: updated } };
     }),
   remove: (tabId) =>
     set((st) => {

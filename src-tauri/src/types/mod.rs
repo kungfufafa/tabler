@@ -13,6 +13,7 @@ pub mod driver;
 pub mod export;
 pub mod history;
 pub mod import;
+pub mod import_target;
 pub mod locations;
 pub mod mcp;
 pub mod metrics;

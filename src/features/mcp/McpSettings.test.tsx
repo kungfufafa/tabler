@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { resetMockMcp } from "@/lib/ipc/mock/mcp";
 import { getPrefs, resetPrefsForTests, setPref } from "@/stores/prefs";
@@ -34,11 +34,15 @@ function renderSettings() {
   );
 }
 
-/** The first IPC call loads the mock backend, which can be slow on a busy machine. */
 const commandShown = () => screen.findByText(`${EXE} --mcp`, {}, { timeout: 5000 });
 
 const installButton = (name: RegExp) =>
   within(screen.getByRole("group", { name: "Install in" })).getByRole("button", { name });
+
+beforeAll(async () => {
+  // Load the lazy mock backend before checking how the settings panel renders.
+  await ipc.mcp.info();
+});
 
 beforeEach(() => {
   platform.windows = false;

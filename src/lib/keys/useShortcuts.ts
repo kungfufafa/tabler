@@ -36,6 +36,11 @@ export function resolveScope(target: Element | null): Scope {
   return scope ?? "global";
 }
 
+/** CodeMirror gives Find and Replace its own keymap inside the editor. */
+export function isCodeMirrorSearch(target: Element | null): boolean {
+  return target?.closest(".cm-editor .cm-search") != null;
+}
+
 /** Text fields, selects and contenteditable regions: where a plain key types instead. */
 function isTextEntry(el: Element | null): boolean {
   if (!el) return false;
@@ -76,13 +81,32 @@ const GRID_PASSTHROUGH: ReadonlySet<ActionId> = new Set(["grid.quick-look"]);
 
 /**
  * Grid keys that share their chord with a global binding: with no grid handler to run, the global
- * action answers. ⇧⌘C copies the cell value in a grid, but a grid-scoped area with nothing to copy
- * (the structure tab) is still where the console log toggles.
+ * action answers. On Windows, Ctrl+Shift+C copies selected cells in a data grid and toggles the
+ * console log when no grid action is registered.
  */
-const FALLS_BACK_TO_GLOBAL: ReadonlySet<ActionId> = new Set(["grid.copy-cell"]);
+const FALLS_BACK_TO_GLOBAL: ReadonlySet<ActionId> = new Set(["grid.copy-selected-cells"]);
 
 /** ⌘R / ⌥⌘R: the webview would reload the page (and lose every buffer) if nothing stopped it. */
 const RELOAD_KEYS: ReadonlySet<ActionId> = new Set(["workspace.reload", "view.refresh"]);
+
+/** These actions need a fresh press even if focus moves while the original key is held. */
+const SINGLE_PRESS_ACTIONS: ReadonlySet<ActionId> = new Set([
+  "grid.commit",
+  "palette.open",
+  "palette.databases",
+  "palette.connections",
+  "query.open",
+  "query.run",
+  "query.run-current",
+  "query.save",
+  "query.save-selection",
+  "tab.reopen-closed",
+  "workspace.show",
+]);
+
+export function requiresFreshPress(action: ActionId): boolean {
+  return SINGLE_PRESS_ACTIONS.has(action);
+}
 
 /** Whether an unhandled shortcut is still kept from the menu bar and the page (see the listener). */
 export function blocksUnhandled(def: ShortcutDef, scope: Scope): boolean {
@@ -94,7 +118,7 @@ let dispatching = 0;
 /**
  * Runs `id` as its keyboard shortcut. Its handler is called synchronously inside, so it can tell
  * (`isShortcutDispatch`) a key from the menu bar or the palette: ⌘. cancels the running query,
- * Connection ▸ Process List… always opens the list.
+ * Tools ▸ Process List… always opens the list.
  */
 export function runShortcut(id: ActionId): void {
   dispatching++;
@@ -114,15 +138,37 @@ export function isShortcutDispatch(): boolean {
 export function KeyboardProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || capturing > 0) return;
+      if (e.defaultPrevented || e.isComposing || capturing > 0) return;
       const combo = comboFromEvent(e);
       const target = e.target instanceof Element ? e.target : document.activeElement;
+      // A field or window can handle its own shortcuts before the remappable actions.
+      const localShortcuts = target
+        ?.closest<HTMLElement>("[data-local-shortcuts]")
+        ?.dataset.localShortcuts?.split(" ");
+      if (target?.getAttribute("data-local-shortcut") === combo || localShortcuts?.includes(combo))
+        return;
       // Shortcuts without a modifier (Space for the row detail…) never steal typing. A function
       // key types nothing: F10 still pops the app menu from the SQL editor.
       if (!e.metaKey && !e.ctrlKey && !e.altKey && !isFunctionKey(e) && isTextEntry(target)) return;
       const scope = resolveScope(target);
+      // The key that opens Jump, pressed inside the open Jump bar, selects its text again; it is
+      // not the global binding of the same chord (Manage Plugins).
+      if (
+        target?.closest("[data-jump-bar]") &&
+        findShortcut(combo, "grid")?.id === "grid.jump-column"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        target.closest("[data-jump-bar]")?.querySelector("input")?.select();
+        return;
+      }
       const def = findShortcut(combo, scope);
-      if (!def) return;
+      if (!def || (def.scope === "editor" && isCodeMirrorSearch(target))) return;
+      if (e.repeat && requiresFreshPress(def.id)) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       // The focused CodeMirror editor runs it itself (Toggle Line / Block Comment): its keymap is
       // built from KEYMAP, so a remapped key still reaches the right editor pane.
       if (def.editorCommand && scope === "editor") return;

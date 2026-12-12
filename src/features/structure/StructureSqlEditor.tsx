@@ -1,6 +1,6 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { bracketMatching } from "@codemirror/language";
-import { EditorState, Prec } from "@codemirror/state";
+import { Compartment, EditorState, Prec } from "@codemirror/state";
 import {
   drawSelection,
   EditorView,
@@ -44,6 +44,9 @@ export function StructureSqlEditor({
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const access = useRef(new Compartment());
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
   const handlers = useRef({ onChange, onSave, onPreview });
   handlers.current = { onChange, onSave, onPreview };
   const initial = useRef(value);
@@ -71,8 +74,10 @@ export function StructureSqlEditor({
           sqlEditorTheme,
           languageExtension({ dialect }),
           EditorView.lineWrapping,
-          EditorState.readOnly.of(readOnly),
-          EditorView.editable.of(!readOnly),
+          access.current.of([
+            EditorState.readOnly.of(readOnlyRef.current),
+            EditorView.editable.of(!readOnlyRef.current),
+          ]),
           EditorView.contentAttributes.of({ "aria-label": label, spellcheck: "false" }),
           EditorView.updateListener.of((u) => {
             if (u.docChanged) handlers.current.onChange(u.state.doc.toString());
@@ -95,7 +100,16 @@ export function StructureSqlEditor({
     };
     // The editor is created once per mount (and per reset); later prop changes go through refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dialect, readOnly, label]);
+  }, [dialect, label]);
+
+  useLayoutEffect(() => {
+    viewRef.current?.dispatch({
+      effects: access.current.reconfigure([
+        EditorState.readOnly.of(readOnly),
+        EditorView.editable.of(!readOnly),
+      ]),
+    });
+  }, [readOnly]);
 
   // A reset (discard / refresh) replaces the document with the current value.
   const lastReset = useRef(resetKey);

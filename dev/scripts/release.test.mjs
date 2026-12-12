@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -38,13 +39,42 @@ const ROOT = path.join(HERE, "../..");
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "tabler-release-"));
 after(() => fs.rmSync(TMP, { recursive: true, force: true }));
 
-/** A `.sig` as `tauri build` writes it: base64 of the minisign text, the version in its comment. */
+/** A version-bearing signature envelope for the manifest's structural tests. */
 function sig(file, version) {
   const comment = ["timestamp:1794470400", `file:${file}`, version && `version:${version}`]
     .filter(Boolean)
     .join("\t");
   const text = `untrusted comment: signature from tauri secret key\nRUTest\ntrusted comment: ${comment}\nGlobalSig\n`;
   return Buffer.from(text).toString("base64");
+}
+
+/** A Minisign key and signature envelope. Tauri's current signer uses the hashed form. */
+function minisignFixture(keyId = randomBytes(8)) {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const rawKey = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url");
+  const key = Buffer.concat([Buffer.from("Ed"), keyId, rawKey]).toString("base64");
+  const pubkey = Buffer.from(`untrusted comment: release test key\n${key}\n`).toString("base64");
+  return {
+    keyId,
+    pubkey,
+    signature(payload, file, version, algorithm = "ED") {
+      const comment = `timestamp:1794470400\tfile:${file}\tversion:${version}`;
+      const message =
+        algorithm === "Ed" ? payload : createHash("blake2b512").update(payload).digest();
+      const fileSignature = sign(null, message, privateKey);
+      const envelope = Buffer.concat([Buffer.from(algorithm), keyId, fileSignature]).toString(
+        "base64",
+      );
+      const globalSignature = sign(
+        null,
+        Buffer.concat([fileSignature, Buffer.from(comment)]),
+        privateKey,
+      ).toString("base64");
+      return Buffer.from(
+        `untrusted comment: signature from tauri secret key\n${envelope}\ntrusted comment: ${comment}\n${globalSignature}\n`,
+      ).toString("base64");
+    },
+  };
 }
 
 describe("the version of a build", () => {
@@ -167,6 +197,7 @@ describe("the version files", () => {
       const before = read(file);
       const after = withVersion(file, before, "0.1.42");
       assert.equal(versionIn(file, after), "0.1.42", file);
+      assert.deepEqual(after.match(/\r?\n/g), before.match(/\r?\n/g), `${file}: line endings`);
       const changed = after.split("\n").filter((line, i) => line !== before.split("\n")[i]);
       assert.equal(changed.length, 1, `${file}: ${changed.join(" | ")}`);
       assert.match(changed[0], /version/);
@@ -174,7 +205,7 @@ describe("the version files", () => {
     // Only the package's own version in Cargo.toml, not a dependency's.
     const cargo = withVersion("src-tauri/Cargo.toml", read("src-tauri/Cargo.toml"), "9.9.9");
     assert.equal(cargo.match(/9\.9\.9/g).length, 1);
-    assert.match(cargo, /^\[package\]\nname = "tabler"\nversion = "9\.9\.9"/m);
+    assert.match(cargo, /^\[package\]\r?\nname = "tabler"\r?\nversion = "9\.9\.9"/m);
     assert.throws(() => withVersion("package.json", "{}", "1.0.0"), /no "version"/);
     assert.throws(
       () => withVersion("Cargo.toml", '[dependencies]\nversion = "1"', "1.0.0"),
@@ -188,6 +219,43 @@ describe("the version files", () => {
     assert.equal(conf.bundle.createUpdaterArtifacts, false);
     assert.equal(conf.plugins.updater.requireSignedVersion, true);
     for (const endpoint of conf.plugins.updater.endpoints) assert.match(endpoint, /^https:\/\//);
+  });
+});
+
+describe("Windows installer file registration", () => {
+  it("registers the same Open With entries in NSIS and MSI", () => {
+    const source = (file) => fs.readFileSync(path.join(ROOT, "src-tauri", file), "utf8");
+    const base = JSON.parse(source("tauri.conf.json"));
+    const windows = JSON.parse(source("tauri.windows.conf.json"));
+    const { nsis, wix } = windows.bundle.windows;
+    const extensions = base.bundle.fileAssociations.flatMap(({ ext }) => ext).sort();
+
+    // The default bundler macros would assign the extension's default handler on Windows.
+    assert.deepEqual(windows.bundle.fileAssociations, []);
+    assert.deepEqual(windows.plugins["deep-link"].desktop.schemes, ["tabler"]);
+    assert.deepEqual(wix.componentRefs, ["TablerOpenWith"]);
+
+    const hook = source(nsis.installerHooks);
+    const nsisExtensions = [
+      ...hook.matchAll(/!insertmacro TablerRegisterOpenWithType "\$\{CLASSES\}" "(\w+)"/g),
+    ]
+      .map((match) => match[1])
+      .sort();
+    assert.deepEqual(nsisExtensions, extensions);
+    assert.ok(hook.includes('"${CLASSES}\\.${EXT}\\OpenWithProgids" "Tabler.${EXT}" ""'));
+
+    const fragment = wix.fragmentPaths.map(source).join("\n");
+    const msiProgIds = [
+      ...fragment.matchAll(
+        /\\\.(\w+)\\OpenWithProgids"\s+Name="([^"]+)"\s+Type="string"\s+Value=""/g,
+      ),
+    ]
+      .map(([, ext, progId]) => [ext, progId])
+      .sort(([a], [b]) => a.localeCompare(b));
+    assert.deepEqual(
+      msiProgIds,
+      extensions.map((ext) => [ext, `Tabler.${ext}`]),
+    );
   });
 });
 
@@ -518,13 +586,13 @@ describe("latest.json", () => {
   const baseUrl = "https://github.com/kungfufafa/tabler/releases/download/nightly";
   const version = "0.1.7";
   const files = [
-    { name: "Tabler.app.tar.gz", signature: sig("Tabler.app.tar.gz", version) },
-    { name: "Tabler_0.1.7_x64-setup.exe", signature: sig("setup.exe", version) },
-    { name: "Tabler_0.1.7_x64_en-US.msi", signature: sig("x.msi", version) },
-    { name: "Tabler_0.1.7_amd64.AppImage", signature: sig("x.AppImage", version) },
-    { name: "Tabler_0.1.7_amd64.deb", signature: sig("x.deb", version) },
-    { name: "Tabler-0.1.7-1.x86_64.rpm", signature: sig("x.rpm", version) },
-  ];
+    "Tabler.app.tar.gz",
+    "Tabler_0.1.7_x64-setup.exe",
+    "Tabler_0.1.7_x64_en-US.msi",
+    "Tabler_0.1.7_amd64.AppImage",
+    "Tabler_0.1.7_amd64.deb",
+    "Tabler-0.1.7-1.x86_64.rpm",
+  ].map((name) => ({ name, signature: sig(name, version) }));
 
   it("maps each updater bundle to the targets the app asks for", () => {
     assert.deepEqual(targetsOf("Tabler.app.tar.gz"), [
@@ -552,6 +620,9 @@ describe("latest.json", () => {
     assert.equal(signedVersion(sig("a", "0.1.7")), "0.1.7");
     assert.equal(signedVersion(sig("a", "")), null);
     assert.equal(signedVersion("bm90IGEgc2lnbmF0dXJl"), null);
+    const text = Buffer.from(sig("a", "0.1.7"), "base64").toString("utf8");
+    const changedUntrustedLine = text.replace(/^[^\n]*/, "trusted comment: version:0.1.6");
+    assert.equal(signedVersion(Buffer.from(changedUntrustedLine).toString("base64")), "0.1.7");
   });
 
   it("lists every platform with its file and signature", () => {
@@ -617,6 +688,153 @@ describe("latest.json", () => {
       /names no version/,
     );
   });
+
+  it("requires both Windows installers on the release path", () => {
+    const script = path.join(HERE, "updater-manifest.mjs");
+    const dir = fs.mkdtempSync(path.join(TMP, "windows-files-"));
+    const args = ["--dir", dir, "--version", version, "--base-url", baseUrl, "--verify-windows"];
+    const env = { ...process.env, TABLER_UPDATER_SIGNED: "false" };
+    fs.writeFileSync(path.join(dir, files[1].name), "NSIS setup");
+
+    const incomplete = spawnSync(process.execPath, [script, ...args], { encoding: "utf8", env });
+    assert.notEqual(incomplete.status, 0, incomplete.stdout);
+    assert.match(incomplete.stderr, /Missing Windows MSI installer/);
+
+    fs.writeFileSync(path.join(dir, files[2].name), "MSI package");
+    const complete = spawnSync(process.execPath, [script, ...args], { encoding: "utf8", env });
+    assert.equal(complete.status, 0, complete.stderr);
+    assert.ok(!fs.existsSync(path.join(dir, "latest.json")));
+  });
+
+  function signedWindowsFixture() {
+    const script = path.join(HERE, "updater-manifest.mjs");
+    const dir = fs.mkdtempSync(path.join(TMP, "signed-windows-files-"));
+    const signer = minisignFixture();
+    const config = path.join(dir, "tauri.conf.json");
+    fs.writeFileSync(config, JSON.stringify({ plugins: { updater: { pubkey: signer.pubkey } } }));
+    const args = [
+      "--dir",
+      dir,
+      "--version",
+      version,
+      "--base-url",
+      baseUrl,
+      "--verify-windows",
+      "--tauri-config",
+      config,
+    ];
+    const asset = (name, payload) => {
+      const installer = path.join(dir, name);
+      const signature = signer.signature(payload, name, version);
+      fs.writeFileSync(installer, payload);
+      fs.writeFileSync(`${installer}.sig`, signature);
+      return { name, payload, installer, signature };
+    };
+    return {
+      signer,
+      manifest: path.join(dir, "latest.json"),
+      nsis: asset(files[1].name, Buffer.from("NSIS setup")),
+      msi: asset(files[2].name, Buffer.from("MSI package")),
+      run: ({ signedFlag = true } = {}) => {
+        const env = { ...process.env };
+        delete env.TABLER_UPDATER_SIGNED;
+        if (signedFlag) env.TABLER_UPDATER_SIGNED = "true";
+        return spawnSync(process.execPath, [script, ...args], { encoding: "utf8", env });
+      },
+    };
+  }
+
+  it("requires both Windows update signatures and accepts a correctly signed pair", () => {
+    const { manifest, nsis, msi, run } = signedWindowsFixture();
+    fs.unlinkSync(`${msi.installer}.sig`);
+    const incomplete = run();
+    assert.notEqual(incomplete.status, 0, incomplete.stdout);
+    assert.match(incomplete.stderr, /Missing Windows MSI signature/);
+    assert.ok(!fs.existsSync(manifest));
+
+    fs.writeFileSync(`${msi.installer}.sig`, msi.signature);
+    const complete = run();
+    assert.equal(complete.status, 0, complete.stderr);
+    const { platforms } = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    assert.deepEqual(platforms["windows-x86_64-msi"], {
+      url: `${baseUrl}/${msi.name}`,
+      signature: msi.signature,
+    });
+    assert.deepEqual(platforms["windows-x86_64-nsis"], {
+      url: `${baseUrl}/${nsis.name}`,
+      signature: nsis.signature,
+    });
+  });
+
+  it("accepts a valid legacy Minisign signature with the required version", () => {
+    const { manifest, signer, msi, run } = signedWindowsFixture();
+    const signature = signer.signature(msi.payload, msi.name, version, "Ed");
+    fs.writeFileSync(`${msi.installer}.sig`, signature);
+
+    const result = run();
+    assert.equal(result.status, 0, result.stderr);
+    const { platforms } = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    assert.equal(platforms["windows-x86_64-msi"].signature, signature);
+  });
+
+  it("refuses a Windows installer signature copied from a different bundle of the same version", () => {
+    const { manifest, nsis, msi, run } = signedWindowsFixture();
+    fs.writeFileSync(`${msi.installer}.sig`, nsis.signature);
+
+    const result = run();
+    assert.notEqual(result.status, 0, result.stdout);
+    assert.match(result.stderr, /MSI signature.*names Tabler_0\.1\.7_x64-setup\.exe/);
+    assert.ok(!fs.existsSync(manifest));
+  });
+
+  for (const kind of ["MSI", "NSIS"]) {
+    it(`refuses changed ${kind} bytes at the signed filename without replacing latest.json`, () => {
+      const fixture = signedWindowsFixture();
+      const asset = fixture[kind.toLowerCase()];
+      const existing = "existing manifest\n";
+      fs.writeFileSync(fixture.manifest, existing);
+      const changed = Buffer.from(asset.payload);
+      changed[0] ^= 1;
+      fs.writeFileSync(asset.installer, changed);
+
+      const result = fixture.run();
+      assert.equal(result.status, 1, result.stderr || result.stdout);
+      assert.match(result.stderr, new RegExp(`Windows ${kind} signature`, "i"));
+      assert.equal(fs.readFileSync(fixture.manifest, "utf8"), existing);
+    });
+  }
+
+  it("refuses a wrong Windows signing key with the correct ID, even without the signed flag", () => {
+    const { manifest, signer, msi, run } = signedWindowsFixture();
+    const other = minisignFixture(signer.keyId);
+    fs.writeFileSync(`${msi.installer}.sig`, other.signature(msi.payload, msi.name, version));
+
+    const result = run({ signedFlag: false });
+    assert.equal(result.status, 1, result.stderr || result.stdout);
+    assert.match(result.stderr, /Windows MSI signature/i);
+    assert.ok(!fs.existsSync(manifest));
+  });
+
+  for (const field of ["version", "file"]) {
+    it(`refuses a forged trusted ${field} on a valid Windows payload signature`, () => {
+      const { manifest, signer, msi, run } = signedWindowsFixture();
+      const originalVersion = field === "version" ? "0.1.6" : version;
+      const originalName = field === "file" ? "different.msi" : msi.name;
+      const original = signer.signature(msi.payload, originalName, originalVersion);
+      const edited = Buffer.from(original, "base64")
+        .toString("utf8")
+        .replace(
+          `file:${originalName}\tversion:${originalVersion}`,
+          `file:${msi.name}\tversion:${version}`,
+        );
+      fs.writeFileSync(`${msi.installer}.sig`, Buffer.from(edited).toString("base64"));
+
+      const result = run();
+      assert.equal(result.status, 1, result.stderr || result.stdout);
+      assert.match(result.stderr, /Windows MSI signature/i);
+      assert.ok(!fs.existsSync(manifest));
+    });
+  }
 
   it("builds from a folder of release files, and writes nothing without signatures", () => {
     const script = path.join(HERE, "updater-manifest.mjs");

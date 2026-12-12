@@ -4,10 +4,11 @@
 //!
 //! RFC 4180 with the usual leniency: the quote character is `"` or `'` (doubled inside a quoted
 //! field), records end at `\n`, `\r\n` or `\r`, a quote inside an unquoted field is literal text,
-//! text after a closing quote is kept, and blank lines are skipped. Each record carries the line
-//! it starts on, for error messages.
+//! text after a closing quote is kept, and blank lines are skipped by default. Each record carries
+//! the line it starts on, for error messages.
 
 use std::io::BufRead;
+use std::ops::Range;
 
 use crate::error::AppError;
 
@@ -57,6 +58,9 @@ pub struct CsvReader<R: BufRead> {
     last_cr: bool,
     /// The previous record ended at `\r`: a `\n` right after it is part of that line break.
     skip_lf: bool,
+    include_blank_lines: bool,
+    leading_blank_lines: Range<u64>,
+    first_record: Option<Record>,
     done: bool,
 }
 
@@ -69,19 +73,54 @@ impl<R: BufRead> CsvReader<R> {
             line: 1,
             last_cr: false,
             skip_lf: false,
+            include_blank_lines: false,
+            leading_blank_lines: 0..0,
+            first_record: None,
             done: false,
         }
     }
 
-    /// The next record that is not a blank line; `None` at the end of the input.
-    pub fn next_record(&mut self) -> Result<Option<Record>, AppError> {
-        loop {
-            match self.read_raw()? {
-                None => return Ok(None),
-                Some(rec) if rec.fields.len() == 1 && rec.fields[0] == BLANK => continue,
-                Some(rec) => return Ok(Some(rec)),
+    /// A blank line can represent a field only in a one-column file. The header or first
+    /// nonblank data record sets the width. Replay any leading blank data lines without buffering them.
+    pub fn include_single_column_blank_lines(mut self, header: bool) -> Result<Self, AppError> {
+        let start = self.line;
+        let mut end = start;
+        while let Some(record) = self.read_raw()? {
+            if record.fields == [BLANK] {
+                end += 1;
+                continue;
             }
+            self.first_record = Some(record);
+            break;
         }
+        self.include_blank_lines = self
+            .first_record
+            .as_ref()
+            .is_none_or(|r| r.fields.len() == 1);
+        if !header && self.include_blank_lines {
+            self.leading_blank_lines = start..end;
+        }
+        Ok(self)
+    }
+
+    /// The next record under the selected blank-line policy; `None` at the end of the input.
+    pub fn next_record(&mut self) -> Result<Option<Record>, AppError> {
+        if let Some(line) = self.leading_blank_lines.next() {
+            return Ok(Some(Record {
+                fields: vec![BLANK],
+                line,
+            }));
+        }
+        if self.first_record.is_some() {
+            return Ok(self.first_record.take());
+        }
+        while let Some(record) = self.read_raw()? {
+            if !self.include_blank_lines && record.fields == [BLANK] {
+                continue;
+            }
+            return Ok(Some(record));
+        }
+        Ok(None)
     }
 
     fn read_raw(&mut self) -> Result<Option<Record>, AppError> {
@@ -271,6 +310,66 @@ mod tests {
         assert_eq!(texts(&recs), vec![vec![("", true)]]);
         assert!(records("", b',', b'"').is_empty());
         assert!(records("\n\r\n", b',', b'"').is_empty());
+    }
+
+    #[test]
+    fn includes_blank_data_lines_when_requested() {
+        let input = b"\r\nv\r\n\r\n\"\"\r\n";
+        let mut reader = CsvReader::new(BufReader::with_capacity(3, &input[..]), b',', b'"')
+            .include_single_column_blank_lines(true)
+            .unwrap();
+        let mut records = Vec::new();
+        while let Some(record) = reader.next_record().unwrap() {
+            records.push(record);
+        }
+        assert_eq!(
+            texts(&records),
+            [vec![("v", false)], vec![("", false)], vec![("", true)]]
+        );
+        assert_eq!(
+            records.iter().map(|r| r.line).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+
+        let mut without_header = CsvReader::new(&b"\n"[..], b',', b'"')
+            .include_single_column_blank_lines(false)
+            .unwrap();
+        assert_eq!(
+            without_header.next_record().unwrap().unwrap().fields,
+            [BLANK]
+        );
+        assert!(without_header.next_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn detects_width_before_replaying_headerless_blank_rows() {
+        let mut single_column = CsvReader::new(&b"\r\n\r\n\"\"\r\n"[..], b',', b'"')
+            .include_single_column_blank_lines(false)
+            .unwrap();
+        let mut one_column = Vec::new();
+        while let Some(record) = single_column.next_record().unwrap() {
+            one_column.push(record);
+        }
+        assert_eq!(
+            texts(&one_column),
+            [vec![("", false)], vec![("", false)], vec![("", true)]]
+        );
+        assert_eq!(
+            one_column.iter().map(|r| r.line).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+
+        let wide = "\r\na,b\r\nx,y\r\n\r\nz,w\r\n";
+        for header in [false, true] {
+            let mut reader = CsvReader::new(wide.as_bytes(), b',', b'"')
+                .include_single_column_blank_lines(header)
+                .unwrap();
+            let mut result = Vec::new();
+            while let Some(record) = reader.next_record().unwrap() {
+                result.push(record);
+            }
+            assert_eq!(result, records(wide, b',', b'"'));
+        }
     }
 
     #[test]

@@ -1,7 +1,32 @@
+import { useSyncExternalStore } from "react";
+import { toast } from "sonner";
 import { timeOfDay } from "@/features/editor/historyGroups";
 import { relativeTime } from "@/lib/format/time";
-import type { HistoryEntry } from "@/lib/ipc";
-import { hasNestedQuantifier, MAX_REGEX_LENGTH } from "./groups";
+import { toIpcError, type HistoryEntry } from "@/lib/ipc";
+
+/** The connection and database where the history action would run. */
+export interface HistoryScope {
+  profileId: string;
+  connectionName: string;
+  database: string | null;
+}
+
+export function isForeignHistoryEntry(entry: HistoryEntry, scope: HistoryScope): boolean {
+  if (entry.profileId !== scope.profileId) return true;
+  return Boolean(entry.database && scope.database && entry.database !== scope.database);
+}
+
+export function reportForeignHistoryEntry(entry: HistoryEntry, scope: HistoryScope): void {
+  const source = entry.database
+    ? `${entry.connectionName} / ${entry.database}`
+    : entry.connectionName;
+  const target = scope.database
+    ? `${scope.connectionName} / ${scope.database}`
+    : scope.connectionName;
+  toast.message(`Inserted without running: it ran on ${source}`, {
+    description: `This tab is connected to ${target}.`,
+  });
+}
 
 /**
  * When an entry ran: relative within the last day ("just now", "5 min ago", "3 h ago"), else the
@@ -36,30 +61,61 @@ export const NO_SEARCH_OPTIONS: HistorySearchOptions = {
   regex: false,
 };
 
-/** localStorage: the search options, shared by the History pane and the ⌘H sheet. */
+/** localStorage: the search options, shared by the History pane and the History sheet. */
 export const HISTORY_SEARCH_OPTIONS_KEY = "tabler.history.searchOptions";
 
-export function readHistorySearchOptions(): HistorySearchOptions {
+let storedOptions: string | null = null;
+let optionsSnapshot = NO_SEARCH_OPTIONS;
+const optionListeners = new Set<() => void>();
+
+function readHistorySearchOptions(): HistorySearchOptions {
+  let raw: string | null;
   try {
-    const raw: unknown = JSON.parse(localStorage.getItem(HISTORY_SEARCH_OPTIONS_KEY) ?? "null");
-    if (!raw || typeof raw !== "object") return NO_SEARCH_OPTIONS;
-    const o = raw as Record<string, unknown>;
-    return {
-      matchCase: o.matchCase === true,
-      wholeWord: o.wholeWord === true,
-      regex: o.regex === true,
+    raw = localStorage.getItem(HISTORY_SEARCH_OPTIONS_KEY);
+  } catch {
+    return optionsSnapshot;
+  }
+  if (raw === storedOptions) return optionsSnapshot;
+  storedOptions = raw;
+  try {
+    const options = JSON.parse(raw ?? "null") as Partial<HistorySearchOptions> | null;
+    optionsSnapshot = {
+      matchCase: options?.matchCase === true,
+      wholeWord: options?.wholeWord === true,
+      regex: options?.regex === true,
     };
   } catch {
-    return NO_SEARCH_OPTIONS;
+    optionsSnapshot = NO_SEARCH_OPTIONS;
   }
+  return optionsSnapshot;
 }
 
-export function writeHistorySearchOptions(o: HistorySearchOptions): void {
+function subscribeHistorySearchOptions(onChange: () => void): () => void {
+  optionListeners.add(onChange);
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === HISTORY_SEARCH_OPTIONS_KEY || event.key === null) onChange();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    optionListeners.delete(onChange);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
+export function useHistorySearchOptions(): HistorySearchOptions {
+  return useSyncExternalStore(subscribeHistorySearchOptions, readHistorySearchOptions);
+}
+
+export function writeHistorySearchOptions(patch: Partial<HistorySearchOptions>): void {
+  optionsSnapshot = { ...readHistorySearchOptions(), ...patch };
   try {
-    localStorage.setItem(HISTORY_SEARCH_OPTIONS_KEY, JSON.stringify(o));
+    const raw = JSON.stringify(optionsSnapshot);
+    localStorage.setItem(HISTORY_SEARCH_OPTIONS_KEY, raw);
+    storedOptions = raw;
   } catch {
-    // Not persisted.
+    // The open history views can still share these options in memory.
   }
+  optionListeners.forEach((notify) => notify());
 }
 
 /** Whether an entry came from an MCP client (`source` is "mcp"): its row carries a badge. */
@@ -67,36 +123,26 @@ export function isMcpEntry(e: Pick<HistoryEntry, "source">): boolean {
   return e.source === "mcp";
 }
 
-/**
- * The renderer-side search (what the list shows while the debounced fetch is on its way): null
- * for no search, `"invalid"` for a regex that does not compile. The backend applies the same
- * rules with Rust's `regex` (whose syntax is close to JavaScript's).
- *
- * A pattern that can backtrack catastrophically here (a repeated group that repeats inside, like
- * `(\w+,?\s*)+`, or one over `MAX_REGEX_LENGTH`) is never run in the renderer: V8 and JavaScriptCore
- * take seconds to minutes per statement on it, on the main thread, for every keystroke. Such a
- * term lets every entry through (`() => true`) and leaves the filtering to the backend, whose
- * `regex` crate matches in linear time.
- */
+/** Filter literal searches while the debounced request is in flight. Rust owns regex matching. */
 export function historyMatcher(
   term: string,
   o: HistorySearchOptions,
-): ((sql: string) => boolean) | null | "invalid" {
+): ((sql: string) => boolean) | null | "backend" {
   if (!term) return null;
-  if (!o.matchCase && !o.wholeWord && !o.regex) {
+  if (o.regex) return "backend";
+  if (!o.matchCase && !o.wholeWord) {
     const needle = term.toLowerCase();
     return (sql) => sql.toLowerCase().includes(needle);
   }
-  let body = o.regex ? term : term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let body = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   if (o.wholeWord) body = `\\b(?:${body})\\b`;
-  let re: RegExp;
-  try {
-    re = new RegExp(body, o.matchCase ? "u" : "iu");
-  } catch {
-    return "invalid";
-  }
-  if (o.regex && (term.length > MAX_REGEX_LENGTH || hasNestedQuantifier(term))) return () => true;
+  const re = new RegExp(body, o.matchCase ? "u" : "iu");
   return (sql) => re.test(sql);
+}
+
+export function isInvalidHistoryRegex(error: unknown): boolean {
+  const { code, message } = toIpcError(error);
+  return code === "INVALID_INPUT" && message.startsWith("invalid regular expression:");
 }
 
 /** Several entries copied at once: each statement on its own line(s), `;`-terminated. */

@@ -1,6 +1,6 @@
 import { useConnectionsStore } from "@/stores/connections";
 import { getPrefs } from "@/stores/prefs";
-import { useTabsStore } from "@/stores/tabs";
+import { prepareNewQueryTab, useTabsStore } from "@/stores/tabs";
 import { seedEditor } from "./editorStates";
 import { editorOf } from "./language";
 
@@ -76,12 +76,19 @@ export function newTabScript(connectionId: string): string | null {
 }
 
 /** ⌘T / ⌘E: a new query tab of the connection, as "Command + T should open" says. */
-export function openNewQueryTab(connectionId: string): string {
+export function openNewQueryTab(connectionId: string): string | null {
+  const { byId, disconnecting } = useConnectionsStore.getState();
+  const connection = byId[connectionId];
+  if (
+    disconnecting.includes(connectionId) ||
+    connection?.switchingDatabase ||
+    !prepareNewQueryTab(connectionId)
+  )
+    return null;
   const script = newTabScript(connectionId);
   const id = useTabsStore.getState().newQuery(connectionId);
-  const info = useConnectionsStore.getState().byId[connectionId]?.info;
   // The script starts a core dialect's editor; a lane's language comes when the editor mounts.
-  const editor = editorOf(info);
+  const editor = editorOf(connection?.info);
   if (script && editor)
     seedEditor(id, script, editor.dialect ? { dialect: editor.dialect } : undefined);
   return id;

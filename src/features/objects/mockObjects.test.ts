@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { ipc } from "@/lib/ipc";
+import { ipc, type ObjectOp } from "@/lib/ipc";
 import { resetMockDdl } from "@/lib/ipc/mock/ddl";
 import { resetMockObjects } from "@/lib/ipc/mock/objects";
 
@@ -13,6 +13,87 @@ afterEach(() => {
 });
 
 describe("mock sidebar objects", () => {
+  it("requires a new Clone With Data plan after adding a source column", async () => {
+    const { connectionId, currentDatabase } = await ipc.connections.connect("p-local-pg");
+    const databaseTarget = { database: currentDatabase };
+    const source = { schema: "public", name: "users" };
+    const newName = "users_review_copy";
+    const operation: ObjectOp = { op: "cloneTable", source, newName, withData: true };
+    try {
+      const original = await ipc.objects.preview(connectionId, operation, databaseTarget);
+      expect(original.statements.join("\n")).not.toContain('"summary"');
+      const change = await ipc.ddl.apply(
+        connectionId,
+        source,
+        [
+          {
+            op: "addColumn",
+            table: source,
+            after: null,
+            column: {
+              name: "summary",
+              dataType: "text",
+              nullable: true,
+              defaultExpr: null,
+              autoIncrement: false,
+              comment: null,
+              collation: null,
+              unsigned: false,
+              onUpdate: null,
+            },
+          },
+        ],
+        databaseTarget,
+      );
+      expect(change.error).toBeNull();
+
+      await expect(
+        ipc.objects.apply(connectionId, operation, databaseTarget, original),
+      ).rejects.toMatchObject({ code: "OBJECT_PLAN_CHANGED" });
+      expect((await ipc.schema.tables(connectionId, "public")).map((t) => t.name)).not.toContain(
+        newName,
+      );
+
+      const revised = await ipc.objects.preview(connectionId, operation, databaseTarget);
+      expect(revised.statements.join("\n")).toContain('"summary"');
+      const applied = await ipc.objects.apply(connectionId, operation, databaseTarget, revised);
+      expect(applied.error).toBeNull();
+      expect(applied.executed).toEqual(revised.statements);
+    } finally {
+      await ipc.connections.disconnect(connectionId);
+    }
+  });
+
+  it("refuses to preview or apply an object change pinned to the database before a switch", async () => {
+    const { connectionId, currentDatabase } = await ipc.connections.connect("p-local-pg");
+    const target = { database: currentDatabase };
+    const op: ObjectOp = {
+      op: "setComment",
+      target: { table: { schema: "public", name: "users" }, kind: "table" },
+      comment: "Comment for the original database",
+    };
+    try {
+      const switched = await ipc.connections.switchDatabase(connectionId, "postgres");
+      expect(switched.currentDatabase).not.toBe(target.database);
+      const before = await ipc.objects.overview(connectionId, "public");
+      expect(before).toEqual(expect.arrayContaining([expect.objectContaining({ name: "users" })]));
+
+      const changedTarget = {
+        code: "INVALID_INPUT",
+        message: expect.stringContaining("The database changed"),
+      };
+      await expect(ipc.objects.preview(connectionId, op, target)).rejects.toMatchObject(
+        changedTarget,
+      );
+      await expect(ipc.objects.apply(connectionId, op, target)).rejects.toMatchObject(
+        changedTarget,
+      );
+      await expect(ipc.objects.overview(connectionId, "public")).resolves.toEqual(before);
+    } finally {
+      await ipc.connections.disconnect(connectionId);
+    }
+  });
+
   it("lists every schema's items for Search in Database…", async () => {
     const c = await connect("p-local-pg");
     const all = await ipc.objects.databaseItems(c);

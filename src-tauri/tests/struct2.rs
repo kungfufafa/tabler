@@ -176,7 +176,10 @@ async fn import_csv(
             quote: "\"".into(),
             encoding: Some(TextEncoding::Utf8),
             header: true,
+            include_blank_lines: None,
         },
+        expected_header: None,
+        source_revision: None,
         target: ImportTarget::Existing {
             table: meta.table.clone(),
         },
@@ -486,7 +489,10 @@ async fn struct2_pg_triggers_include_columns_and_partition_scripts() {
             encoding: Default::default(),
             database: None,
             create_folder: false,
+            preserve_existing: false,
             target: file.to_string_lossy().into_owned(),
+            file_names: None,
+            table_scripts: None,
         };
         run_export_tables(s.as_ref(), &req, &metas, |_| {}, CancellationToken::new())
             .await

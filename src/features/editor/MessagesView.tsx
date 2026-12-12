@@ -3,7 +3,8 @@ import { Ban, CircleCheck, CircleX, Info, TriangleAlert } from "lucide-react";
 import { memo, useMemo, useState } from "react";
 import { QuietStatus } from "@/components/QuietLoading";
 import { useLacksFields } from "@/features/datagrid/lacksFields";
-import { formatDuration } from "@/lib/format/time";
+import { formatCount, formatDuration } from "@/lib/format/time";
+import { useUiText } from "@/lib/i18n/messages";
 import { cn } from "@/lib/utils";
 import { BUSY_LABEL_DELAY_MS } from "./controller";
 import { locateSubmitted } from "./submissions";
@@ -36,16 +37,16 @@ function sqlTitle(sql: string): string {
   return sql.length > SQL_TITLE_MAX ? `${sql.slice(0, SQL_TITLE_MAX)}…` : sql;
 }
 
-function StatusIcon({ status }: { status: StatementStatus }) {
+function StatusIcon({ status, t }: { status: StatementStatus; t: (message: string) => string }) {
   switch (status) {
     case "running":
-      return <span role="status" aria-label="Running" className="sr-only" />;
+      return <span role="status" aria-label={t("Running…")} className="sr-only" />;
     case "ok":
-      return <CircleCheck className="text-success size-3.5 shrink-0" aria-label="Succeeded" />;
+      return <CircleCheck className="text-success size-3.5 shrink-0" aria-label={t("Succeeded")} />;
     case "error":
-      return <CircleX className="text-error size-3.5 shrink-0" aria-label="Failed" />;
+      return <CircleX className="text-error size-3.5 shrink-0" aria-label={t("Failed")} />;
     case "cancelled":
-      return <Ban className="text-warning size-3.5 shrink-0" aria-label="Canceled" />;
+      return <Ban className="text-warning size-3.5 shrink-0" aria-label={t("Canceled")} />;
   }
 }
 
@@ -101,6 +102,7 @@ interface RowProps {
   sql: string;
   baseOffset: number;
   st: StatementRun;
+  showCancellationReason: boolean;
   /** The statement's result sets past the result tabs, shown as text. */
   overflow?: readonly ResultSetInfo[];
 }
@@ -115,32 +117,34 @@ const StatementRow = memo(function StatementRow({
   sql,
   baseOffset,
   st,
+  showCancellationReason,
   overflow,
 }: RowProps) {
+  const t = useUiText();
   const sub = { sql, baseOffset };
   const outcome =
     st.status === "running"
-      ? "Running…"
+      ? t("Running…")
       : st.status === "cancelled"
-        ? "Canceled"
+        ? t("Canceled")
         : st.status === "error"
-          ? "Failed"
+          ? t("Failed")
           : st.result
-            ? statementOutcome(st.result)
-            : "OK";
+            ? statementOutcome(st.result, t)
+            : t("OK");
   const notices = st.result?.notices ?? [];
   return (
     <>
       <button
         type="button"
         className="hover:text-foreground flex w-full items-center gap-2 text-left"
-        title="Select this statement in the editor"
+        title={t("Select this statement in the editor")}
         onClick={() => {
           const at = locateSubmitted(tabId, runId, spanRange(st.span, sub));
           if (at) focusEditor(at.key, at.range);
         }}
       >
-        <StatusIcon status={st.status} />
+        <StatusIcon status={st.status} t={t} />
         <span className="text-muted-foreground w-5 shrink-0 text-right tabular-nums">
           {st.index + 1}
         </span>
@@ -169,12 +173,13 @@ const StatementRow = memo(function StatementRow({
           className="mt-1 ml-[46px]"
         />
       )}
-      {st.status === "cancelled" && st.error && (
-        <div className="text-warning mt-0.5 ml-[46px]">{st.error.message}</div>
+      {st.status === "cancelled" && st.error && showCancellationReason && (
+        <div className="text-warning mt-0.5 ml-[46px]">{t(st.error.message)}</div>
       )}
       {st.result?.lastInsertId && (
         <div className="text-muted-foreground mt-0.5 ml-[46px]">
-          Last insert id: <span className="selectable font-mono">{st.result.lastInsertId}</span>
+          {t("Last insert id:")}{" "}
+          <span className="selectable font-mono">{st.result.lastInsertId}</span>
         </div>
       )}
       {st.notices?.map((n, i) => (
@@ -221,6 +226,9 @@ function rowProps(
     sql: run.sql,
     baseOffset: run.baseOffset,
     st,
+    // Keep the reason in the header even when this row is scrolled out of view.
+    showCancellationReason:
+      run.error?.code !== "CANCELLED" || run.error.message !== st.error?.message,
     overflow: overflow.get(st.index),
   };
 }
@@ -297,17 +305,18 @@ function VirtualList({
  * while it runs, then the run's own) and errors.
  */
 export function MessagesView({ tabId, run }: { tabId: string; run: RunState }) {
+  const t = useUiText();
   // State, not a ref: the virtualizer needs the element on the render after it is attached.
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const waiting = run.statements.length === 0 && run.status === "running";
   const overflow = useOverflow(run);
   const extra = run.overflow?.length ?? 0;
   return (
-    <div className="flex h-full min-h-0 flex-col text-xs" role="log" aria-label="Messages">
+    <div className="flex h-full min-h-0 flex-col text-xs" role="log" aria-label={t("Messages")}>
       {run.error && (
         <div className="border-gridline shrink-0 border-b px-3 py-1.5">
           {run.error.code === "CANCELLED" ? (
-            <div className="text-warning">{run.error.message}</div>
+            <div className="text-warning">{t(run.error.message)}</div>
           ) : (
             <ErrorBlock
               tabId={tabId}
@@ -320,7 +329,7 @@ export function MessagesView({ tabId, run }: { tabId: string; run: RunState }) {
       )}
       {waiting && (
         <QuietStatus delay={BUSY_LABEL_DELAY_MS} className="px-3 py-1.5">
-          Waiting for the server
+          {t("Waiting for the server")}
         </QuietStatus>
       )}
       {extra > 0 && (
@@ -329,7 +338,9 @@ export function MessagesView({ tabId, run }: { tabId: string; run: RunState }) {
           data-slot="overflow-note"
         >
           <Info className="size-3 shrink-0" />
-          {`${MAX_RESULT_TABS} result sets have tabs; the other ${extra.toLocaleString()} are listed here as text.`}
+          {t("{max} result sets have tabs; the other {extra} are listed here as text.")
+            .replace("{max}", String(MAX_RESULT_TABS))
+            .replace("{extra}", formatCount(extra))}
         </div>
       )}
       <div ref={setScroller} className="min-h-0 flex-1 overflow-auto">

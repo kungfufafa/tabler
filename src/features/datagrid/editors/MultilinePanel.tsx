@@ -4,7 +4,12 @@ import { Kbd } from "@/components/Kbd";
 import { cn } from "@/lib/utils";
 import type { EditorExit } from "./registry";
 import { commitTabSoon, isSaveKey } from "./saveKey";
-import { insertAtCaret, useGrabFocus, type CaretPlacement } from "./useGrabFocus";
+import {
+  insertAtCaret,
+  preserveDraftOnBlur,
+  useGrabFocus,
+  type CaretPlacement,
+} from "./useGrabFocus";
 
 const MIN_W = 360;
 const TEXT_H = 160;
@@ -39,6 +44,7 @@ export function MultilinePanel({
   label,
   text,
   caret,
+  readOnly = false,
   mono,
   error,
   onTextChange,
@@ -50,6 +56,7 @@ export function MultilinePanel({
   label: string;
   text: string;
   caret: CaretPlacement;
+  readOnly?: boolean;
   mono?: boolean;
   /** Validation error from the last commit attempt, shown in the footer. */
   error?: string | null;
@@ -80,6 +87,7 @@ export function MultilinePanel({
       <textarea
         ref={ref}
         value={text}
+        readOnly={readOnly}
         aria-label={label}
         spellCheck={false}
         autoComplete="off"
@@ -89,7 +97,7 @@ export function MultilinePanel({
           if (e.nativeEvent.isComposing) return;
           if (isSaveKey(e.nativeEvent)) {
             e.preventDefault();
-            if ((onSave ? onSave() : onCommit("blur")) !== false) commitTabSoon();
+            if (!e.repeat) commitTabSoon(() => (onSave ? onSave() : onCommit("blur")));
           } else if (e.key === "Enter" && e.altKey) {
             e.preventDefault();
             insertAtCaret(e.currentTarget, "\n");
@@ -104,7 +112,9 @@ export function MultilinePanel({
             onCancel();
           }
         }}
-        onBlur={() => onCommit("blur")}
+        onBlur={(event) => {
+          if (!preserveDraftOnBlur(event)) onCommit("blur");
+        }}
         className={cn(
           "bg-surface min-h-16 max-w-[90vw] min-w-48 resize px-2 py-1.5 text-[12.5px] leading-[18px] outline-none",
           mono && "font-mono",

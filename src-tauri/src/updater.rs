@@ -16,6 +16,7 @@ use tauri_plugin_updater::{Error as PluginError, Update, UpdaterExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
+use crate::transfer_cancel::EarlyCancels;
 use crate::types::update::{UpdateChannel, UpdateCheck, UpdateProgress};
 
 /// A check gives up after this long (a download has no limit: it can be cancelled).
@@ -153,8 +154,37 @@ impl ProgressMeter {
 
 /// The update the last check found, and its package once downloaded and verified.
 struct Found {
+    id: String,
     update: Update,
     package: Option<Arc<Vec<u8>>>,
+}
+
+impl Found {
+    fn matches_package(&self, update: &Update) -> bool {
+        self.update.version == update.version && self.update.signature == update.signature
+    }
+
+    fn availability(&self, current_version: String) -> UpdateCheck {
+        UpdateCheck::Available {
+            version: self.update.version.clone(),
+            offer_id: self.id.clone(),
+            current_version,
+            notes: self
+                .update
+                .body
+                .as_deref()
+                .map(str::trim)
+                .filter(|notes| !notes.is_empty())
+                .map(str::to_owned),
+            date: self
+                .update
+                .raw_json
+                .get("pub_date")
+                .and_then(|date| date.as_str())
+                .map(str::to_owned),
+            downloaded: self.package.is_some(),
+        }
+    }
 }
 
 /// Managed state of the updater: one per app, shared by every window.
@@ -162,18 +192,131 @@ struct Found {
 pub struct UpdaterState {
     /// The check at launch was made (each window asks; the first one's counts).
     launch_checked: AtomicBool,
-    found: Mutex<Option<Found>>,
-    /// The download under way, to cancel it.
-    download: Mutex<Option<CancellationToken>>,
+    offers: Mutex<Offers>,
+    downloads: Mutex<Downloads>,
+}
+
+#[derive(Default)]
+struct Offers {
+    last_started: u64,
+    last_applied: u64,
+    found: Option<Found>,
+}
+
+impl Offers {
+    fn start_check(&mut self) -> u64 {
+        self.last_started += 1;
+        self.last_started
+    }
+
+    fn finish_check(
+        &mut self,
+        check: u64,
+        update: Option<Update>,
+        current_version: String,
+    ) -> UpdateCheck {
+        // A manual check and a startup check can overlap across windows. Apply a successful
+        // reply only if a newer check has not already published its result.
+        if check > self.last_applied {
+            self.last_applied = check;
+            let previous = self.found.take();
+            self.found = update.map(|update| {
+                match previous.filter(|found| found.matches_package(&update)) {
+                    Some(found) => Found { update, ..found },
+                    None => Found {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        update,
+                        package: None,
+                    },
+                }
+            });
+        }
+        match &self.found {
+            Some(found) => found.availability(current_version),
+            None => UpdateCheck::UpToDate {
+                version: current_version,
+            },
+        }
+    }
+
+    fn matching(&self, version: &str, offer_id: &str) -> Result<Option<&Found>, AppError> {
+        match self.found.as_ref() {
+            Some(found) if found.update.version != version || found.id != offer_id => {
+                Err(offer_changed())
+            }
+            found => Ok(found),
+        }
+    }
+
+    fn finish_download(
+        &mut self,
+        update: &Update,
+        offer_id: &str,
+        package: Vec<u8>,
+    ) -> Result<(), AppError> {
+        let current = self
+            .found
+            .as_mut()
+            .filter(|found| found.id == offer_id && found.matches_package(update))
+            .ok_or_else(offer_changed)?;
+        current.package = Some(Arc::new(package));
+        Ok(())
+    }
+
+    fn installation_package(
+        &self,
+        version: &str,
+        offer_id: &str,
+    ) -> Result<(Update, Arc<Vec<u8>>), AppError> {
+        match self.matching(version, offer_id)? {
+            Some(Found {
+                update,
+                package: Some(package),
+                ..
+            }) => Ok((update.clone(), package.clone())),
+            _ => Err(AppError::InvalidInput(
+                "The update has not been downloaded yet.".into(),
+            )),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Downloads {
+    active: Option<(String, CancellationToken)>,
+    early_cancels: EarlyCancels,
 }
 
 impl UpdaterState {
-    fn found(&self) -> MutexGuard<'_, Option<Found>> {
-        self.found.lock().unwrap_or_else(|p| p.into_inner())
+    fn offers(&self) -> MutexGuard<'_, Offers> {
+        self.offers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn download(&self) -> MutexGuard<'_, Option<CancellationToken>> {
-        self.download.lock().unwrap_or_else(|p| p.into_inner())
+    fn downloads(&self) -> MutexGuard<'_, Downloads> {
+        self.downloads.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn begin_download(&self, id: &str) -> Result<(DownloadSlot<'_>, CancellationToken), AppError> {
+        let mut downloads = self.downloads();
+        if downloads.early_cancels.take(id) {
+            return Err(AppError::Cancelled);
+        }
+        if downloads.active.is_some() {
+            return Err(AppError::InvalidInput(
+                "The update is already downloading.".into(),
+            ));
+        }
+        let token = CancellationToken::new();
+        downloads.active = Some((id.to_owned(), token.clone()));
+        Ok((DownloadSlot(self), token))
+    }
+
+    /// The cached offer, including a verified download, without contacting the release server.
+    pub fn availability(&self, current_version: String) -> Option<UpdateCheck> {
+        self.offers()
+            .found
+            .as_ref()
+            .map(|found| found.availability(current_version))
     }
 
     /// Whether this is the first check at launch of this run (later ones are skipped).
@@ -187,7 +330,7 @@ struct DownloadSlot<'a>(&'a UpdaterState);
 
 impl Drop for DownloadSlot<'_> {
     fn drop(&mut self) {
-        *self.0.download() = None;
+        self.0.downloads().active = None;
     }
 }
 
@@ -280,37 +423,18 @@ pub async fn check(
     }
     let updater = updater.map_err(check_failure)?;
     let current = app.package_info().version.to_string();
-    let Some(update) = updater.check().await.map_err(check_failure)? else {
-        *state.found() = None;
-        log::info!("update check: {current} is up to date");
-        return Ok(UpdateCheck::UpToDate { version: current });
-    };
-    log::info!(
-        "update check: {} is available (running {current})",
-        update.version
-    );
-    let mut found = state.found();
-    // The package of the same version, downloaded after an earlier check, is kept.
-    let package = found
-        .take()
-        .filter(|f| f.update.version == update.version)
-        .and_then(|f| f.package);
-    let result = UpdateCheck::Available {
-        version: update.version.clone(),
-        current_version: current,
-        notes: update
-            .body
-            .clone()
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty()),
-        date: update
-            .raw_json
-            .get("pub_date")
-            .and_then(|d| d.as_str())
-            .map(str::to_string),
-        downloaded: package.is_some(),
-    };
-    *found = Some(Found { update, package });
+    let request = state.offers().start_check();
+    let update = updater.check().await.map_err(check_failure)?;
+    let result = state.offers().finish_check(request, update, current);
+    match &result {
+        UpdateCheck::Available {
+            version,
+            current_version,
+            ..
+        } => log::info!("update check: {version} is available (running {current_version})"),
+        UpdateCheck::UpToDate { version } => log::info!("update check: {version} is up to date"),
+        _ => unreachable!("a successful update check returns the current offer or up to date"),
+    }
     Ok(result)
 }
 
@@ -318,11 +442,14 @@ pub async fn check(
 /// far it is. A download already made is not made again. [`cancel`] stops it (`AppError::Cancelled`).
 pub async fn download(
     state: &UpdaterState,
+    version: &str,
+    offer_id: &str,
+    download_id: &str,
     on_progress: impl Fn(UpdateProgress) + Send,
 ) -> Result<(), AppError> {
     let update = {
-        let found = state.found();
-        let Some(found) = found.as_ref() else {
+        let offers = state.offers();
+        let Some(found) = offers.matching(version, offer_id)? else {
             return Err(AppError::InvalidInput(
                 "Check for updates first: no update was found.".into(),
             ));
@@ -337,17 +464,7 @@ pub async fn download(
         }
         found.update.clone()
     };
-    let token = CancellationToken::new();
-    {
-        let mut slot = state.download();
-        if slot.is_some() {
-            return Err(AppError::InvalidInput(
-                "The update is already downloading.".into(),
-            ));
-        }
-        *slot = Some(token.clone());
-    }
-    let _slot = DownloadSlot(state);
+    let (_slot, token) = state.begin_download(download_id)?;
     let mut meter = ProgressMeter::default();
     let package = tokio::select! {
         package = update.download(
@@ -363,26 +480,30 @@ pub async fn download(
             return Err(AppError::Cancelled);
         }
     };
+    // A later check may have announced a different signed package, even at the same version.
+    let size = package.len();
+    state.offers().finish_download(&update, offer_id, package)?;
     on_progress(meter.done());
-    log::info!(
-        "update {} downloaded and verified ({} bytes)",
-        update.version,
-        package.len()
-    );
-    // A later check may have found a newer build meanwhile: its package is not this one.
-    if let Some(found) = state.found().as_mut()
-        && found.update.version == update.version
-    {
-        found.package = Some(Arc::new(package));
-    }
+    log::info!("update {version} downloaded and verified ({size} bytes)");
     Ok(())
 }
 
-/// Stops the download under way, if any.
-pub fn cancel(state: &UpdaterState) {
-    if let Some(token) = state.download().as_ref() {
+fn offer_changed() -> AppError {
+    AppError::InvalidInput("The available release changed. Check for updates again.".into())
+}
+
+/// Stops this download attempt, or remembers the click until its start reaches native.
+pub fn cancel(state: &UpdaterState, download_id: &str) -> Result<(), AppError> {
+    let mut downloads = state.downloads();
+    if let Some((_, token)) = downloads
+        .active
+        .as_ref()
+        .filter(|(id, _)| id == download_id)
+    {
         token.cancel();
+        return Ok(());
     }
+    downloads.early_cancels.remember(download_id)
 }
 
 /// Installs the downloaded update: on macOS the new `.app` takes the place of the running one,
@@ -390,27 +511,21 @@ pub fn cancel(state: &UpdaterState) {
 /// caller then restarts); on Windows the installer starts and the process ends here.
 /// Off the main thread: macOS may need to ask for an administrator password, and that dialog is
 /// run on the main thread while this waits for it.
-pub async fn install(state: &UpdaterState) -> Result<(), AppError> {
-    let (update, package) = {
-        let found = state.found();
-        match found.as_ref() {
-            Some(Found {
-                update,
-                package: Some(package),
-            }) => (update.clone(), package.clone()),
-            _ => {
-                return Err(AppError::InvalidInput(
-                    "The update has not been downloaded yet.".into(),
-                ));
-            }
-        }
-    };
+pub async fn install(state: &UpdaterState, version: &str, offer_id: &str) -> Result<(), AppError> {
+    let (update, package) = state.offers().installation_package(version, offer_id)?;
     log::info!("installing update {}", update.version);
     tauri::async_runtime::spawn_blocking(move || update.install(package.as_slice()))
         .await
         .map_err(|e| AppError::Internal(format!("Could not install the update: {e}")))?
         .map_err(install_failure)?;
-    *state.found() = None;
+    let mut offers = state.offers();
+    if offers
+        .found
+        .as_ref()
+        .is_some_and(|found| found.id == offer_id)
+    {
+        offers.found = None;
+    }
     Ok(())
 }
 
@@ -512,9 +627,196 @@ mod tests {
     #[test]
     fn only_the_first_window_checks_at_launch() {
         let state = UpdaterState::default();
+        assert_eq!(state.availability("0.1.0".into()), None);
         assert!(state.begin_launch_check());
         assert!(!state.begin_launch_check());
         assert!(!state.begin_launch_check());
+    }
+
+    #[test]
+    fn stale_cancel_cannot_interrupt_the_next_download_attempt() {
+        let state = UpdaterState::default();
+        let first_id = uuid::Uuid::new_v4().to_string();
+        let next_id = uuid::Uuid::new_v4().to_string();
+        let (first, _) = state.begin_download(&first_id).unwrap();
+        assert!(matches!(
+            state.begin_download(&next_id),
+            Err(AppError::InvalidInput(_))
+        ));
+        drop(first);
+
+        let (_next, token) = state.begin_download(&next_id).unwrap();
+        cancel(&state, &first_id).unwrap();
+        assert!(!token.is_cancelled());
+        cancel(&state, &next_id).unwrap();
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn early_cancel_applies_only_to_the_attempt_that_has_not_started() {
+        let state = UpdaterState::default();
+        let early_id = uuid::Uuid::new_v4().to_string();
+        let active_id = uuid::Uuid::new_v4().to_string();
+        let (active, token) = state.begin_download(&active_id).unwrap();
+
+        cancel(&state, &early_id).unwrap();
+        assert!(!token.is_cancelled());
+        drop(active);
+        assert!(matches!(
+            state.begin_download(&early_id),
+            Err(AppError::Cancelled)
+        ));
+        assert!(state.begin_download(&early_id).is_ok());
+    }
+
+    #[test]
+    fn overlapping_checks_keep_the_order_of_successful_requests() {
+        let mut offers = Offers::default();
+        let launch = offers.start_check();
+        let manual = offers.start_check();
+
+        offers.finish_check(manual, None, "0.1.0".into());
+        offers.finish_check(launch, None, "0.1.0".into());
+        assert_eq!(offers.last_applied, manual);
+
+        let earlier = offers.start_check();
+        let pending = offers.start_check();
+        offers.finish_check(earlier, None, "0.1.0".into());
+        assert_eq!(offers.last_applied, earlier);
+        offers.finish_check(pending, None, "0.1.0".into());
+        assert_eq!(offers.last_applied, pending);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verified_downloads_follow_the_signed_package_even_when_the_version_stays_the_same() {
+        use tauri::utils::assets::EmbeddedAssets;
+
+        let app = tauri::Builder::<tauri::Wry>::default()
+            .any_thread()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(tauri::Context::new(
+                serde_json::from_value(serde_json::json!({
+                    "identifier": "com.mekayastudio.tabler.updaterunitqa",
+                    "app": { "windows": [] },
+                    "plugins": { "updater": {
+                        "endpoints": ["https://example.invalid/latest.json"],
+                        "pubkey": "unused-offline-test-key"
+                    } }
+                }))
+                .unwrap(),
+                Box::new(EmbeddedAssets::new(
+                    Default::default(),
+                    &[],
+                    Default::default(),
+                )),
+                None,
+                None,
+                tauri::PackageInfo {
+                    name: "Tabler Updater Test".into(),
+                    version: "0.1.0".parse().unwrap(),
+                    authors: "",
+                    description: "",
+                    crate_name: "tabler_updater_test",
+                },
+                tauri::Pattern::Brownfield,
+                tauri::runtime_authority!(Default::default(), Default::default()),
+                None,
+            ))
+            .unwrap();
+        let updater = app.handle().updater_builder().build().unwrap();
+        let update = |version, signature, url| {
+            updater
+                .restore_update(serde_json::json!({
+                    "version": version,
+                    "url": url,
+                    "signature": signature
+                }))
+                .unwrap()
+                .unwrap()
+        };
+        let state = UpdaterState::default();
+        let publish = |update| {
+            let mut offers = state.offers();
+            let check = offers.start_check();
+            let UpdateCheck::Available {
+                offer_id,
+                downloaded,
+                ..
+            } = offers.finish_check(check, Some(update), "0.1.0".into())
+            else {
+                panic!("expected an available update");
+            };
+            (offer_id, downloaded)
+        };
+        let first = update("0.2.0", "signature A", "https://example.invalid/first");
+        let (first_id, downloaded) = publish(first.clone());
+        assert!(!downloaded);
+        state
+            .offers()
+            .finish_download(&first, &first_id, vec![1])
+            .unwrap();
+
+        let same = update("0.2.0", "signature A", "https://example.invalid/redirected");
+        assert_eq!(publish(same), (first_id.clone(), true));
+
+        let changed = update(
+            "0.2.0",
+            "signature B",
+            "https://example.invalid/replacement",
+        );
+        let (changed_id, downloaded) = publish(changed.clone());
+        assert_ne!(changed_id, first_id);
+        assert!(!downloaded);
+        assert!(
+            state
+                .offers()
+                .finish_download(&first, &first_id, vec![2])
+                .is_err()
+        );
+        assert!(state.offers().found.as_ref().unwrap().package.is_none());
+        state
+            .offers()
+            .finish_download(&changed, &changed_id, vec![3])
+            .unwrap();
+
+        let download_id = uuid::Uuid::new_v4().to_string();
+        let stale = shell_block_on(download(&state, "0.2.0", &first_id, &download_id, |_| {
+            panic!("a stale download must not report the cached replacement's progress");
+        }));
+        assert!(matches!(stale, Err(AppError::InvalidInput(message))
+            if message == "The available release changed. Check for updates again."));
+        assert!(
+            matches!(state.offers().installation_package("0.2.0", &first_id),
+            Err(AppError::InvalidInput(message))
+                if message == "The available release changed. Check for updates again.")
+        );
+        assert!(
+            state
+                .offers()
+                .installation_package("0.2.1", &changed_id)
+                .is_err()
+        );
+        let (_, package) = state
+            .offers()
+            .installation_package("0.2.0", &changed_id)
+            .unwrap();
+        assert_eq!(package.as_slice(), &[3]);
+
+        let next_version = update("0.3.0", "signature B", "https://example.invalid/next");
+        let (next_id, downloaded) = publish(next_version);
+        assert_ne!(next_id, changed_id);
+        assert!(!downloaded);
+
+        let (returned_id, downloaded) = publish(first.clone());
+        assert_ne!(returned_id, first_id);
+        assert!(!downloaded);
+        assert!(
+            state
+                .offers()
+                .finish_download(&first, &first_id, vec![1])
+                .is_err()
+        );
     }
 
     #[test]
@@ -559,15 +861,18 @@ mod tests {
     #[test]
     fn nothing_to_download_or_install_before_a_check_found_an_update() {
         let state = UpdaterState::default();
-        let err = shell_block_on(download(&state, |_| {})).unwrap_err();
+        let offer_id = uuid::Uuid::new_v4().to_string();
+        let download_id = uuid::Uuid::new_v4().to_string();
+        let err =
+            shell_block_on(download(&state, "0.1.1", &offer_id, &download_id, |_| {})).unwrap_err();
         assert!(matches!(err, AppError::InvalidInput(_)), "{err:?}");
-        let err = shell_block_on(install(&state)).unwrap_err();
+        let err = shell_block_on(install(&state, "0.1.1", &offer_id)).unwrap_err();
         assert!(
             matches!(&err, AppError::InvalidInput(m) if m == "The update has not been downloaded yet."),
             "{err:?}"
         );
-        // Cancelling with no download under way is a no-op.
-        cancel(&state);
+        cancel(&state, &download_id).unwrap();
+        assert!(state.downloads().active.is_none());
     }
 
     fn shell_block_on<F: std::future::Future>(fut: F) -> F::Output {

@@ -3,7 +3,8 @@
 //
 //   node dev/scripts/updater-manifest.mjs --dir <files> --version <version> \
 //        --base-url https://github.com/<owner>/<repo>/releases/download/<tag> \
-//        [--notes-file <file>] [--out <files>/latest.json]
+//        [--notes-file <file>] [--out <files>/latest.json] [--verify-windows]
+//        [--tauri-config <file>]
 //
 // Each updater bundle has its signature beside it (`<file>.sig`, written by `tauri build` with
 // the signing key): the macOS `.app.tar.gz` (one universal build, listed for both
@@ -14,9 +15,15 @@
 // A signature must name the version it was made for, and that version must be the manifest's:
 // the app refuses anything else (`requireSignedVersion`), so a mismatch stops the release here.
 
+import { createHash, createPublicKey, verify } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+const TAURI_CONFIG = new URL("../../src-tauri/tauri.conf.json", import.meta.url);
+const TRUSTED_COMMENT = "trusted comment: ";
+const ED25519_SPKI = Buffer.from("302a300506032b6570032100", "hex");
+const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 /** The updater targets a file serves, by its name (`{os}-{arch}[-{installer}]`, most specific first). */
 export function targetsOf(name) {
@@ -32,20 +39,23 @@ export function targetsOf(name) {
   return [];
 }
 
-/**
- * The version a signature was made for: the `version:` field of its trusted comment (the `.sig`
- * is base64 of the minisign text); null when it has none.
- */
+/** Reads a tab-separated field from a Minisign trusted comment. */
+function commentField(comment, key) {
+  const prefix = `${key}:`;
+  return (
+    comment
+      .split("\t")
+      .find((field) => field.startsWith(prefix))
+      ?.slice(prefix.length) ?? null
+  );
+}
+
+/** The version a signature was made for, or null when it has none. */
 export function signedVersion(signature) {
-  const text = Buffer.from(signature.trim(), "base64").toString("utf8");
-  const comment = text.split("\n").find((line) => line.startsWith("trusted comment:"));
-  if (!comment) return null;
-  const field = comment
-    .slice("trusted comment:".length)
-    .trim()
-    .split("\t")
-    .find((f) => f.startsWith("version:"));
-  return field ? field.slice("version:".length) : null;
+  const [, , line] = Buffer.from(signature.trim(), "base64").toString("utf8").split(/\r?\n/);
+  return line?.startsWith(TRUSTED_COMMENT)
+    ? commentField(line.slice(TRUSTED_COMMENT.length), "version")
+    : null;
 }
 
 /**
@@ -74,7 +84,91 @@ export function buildManifest({ version, notes, pubDate, baseUrl, files }) {
   return { version, notes: notes.trim(), pub_date: pubDate, platforms };
 }
 
-function main(argv) {
+function minisignBase64(value, length) {
+  if (typeof value !== "string" || value === "") throw new Error("invalid Minisign encoding");
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.toString("base64") !== value || (length !== undefined && bytes.length !== length))
+    throw new Error("invalid Minisign encoding");
+  return bytes;
+}
+
+function minisignAlgorithm(packet) {
+  const algorithm = packet.subarray(0, 2).toString("latin1");
+  if (algorithm !== "ED" && algorithm !== "Ed") throw new Error("unsupported Minisign algorithm");
+  return algorithm;
+}
+
+function updaterKey(configPath) {
+  const { plugins } = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  const encoded = plugins?.updater?.pubkey;
+  if (!encoded) throw new Error("Missing public updater key in Tauri config");
+  const [, line] = utf8.decode(minisignBase64(encoded)).split(/\r?\n/);
+  const packet = minisignBase64(line, 42);
+  minisignAlgorithm(packet);
+  const key = createPublicKey({
+    key: Buffer.concat([ED25519_SPKI, packet.subarray(10)]),
+    format: "der",
+    type: "spki",
+  });
+  return { key, id: packet.subarray(2, 10) };
+}
+
+async function signedMessage(filePath, algorithm) {
+  if (algorithm === "Ed") return fs.promises.readFile(filePath);
+  const hash = createHash("blake2b512");
+  for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
+  return hash.digest();
+}
+
+async function verifyInstaller(dir, { installer, signature }, { key, id }) {
+  const [, line, trusted, globalLine] = utf8
+    .decode(minisignBase64(signature.trim()))
+    .split(/\r?\n/);
+  if (!trusted?.startsWith(TRUSTED_COMMENT)) throw new Error("missing Minisign trusted comment");
+  const comment = trusted.slice(TRUSTED_COMMENT.length);
+  const signedFile = commentField(comment, "file");
+  if (signedFile !== installer) throw new Error(`names ${signedFile || "no installer"}`);
+  const packet = minisignBase64(line, 74);
+  const algorithm = minisignAlgorithm(packet);
+  if (!id.equals(packet.subarray(2, 10))) throw new Error("uses a different updater key");
+  const detached = packet.subarray(10);
+  // Minisign separately authenticates the trusted comment, which binds the release version.
+  const authenticated = Buffer.concat([detached, Buffer.from(comment, "utf8")]);
+  if (!verify(null, authenticated, key, minisignBase64(globalLine, 64)))
+    throw new Error("trusted comment failed verification");
+  if (!verify(null, await signedMessage(path.join(dir, installer), algorithm), key, detached))
+    throw new Error("installer failed verification against the configured updater key");
+}
+
+/** A release ships both installers, verified with the public key built into the app. */
+async function verifyWindowsBundles(dir, names, files, signed, configPath) {
+  const signatures = new Map(files.map(({ name, signature }) => [name, signature]));
+  const installers = [];
+  for (const kind of ["NSIS", "MSI"]) {
+    const target = `windows-x86_64-${kind.toLowerCase()}`;
+    const matches = names.filter((name) => targetsOf(name).includes(target));
+    if (matches.length > 1) throw new Error(`Multiple Windows ${kind} installers`);
+    const [installer] = matches;
+    const stat = installer && fs.statSync(path.join(dir, installer), { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size === 0) throw new Error(`Missing Windows ${kind} installer`);
+    if (!signed) continue;
+    const signature = signatures.get(installer);
+    if (!signature?.trim()) throw new Error(`Missing Windows ${kind} signature for ${installer}`);
+    installers.push({ kind, installer, signature });
+  }
+  if (!signed) return;
+
+  const key = updaterKey(configPath);
+  for (const entry of installers) {
+    try {
+      await verifyInstaller(dir, entry, key);
+    } catch (error) {
+      throw new Error(`Windows ${entry.kind} signature for ${entry.installer}: ${error.message}`);
+    }
+  }
+}
+
+async function main(argv) {
   const arg = (name) => {
     const i = argv.indexOf(name);
     return i >= 0 ? argv[i + 1] : undefined;
@@ -91,6 +185,12 @@ function main(argv) {
   const files = names
     .filter((name) => names.includes(`${name}.sig`))
     .map((name) => ({ name, signature: fs.readFileSync(path.join(dir, `${name}.sig`), "utf8") }));
+  if (argv.includes("--verify-windows")) {
+    const signed =
+      process.env.TABLER_UPDATER_SIGNED === "true" ||
+      files.some(({ name }) => targetsOf(name).length);
+    await verifyWindowsBundles(dir, names, files, signed, arg("--tauri-config") ?? TAURI_CONFIG);
+  }
   const manifest = buildManifest({
     version,
     notes,
@@ -123,7 +223,7 @@ function isMain() {
 
 if (isMain()) {
   try {
-    main(process.argv.slice(2));
+    await main(process.argv.slice(2));
   } catch (e) {
     console.error(`updater-manifest: ${e.message}`);
     process.exit(1);

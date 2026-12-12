@@ -1,3 +1,4 @@
+import { baseName } from "@/features/connections/rows/files";
 import type { ConnectionFormValues } from "@/features/connections/schema";
 import { DESCRIPTORS } from "@/features/drivers/catalog";
 import { parseDeepLink, type UrlFilter, type UrlTarget } from "@/features/connections/url";
@@ -19,6 +20,10 @@ export type OpenPlan =
   | {
       kind: "profile";
       profileId: string;
+      /** The profile returned by the lookup for this request. */
+      resolvedProfile?: ConnectionProfile;
+      /** An isolated endpoint can be matched again if its temporary profile is retired. */
+      retryMissingTemporary?: boolean;
       /** The URL's passwords: used for this connect only. */
       password: string | null;
       sshPassword: string | null;
@@ -86,46 +91,58 @@ export function findMatchingProfile(
   return matches.find((p) => !temporary.has(p.id)) ?? matches[0] ?? null;
 }
 
-const lower = (p: string) => p.toLowerCase();
+/** SQL files use the current workspace or its connection picker, without looking up profiles. */
+export function planSqlFile(
+  request: OpenRequest,
+  connectionId: string | null,
+): Extract<OpenPlan, { kind: "sqlFile" }> | null {
+  if (request.kind !== "file") return null;
+  const lower = baseName(request.path).toLowerCase();
+  return lower.endsWith(".sql") || lower.endsWith(".sql.gz")
+    ? { kind: "sqlFile", path: request.path, connectionId }
+    : null;
+}
 
-function fileName(path: string): string {
-  return path.split("/").filter(Boolean).at(-1) ?? path;
+export function isSqliteFilePath(path: string): boolean {
+  return /\.(?:db|sqlite3?)$/i.test(baseName(path));
+}
+
+export function planSqliteFile(path: string, saved: ConnectionProfile | null): OpenPlan {
+  return saved
+    ? {
+        kind: "profile",
+        profileId: saved.id,
+        password: null,
+        sshPassword: null,
+        target: null,
+        isolated: false,
+        lazyLoad: null,
+      }
+    : {
+        kind: "temporary",
+        values: { driver: "sqlite", sqlitePath: path, name: baseName(path) },
+        password: null,
+        sshPassword: null,
+        target: null,
+        isolated: false,
+        lazyLoad: null,
+      };
 }
 
 /** What to do with one request. */
 export function planOpen(request: OpenRequest, ctx: RouteContext): OpenPlan {
   if (request.kind === "file") {
-    const path = request.path;
-    const name = lower(fileName(path));
-    if (name.endsWith(".sql") || name.endsWith(".sql.gz"))
-      return { kind: "sqlFile", path, connectionId: ctx.activeConnectionId };
-    if (![".db", ".sqlite", ".sqlite3"].some((ext) => name.endsWith(ext)))
-      return { kind: "error", message: `Tabler cannot open “${fileName(path)}”.` };
-    const values: Partial<ConnectionFormValues> = {
-      driver: "sqlite",
-      sqlitePath: path,
-      name: fileName(path),
-    };
-    const saved = findMatchingProfile(values, ctx.profiles, ctx.temporary);
-    return saved
-      ? {
-          kind: "profile",
-          profileId: saved.id,
-          password: null,
-          sshPassword: null,
-          target: null,
-          isolated: false,
-          lazyLoad: null,
-        }
-      : {
-          kind: "temporary",
-          values,
-          password: null,
-          sshPassword: null,
-          target: null,
-          isolated: false,
-          lazyLoad: null,
-        };
+    const sqlFile = planSqlFile(request, ctx.activeConnectionId);
+    if (sqlFile) return sqlFile;
+    const { path } = request;
+    if (!isSqliteFilePath(path))
+      return { kind: "error", message: `Tabler cannot open “${baseName(path)}”.` };
+    const saved = findMatchingProfile(
+      { driver: "sqlite", sqlitePath: path },
+      ctx.profiles,
+      ctx.temporary,
+    );
+    return planSqliteFile(path, saved);
   }
   let link;
   try {
@@ -161,6 +178,7 @@ export function planOpen(request: OpenRequest, ctx: RouteContext): OpenPlan {
       target: parsed.target ?? null,
       isolated,
       lazyLoad: parsed.extras?.lazyload ?? null,
+      ...(isolated && ctx.temporary.has(saved.id) ? { retryMissingTemporary: true } : {}),
     };
   return {
     kind: "temporary",

@@ -261,6 +261,10 @@ per-user, no admin rights) and an MSI (`bundle/msi/*.msi`); both download WebVie
 missing. The builds are not code-signed, so SmartScreen warns on the first run (**More info** →
 **Run anyway**).
 
+In Explorer, **Open with → Tabler** is available for `.sql`, `.db`, `.sqlite`, and `.sqlite3`.
+Use **Always** in the **Open with** dialog to make Tabler the default for an extension.
+The installers also register `tabler://` links.
+
 ### Linux
 
 Needs a C toolchain, Perl (OpenSSL for SQLCipher is built from source and linked in, so one build

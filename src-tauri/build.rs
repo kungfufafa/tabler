@@ -4,7 +4,31 @@ use std::process::Command;
 fn main() {
     build_commit();
     release_tags();
-    tauri_build::build()
+    build_tauri();
+}
+
+fn build_tauri() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
+        tauri_build::build();
+        return;
+    }
+
+    // Tauri's dialogs import TaskDialogIndirect from Common Controls v6. Embed the dependency
+    // with the linker so it reaches the application and Cargo's unit and integration test images.
+    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+    println!("cargo:rustc-link-arg=/MANIFESTUAC:NO");
+    println!(
+        "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' \
+         name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' \
+         publicKeyToken='6595b64144ccf1df' language='*'"
+    );
+
+    // The linker supplies the same manifest dependency as Tauri's default resource.
+    let attributes = tauri_build::Attributes::new()
+        .windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest());
+    tauri_build::try_build(attributes).unwrap_or_else(|error| panic!("{error:#}"));
 }
 
 /// `git` in the repository, its trimmed output; None when git or the repository is not there.

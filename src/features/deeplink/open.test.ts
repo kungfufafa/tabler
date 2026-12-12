@@ -3,12 +3,18 @@ import { toast } from "sonner";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { profileKeys } from "@/features/connections/useConnections";
 import {
+  clearSshPassword,
   enqueueSshPrompt,
   presetSshPassword,
   useSshPromptStore,
 } from "@/features/connections/sshPromptStore";
 import { RAW_SQL_COLUMN } from "@/features/table-tab/filters";
-import { filterMemoryKey } from "@/features/table-tab/filterMemory";
+import { showWorkspace } from "@/features/tabs/workspaces";
+import {
+  filterMemoryKey,
+  recallFilters,
+  resetFilterMemoryForTests,
+} from "@/features/table-tab/filterMemory";
 import {
   rememberColumnLayout,
   resetTableViewMemoryForTests,
@@ -21,9 +27,12 @@ import {
   type SshPromptRequest,
   type WindowHandoff,
 } from "@/lib/ipc";
+import { installActiveSync } from "@/stores/activeSync";
 import { useConnectionsStore } from "@/stores/connections";
-import { useTableTabsStore } from "@/stores/tableTabs";
-import { useTabsStore } from "@/stores/tabs";
+import * as sessionRestore from "@/stores/sessionRestore";
+import { newFilterRow, useTableTabsStore } from "@/stores/tableTabs";
+import { registerWindowWork, useTabsStore } from "@/stores/tabs";
+import { useUiStore } from "@/stores/ui";
 import {
   connectProfile,
   createTemporary,
@@ -47,9 +56,15 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  resetFilterMemoryForTests();
   useTabsStore.setState({ tabs: [], activeId: null });
   useTableTabsStore.setState({ slices: {} });
-  useDeepLinkStore.setState({ temporary: {}, pendingFile: null, filterRequests: [] });
+  useDeepLinkStore.setState({
+    temporary: {},
+    pendingFiles: [],
+    fileConnectionChoices: [],
+    filterRequests: [],
+  });
   useSshPromptStore.setState({ queue: [] });
   keyPrompt.mockReset();
 });
@@ -85,7 +100,7 @@ describe("temporary connections", () => {
     ).toMatchObject({ passwordMode: "keychain" });
   });
 
-  it("are saved marked temporary, then saved for good or removed", async () => {
+  it("are marked temporary, then retained after Save even if old cleanup runs", async () => {
     const qc = new QueryClient();
     const created = await createTemporary(
       qc,
@@ -105,8 +120,36 @@ describe("temporary connections", () => {
     expect(await ipc.deeplink.temporaryProfiles()).not.toContain(id);
     expect(useDeepLinkStore.getState().temporary[id]).toBeUndefined();
 
-    await dropTemporary(qc, id);
-    expect((await ipc.profiles.list()).some((p) => p.id === id)).toBe(false);
+    try {
+      await dropTemporary(qc, id);
+      expect(await ipc.profiles.get(id)).toMatchObject({ id });
+    } finally {
+      await ipc.profiles.delete(id);
+    }
+  });
+
+  it("leaves a temporary profile intact while a new workspace opens", async () => {
+    const qc = new QueryClient();
+    const created = await createTemporary(
+      qc,
+      { driver: "sqlite", sqlitePath: "/tmp/overlapping-open.sqlite", name: "overlapping-open" },
+      null,
+      null,
+    );
+    const id = created!.id;
+    const opening = ipc.connections.connect(id);
+    const cleanup = dropTemporary(qc, id);
+    const { connectionId } = await opening;
+    try {
+      await cleanup;
+      expect(await ipc.deeplink.temporaryProfiles()).toContain(id);
+      expect(useDeepLinkStore.getState().temporary[id]).toBeDefined();
+    } finally {
+      await ipc.connections.disconnect(connectionId);
+      await dropTemporary(qc, id);
+    }
+    await expect(ipc.profiles.get(id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(useDeepLinkStore.getState().temporary[id]).toBeUndefined();
   });
 
   it("apply the link's driverVersion (MySQL Ver.) and lazyload", async () => {
@@ -171,6 +214,50 @@ describe("navigate", () => {
     expect(slice.filters).toMatchObject([{ column: "id", op: "ge", value: "10", enabled: true }]);
   });
 
+  it("preserves the current filter and page until the active table's draft can stage", () => {
+    const tabId = useTabsStore.getState().openTable("c1", { schema: "public", name: "orders" });
+    const existingFilter = newFilterRow("status", "eq", "open");
+    const currentSlice = () => useTableTabsStore.getState().slices[tabId];
+    const before = useTableTabsStore.getState().ensure(tabId, {
+      filters: [existingFilter],
+      offset: 100,
+    });
+    const stage = vi.fn(() => {
+      expect(currentSlice()).toBe(before);
+      return true;
+    });
+    stage.mockReturnValueOnce(false);
+    const stop = registerWindowWork(() => [
+      { id: "cell", title: "Edit total", count: 1, tabId, stage },
+    ]);
+    const link = {
+      schema: "public",
+      table: "orders",
+      filter: { kind: "condition", column: "id", operator: ">=", value: "10" },
+    } as const;
+
+    try {
+      navigate("c1", { ...link, filter: null });
+      expect(stage).not.toHaveBeenCalled();
+
+      navigate("c1", link);
+      expect(stage).toHaveBeenCalledTimes(1);
+      expect(useTabsStore.getState().activeId).toBe(tabId);
+      expect(currentSlice()).toBe(before);
+
+      navigate("c1", link);
+      expect(stage).toHaveBeenCalledTimes(2);
+      expect(useTabsStore.getState().tabs.map((tab) => tab.id)).toEqual([tabId]);
+      expect(currentSlice()).toMatchObject({
+        filters: [{ column: "id", op: "ge", value: "10", enabled: true }],
+        filtersVisible: true,
+        offset: 0,
+      });
+    } finally {
+      stop();
+    }
+  });
+
   it("puts a raw condition in the bar unchecked until it is confirmed", () => {
     navigate("c1", { schema: null, table: "t", filter: { kind: "raw", sql: "x > 1" } });
     const tab = useTabsStore.getState().tabs[0]!;
@@ -213,14 +300,16 @@ describe("navigate", () => {
       readOnly: false,
     });
     const layout = { widths: { id: 120 }, order: ["name", "id"], hidden: ["secret"] };
-    rememberColumnLayout(
-      filterMemoryKey("p-local-pg", "tabler_dev", { schema: "public", name: "orders" }),
-      layout,
-    );
+    const key = filterMemoryKey("p-local-pg", "tabler_dev", { schema: "public", name: "orders" });
+    rememberColumnLayout(key, layout);
     const filter = { kind: "condition", column: "id", operator: "=", value: "1" } as const;
     navigate("c1", { schema: "public", table: "orders", filter });
     const [tab] = useTabsStore.getState().tabs;
     expect(useTableTabsStore.getState().slices[tab!.id]!.columnState).toEqual(layout);
+    expect(recallFilters(key)).toMatchObject({
+      filters: [{ column: "id", op: "eq", value: "1", enabled: true }],
+      visible: true,
+    });
 
     // A table without a remembered layout keeps the default one.
     useTabsStore.setState({ tabs: [], activeId: null });
@@ -253,6 +342,58 @@ const info = (over: Partial<ConnectionInfo> = {}): ConnectionInfo => ({
   tunnel: null,
   readOnly: false,
   ...over,
+});
+
+it("preserves a background workspace's schema when a saved link cannot leave a cell draft", async () => {
+  const qc = new QueryClient();
+  const profile = {
+    ...(await ipc.profiles.get("p-local-pg")),
+    id: "22222222-2222-4222-8222-222222222222",
+    database: "tabler_dev",
+  };
+  qc.setQueryData(profileKeys.all, [profile]);
+  const priorConnections = useConnectionsStore.getState();
+  const priorView = useUiStore.getState().view;
+  useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+  useUiStore.setState({ view: "workspace" });
+  const connections = useConnectionsStore.getState();
+  connections.add(info({ connectionId: "target", profileId: profile.id }), { activate: false });
+  connections.add(info({ connectionId: "source" }));
+  connections.setCurrentSchema("target", "public");
+  const tabs = useTabsStore.getState();
+  const target = tabs.openTable("target", { schema: "public", name: "orders" });
+  const source = tabs.openTable("source", { schema: "public", name: "users" });
+  const stopSync = installActiveSync();
+  const stage = vi.fn(() => true).mockReturnValueOnce(false);
+  const stopDraft = registerWindowWork(() => [
+    { id: "cell", title: "Edit quantity", count: 1, tabId: source, stage },
+  ]);
+  const plan = planOpen(
+    { kind: "url", url: `tabler://connection/${profile.id}?schema=reporting` },
+    { profiles: [profile], temporary: new Set(), activeConnectionId: "source" },
+  );
+  const connect = vi.spyOn(ipc.connections, "connect");
+
+  try {
+    expect(plan).toMatchObject({ kind: "profile", target: { schema: "reporting", table: null } });
+    await runPlan(qc, plan);
+    expect(stage).toHaveBeenCalledTimes(1);
+    expect(useConnectionsStore.getState().activeId).toBe("source");
+    expect(useTabsStore.getState().activeId).toBe(source);
+    expect(useConnectionsStore.getState().byId.target?.currentSchema).toBe("public");
+
+    await runPlan(qc, plan);
+    expect(stage).toHaveBeenCalledTimes(2);
+    expect(useConnectionsStore.getState().activeId).toBe("target");
+    expect(useTabsStore.getState().activeId).toBe(target);
+    expect(useConnectionsStore.getState().byId.target?.currentSchema).toBe("reporting");
+    expect(connect).not.toHaveBeenCalled();
+  } finally {
+    stopDraft();
+    stopSync();
+    useConnectionsStore.setState(priorConnections);
+    useUiStore.setState({ view: priorView });
+  }
 });
 
 describe("a link's raw SQL condition (TablePlus b570)", () => {
@@ -288,10 +429,16 @@ describe("a link's raw SQL condition (TablePlus b570)", () => {
 
   it("applies it from the first page once the user says Apply filter", async () => {
     navigate("c1", link);
+    const key = filterMemoryKey(info().profileId, info().currentDatabase, {
+      schema: link.schema,
+      name: link.table,
+    });
+    expect(recallFilters(key)?.filters).toMatchObject([{ column: RAW_SQL_COLUMN, enabled: false }]);
     useTableTabsStore.getState().update(useTabsStore.getState().tabs[0]!.id, { offset: 200 });
     answerFilterRequest(useDeepLinkStore.getState().filterRequests[0]!.id, true);
     await flush();
     expect(rows().filters).toMatchObject([{ column: RAW_SQL_COLUMN, enabled: true }]);
+    expect(recallFilters(key)?.filters).toEqual(rows().filters);
     expect(rows().offset).toBe(0);
     expect(useDeepLinkStore.getState().filterRequests).toEqual([]);
   });
@@ -446,6 +593,27 @@ describe("an encrypted SQLite file (Finder double-click, b336)", () => {
     await dropTemporary(qc, profile!.id);
   });
 
+  it("opens the workspace on the link's database, not the newest of the profile", async () => {
+    const qc = new QueryClient();
+    const pg = await createTemporary(
+      qc,
+      { driver: "postgres", host: "db.example.com", user: "u", database: "shop", name: "pg" },
+      null,
+      null,
+    );
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    const s = useConnectionsStore.getState();
+    s.add(info({ connectionId: "w1", profileId: pg!.id, currentDatabase: "shop" }));
+    s.add(info({ connectionId: "w2", profileId: pg!.id, currentDatabase: "blog" }));
+    s.setActive("w2");
+    const connect = vi.spyOn(ipc.connections, "connect");
+    expect(await connectProfile(qc, pg!.id, null, null)).toBe("w1");
+    expect(useConnectionsStore.getState().activeId).toBe("w1");
+    expect(connect).not.toHaveBeenCalled();
+    useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+    await dropTemporary(qc, pg!.id);
+  });
+
   it("does not ask for a key for other connect errors, nor for another driver", async () => {
     const qc = new QueryClient();
     const error = vi.spyOn(toast, "error").mockReturnValue(1);
@@ -546,6 +714,204 @@ describe("an encrypted SQLite file (Finder double-click, b336)", () => {
     expect(connect.mock.calls.map((c) => c[1])).toEqual([null, "s3cret"]);
     await dropTemporary(qc, temp!.id);
   });
+});
+
+describe("a saved link arriving during startup restore", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  async function setup(overrides: Partial<ConnectionProfile> = {}) {
+    const qc = new QueryClient();
+    const profile = {
+      ...(await ipc.profiles.get("p-local-pg")),
+      id: "11111111-1111-4111-8111-111111111111",
+      database: "tabler_dev",
+      ...overrides,
+    };
+    qc.setQueryData(profileKeys.all, [profile]);
+    useUiStore.setState({ view: "launcher" });
+    const plan = planOpen(
+      {
+        kind: "url",
+        url: `tabler://connection/${profile.id}?schema=public&table=orders&column=id&operation=%3D&value=5`,
+      },
+      { profiles: [profile], temporary: new Set(), activeConnectionId: null },
+    );
+    expect(plan.kind).toBe("profile");
+    return { qc, profile, plan };
+  }
+
+  beforeEach(() => useConnectionsStore.setState({ byId: {}, order: [], activeId: null }));
+  afterEach(() => useConnectionsStore.setState({ byId: {}, order: [], activeId: null }));
+
+  it("waits for consecutive restores before opening and filtering the table on the exact database", async () => {
+    const { qc, profile, plan } = await setup();
+    const first = deferred<void>();
+    const second = deferred<void>();
+    let pending: Promise<void> | undefined = first.promise;
+    const startup = vi
+      .spyOn(sessionRestore, "pendingStartupRestore")
+      .mockImplementation(() => pending);
+    const connect = vi.spyOn(ipc.connections, "connect");
+    const linked = runPlan(qc, plan);
+    const store = useConnectionsStore.getState();
+    store.add(info({ connectionId: "restored", profileId: profile.id }), { activate: false });
+    store.add(
+      info({ connectionId: "sibling", profileId: profile.id, currentDatabase: "analytics" }),
+      { activate: false },
+    );
+
+    try {
+      pending = second.promise;
+      first.resolve();
+      await vi.waitFor(() => expect(startup).toHaveBeenCalledTimes(2));
+      expect(useTabsStore.getState().tabs).toEqual([]);
+      expect(useConnectionsStore.getState().activeId).toBeNull();
+      expect(connect).not.toHaveBeenCalled();
+
+      pending = undefined;
+      second.resolve();
+      await linked;
+      expect(useConnectionsStore.getState().activeId).toBe("restored");
+      expect(useUiStore.getState().view).toBe("workspace");
+      const [tab] = useTabsStore.getState().tabs;
+      expect(tab).toMatchObject({ kind: "table", connectionId: "restored", title: "orders" });
+      expect(useTableTabsStore.getState().slices[tab!.id]?.filters).toMatchObject([
+        { column: "id", op: "eq", value: "5", enabled: true },
+      ]);
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      pending = undefined;
+      first.resolve();
+      second.resolve();
+      await linked;
+    }
+  });
+
+  it("connects to the linked database after a restore on a different database", async () => {
+    const { qc, profile, plan } = await setup();
+    const restore = deferred<void>();
+    const startup = vi
+      .spyOn(sessionRestore, "pendingStartupRestore")
+      .mockReturnValueOnce(restore.promise);
+    const connect = vi
+      .spyOn(ipc.connections, "connect")
+      .mockResolvedValue(info({ connectionId: "link-target", profileId: profile.id }));
+    const linked = runPlan(qc, plan);
+    useConnectionsStore
+      .getState()
+      .add(
+        info({ connectionId: "restored", profileId: profile.id, currentDatabase: "analytics" }),
+        { activate: false },
+      );
+    expect(startup).toHaveBeenCalledWith(profile.id);
+    expect(connect).not.toHaveBeenCalled();
+    restore.resolve();
+    await linked;
+    expect(connect).toHaveBeenCalledExactlyOnceWith(profile.id, null, profile.database);
+    expect(useConnectionsStore.getState().byId.restored?.info.currentDatabase).toBe("analytics");
+    expect(useConnectionsStore.getState().activeId).toBe("link-target");
+    expect(useTabsStore.getState().tabs).toMatchObject([{ connectionId: "link-target" }]);
+  });
+
+  it("waits when startup begins restoring the profile while the link is loading it", async () => {
+    const { qc, profile, plan } = await setup();
+    qc.removeQueries({ queryKey: profileKeys.all });
+    const profileRead = deferred<ConnectionProfile[]>();
+    const restore = deferred<void>();
+    let pending: Promise<void> | undefined;
+    const startup = vi
+      .spyOn(sessionRestore, "pendingStartupRestore")
+      .mockImplementation(() => pending);
+    const list = vi.spyOn(ipc.profiles, "list").mockReturnValue(profileRead.promise);
+    const connect = vi.spyOn(ipc.connections, "connect");
+    const linked = runPlan(qc, plan);
+
+    try {
+      await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+      expect(startup).toHaveBeenCalledTimes(1);
+      pending = restore.promise;
+      useConnectionsStore
+        .getState()
+        .add(info({ connectionId: "late-restore", profileId: profile.id }), { activate: false });
+      profileRead.resolve([profile]);
+
+      await vi.waitFor(() => expect(startup).toHaveBeenCalledTimes(2));
+      expect(useConnectionsStore.getState().activeId).toBeNull();
+      expect(useTabsStore.getState().tabs).toEqual([]);
+      pending = undefined;
+      restore.resolve();
+      await linked;
+
+      expect(useConnectionsStore.getState().activeId).toBe("late-restore");
+      expect(useTabsStore.getState().tabs).toMatchObject([{ connectionId: "late-restore" }]);
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      pending = undefined;
+      profileRead.resolve([profile]);
+      restore.resolve();
+      await linked;
+    }
+  });
+
+  it("keeps a connection that finishes after newer navigation in the background", async () => {
+    const { qc, profile, plan } = await setup();
+    const restore = deferred<void>();
+    vi.spyOn(sessionRestore, "pendingStartupRestore").mockReturnValueOnce(restore.promise);
+    const socket = deferred<ConnectionInfo>();
+    const connect = vi.spyOn(ipc.connections, "connect").mockReturnValue(socket.promise);
+    const linked = runPlan(qc, plan);
+    useConnectionsStore
+      .getState()
+      .add(info({ connectionId: "newer", profileId: "another-profile" }), { activate: false });
+    try {
+      restore.resolve();
+      await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce());
+      expect(showWorkspace("newer")).toBe(true);
+      socket.resolve(info({ connectionId: "link-target", profileId: profile.id }));
+      await linked;
+      expect(useConnectionsStore.getState().activeId).toBe("newer");
+      expect(useConnectionsStore.getState().byId["link-target"]?.info.profileId).toBe(profile.id);
+      expect(useTabsStore.getState().tabs).toEqual([]);
+    } finally {
+      restore.resolve();
+      socket.resolve(info({ connectionId: "link-target", profileId: profile.id }));
+      await linked;
+    }
+  });
+
+  it.each([
+    ["3", "db3"],
+    ["db3", "db3"],
+    [null, "db0"],
+  ] as const)(
+    "reuses the Redis startup session for a profile database of %s",
+    async (database, currentDatabase) => {
+      const { qc, profile, plan } = await setup({ driver: "redis", database });
+      const restore = deferred<void>();
+      vi.spyOn(sessionRestore, "pendingStartupRestore").mockReturnValueOnce(restore.promise);
+      const connect = vi.spyOn(ipc.connections, "connect");
+      const linked = runPlan(qc, plan);
+      useConnectionsStore.getState().add(
+        info({
+          connectionId: "redis-target",
+          profileId: profile.id,
+          driver: "redis",
+          currentDatabase,
+        }),
+        { activate: false },
+      );
+      restore.resolve();
+      await linked;
+      expect(connect).not.toHaveBeenCalled();
+      expect(useConnectionsStore.getState().activeId).toBe("redis-target");
+    },
+  );
 });
 
 /** The handoff of the first window a test opened. */
@@ -727,5 +1093,22 @@ describe("handed-over SSH passwords", () => {
     );
     expect(useSshPromptStore.getState().queue.map((r) => r.requestId)).toEqual(["r2", "r3"]);
     answer.mockRestore();
+  });
+
+  it("keeps the one-use password for Connect when Test asks first", () => {
+    const answer = vi.spyOn(ipc.connections, "answerSshPrompt").mockResolvedValue(undefined);
+    presetSshPassword("p1", "fixture-key");
+    try {
+      enqueueSshPrompt(request({ requestId: "testing", purpose: "test" }));
+      expect(answer).not.toHaveBeenCalled();
+      expect(useSshPromptStore.getState().queue.map((r) => r.requestId)).toEqual(["testing"]);
+
+      enqueueSshPrompt(request({ requestId: "connecting" }));
+      expect(answer).toHaveBeenCalledExactlyOnceWith("connecting", ["fixture-key"]);
+      expect(useSshPromptStore.getState().queue.map((r) => r.requestId)).toEqual(["testing"]);
+    } finally {
+      clearSshPassword("p1");
+      answer.mockRestore();
+    }
   });
 });

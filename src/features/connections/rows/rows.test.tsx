@@ -124,6 +124,7 @@ describe("the shared connection rows", () => {
   });
 
   it("list the driver's SSL modes and show the key files once TLS is on", () => {
+    const session = { current: 1 };
     const modes = [
       ["disable", "Off"],
       ["require", "On"],
@@ -131,7 +132,7 @@ describe("the shared connection rows", () => {
     const { unmount } = render(
       <Harness
         values={{ ssl: "disable" }}
-        rows={(form) => <SslRows form={form} modes={modes} />}
+        rows={(form) => <SslRows form={form} session={session} modes={modes} />}
       />,
     );
     expect(screen.getByRole("combobox")).toHaveTextContent("Off");
@@ -140,7 +141,7 @@ describe("the shared connection rows", () => {
     render(
       <Harness
         values={{ ssl: "require" }}
-        rows={(form) => <SslRows form={form} modes={modes} />}
+        rows={(form) => <SslRows form={form} session={session} modes={modes} />}
       />,
     );
     expect(screen.getByRole("combobox")).toHaveTextContent("On");

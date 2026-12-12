@@ -16,6 +16,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useUiText } from "@/lib/i18n/messages";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import {
@@ -27,7 +28,6 @@ import {
   type EditorAcceptKey,
   type Prefs,
   type QueryParamSyntax,
-  type ResultViewMode,
 } from "@/stores/prefs";
 import {
   ACCEPT_KEY_LABELS,
@@ -35,14 +35,16 @@ import {
   changeEditorFontSize,
   EDITOR_FONT_SIZES,
   QUERY_PARAM_EXAMPLES,
-  RESULT_VIEW_LABELS,
 } from "./editorSettings";
+import { ResultLayoutChoices } from "./ResultLayoutChoices";
+import { useResultLayoutMenu } from "./useResultLayoutMenu";
 
 type BoolPref = {
   [K in keyof Prefs]: Prefs[K] extends boolean ? K : never;
 }[keyof Prefs];
 
 function Check({ pref, label }: { pref: BoolPref; label: string }) {
+  const t = useUiText();
   const checked = usePrefs((p) => p[pref]);
   return (
     <DropdownMenuCheckboxItem
@@ -51,7 +53,7 @@ function Check({ pref, label }: { pref: BoolPref; label: string }) {
       // Several options are usually toggled in a row.
       onSelect={(e) => e.preventDefault()}
     >
-      {label}
+      {t(label)}
     </DropdownMenuCheckboxItem>
   );
 }
@@ -73,10 +75,11 @@ function RadioSub<K extends keyof Prefs>({
   labels: Record<Extract<Prefs[K], string>, string>;
   width?: string;
 }) {
+  const t = useUiText();
   const value = usePrefs((p) => p[pref]);
   return (
     <DropdownMenuSub>
-      <DropdownMenuSubTrigger>{label}</DropdownMenuSubTrigger>
+      <DropdownMenuSubTrigger>{t(label)}</DropdownMenuSubTrigger>
       <DropdownMenuSubContent className={width}>
         <DropdownMenuRadioGroup
           value={String(value)}
@@ -84,7 +87,7 @@ function RadioSub<K extends keyof Prefs>({
         >
           {(Object.keys(labels) as Extract<Prefs[K], string>[]).map((v) => (
             <DropdownMenuRadioItem key={v} value={v} onSelect={(e) => e.preventDefault()}>
-              {labels[v]}
+              {t(labels[v])}
             </DropdownMenuRadioItem>
           ))}
         </DropdownMenuRadioGroup>
@@ -101,29 +104,37 @@ function RadioSub<K extends keyof Prefs>({
  * Settings ▸ Editor).
  */
 export function EditorSettingsMenu() {
+  const t = useUiText();
   const fontSize = usePrefs((p) => p.editorFontSize);
   const paramsOn = usePrefs((p) => p.editorQueryParams);
   const syntax = usePrefs((p) => p.editorQueryParamsRegex);
+  const menu = useResultLayoutMenu();
   return (
-    <DropdownMenu>
+    <DropdownMenu open={menu.open} onOpenChange={menu.onOpenChange}>
       <Tooltip>
         <TooltipTrigger asChild>
           <DropdownMenuTrigger asChild>
             <Button
               variant="ghost"
               size="icon-sm"
-              aria-label="Editor settings"
+              aria-label={t("Editor settings")}
               className="text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent aria-expanded:bg-accent data-[state=open]:bg-accent"
             >
               <Settings />
             </Button>
           </DropdownMenuTrigger>
         </TooltipTrigger>
-        <TooltipContent>Editor settings</TooltipContent>
+        <TooltipContent>{t("Editor settings")}</TooltipContent>
       </Tooltip>
-      <DropdownMenuContent align="start" side="top" className="w-72">
+      <DropdownMenuContent
+        align="start"
+        side="top"
+        className="w-72"
+        data-preserve-cell-draft=""
+        onCloseAutoFocus={menu.onCloseAutoFocus}
+      >
         <DropdownMenuSub>
-          <DropdownMenuSubTrigger>Font Size</DropdownMenuSubTrigger>
+          <DropdownMenuSubTrigger>{t("Font Size")}</DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="w-48">
             <DropdownMenuItem
               disabled={fontSize >= EDITOR_FONT_SIZE_RANGE.max}
@@ -132,7 +143,7 @@ export function EditorSettingsMenu() {
                 changeEditorFontSize(fontSize, 1);
               }}
             >
-              Bigger
+              {t("Bigger")}
               <Shortcut action="query.font-bigger" />
             </DropdownMenuItem>
             <DropdownMenuItem
@@ -142,7 +153,7 @@ export function EditorSettingsMenu() {
                 changeEditorFontSize(fontSize, -1);
               }}
             >
-              Smaller
+              {t("Smaller")}
               <Shortcut action="query.font-smaller" />
             </DropdownMenuItem>
             <DropdownMenuSeparator />
@@ -171,7 +182,7 @@ export function EditorSettingsMenu() {
         />
         <DropdownMenuSeparator />
         <DropdownMenuSub>
-          <DropdownMenuSubTrigger>Autocomplete Options</DropdownMenuSubTrigger>
+          <DropdownMenuSubTrigger>{t("Autocomplete Options")}</DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="w-80">
             <Check pref="editorCompleteTables" label="Tables" />
             <Check pref="editorCompleteKeywords" label="Keywords" />
@@ -194,15 +205,15 @@ export function EditorSettingsMenu() {
           </DropdownMenuSubContent>
         </DropdownMenuSub>
         <DropdownMenuSub>
-          <DropdownMenuSubTrigger>Query Params Options</DropdownMenuSubTrigger>
+          <DropdownMenuSubTrigger>{t("Query Params Options")}</DropdownMenuSubTrigger>
           <DropdownMenuSubContent className="w-80">
             <Check pref="editorQueryParams" label="Enable Query Params" />
             <DropdownMenuSub>
               <DropdownMenuSubTrigger disabled={!paramsOn}>
-                Change Query Params Regex
+                {t("Change Query Params Regex")}
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent className="w-56">
-                <DropdownMenuLabel>Variables look like</DropdownMenuLabel>
+                <DropdownMenuLabel>{t("Variables look like")}</DropdownMenuLabel>
                 <DropdownMenuRadioGroup
                   value={syntax}
                   onValueChange={(v) => setPref("editorQueryParamsRegex", v as QueryParamSyntax)}
@@ -225,12 +236,12 @@ export function EditorSettingsMenu() {
             />
           </DropdownMenuSubContent>
         </DropdownMenuSub>
-        <RadioSub<"resultViewMode">
-          label="Result View Mode"
-          pref="resultViewMode"
-          labels={RESULT_VIEW_LABELS satisfies Record<ResultViewMode, string>}
-          width="w-64"
-        />
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>{t("Result View Mode")}</DropdownMenuSubTrigger>
+          <DropdownMenuSubContent className="w-64" data-preserve-cell-draft="">
+            <ResultLayoutChoices selectMode={menu.selectMode} keepOpen />
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
         <Check pref="resultRowNumbers" label="Show Result Row Numbers" />
         <DropdownMenuSeparator />
         <Check pref="editorStopOnError" label="Return on Error" />

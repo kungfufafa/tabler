@@ -600,7 +600,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            built.sql.contains(" ORDER BY \"main\".\"t\".\"n\" DESC\n"),
+            built
+                .sql
+                .contains(" ORDER BY \"main\".\"t\".\"n\" DESC, \"main\".\"t\".\"id\" ASC\n"),
             "{}",
             built.sql
         );

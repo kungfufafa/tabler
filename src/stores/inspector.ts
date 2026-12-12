@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import type { GridColumn, RowStatus } from "@/features/datagrid/types";
-import type { ColumnMeta, RowKey, TableRef, Value } from "@/lib/ipc";
+import type { ColumnMeta, DatabaseTarget, RowKey, TableRef, Value } from "@/lib/ipc";
+import { useActiveConnection, useConnectionsStore, type OpenConnection } from "./connections";
+import { useActiveTab, useTabsStore, type Tab, type TableDraftTarget } from "./tabs";
 import { useUiStore } from "./ui";
 
 /** The focused cell's whole row (the right sidebar's Details view). */
@@ -10,6 +12,8 @@ export interface InspectedRow {
   cells: Value[];
   /** Source index of the focused column. */
   focused: number;
+  /** Editable selection identity within its originating grid, independent of visible row indices. */
+  identity?: string;
   /** Ids of columns hidden in the grid. */
   hidden?: string[];
   /** Source column indexes holding a staged edit (their value boxes are highlighted). */
@@ -21,7 +25,7 @@ export interface InspectedRow {
    * tabs on an editable table only; absent for query results and read-only tables). In a bulk
    * edit it stages the value on every selected row.
    */
-  edit?: (col: number, value: Value) => void;
+  edit?: (col: number, value: Value) => boolean | void;
   /**
    * Several rows are selected (TablePlus's bulk edit): `cells` holds the first one's values, and
    * the source columns in `mixed` differ between them ("Multiple values").
@@ -44,6 +48,16 @@ export interface CellFetch {
   table: TableRef;
   key: RowKey;
   column: string;
+  databaseTarget?: DatabaseTarget;
+}
+
+/** The grid and database that supplied the Inspector's current value. */
+export interface InspectorOwner {
+  tabId: string;
+  kind: "table" | "query";
+  connectionId: string;
+  database: string | null;
+  gridId?: string;
 }
 
 /**
@@ -53,12 +67,14 @@ export interface CellFetch {
 export interface InspectorSlotRow {
   connectionId: string;
   table: TableRef;
+  /** Stable document identity, including while the row is temporarily read-only. */
+  identity?: string;
   /** The table's columns, as the page was read. */
   columns: readonly ColumnMeta[];
   /** The row's cells by column; null for a row staged for deletion. */
   cells: Readonly<Record<string, Value>> | null;
   /** Stages new values for the row's columns, as one edit (absent when it cannot be edited). */
-  stage?: (changes: Record<string, Value>) => void;
+  stage?: (changes: Record<string, Value>) => boolean | void;
 }
 
 export interface InspectedCell {
@@ -66,6 +82,9 @@ export interface InspectedCell {
   value: Value;
   rowIndex: number;
   source: string;
+  owner?: InspectorOwner;
+  /** Write target of an unstaged field edit in a query result. */
+  draftTarget?: TableDraftTarget;
   row?: InspectedRow;
   /** Set when the table's driver has an inspector of its own. */
   slot?: InspectorSlotRow;
@@ -100,6 +119,41 @@ export const useInspectorStore = create<InspectorState>()((set) => ({
   set: (cell) => set({ cell }),
   setMode: (mode) => set({ mode }),
 }));
+
+function ownedCell(
+  cell: InspectedCell | null,
+  tab: Tab | null | undefined,
+  connection: OpenConnection | null | undefined,
+): InspectedCell | null {
+  const owner = cell?.owner;
+  if (!owner) return cell;
+  return tab?.id === owner.tabId &&
+    tab.kind === owner.kind &&
+    tab.connectionId === owner.connectionId &&
+    connection?.info.connectionId === owner.connectionId &&
+    connection.info.currentDatabase === owner.database &&
+    !connection.switchingDatabase
+    ? cell
+    : null;
+}
+
+/** The active grid's selection. A stale row may still be stored after its tab goes away. */
+export function useInspectedCell(): InspectedCell | null {
+  const cell = useInspectorStore((s) => s.cell);
+  const tab = useActiveTab();
+  const connection = useActiveConnection();
+  return ownedCell(cell, tab, connection);
+}
+
+export function currentInspectedCell(): InspectedCell | null {
+  const { activeId, tabs } = useTabsStore.getState();
+  const connections = useConnectionsStore.getState();
+  return ownedCell(
+    useInspectorStore.getState().cell,
+    tabs.find((tab) => tab.id === activeId),
+    connections.activeId ? connections.byId[connections.activeId] : null,
+  );
+}
 
 /**
  * TablePlus's Space in a grid: shows / hides the right-hand detail panel, opening it on the focused

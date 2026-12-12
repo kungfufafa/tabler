@@ -25,9 +25,10 @@ export interface AdminRequest {
 
 interface AdminState {
   request: AdminRequest | null;
+  session: number;
 }
 
-export const useAdminStore = create<AdminState>()(() => ({ request: null }));
+export const useAdminStore = create<AdminState>()(() => ({ request: null, session: 0 }));
 
 /** What the session must offer for each panel. */
 const PANEL_FEATURE: Record<AdminPanel, Feature> = {
@@ -42,22 +43,28 @@ const PANEL_FEATURE: Record<AdminPanel, Feature> = {
 
 export function openAdmin(request: AdminRequest): void {
   if (!allowFeature(request.connectionId, PANEL_FEATURE[request.panel])) return;
-  useAdminStore.setState({ request });
+  useAdminStore.setState((state) => ({ request, session: state.session + 1 }));
 }
 
 export function closeAdmin(): void {
   useAdminStore.setState({ request: null });
 }
 
-/** Connection ▸ Process List… */
+/** Tools ▸ Process List… */
 export const openProcessList = (connectionId: string) =>
   openAdmin({ panel: "processList", connectionId });
-/** Connection ▸ User Management… */
-export const openUserManagement = (connectionId: string) =>
+/** Tools ▸ User Management… */
+export const openUserManagement = (connectionId: string) => {
+  const current = useAdminStore.getState().request;
+  if (current?.panel === "users" && current.connectionId === connectionId) return;
   openAdmin({ panel: "users", connectionId });
+};
 /** ⌘K database list "+" / New Database… */
-export const openCreateDatabase = (connectionId: string) =>
+export const openCreateDatabase = (connectionId: string) => {
+  const current = useAdminStore.getState().request;
+  if (current?.panel === "createDatabase" && current.connectionId === connectionId) return;
   openAdmin({ panel: "createDatabase", connectionId });
+};
 /** Sidebar "+" ▸ New Schema… (PostgreSQL) */
 export const openCreateSchema = (connectionId: string) =>
   openAdmin({ panel: "createSchema", connectionId });

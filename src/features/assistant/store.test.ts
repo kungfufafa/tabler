@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type AssistantProviderConfig } from "@/lib/ipc";
 import {
   mockAssistantRequests,
@@ -6,9 +6,11 @@ import {
   setMockAssistantDelay,
 } from "@/lib/ipc/mock/assistant";
 import { toggleRowDetail, useInspectorStore } from "@/stores/inspector";
+import { registerWindowWork } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { BUILT_IN_AGENTS } from "./agents";
 import {
+  askAssistant,
   clearConversation,
   conversationOf,
   historyForRequest,
@@ -154,6 +156,35 @@ describe("assistant conversations", () => {
     toggleRowDetail();
     expect(useUiStore.getState().inspectorOpen).toBe(true);
     expect(useAssistantStore.getState().active).toBe(false);
+  });
+
+  it("leaves Details in place when its draft blocks Ask Assistant", () => {
+    useUiStore.setState({ inspectorOpen: true });
+    useInspectorStore.getState().setMode("row");
+    const stage = vi.fn(() => false);
+    const stop = registerWindowWork(() => [
+      {
+        id: "draft",
+        title: "Edit of document",
+        tabId: "table",
+        count: 1,
+        surface: "inspector",
+        stage,
+      },
+    ]);
+    try {
+      const focus = useAssistantStore.getState().focusRequest;
+      askAssistant();
+      expect(stage).toHaveBeenCalledOnce();
+      expect(useAssistantStore.getState()).toMatchObject({ active: false, focusRequest: focus });
+
+      stage.mockReturnValue(true);
+      askAssistant();
+      expect(stage).toHaveBeenCalledTimes(2);
+      expect(useAssistantStore.getState()).toMatchObject({ active: true, focusRequest: focus + 1 });
+    } finally {
+      stop();
+    }
   });
 });
 

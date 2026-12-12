@@ -1,6 +1,7 @@
-import { useRef, useState } from "react";
+import { useContext, useRef, useState } from "react";
 import type { Value } from "@/lib/ipc";
 import { editText } from "@/lib/values";
+import { useTabsStore } from "@/stores/tabs";
 import { bytesHex, parseCellText } from "./cellText";
 import { useLacksFields } from "./lacksFields";
 import { ChoiceSelect } from "./editors/ChoiceSelect";
@@ -12,7 +13,7 @@ import { editorFor, NULL_CHOICE, type EditorExit } from "./editors/registry";
 import type { CaretPlacement } from "./editors/useGrabFocus";
 import { emptyBecomesNull } from "./setValue";
 import type { GridColumn } from "./types";
-import { useDraftWork } from "./useDraftWork";
+import { CellDraftTabContext, useDraftWork, useRestoreEditGuard } from "./useDraftWork";
 
 export type { EditorExit } from "./editors/registry";
 
@@ -29,7 +30,8 @@ export interface CellEditorProps {
   top: number;
   width: number;
   height: number;
-  onCommit: (value: Value, exit: EditorExit) => void;
+  /** False keeps the draft in the editor. */
+  onCommit: (value: Value, exit: EditorExit) => void | boolean;
   onCancel: () => void;
   /**
    * Focus left the editor while its text does not parse. The editor closes (grabbing the focus
@@ -96,17 +98,23 @@ export function CellEditor({
   const [error, setError] = useState<string | null>(null);
   const done = useRef(false);
   const lacksFields = useLacksFields();
+  const tabId = useContext(CellDraftTabContext);
+  const restore = useRestoreEditGuard();
   // The editor's text differs from the stored value's: typed here, or reopened from a dropped
   // invalid edit.
   const [openingText] = useState(text);
   const storedText = previous.t === "bytes" ? bytesHex(previous.v.base64) : editText(previous);
-  useDraftWork(typed || text !== openingText || initialText !== storedText, col.name);
+  const dirty = typed || text !== openingText || initialText !== storedText;
   const anchorRef = useRef<HTMLDivElement>(null);
 
   const commitValue = (value: Value, exit: EditorExit) => {
-    if (done.current) return;
+    if (done.current || restore.isHeld()) return false;
     done.current = true;
-    onCommit(value, exit);
+    if (onCommit(value, exit) === false) {
+      done.current = false;
+      return false;
+    }
+    return true;
   };
   const cancel = () => {
     if (done.current) return;
@@ -119,12 +127,15 @@ export function CellEditor({
    * `keepOpen` — ⌘S — leaves the editor open to fix it).
    */
   const commitText = (exit: EditorExit, t: string = text, keepOpen = false): boolean => {
-    if (done.current) return false;
-    // "Auto convert empty Numeric, UUID, JSON or Array to NULL".
-    if (emptyBecomesNull(col, t)) {
-      commitValue({ t: "null" }, exit);
-      return true;
+    if (done.current || restore.isHeld()) return false;
+    if (exit === "blur" && !keepOpen) {
+      // Focusing the confirmation should leave the input alone until the user decides.
+      const close = useTabsStore.getState().closeRequest;
+      if (close && (close.kind === "window" || (tabId !== null && close.ids.includes(tabId))))
+        return false;
     }
+    // "Auto convert empty Numeric, UUID, JSON or Array to NULL".
+    if (emptyBecomesNull(col, t)) return commitValue({ t: "null" }, exit);
     // NOW() / CURRENT_TIMESTAMP in a date or time cell, hex in a binary one.
     const result = parseCellText(col, t, previous, lacksFields);
     if (!result.ok) {
@@ -135,12 +146,13 @@ export function CellEditor({
       }
       return false;
     }
-    commitValue(result.value, exit);
-    return true;
+    return commitValue(result.value, exit);
   };
   /** ⌘S: stages the text where the cell is (no move), or says it cannot (the editor stays). */
   const saveText = (t: string = text) => commitText("blur", t, true);
+  useDraftWork(mode !== "json" && mode !== "choice" && dirty, col.name, () => saveText());
   const changeText = (t: string) => {
+    if (restore.isHeld()) return;
     setText(t);
     setError(null);
   };
@@ -169,6 +181,7 @@ export function CellEditor({
             label={`Edit ${col.name}`}
             text={text}
             caret={caret === "all" ? "end" : caret}
+            readOnly={restore.held}
             mono={col.align === "right"}
             error={error}
             onTextChange={changeText}
@@ -186,6 +199,7 @@ export function CellEditor({
           <JsonEditorDialog
             col={col}
             initialText={text}
+            initialDirty={dirty}
             onCancel={cancel}
             onSetNull={col.nullable ? () => commitValue({ t: "null" }, "enter") : undefined}
             onSave={(t) =>
@@ -195,8 +209,7 @@ export function CellEditor({
             }
             onSaveAndCommit={(t) => {
               if (t !== jsonBase || previous.t !== "json") return saveText(t);
-              commitValue(previous, "blur");
-              return true;
+              return commitValue(previous, "blur");
             }}
           />
         </>
@@ -209,12 +222,14 @@ export function CellEditor({
           text={text}
           error={error}
           caret={caret}
+          readOnly={restore.held}
           calendar={mode === "date"}
           onTextChange={changeText}
           onCommit={(exit) => commitText(exit)}
           onSave={() => saveText()}
           onCancel={cancel}
           onAltEnter={(start, end) => {
+            if (restore.isHeld()) return;
             if (col.kind === "json") {
               setJsonBase(null);
               setMode("json");
@@ -234,6 +249,21 @@ export function CellEditor({
       data-scope="grid-edit"
       className="absolute z-[6]"
       style={{ left, top, width: Math.max(width, 120), height }}
+      onKeyDownCapture={(e) => {
+        // The Enter that opened this editor can still be held after focus moves into it.
+        if (
+          e.key === "Enter" &&
+          e.repeat &&
+          !e.altKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.shiftKey &&
+          !e.nativeEvent.isComposing
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
       onPointerDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.stopPropagation()}

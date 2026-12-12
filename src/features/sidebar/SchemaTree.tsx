@@ -33,6 +33,7 @@ import { EmptyState } from "@/components/EmptyState";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { QuietLoading, QuietStatus } from "@/components/QuietLoading";
+import { keepCellEditorFocused } from "@/features/datagrid/useDraftWork";
 import { openDiagram } from "@/features/diagram/store";
 import { useDriverUi } from "@/features/drivers/registry";
 import {
@@ -60,7 +61,11 @@ import {
   tableMenu,
   type MenuEntry,
 } from "@/features/objects/menu";
-import { ContextMenuEntries } from "@/features/objects/MenuEntries";
+import {
+  ContextMenuEntries,
+  ObjectContextMenuContent,
+  ObjectMenu,
+} from "@/features/objects/MenuEntries";
 import { routineName, usePendingMarks, type StagedObjectOp } from "@/features/objects/pendingOps";
 import { stageWithoutDialog } from "@/features/objects/quickStage";
 import { useRoutines, useSequences, useSidebarReload } from "@/features/objects/queries";
@@ -210,7 +215,7 @@ export interface SchemaTreeHandle {
    * Opens the first item the way Enter on its row does (the search field's Enter: type, Enter,
    * open); false when the tree lists none.
    */
-  openFirstRow: () => boolean;
+  openFirstRow: () => "unavailable" | "rejected" | "opened";
   /**
    * The hidden lone "Tables" header's menu (Item Overview, Generate Diagram…, New ▸), for the
    * sidebar options button: the list's empty area can be a few pixels. Null while that header
@@ -365,7 +370,7 @@ export function SchemaTree({
   const qc = useQueryClient();
   const lazy = lazyKey !== null;
   const parentRef = useRef<HTMLDivElement>(null);
-  const openTable = useTabsStore((s) => s.openTable);
+  const navigateTable = useTabsStore((s) => s.navigateTable);
   const activeTab = useTabsStore((s) => s.tabs.find((t) => t.id === s.activeId) ?? null);
   const driver = useConnectionsStore((s) => s.byId[connectionId]?.info.driver ?? "postgres");
   const readOnly = useConnectionsStore((s) => s.byId[connectionId]?.info.readOnly ?? false);
@@ -556,7 +561,7 @@ export function SchemaTree({
     newItem: (what: Parameters<typeof runNew>[1]) => runNew(ctxFor(schema), what),
   });
   const newHandlers = newIn();
-  /** New ▸ offers Group… where the sidebar keeps groups. */
+  /** New ▸ offers New group where the sidebar keeps groups. */
   const hasGroups = pinScope !== null;
   const overviewOf = (schema: string | null | undefined) => {
     const s = schema ?? currentSchema;
@@ -567,8 +572,9 @@ export function SchemaTree({
   const showWorkspace = () => useUiStore.getState().setView("workspace");
   /** Single click, ↑/↓: shows the table in the connection's (replaceable) preview tab. */
   const preview = (t: TableSummary) => {
-    openTable(connectionId, refOf(t), "table", { preview: true });
+    if (navigateTable(connectionId, refOf(t), "table", { preview: true }) === null) return false;
     showWorkspace();
+    return true;
   };
   /**
    * Double-click, Enter, "Open Structure": a regular tab (the table's own when it is open).
@@ -580,8 +586,10 @@ export function SchemaTree({
     kind: "table" | "structure" = "table",
     newTab: boolean = false,
   ) => {
-    openTable(connectionId, refOf(t), kind, newTab ? { newTab: true } : undefined);
+    if (navigateTable(connectionId, refOf(t), kind, newTab ? { newTab: true } : undefined) === null)
+      return false;
     showWorkspace();
+    return true;
   };
   const remember = (t: TableSummary, later = false) => {
     if (pinScope !== null) rememberOpened(pinScope, refOf(t), later);
@@ -597,9 +605,10 @@ export function SchemaTree({
   /** Enter on a row: tables keep their tab (not the preview), other items open their SQL. */
   const openRow = (row: ItemRow) => {
     if (row.type === "table") {
-      openPinned(row.table);
+      if (!openPinned(row.table)) return false;
       remember(row.table);
     } else openObject(row);
+    return true;
   };
   /**
    * The hidden "Tables" header's menu, from a right-click on the list's empty area or from the
@@ -631,12 +640,12 @@ export function SchemaTree({
       return true;
     },
     openFirstRow: () => {
-      if (loading || error) return false;
+      if (loading || error) return "unavailable";
       const first = rows.find(isItemRow);
-      if (!first) return false;
+      if (!first) return "unavailable";
+      if (!openRow(first)) return "rejected";
       select(selectOnly(first.key));
-      openRow(first);
-      return true;
+      return "opened";
     },
     hiddenHeaderMenu: () =>
       headerHidden && !loading && !error && rows.length > 0 ? blankMenu() : null,
@@ -667,7 +676,7 @@ export function SchemaTree({
     // also looks in schemas not loaded (the field's own × already clears it).
     const canCreate = !search && enabledItem(emptyMenu, "new-table");
     return (
-      <ContextMenu>
+      <ObjectMenu>
         <ContextMenuTrigger asChild>
           <div className="min-h-0 flex-1">
             <EmptyState
@@ -693,10 +702,10 @@ export function SchemaTree({
             </EmptyState>
           </div>
         </ContextMenuTrigger>
-        <ContextMenuContent>
+        <ObjectContextMenuContent>
           <ContextMenuEntries entries={emptyMenu} />
-        </ContextMenuContent>
-      </ContextMenu>
+        </ObjectContextMenuContent>
+      </ObjectMenu>
     );
   }
 
@@ -821,6 +830,9 @@ export function SchemaTree({
     const manual = groups.filter((g) => g.rules === null);
     const inGroup = groupIdOfRow(row.key);
     const current = manual.find((g) => g.id === inGroup) ?? null;
+    // Keep the ordinary TablePlus item menu compact until a manual group exists. New Group…
+    // remains available under New; once groups are in use, these entries make membership handy.
+    if (manual.length === 0 && current === null) return [];
     return groupEntries(
       {
         manual: manual.map((g) => ({ id: g.id, name: g.name })),
@@ -857,9 +869,9 @@ export function SchemaTree({
         readOnly,
         count: tables.length,
         truncatable: tables.filter(canTruncate).length,
+        scriptable: isAlterable(t.kind) ? 1 : 0,
         droppable: tables.filter(canDrop).length,
         isTable: isAlterable(t.kind),
-        renamable: isAlterable(t.kind),
         allPinned: pinScope === null ? null : tables.every((x) => pinned.has(tableKey(x))),
         groups: hasGroups,
         features,
@@ -868,12 +880,12 @@ export function SchemaTree({
       {
         ...newIn(t.schema),
         openInNewTab: () => {
-          for (const x of tables) openPinned(x, "table", true);
+          for (const x of tables) if (!openPinned(x, "table", true)) return;
           remember(t);
         },
         openStructure: () => {
+          if (!openPinned(t, "structure")) return;
           openedFromMenu.current = true;
-          openPinned(t, "structure");
           remember(t);
         },
         itemOverview: () => overviewOf(t.schema),
@@ -887,15 +899,11 @@ export function SchemaTree({
         importJson: () => importInto(ctx, "json", t),
         importSql: () => importInto(ctx, "sql", null),
         clone: () => dialog({ kind: "clone", table: t }),
-        rename: () => dialog({ kind: "renameTable", table: t }),
         truncate: () => truncateTables(tables),
         drop: () => dropTables(tables, {}),
         copyScript: (kind) =>
           kind === "laravel"
-            ? void copyLaravelMigrations(
-                ctx,
-                tables.filter((x) => isAlterable(x.kind)),
-              )
+            ? void copyLaravelMigrations(ctx, [t])
             : void copyTableScript(ctx, t, kind),
         generateDiagram: () =>
           openDiagram({
@@ -956,18 +964,19 @@ export function SchemaTree({
       return true;
     }
     if (!isItemRow(row)) return true;
-    focusRow(next);
     if (e.shiftKey) {
+      focusRow(next);
       const from = rows[index];
       const anchored =
         selection.anchor === null && isItemRow(from) ? selectOnly(from.key) : selection;
       select(selectRange(anchored, order, row.key));
       return true;
     }
-    select(selectOnly(row.key));
     // Focus stays in the sidebar (the grid does not take it), so ↑/↓ keep browsing. Browsing is
     // not recorded as recent: that would reorder the Recent section while it is being browsed.
-    if (row.type === "table") preview(row.table);
+    if (row.type === "table" && !preview(row.table)) return true;
+    focusRow(next);
+    select(selectOnly(row.key));
     return true;
   };
 
@@ -983,13 +992,6 @@ export function SchemaTree({
         // Instead of the button's click (a preview open): Enter keeps the tab.
         handled();
         openRow(row);
-        return;
-      case "F2":
-        // Rename… from the keyboard (the Windows convention; the grid's F2 edits a cell), only
-        // where the row's menu offers it.
-        handled();
-        if (row.type === "table" && enabledItem(tableEntries(row), "rename"))
-          dialog({ kind: "renameTable", table: row.table });
         return;
       case "Backspace":
       case "Delete":
@@ -1008,12 +1010,12 @@ export function SchemaTree({
         handled();
         stageTargets(row, "truncate");
         return;
-      case "ArrowRight":
-      case "ArrowLeft":
+      case "Right":
+      case "Left":
         // "Show Columns": → lists the table's columns, ← hides them.
         if (!showColumns || row.type !== "table") return;
         handled();
-        toggleExpanded(row.key, combo === "ArrowRight");
+        toggleExpanded(row.key, combo === "Right");
         return;
       case "Mod+A":
         handled();
@@ -1137,7 +1139,7 @@ export function SchemaTree({
           };
           if (row.type === "schemaNode") {
             return (
-              <ContextMenu key={row.key}>
+              <ObjectMenu key={row.key}>
                 <ContextMenuTrigger asChild>
                   <button
                     type="button"
@@ -1176,10 +1178,10 @@ export function SchemaTree({
                     {row.count !== null && <span className={COUNT}>{row.count}</span>}
                   </button>
                 </ContextMenuTrigger>
-                <ContextMenuContent>
+                <ObjectContextMenuContent>
                   <LazyEntries build={() => nodeEntries(row)} />
-                </ContextMenuContent>
-              </ContextMenu>
+                </ObjectContextMenuContent>
+              </ObjectMenu>
             );
           }
           if (row.type === "nodeStatus") {
@@ -1210,7 +1212,7 @@ export function SchemaTree({
             // (TablePlus); the chevron (and Enter / Space, ← / →) collapses the section.
             const overview = OVERVIEW_HEADERS.has(row.label) && dialect !== null;
             return (
-              <ContextMenu key={row.key}>
+              <ObjectMenu key={row.key}>
                 <ContextMenuTrigger asChild>
                   <button
                     type="button"
@@ -1243,7 +1245,7 @@ export function SchemaTree({
                     <span className={COUNT}>{row.count}</span>
                   </button>
                 </ContextMenuTrigger>
-                <ContextMenuContent>
+                <ObjectContextMenuContent>
                   <ContextMenuEntries
                     entries={headerMenu(
                       {
@@ -1267,8 +1269,8 @@ export function SchemaTree({
                       },
                     )}
                   />
-                </ContextMenuContent>
-              </ContextMenu>
+                </ObjectContextMenuContent>
+              </ObjectMenu>
             );
           }
           if (row.type === "groupHeader") {
@@ -1365,14 +1367,13 @@ export function SchemaTree({
                 data-row-index={v.index}
                 data-column={row.name}
                 title={`${row.name} · ${row.dataType}`}
+                onPointerDown={keepCellEditorFocused}
                 onClick={(e) => {
                   // DataGrid has no column focus to hand over: the table opens.
-                  preview(row.table);
-                  remember(row.table, e.detail > 0);
+                  if (preview(row.table)) remember(row.table, e.detail > 0);
                 }}
                 onDoubleClick={() => {
-                  openPinned(row.table);
-                  remember(row.table, true);
+                  if (openPinned(row.table)) remember(row.table, true);
                 }}
                 className={cn(
                   "hover:bg-row-hover flex items-center gap-2 rounded-md pr-2 text-left text-xs transition-colors select-none",
@@ -1468,23 +1469,23 @@ export function SchemaTree({
               <button
                 type="button"
                 {...common}
+                onPointerDown={(e) => {
+                  if (!e.shiftKey && !(isMac ? e.metaKey : e.ctrlKey)) keepCellEditorFocused(e);
+                }}
                 onClick={(e) => {
-                  if (modifierClick(e, row.key)) return;
+                  if (modifierClick(e, row.key) || !preview(t)) return;
                   select(selectOnly(row.key));
-                  preview(t);
                   // detail 0: activated from the keyboard (Space), nothing moves under a pointer.
                   remember(t, e.detail > 0);
                 }}
                 onDoubleClick={(e) => {
                   if (e.metaKey || e.ctrlKey || e.shiftKey) return;
-                  openPinned(t);
-                  remember(t, true);
+                  if (openPinned(t)) remember(t, true);
                 }}
                 onAuxClick={(e) => {
                   if (e.button !== 1) return;
                   e.preventDefault();
-                  openPinned(t, "table", true);
-                  remember(t, true);
+                  if (openPinned(t, "table", true)) remember(t, true);
                 }}
                 // The full name first: a long one is cut off in a narrow sidebar.
                 title={[
@@ -1621,19 +1622,19 @@ export function SchemaTree({
             );
           }
           return (
-            <ContextMenu key={row.key}>
+            <ObjectMenu key={row.key}>
               <ContextMenuTrigger asChild>{button}</ContextMenuTrigger>
-              <ContextMenuContent onCloseAutoFocus={onCloseAutoFocus}>
+              <ObjectContextMenuContent onCloseAutoFocus={onCloseAutoFocus}>
                 <LazyEntries build={entries} />
-              </ContextMenuContent>
-            </ContextMenu>
+              </ObjectContextMenuContent>
+            </ObjectMenu>
           );
         })}
       </div>
     </div>
   );
   return (
-    <ContextMenu>
+    <ObjectMenu>
       <ContextMenuTrigger
         asChild
         disabled={!headerHidden}
@@ -1645,10 +1646,10 @@ export function SchemaTree({
       >
         {list}
       </ContextMenuTrigger>
-      <ContextMenuContent>
+      <ObjectContextMenuContent>
         <LazyEntries build={blankMenu} />
-      </ContextMenuContent>
-    </ContextMenu>
+      </ObjectContextMenuContent>
+    </ObjectMenu>
   );
 }
 

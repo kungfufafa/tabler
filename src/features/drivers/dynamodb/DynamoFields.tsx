@@ -70,7 +70,7 @@ type Listing =
  * its own (DynamoDB Local, LocalStack, a VPC or FIPS endpoint) with its TLS, and the grid's
  * settings.
  */
-export function DynamoFields({ form, hasStoredPassword }: KindFieldsProps) {
+export function DynamoFields({ form, formSession, hasStoredPassword }: KindFieldsProps) {
   const { register, control, formState, watch, getValues, setValue } = form;
   const uid = useId();
   const errors = formState.errors.driverParams as Record<string, { message?: string }> | undefined;
@@ -249,6 +249,7 @@ export function DynamoFields({ form, hasStoredPassword }: KindFieldsProps) {
       {formTlsApplies(params) && (
         <SslRows
           form={form}
+          session={formSession}
           modes={DYNAMO_SSL_MODES}
           hint="AWS's own endpoints are always verified; this applies to this endpoint"
         />

@@ -14,7 +14,7 @@ import { cn } from "@/lib/utils";
 import { BoardChart } from "./BoardChart";
 import { isChart, KIND_INFO, runsQuery, type BoardObject } from "./model";
 import { ButtonView, DataTableView, DropdownView, InputView, ScoreboardView } from "./ObjectViews";
-import { runKey, useMetricsStore } from "./store";
+import { boardRuntime, useMetricsStore, type BoardScope } from "./store";
 import type { BoardRuntime } from "./useBoardRuntime";
 
 export interface CardHandlers {
@@ -37,7 +37,7 @@ function lastRun(at: number | null): string | undefined {
  * dropdowns and buttons, the green dot to wire it.
  */
 export function ObjectCard({
-  boardId,
+  scope,
   object,
   style,
   editing,
@@ -47,7 +47,7 @@ export function ObjectCard({
   runtime,
   handlers,
 }: {
-  boardId: string;
+  scope: BoardScope;
   object: BoardObject;
   style: CSSProperties;
   editing: boolean;
@@ -58,7 +58,7 @@ export function ObjectCard({
   runtime: BoardRuntime;
   handlers: CardHandlers;
 }) {
-  const run = useMetricsStore((s) => s.runs[runKey(boardId, object.id)]);
+  const run = useMetricsStore((s) => boardRuntime(s, scope).runs[object.id]);
   const box = useRef<HTMLDivElement>(null);
   const scene = useRef<Scene | null>(null);
   const info = KIND_INFO[object.kind];
@@ -109,7 +109,7 @@ export function ObjectCard({
   else if (object.kind === "input")
     body = (
       <InputView
-        boardId={boardId}
+        scope={scope}
         object={object}
         disabled={editing}
         onChange={() => runtime.fire(object.id)}
@@ -118,7 +118,7 @@ export function ObjectCard({
   else if (object.kind === "dropdown")
     body = (
       <DropdownView
-        boardId={boardId}
+        scope={scope}
         object={object}
         result={result}
         running={running}
@@ -200,7 +200,9 @@ export function ObjectCard({
           <ContextMenuItem onSelect={() => runtime.refresh(object.id)}>Refresh</ContextMenuItem>
         )}
         {object.kind === "button" && !editing && (
-          <ContextMenuItem onSelect={() => void runtime.click(object.id)}>Click</ContextMenuItem>
+          <ContextMenuItem disabled={running} onSelect={() => void runtime.click(object.id)}>
+            Click
+          </ContextMenuItem>
         )}
         <ContextMenuItem onSelect={() => handlers.onEdit(object.id)}>Edit…</ContextMenuItem>
         {chart && (

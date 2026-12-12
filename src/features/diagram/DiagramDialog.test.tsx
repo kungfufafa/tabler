@@ -2,10 +2,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as nativeFeature from "@/features/dialogs/nativeFeatureWindow";
 import { actions } from "@/features/palette/actions";
+import { switchDatabase } from "@/features/sidebar/switchDatabase";
 import { ipc, type ConnectionInfo } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
-import { isTableTab, useTabsStore } from "@/stores/tabs";
+import { isTableTab, registerWindowWork, useTabsStore } from "@/stores/tabs";
+import { DiagramDialog } from "./DiagramDialog";
 import { DiagramHost } from "./DiagramHost";
 import { closeDiagram, openDiagram, useDiagramStore } from "./store";
 import { positionsKey } from "./viewport";
@@ -20,19 +23,32 @@ vi.mock("sonner", () => ({ toast }));
 
 let info: ConnectionInfo;
 
-async function setup(tables: Array<{ schema: string; name: string }> | null = null) {
+async function setup(
+  tables: Array<{ schema: string; name: string }> | null = null,
+  checkConnection?: () => Promise<boolean>,
+) {
   info = await ipc.connections.connect("p-local-pg");
   const store = useConnectionsStore.getState();
   store.add(info);
   store.setActive(info.connectionId);
   store.setCurrentSchema(info.connectionId, "public");
+  const request = { connectionId: info.connectionId, schema: "public", tables };
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
-      <DiagramHost />
+      {checkConnection ? (
+        <DiagramDialog
+          request={request}
+          onClose={() => undefined}
+          checkConnection={checkConnection}
+          windowed
+        />
+      ) : (
+        <DiagramHost />
+      )}
     </QueryClientProvider>,
   );
-  act(() => openDiagram({ connectionId: info.connectionId, schema: "public", tables }));
+  if (!checkConnection) act(() => openDiagram(request));
   const dialog = await screen.findByRole("dialog");
   await waitFor(() => expect(dialog.querySelectorAll("[data-table]").length).toBeGreaterThan(0));
   return { dialog, qc };
@@ -79,6 +95,278 @@ describe("Diagram", () => {
     const posts = card(dialog, "posts")!;
     expect(posts.querySelector('[data-column="user_id"]')).not.toBeNull();
   });
+
+  it("keeps Refresh focused so Enter can retry a failed schema refresh", async () => {
+    const { dialog } = await setup();
+    const refresh = within(dialog).getByRole("button", { name: "Refresh" });
+    let failRefresh!: (error: Error) => void;
+    const refreshPending = new Promise<never>((_, reject) => (failRefresh = reject));
+    const fetchDiagram = vi
+      .spyOn(ipc.diagram, "schemaRelations")
+      .mockReturnValueOnce(refreshPending);
+    const user = userEvent.setup();
+
+    refresh.focus();
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => expect(refresh).toHaveAttribute("aria-disabled", "true"));
+    expect(refresh).toHaveFocus();
+    expect(refresh).toBeEnabled();
+    await user.keyboard("{Enter}{Enter}");
+    expect(fetchDiagram).toHaveBeenCalledOnce();
+
+    await act(async () => failRefresh(new Error("Refresh unavailable")));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Refresh unavailable");
+    expect(refresh).toHaveFocus();
+    expect(refresh).not.toHaveAttribute("aria-disabled", "true");
+
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(fetchDiagram).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(within(dialog).queryByRole("alert")).toBeNull());
+  });
+
+  it("keeps the loaded diagram available while the session recovers", async () => {
+    const fetchDiagram = vi.spyOn(ipc.diagram, "schemaRelations");
+    let failCheck!: (error: Error) => void;
+    const checkConnection = vi
+      .fn<() => Promise<boolean>>()
+      .mockImplementationOnce(() => new Promise((_, reject) => (failCheck = reject)))
+      .mockResolvedValue(false);
+    const { dialog } = await setup(null, checkConnection);
+    const refresh = within(dialog).getByRole("button", { name: "Refresh" });
+    const store = useConnectionsStore.getState();
+    clickCard(dialog, "posts");
+    expect(fetchDiagram).toHaveBeenCalledOnce();
+
+    act(() => store.setStatus(info.connectionId, "lost", "Server disconnected"));
+    expect(within(dialog).getByText(/Connection lost/)).toBeVisible();
+    expect(refresh).toBeDisabled();
+    expect(card(dialog, "posts")).toHaveAttribute("data-selected", "true");
+    fireEvent.click(refresh);
+    fireEvent.doubleClick(nameOf(dialog, "posts"));
+    expect(fetchDiagram).toHaveBeenCalledOnce();
+    expect(useTabsStore.getState().tabs).toHaveLength(0);
+
+    const check = within(dialog).getByRole("button", { name: "Reconnect" });
+    check.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(checkConnection).toHaveBeenCalledOnce();
+    expect(check).toHaveFocus();
+    expect(check).toBeEnabled();
+    expect(check).toHaveAttribute("aria-disabled", "true");
+    act(() => store.setStatus(info.connectionId, "reconnecting"));
+    expect(within(dialog).getByRole("button", { name: "Reconnect" })).toBe(check);
+    expect(check).toHaveFocus();
+    expect(check).toHaveAttribute("aria-disabled", "true");
+    await userEvent.keyboard("{Enter}");
+    expect(checkConnection).toHaveBeenCalledOnce();
+    await act(async () => {
+      store.setStatus(info.connectionId, "lost", "Server disconnected");
+      failCheck(new Error("Offline"));
+    });
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Connection is still unavailable");
+    expect(check).toHaveFocus();
+    expect(check).toHaveAttribute("aria-disabled", "false");
+    await userEvent.keyboard("{Enter}");
+    expect(checkConnection).toHaveBeenCalledTimes(2);
+    expect(fetchDiagram).toHaveBeenCalledOnce();
+    expect(card(dialog, "posts")).toHaveAttribute("data-selected", "true");
+
+    act(() => store.setStatus(info.connectionId, "reconnecting"));
+    expect(within(dialog).getByText(/Reconnecting/)).toBeVisible();
+    expect(refresh).toBeDisabled();
+    expect(within(dialog).queryByRole("button", { name: "Reconnect" })).toBeNull();
+    expect(card(dialog, "posts")).toHaveAttribute("data-selected", "true");
+
+    act(() => store.setStatus(info.connectionId, "connected"));
+    expect(within(dialog).queryByText(/Reconnecting|Connection lost/)).toBeNull();
+    await waitFor(() => expect(refresh).toBeEnabled());
+    fireEvent.click(refresh);
+    await waitFor(() => expect(fetchDiagram).toHaveBeenCalledTimes(2));
+    expect(card(dialog, "posts")).toHaveAttribute("data-selected", "true");
+  });
+
+  it("keeps the canvas drawn but waits for the verified replacement schema before opening a table", async () => {
+    info = await ipc.connections.connect("p-local-pg");
+    const nextId = "verified-diagram-replacement";
+    const schema = await ipc.diagram.schemaRelations(info.connectionId, "public");
+    const fetchSchema = ipc.diagram.schemaRelations;
+    let finishReplacement!: (data: typeof schema) => void;
+    const pending = new Promise<typeof schema>((resolve) => (finishReplacement = resolve));
+    const fetch = vi.spyOn(ipc.diagram, "schemaRelations").mockImplementation((id, name) => {
+      return id === nextId ? pending : fetchSchema(id, name);
+    });
+    const open = vi.fn();
+    const store = useConnectionsStore.getState();
+    store.add(info);
+    store.setCurrentSchema(info.connectionId, "public");
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = (connectionId: string) => (
+      <QueryClientProvider client={qc}>
+        <DiagramDialog
+          request={{ connectionId, schema: null, tables: null }}
+          onTableOpen={open}
+          onClose={() => undefined}
+          windowed
+        />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(info.connectionId));
+    const dialog = screen.getByRole("dialog");
+    await waitFor(() => expect(card(dialog, "users")).toBeInTheDocument());
+    fireEvent.pointerDown(card(dialog, "users")!, { button: 0, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(window, { clientX: 160, clientY: 130 });
+    fireEvent.pointerUp(window, { clientX: 160, clientY: 130 });
+    clickCard(dialog, "users");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Zoom in" }));
+    const position = card(dialog, "users")!.getAttribute("transform");
+    const viewPosition = dialog.querySelector("svg > g")!.getAttribute("transform");
+
+    act(() => {
+      store.remove(info.connectionId);
+      store.add({ ...info, connectionId: nextId });
+      store.setCurrentSchema(nextId, "audit");
+      rerender(view(nextId));
+    });
+    expect(card(dialog, "users")).toHaveAttribute("data-selected", "true");
+    expect(card(dialog, "users")).toHaveAttribute("transform", position);
+    expect(dialog.querySelector("svg > g")).toHaveAttribute("transform", viewPosition);
+    expect(fetch).toHaveBeenCalledWith(nextId, "public");
+    fireEvent.doubleClick(nameOf(dialog, "users"));
+    expect(open).not.toHaveBeenCalled();
+
+    await act(async () => finishReplacement(schema));
+    await waitFor(() => {
+      fireEvent.doubleClick(nameOf(dialog, "users"));
+      expect(open).toHaveBeenCalledWith({ name: "users", schema: "public" }, "table");
+    });
+    expect(card(dialog, "users")).toHaveAttribute("data-selected", "true");
+    expect(card(dialog, "users")).toHaveAttribute("transform", position);
+    expect(dialog.querySelector("svg > g")).toHaveAttribute("transform", viewPosition);
+  });
+
+  it("keeps a fallback diagram on its opening database when a switch finishes", async () => {
+    info = await ipc.connections.connect("p-local-pg");
+    const { connectionId, currentDatabase } = info;
+    const store = useConnectionsStore.getState();
+    store.add(info);
+    store.setCurrentSchema(connectionId, "public");
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const fetchDiagram = vi.spyOn(ipc.diagram, "schemaRelations");
+    vi.spyOn(nativeFeature, "supportsNativeFeatureWindows").mockReturnValue(true);
+    vi.spyOn(nativeFeature, "openNativeFeatureWindow").mockRejectedValue(
+      new Error("Could not start native Diagram"),
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    render(
+      <QueryClientProvider client={qc}>
+        <DiagramHost />
+      </QueryClientProvider>,
+    );
+    try {
+      act(() => openDiagram({ connectionId, schema: "public", tables: null }));
+      const dialog = await screen.findByRole("dialog");
+      await waitFor(() => expect(card(dialog, "posts")).toBeInTheDocument());
+      clickCard(dialog, "posts");
+      const search = within(dialog).getByRole("textbox", { name: "Search tables" });
+      fireEvent.change(search, { target: { value: "posts" } });
+
+      await act(async () =>
+        expect(switchDatabase(qc, connectionId, "postgres")).resolves.toBe(true),
+      );
+      expect(useConnectionsStore.getState().byId[connectionId]?.info.currentDatabase).toBe(
+        "postgres",
+      );
+      expect(search).toHaveValue("posts");
+      expect(card(dialog, "posts")).toHaveAttribute("data-selected", "true");
+      const refresh = within(dialog).getByRole("button", { name: "Refresh" });
+      fireEvent.click(refresh);
+      fireEvent.doubleClick(nameOf(dialog, "posts"));
+      expect(fetchDiagram).toHaveBeenCalledExactlyOnceWith(connectionId, "public");
+      expect(useTabsStore.getState().tabs).toHaveLength(0);
+      expect(refresh).toBeDisabled();
+      expect(within(dialog).getByText(/Reopen the diagram/)).toBeVisible();
+
+      await act(async () =>
+        expect(switchDatabase(qc, connectionId, currentDatabase!)).resolves.toBe(true),
+      );
+      expect(within(dialog).getByRole("button", { name: "Refresh" })).toBeDisabled();
+      act(() => openDiagram({ connectionId, schema: "public", tables: null }));
+      const reopened = await screen.findByRole("dialog");
+      await waitFor(() => expect(card(reopened, "posts")).toBeInTheDocument());
+      expect(within(reopened).getByRole("button", { name: "Refresh" })).toBeEnabled();
+      fireEvent.doubleClick(nameOf(reopened, "posts"));
+      expect(useTabsStore.getState().tabs.filter(isTableTab)).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it.each(["match", "different database", "old session", "blocked draft"] as const)(
+    "validates the session, database and draft before approving a native table open (%s)",
+    async (result) => {
+      vi.spyOn(nativeFeature, "supportsNativeFeatureWindows").mockReturnValue(true);
+      let resolve!: (result: unknown) => void;
+      const reply = new Promise<unknown>((done) => (resolve = done));
+      const show = vi.spyOn(nativeFeature, "openNativeFeatureWindow").mockReturnValueOnce(reply);
+      info = await ipc.connections.connect("p-local-pg");
+      const store = useConnectionsStore.getState();
+      store.add(info);
+      const stage = vi.fn(() => false);
+      const sourceTab =
+        result === "blocked draft"
+          ? useTabsStore
+              .getState()
+              .openTable(info.connectionId, { schema: "public", name: "users" })
+          : null;
+      const stop = sourceTab
+        ? registerWindowWork(() => [
+            { id: "draft", title: "Unfinished edit", count: 1, tabId: sourceTab, stage },
+          ])
+        : undefined;
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <DiagramHost />
+        </QueryClientProvider>,
+      );
+      try {
+        act(() => openDiagram({ connectionId: info.connectionId, schema: "public", tables: null }));
+        await waitFor(() => expect(show).toHaveBeenCalledOnce());
+        if (result === "different database")
+          act(() => store.setInfo({ ...info, currentDatabase: "archive" }));
+        const handle = show.mock.calls[0]![2]!;
+        const message = {
+          kind: "open-table",
+          connectionId: result === "old session" ? "old-id" : info.connectionId,
+          database: info.currentDatabase,
+          schema: "public",
+          name: "posts",
+          view: "table",
+        };
+        await act(async () => expect(handle(message)).resolves.toBe(result === "match"));
+        expect(useDiagramStore.getState().request).not.toBeNull();
+        expect(show).toHaveBeenCalledOnce();
+
+        if (sourceTab) {
+          expect(stage).toHaveBeenCalledOnce();
+          expect(useTabsStore.getState().activeId).toBe(sourceTab);
+          expect(useTabsStore.getState().tabs).toHaveLength(1);
+          stage.mockReturnValue(true);
+          await act(async () => expect(handle(message)).resolves.toBe(true));
+          expect(stage).toHaveBeenCalledTimes(2);
+        }
+        const tabs = useTabsStore.getState().tabs.filter(isTableTab);
+        expect(tabs.filter((tab) => tab.table.name === "posts")).toHaveLength(
+          result === "match" || sourceTab ? 1 : 0,
+        );
+        await act(async () => resolve(null));
+        expect(useDiagramStore.getState().request).toBeNull();
+      } finally {
+        stop?.();
+      }
+    },
+  );
 
   it("highlights a selected table's relations and dims the rest", async () => {
     const { dialog } = await setup();
@@ -195,6 +483,149 @@ describe("Diagram", () => {
     expect(toast.dismiss).toHaveBeenCalledWith("layout-toast");
   });
 
+  it.each(["cancelled pointer", "closed diagram"] as const)(
+    "keeps the saved layout when a card drag ends with a %s",
+    async (ending) => {
+      const { dialog } = await setup();
+      const original = card(dialog, "users")!.getAttribute("transform");
+      const key = positionsKey(info.profileId, info.currentDatabase, "public");
+      fireEvent.pointerDown(card(dialog, "users")!, { button: 0, clientX: 100, clientY: 100 });
+      fireEvent.pointerMove(window, { clientX: 160, clientY: 130 });
+      expect(card(dialog, "users")).not.toHaveAttribute("transform", original);
+
+      if (ending === "closed diagram") {
+        fireEvent.keyDown(canvas(), { key: "Escape" });
+        expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+        fireEvent.pointerUp(window, { clientX: 160, clientY: 130 });
+      } else {
+        fireEvent.pointerCancel(window);
+      }
+      await act(async () => {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      });
+      expect(localStorage.getItem(key)).toBeNull();
+
+      if (ending === "closed diagram")
+        act(() => openDiagram({ connectionId: info.connectionId, schema: "public", tables: null }));
+      const current = await screen.findByRole("dialog");
+      await waitFor(() => expect(card(current, "users")).toHaveAttribute("transform", original));
+    },
+  );
+
+  it.each(["window blur", "lost mouse release", "a new press after a lost release"] as const)(
+    "cancels a card drag after %s and accepts the next drag",
+    async (interruption) => {
+      const { dialog } = await setup();
+      const users = card(dialog, "users")!;
+      const original = users.getAttribute("transform");
+      const key = positionsKey(info.profileId, info.currentDatabase, "public");
+      const mouse = { pointerId: 1, pointerType: "mouse" };
+      fireEvent.pointerDown(users, { ...mouse, button: 0, buttons: 1, clientX: 100, clientY: 100 });
+      fireEvent.pointerMove(window, { ...mouse, buttons: 1, clientX: 160, clientY: 130 });
+      expect(users).not.toHaveAttribute("transform", original);
+
+      if (interruption === "window blur") {
+        fireEvent.blur(window);
+        expect(users).toHaveAttribute("transform", original);
+        fireEvent.focus(window);
+      }
+      if (interruption === "a new press after a lost release") {
+        fireEvent.pointerDown(users, {
+          ...mouse,
+          button: 0,
+          buttons: 1,
+          clientX: 100,
+          clientY: 100,
+        });
+      } else {
+        fireEvent.pointerMove(window, { ...mouse, buttons: 0, clientX: 220, clientY: 170 });
+        fireEvent.pointerUp(window, {
+          ...mouse,
+          button: 0,
+          buttons: 0,
+          clientX: 220,
+          clientY: 170,
+        });
+      }
+      expect(users).toHaveAttribute("transform", original);
+      expect(localStorage.getItem(key)).toBeNull();
+
+      if (interruption !== "a new press after a lost release") {
+        fireEvent.pointerDown(users, {
+          ...mouse,
+          button: 0,
+          buttons: 1,
+          clientX: 100,
+          clientY: 100,
+        });
+      }
+      fireEvent.pointerMove(window, { ...mouse, buttons: 1, clientX: 125, clientY: 110 });
+      fireEvent.pointerUp(window, { ...mouse, button: 0, buttons: 0, clientX: 125, clientY: 110 });
+      const [, x, y] = original!.match(/translate\((-?[\d.]+) (-?[\d.]+)\)/)!.map(Number);
+      expect(users).toHaveAttribute("transform", `translate(${x! + 25} ${y! + 10})`);
+      expect(JSON.parse(localStorage.getItem(key) ?? "{}").users).toEqual({
+        x: x! + 25,
+        y: y! + 10,
+      });
+    },
+  );
+
+  it("ignores another pointer during a middle-button pan", async () => {
+    const { dialog } = await setup();
+    const scene = dialog.querySelector("svg > g");
+    const users = card(dialog, "users")!;
+    const original = users.getAttribute("transform");
+    const mouse = { pointerId: 1, pointerType: "mouse" };
+    const otherPointer = { pointerId: 2, pointerType: "touch" };
+    fireEvent.pointerDown(canvas(), { ...mouse, button: 1, buttons: 4, clientX: 10, clientY: 10 });
+    fireEvent.pointerMove(window, { ...mouse, buttons: 4, clientX: 25, clientY: 30 });
+    expect(scene).toHaveAttribute("transform", "translate(15 20) scale(1)");
+
+    fireEvent.pointerDown(users, {
+      ...otherPointer,
+      button: 0,
+      buttons: 1,
+      clientX: 20,
+      clientY: 20,
+    });
+    fireEvent.pointerMove(window, { ...otherPointer, buttons: 1, clientX: 70, clientY: 90 });
+    fireEvent.pointerCancel(window, otherPointer);
+    fireEvent.pointerUp(window, { ...otherPointer, buttons: 0 });
+    expect(scene).toHaveAttribute("transform", "translate(15 20) scale(1)");
+    fireEvent.pointerMove(window, { ...mouse, buttons: 4, clientX: 40, clientY: 50 });
+    fireEvent.pointerUp(window, { ...mouse, button: 1, buttons: 0, clientX: 40, clientY: 50 });
+    expect(scene).toHaveAttribute("transform", "translate(30 40) scale(1)");
+    expect(users).toHaveAttribute("transform", original);
+  });
+
+  it("saves the completed drop without persisting movement in the following drag", async () => {
+    const { dialog } = await setup();
+    const key = positionsKey(info.profileId, info.currentDatabase, "public");
+    const position = (name: string) => {
+      const transform = card(dialog, name)!.getAttribute("transform")!;
+      const [, x, y] = transform.match(/translate\((-?[\d.]+) (-?[\d.]+)\)/)!.map(Number);
+      return { x, y };
+    };
+    const tagsBefore = position("tags");
+    fireEvent.pointerDown(card(dialog, "users")!, { button: 0, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(window, { clientX: 160, clientY: 130 });
+    fireEvent.pointerUp(window, { clientX: 160, clientY: 130 });
+    const usersDropped = position("users");
+
+    fireEvent.pointerDown(card(dialog, "tags")!, { button: 0, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(window, { clientX: 120, clientY: 125 });
+    expect(position("tags")).not.toEqual(tagsBefore);
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    expect(JSON.parse(localStorage.getItem(key) ?? "{}")).toMatchObject({
+      users: usersDropped,
+      tags: tagsBefore,
+    });
+    fireEvent.pointerCancel(window);
+    expect(position("tags")).toEqual(tagsBefore);
+  });
+
   it("pans with the background and the arrow keys, zooms with ⌘+ / ⌘− / ⌘0", async () => {
     const { dialog } = await setup();
     const viewport = () => dialog.querySelector("svg > g")!.getAttribute("transform");
@@ -215,6 +646,35 @@ describe("Diagram", () => {
     expect(within(dialog).getByText("100%")).toBeInTheDocument();
   });
 
+  it("measures the portalled canvas and fits again after it is panned", async () => {
+    const getBounds = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.getAttribute("aria-label") === "Diagram canvas"
+        ? DOMRect.fromRect({ width: 760, height: 530 })
+        : getBounds.call(this);
+    });
+    const { dialog } = await setup();
+    const scene = dialog.querySelector("svg > g")!;
+    await waitFor(() => expect(scene).not.toHaveAttribute("transform", "translate(0 0) scale(1)"));
+    const initialFit = scene.getAttribute("transform");
+
+    fireEvent.keyDown(canvas(), { key: "ArrowRight" });
+    expect(scene).not.toHaveAttribute("transform", initialFit);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Fit" }));
+    expect(scene).toHaveAttribute("transform", initialFit);
+  });
+
+  it("pans and zooms by wheel on the mounted canvas", async () => {
+    const { dialog } = await setup();
+    const scene = dialog.querySelector("svg > g");
+    fireEvent.wheel(canvas(), { deltaX: 15, deltaY: 20 });
+    expect(scene).toHaveAttribute("transform", "translate(-15 -20) scale(1)");
+    fireEvent.wheel(canvas(), { deltaY: -30, ctrlKey: true, clientX: 100, clientY: 100 });
+    expect(within(dialog).getByText("135%")).toBeVisible();
+  });
+
   it("⌘F searches, ⌘A selects everything, ⎋ closes", async () => {
     const user = userEvent.setup();
     const { dialog } = await setup();
@@ -232,6 +692,8 @@ describe("Diagram", () => {
     // ⎋ in the search clears it first.
     await user.keyboard("{Escape}");
     expect(search).toHaveValue("");
+    expect(canvas()).toHaveFocus();
+    expect(fireEvent.keyDown(canvas(), { key: "Escape", repeat: true })).toBe(false);
     expect(screen.getByRole("dialog")).toBeInTheDocument();
 
     fireEvent.keyDown(canvas(), { key: "a", metaKey: true });

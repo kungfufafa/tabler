@@ -13,6 +13,7 @@ import type { SessionCaps } from "../../../bindings/SessionCaps";
 import type { StagedChange } from "../../../bindings/StagedChange";
 import type { TableRef } from "../../../bindings/TableRef";
 import type { Value } from "../../../bindings/Value";
+import { DYNAMODB_ATTRIBUTE_VALUE, DYNAMODB_JSON } from "@/features/documents/formats";
 import { mockError } from "../../transport";
 import type { MockSession } from "../types";
 import { runConsole } from "./console";
@@ -29,6 +30,7 @@ import {
   requestText,
   same,
   tableMeta,
+  valueOf,
 } from "./model";
 
 /**
@@ -396,9 +398,26 @@ interface Write {
   text: string;
 }
 
-function checkValues(values: Record<string, Value>): void {
-  for (const v of Object.values(values))
-    if (v.t === "default") mockError("INVALID_INPUT", "DynamoDB has no default values");
+function writeValues(values: Record<string, Value>): Item {
+  return Object.fromEntries(
+    Object.entries(values).map(([name, value]) => {
+      if (value.t === "default") mockError("INVALID_INPUT", "DynamoDB has no default values");
+      if (value.t !== "other" || value.v.ty !== DYNAMODB_ATTRIBUTE_VALUE) return [name, value];
+      const input = DYNAMODB_JSON.read(`{"value":${value.v.text}}`, {});
+      if ("error" in input)
+        mockError("INVALID_INPUT", `${name}: not a valid DynamoDB AttributeValue`);
+      let data: unknown;
+      try {
+        data = JSON.parse(value.v.text);
+      } catch {
+        mockError("INVALID_INPUT", `${name}: not a valid DynamoDB AttributeValue`);
+      }
+      const decoded = valueOf(data);
+      if (decoded === null)
+        mockError("INVALID_INPUT", `${name}: not a valid DynamoDB AttributeValue`);
+      return [name, decoded];
+    }),
+  );
 }
 
 /** The writes of the staged changes (`sqlgen::native::dynamo::plan_changes`), with their text. */
@@ -409,9 +428,8 @@ function plan(t: Table, changes: readonly StagedChange[]): Write[] {
     requestText(action, { TableName: t.name, ...body });
   changes.forEach((ch, i) => {
     if (ch.op === "insert") {
-      checkValues(ch.values);
       const item: Item = Object.fromEntries(
-        Object.entries(ch.values).filter(([, v]) => !isMissing(v)),
+        Object.entries(writeValues(ch.values)).filter(([, v]) => !isMissing(v)),
       );
       for (const k of [keys.hash, keys.range])
         if (k && typeOf(item[k.name] ?? MISSING) !== k.type)
@@ -444,10 +462,9 @@ function plan(t: Table, changes: readonly StagedChange[]): Write[] {
       });
       return;
     }
-    checkValues(ch.changes);
     const newKey = { ...key };
     const sets: Item = {};
-    for (const [name, v] of Object.entries(ch.changes)) {
+    for (const [name, v] of Object.entries(writeValues(ch.changes))) {
       const keyAttr = [keys.hash, keys.range].find((k) => k?.name === name);
       if (keyAttr) {
         if (typeOf(v) !== keyAttr.type)

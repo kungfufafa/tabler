@@ -1175,6 +1175,25 @@ fn refuse(column: &str, why: &str) -> AppError {
     AppError::InvalidInput(format!("{column}: {why}"))
 }
 
+/// A projected grid cell adds nothing when the duplicate already includes its full array.
+fn includes_array(doc: &Json, path: &str) -> bool {
+    let mut node = doc;
+    let mut parts = path.split('.').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return false;
+        }
+        let Some(value) = node.get(part) else {
+            return false;
+        };
+        if matches!(value, Json::Arr(_)) {
+            return true;
+        }
+        node = value;
+    }
+    false
+}
+
 /// Plans staged changes as `_bulk` actions. Updates and deletes name the row's index, `_id`,
 /// routing and its `if_seq_no` / `if_primary_term` from the row key, so a document changed
 /// since it was read is refused by the server (409) instead of overwritten.
@@ -1268,6 +1287,7 @@ pub fn plan_edits(t: &EditTarget<'_>, changes: &[StagedChange]) -> Result<EditPl
                     meta.push(("routing".to_string(), Json::str(r)));
                 }
                 let mut doc = Vec::new();
+                let mut projected = Vec::new();
                 for (column, v) in vals {
                     if catalog::META_COLUMNS.contains(&column.as_str())
                         || values::is_missing(v)
@@ -1275,8 +1295,21 @@ pub fn plan_edits(t: &EditTarget<'_>, changes: &[StagedChange]) -> Result<EditPl
                     {
                         continue;
                     }
+                    if values::is_array_projection(v) {
+                        projected.push(column);
+                        continue;
+                    }
                     let es_type = values::es_type_of(t.fields, column);
                     insert_path(&mut doc, column, values::to_json(v, column, es_type)?)?;
+                }
+                let doc = Json::Obj(doc);
+                for column in projected {
+                    if !includes_array(&doc, column) {
+                        return Err(refuse(
+                            column,
+                            "include the complete array when duplicating",
+                        ));
+                    }
                 }
                 // `create` never overwrites; without an id, older servers need `index`.
                 let verb = if has_id || t.features.create_without_id {
@@ -1288,7 +1321,7 @@ pub fn plan_edits(t: &EditTarget<'_>, changes: &[StagedChange]) -> Result<EditPl
                     change: i,
                     kind: OpKind::Insert,
                     action: Json::obj([(verb, Json::Obj(meta))]),
-                    source: Some(Json::Obj(doc)),
+                    source: Some(doc),
                 }
             }
         };

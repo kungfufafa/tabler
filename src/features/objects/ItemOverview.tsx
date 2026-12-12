@@ -5,10 +5,11 @@ import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { toast } from "sonner";
 import { TableIcon } from "@/components/TypeIcon";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { blockWhileChangingEncoding } from "@/features/connections/sessionChange";
 import { sessionKind } from "@/features/drivers/catalog";
 import { NotAvailable } from "@/features/drivers/NotAvailable";
+import { READ_ONLY_MESSAGE } from "@/features/safety/guard";
 import { invalidateSchema } from "@/features/structure/invalidate";
 import { registerToolTab, type ToolTabProps } from "@/features/tabs/toolTabs";
 import { KIND_LABEL } from "@/features/structure/tableActions";
@@ -16,7 +17,7 @@ import { connectionDialect } from "@/lib/caps";
 import { formatCount } from "@/lib/format/time";
 import type { Dialect, OverviewItem } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
-import { useConnectionsStore } from "@/stores/connections";
+import { sameConnectionTarget, useConnectionsStore } from "@/stores/connections";
 import { useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { guardedApply } from "./apply";
@@ -32,16 +33,12 @@ import {
 } from "./overview";
 import { useOverview } from "./queries";
 import { compileSearch } from "./search";
-import {
-  OVERVIEW_TOOL,
-  overviewParams,
-  overviewTitle,
-  type OverviewParams,
-  type OverviewRequest,
-} from "./store";
+import { OVERVIEW_TOOL, overviewParams, overviewTitle, type OverviewParams } from "./store";
 
 /** The sort survives closing and reopening (and refreshing) the overview. */
 let lastSort: OverviewSort = DEFAULT_OVERVIEW_SORT;
+// The tab retains its params while a table is active, so its filter can follow it back into view.
+const overviewFilters = new WeakMap<OverviewParams, string>();
 
 function cellText(item: OverviewItem, col: OverviewColumnDef): string {
   switch (col.id) {
@@ -71,7 +68,9 @@ function CommentCell({
   const [saving, setSaving] = useState(false);
   const done = useRef(false);
   const commit = async () => {
-    if (draft === null || saving) return;
+    if (draft === null || done.current) return;
+    // Enter and the blur that follows share one attempt.
+    done.current = true;
     if (draft === (item.comment ?? "")) {
       setDraft(null);
       return;
@@ -80,6 +79,7 @@ function CommentCell({
     const ok = await onSave(draft);
     setSaving(false);
     if (ok) setDraft(null);
+    else done.current = false;
   };
   if (!editable) return <span className="text-muted-foreground truncate">{item.comment}</span>;
   if (draft === null)
@@ -100,9 +100,9 @@ function CommentCell({
     );
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     e.stopPropagation();
+    if (done.current || e.nativeEvent.isComposing) return;
     if (e.key === "Enter") {
       e.preventDefault();
-      done.current = true;
       void commit();
     } else if (e.key === "Escape") {
       e.preventDefault();
@@ -119,9 +119,7 @@ function CommentCell({
         disabled={saving}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={onKeyDown}
-        onBlur={() => {
-          if (!done.current) void commit();
-        }}
+        onBlur={() => void commit()}
         onDoubleClick={(e) => e.stopPropagation()}
         className="h-6 rounded-md px-1 text-xs md:text-xs"
       />
@@ -131,27 +129,28 @@ function CommentCell({
 
 /**
  * Item Overview (spec §11.2): every table and view of a schema with its statistics, sortable by
- * any column. The comment is editable; double-clicking a row opens the item. The body of the
+ * any column. The comment is editable. Enter or double-click opens the item. The body of the
  * overview tab (and of the dialog kept for callers that still show one).
  */
 export function ItemOverviewView({
   connectionId,
   dialect,
-  schema,
+  params,
   onOpened,
-  layout = "tab",
 }: {
   connectionId: string;
   dialect: Dialect;
-  schema: string;
+  params: OverviewParams;
   /** After a double-click opened an item (the dialog closes). */
   onOpened?: () => void;
-  layout?: "tab" | "dialog";
 }) {
   const qc = useQueryClient();
+  const { schema } = params;
   const overview = useOverview(connectionId, schema);
+  const [source] = useState(() => useConnectionsStore.getState().byId[connectionId]);
+  const readOnly = useConnectionsStore((s) => s.byId[connectionId]?.info.readOnly ?? true);
   const [sort, setSortState] = useState<OverviewSort>(lastSort);
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useState(() => overviewFilters.get(params) ?? "");
   const columns = overviewColumns(dialect);
   const rows = useMemo(() => {
     const matches = compileSearch(filter);
@@ -167,19 +166,38 @@ export function ItemOverviewView({
   };
 
   const open = (item: OverviewItem) => {
-    useTabsStore
+    const tab = useTabsStore
       .getState()
-      .openTable(connectionId, { schema: item.schema, name: item.name }, "table");
+      .navigateTable(connectionId, { schema: item.schema, name: item.name }, "table");
+    if (!tab) return;
     useUiStore.getState().setView("workspace");
     onOpened?.();
   };
 
   const saveComment = async (item: OverviewItem, comment: string): Promise<boolean> => {
-    const outcome = await guardedApply(qc, connectionId, {
-      op: "setComment",
-      target: { table: { schema: item.schema, name: item.name }, kind: item.kind },
-      comment: comment.trim() === "" ? null : comment,
-    });
+    if (blockWhileChangingEncoding(connectionId)) return false;
+    const current = useConnectionsStore.getState().byId[connectionId];
+    if (current?.info.readOnly) {
+      toast.error(READ_ONLY_MESSAGE, {
+        description: "Turn off Read-only in Edit Connection… to change the comment.",
+      });
+      return false;
+    }
+    // A writable session can use the opening table only while it still matches the same target.
+    const editSource =
+      source && !source.switchingDatabase && sameConnectionTarget(source, current)
+        ? current
+        : source;
+    const outcome = await guardedApply(
+      qc,
+      connectionId,
+      {
+        op: "setComment",
+        target: { table: { schema: item.schema, name: item.name }, kind: item.kind },
+        comment: comment.trim() === "" ? null : comment,
+      },
+      editSource,
+    );
     if (outcome.status === "cancelled") return false;
     if (outcome.status === "failed") {
       toast.error(`Could not change the comment of ${item.name}`, {
@@ -191,12 +209,6 @@ export function ItemOverviewView({
     return true;
   };
 
-  const title =
-    layout === "dialog" ? (
-      <DialogTitle className="text-sm">Item Overview</DialogTitle>
-    ) : (
-      <h2 className="text-sm font-medium">Item Overview</h2>
-    );
   const summary = (
     <>
       <span className="font-mono">{schema}</span> ·{" "}
@@ -204,24 +216,21 @@ export function ItemOverviewView({
     </>
   );
   return (
-    <div
-      data-slot="item-overview"
-      className={cn("flex min-h-0 flex-1 flex-col gap-3", layout === "tab" && "h-full p-3")}
-    >
+    <div data-slot="item-overview" className="flex h-full min-h-0 flex-1 flex-col gap-3 p-3">
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          {title}
-          {layout === "dialog" ? (
-            <DialogDescription className="text-xs">{summary}</DialogDescription>
-          ) : (
-            <p className="text-muted-foreground text-xs">{summary}</p>
-          )}
+          <h2 className="text-sm font-medium">Item Overview</h2>
+          <p className="text-muted-foreground text-xs">{summary}</p>
         </div>
         <Input
           aria-label="Filter items"
           placeholder="Filter"
           value={filter}
-          onChange={(e) => setFilter(e.target.value)}
+          onChange={(e) => {
+            const next = e.target.value;
+            overviewFilters.set(params, next);
+            setFilter(next);
+          }}
           className="h-7 w-48 rounded-md text-xs md:text-xs"
         />
         <Button
@@ -231,7 +240,6 @@ export function ItemOverviewView({
           title="Refresh"
           onClick={() => void overview.refetch()}
           disabled={overview.isFetching}
-          className={cn(layout === "dialog" && "mr-6")}
         >
           <RefreshCw />
         </Button>
@@ -282,8 +290,25 @@ export function ItemOverviewView({
               {rows.map((item) => (
                 <tr
                   key={`${item.schema ?? ""}.${item.name}`}
+                  tabIndex={0}
+                  aria-keyshortcuts="Enter"
                   onDoubleClick={() => open(item)}
-                  className="border-gridline hover:bg-row-hover h-7 border-b"
+                  onKeyDown={(e) => {
+                    if (
+                      e.target !== e.currentTarget ||
+                      e.key !== "Enter" ||
+                      e.repeat ||
+                      e.nativeEvent.isComposing ||
+                      e.altKey ||
+                      e.ctrlKey ||
+                      e.metaKey ||
+                      e.shiftKey
+                    )
+                      return;
+                    e.preventDefault();
+                    open(item);
+                  }}
+                  className="border-gridline hover:bg-row-hover focus-visible:outline-ring h-7 border-b focus-visible:outline-2 focus-visible:-outline-offset-2"
                 >
                   {columns.map((c) => (
                     <td
@@ -302,7 +327,7 @@ export function ItemOverviewView({
                       ) : c.id === "comment" ? (
                         <CommentCell
                           item={item}
-                          editable={commentEditable(dialect, item)}
+                          editable={!readOnly && commentEditable(dialect, item)}
                           onSave={(comment) => saveComment(item, comment)}
                         />
                       ) : (
@@ -334,32 +359,10 @@ export function ItemOverviewView({
         )}
       </div>
       <p className="text-muted-foreground text-xs">
-        Estimates come from the server's statistics. Double-click a row to open it.
+        Estimates come from the server's statistics. Press Enter on a row or double-click it to open
+        the item.
       </p>
     </div>
-  );
-}
-
-/** The overview as a dialog (kept for `ObjectsHost`; the app opens the tab). */
-export function ItemOverviewDialog({
-  request,
-  onClose,
-}: {
-  request: OverviewRequest;
-  onClose: () => void;
-}) {
-  return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="flex h-[min(80dvh,calc(100dvh-4rem))] flex-col sm:max-w-[min(72rem,calc(100%-2rem))]">
-        <ItemOverviewView
-          connectionId={request.connectionId}
-          dialect={request.dialect}
-          schema={request.schema}
-          onOpened={onClose}
-          layout="dialog"
-        />
-      </DialogContent>
-    </Dialog>
   );
 }
 
@@ -372,10 +375,10 @@ export function ItemOverviewTab({ tab, params }: ToolTabProps<OverviewParams>) {
   if (!dialect) return <NotAvailable kind={sessionKind(info)} what="Item Overview" />;
   return (
     <ItemOverviewView
-      key={`${tab.connectionId}:${params.schema}`}
+      key={tab.id}
       connectionId={tab.connectionId}
       dialect={dialect}
-      schema={params.schema}
+      params={params}
     />
   );
 }

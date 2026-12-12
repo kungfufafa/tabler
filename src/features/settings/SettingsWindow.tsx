@@ -1,14 +1,29 @@
 import { X } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type RefObject,
+} from "react";
 import { flushSync } from "react-dom";
 import { flushThemes } from "@/features/appearance/themesStore";
+import { NativePromptOwner } from "@/features/dialogs/nativePromptOwner";
 import { useAction } from "@/features/palette/actions";
-import { ipc, isTauri } from "@/lib/ipc";
-import { listenEvent, listenWindowEvent } from "@/lib/ipc/events";
-import { windowsChrome } from "@/lib/platform";
+import { ipc, isTauri, toIpcError } from "@/lib/ipc";
+import { listenWindowEvent, type SettingsSectionUpdate } from "@/lib/ipc/events";
+import { capturePickerFocus } from "@/lib/pickerFocus";
+import { isWindows, windowsChrome } from "@/lib/platform";
 import { flushPrefs } from "@/stores/prefs";
 import { SETTINGS_DRAG_ATTR, SettingsPanel, type SettingsKeys } from "./SettingsPanel";
-import { isSettingsSection, useSettingsDialog } from "./store";
+import {
+  isSettingsSection,
+  SETTINGS_LOCAL_SHORTCUTS,
+  useSettingsDialog,
+  type SettingsSection,
+} from "./store";
 
 async function currentWindow() {
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -26,71 +41,199 @@ function activeSectionTrigger(): HTMLElement | null {
 const SECTION_WAIT_MS = 400;
 
 /** Writes what waits to be saved (preferences, custom themes): the window is going away. */
-async function flushSettings(): Promise<void> {
-  await Promise.allSettled([flushPrefs(), flushThemes()]);
+async function flushSettings(): Promise<boolean> {
+  // The native webview can be destroyed with a field still focused. Commit its edit first,
+  // because neither blur nor React's unmount cleanup is guaranteed during native destruction.
+  const active = document.activeElement;
+  const field = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
+  const restoreFocus = field ? capturePickerFocus(active) : undefined;
+  if (field) active.blur();
+  const writes = await Promise.allSettled([flushPrefs(), flushThemes()]);
+  const saved = writes.every((write) => write.status === "fulfilled" && write.value);
+  if (!saved) restoreFocus?.();
+  return saved;
 }
 
-/** ⌘W and the close button: closes the Settings window (its close request flushes first). */
-function closeSettingsWindow(): void {
-  if (!isTauri()) return;
-  void currentWindow()
-    .then((w) => w.close())
-    .catch((e: unknown) => console.warn("[settings] could not close the window", e));
+interface SettingsCloseRequest {
+  quit: string | null;
+  manual: boolean;
+  write: { pending: boolean; result: Promise<boolean> };
+  dispatchingClose: boolean;
 }
 
-/** ⌘, in the Settings window: it is already there. */
-const stayHere = () => undefined;
+type CloseRevision = number | null | undefined;
+type CloseRevisionAtIntent = CloseRevision | Promise<CloseRevision>;
+
+interface PostedSettingsClose {
+  revision: CloseRevisionAtIntent;
+  superseded: boolean;
+}
+
+interface SettingsLifecycle {
+  close: SettingsCloseRequest | null;
+  postedClose: PostedSettingsClose | null;
+  revision: number | undefined;
+  startupRevision: Promise<CloseRevision> | undefined;
+  acceptActivation: ((update: SettingsSectionUpdate, live: boolean) => CloseRevision) | null;
+}
+
+function keepSettingsOpen(lifecycle: SettingsLifecycle): void {
+  if (lifecycle.postedClose) lifecycle.postedClose.superseded = true;
+  const request = lifecycle.close;
+  if (request?.manual && request.quit === null && !request.dispatchingClose) lifecycle.close = null;
+}
 
 /**
  * Takes the section the window was opened on (parked by the backend) and follows the ones asked
  * for later (`settings:section`). Resolves `ready` once the first answer is in (or after a short
  * wait), so the window shows on the right section.
  */
-function useRequestedSection(): boolean {
+function useRequestedSection(lifecycleRef: RefObject<SettingsLifecycle>) {
   const [ready, setReady] = useState(false);
+  const initialTake = useRef<Promise<SettingsSectionUpdate> | null>(null);
+  const nativePrompts = useRef(0);
+  const retrySection = useRef<(() => void) | null>(null);
+  const trackPrompt = useCallback(() => {
+    nativePrompts.current++;
+    return () => {
+      nativePrompts.current--;
+      retrySection.current?.();
+    };
+  }, []);
   useEffect(() => {
+    const lifecycle = lifecycleRef.current;
     let gone = false;
     let unlisten: (() => void) | undefined;
-    const show = (section: unknown) => {
-      if (!isSettingsSection(section)) return;
-      // Taken once, so applied even by a run already cleaned up (React StrictMode runs effects
-      // twice: the first run's take empties the parked section): only the store changes then.
-      if (gone) {
-        useSettingsDialog.getState().setSection(section);
-        return;
-      }
+    let newerSection = false;
+    let locallyChanged = false;
+    let applyingSection = false;
+    let lastSectionRevision = 0;
+    let pending: SettingsSection | null = null;
+    let frame: number | null = null;
+    const show = (section: SettingsSection, focusTab = false) => {
       const active = document.activeElement;
       const onList = !active || active === document.body || active === activeSectionTrigger();
-      flushSync(() => useSettingsDialog.getState().setSection(section));
-      // The focus follows from the list (not from a field the user is typing in).
-      if (onList) activeSectionTrigger()?.focus();
-    };
-    const timer = setTimeout(() => setReady(true), SECTION_WAIT_MS);
-    void (async () => {
+      applyingSection = true;
       try {
-        const off = await listenWindowEvent("settings:section", show);
+        flushSync(() => useSettingsDialog.getState().setSection(section));
+      } finally {
+        applyingSection = false;
+      }
+      // The focus follows from the list (not from a field the user is typing in).
+      if (onList || focusTab) activeSectionTrigger()?.focus();
+    };
+    const hasChild = () =>
+      nativePrompts.current > 0 || document.querySelector("[role='dialog'], [role='alertdialog']");
+    const retry = () => {
+      if (pending === null || frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        if (gone || pending === null || hasChild()) return;
+        const section = pending;
+        pending = null;
+        observer.disconnect();
+        show(section, true);
+      });
+    };
+    const observer = new MutationObserver(retry);
+    retrySection.current = retry;
+    const clearPending = () => {
+      pending = null;
+      observer.disconnect();
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = null;
+    };
+    // A local change supersedes an earlier request that still waits for a child or for startup.
+    const stopTrackingSection = useSettingsDialog.subscribe((next, previous) => {
+      if (next.section === previous.section) return;
+      newerSection = true;
+      if (!applyingSection) {
+        locallyChanged = true;
+        lastSectionRevision = Math.max(lastSectionRevision, lifecycle.revision ?? 0);
+      }
+      clearPending();
+    });
+    const request = (section: SettingsSection) => {
+      clearPending();
+      if (section === useSettingsDialog.getState().section) return;
+      if (!hasChild()) {
+        show(section);
+        return;
+      }
+      pending = section;
+      observer.observe(document.body, { childList: true, subtree: true });
+    };
+    const acceptActivation = (update: SettingsSectionUpdate, live: boolean): CloseRevision => {
+      if (gone) return undefined;
+      if (update !== null && typeof update === "object") {
+        const { section, revision } = update;
+        if (!Number.isInteger(revision) || revision < 1 || revision > 0xffff_ffff) return undefined;
+        const previousRevision = lifecycle.revision;
+        if (previousRevision === undefined || revision > previousRevision) {
+          lifecycle.revision = revision;
+          if (live || previousRevision !== undefined) keepSettingsOpen(lifecycle);
+        }
+        // A no-section activation supersedes a close, while the last explicit section
+        // may still be in flight. A newer local section choice supersedes that as well.
+        if (!live && locallyChanged) lastSectionRevision = Math.max(lastSectionRevision, revision);
+        if (isSettingsSection(section) && revision > lastSectionRevision) {
+          lastSectionRevision = revision;
+          request(section);
+        }
+        return revision;
+      }
+      if (lifecycle.revision !== undefined) return lifecycle.revision;
+      if (live) {
+        if (update !== null && !isSettingsSection(update)) return undefined;
+        keepSettingsOpen(lifecycle);
+        if (update === null) return null;
+        newerSection = true;
+        request(update);
+      } else if (!newerSection && isSettingsSection(update)) {
+        request(update);
+      }
+      return null;
+    };
+    lifecycle.acceptActivation = acceptActivation;
+    const timer = setTimeout(() => setReady(true), SECTION_WAIT_MS);
+    lifecycle.startupRevision = (async (): Promise<CloseRevision> => {
+      try {
+        const off = await listenWindowEvent("settings:section", (section) => {
+          acceptActivation(section, true);
+        });
         if (gone) off();
         else unlisten = off;
       } catch (e) {
         console.warn("[settings] cannot follow the requested section", e);
       }
+      // The parked section can only be taken once. Let the live StrictMode effect consume it.
+      if (gone) return undefined;
       try {
-        show(await ipc.windows.takeSettingsSection());
+        initialTake.current ??= ipc.windows.takeSettingsSection();
+        return acceptActivation(await initialTake.current, false);
       } catch (e) {
         console.warn("[settings] could not read the requested section", e);
-      }
-      if (!gone) {
-        clearTimeout(timer);
-        setReady(true);
+        // Older preview builds have no revision to check.
+        if (toIpcError(e).message === "Command window_take_settings_section not found") return null;
+        return undefined;
+      } finally {
+        if (!gone) {
+          clearTimeout(timer);
+          setReady(true);
+        }
       }
     })();
     return () => {
       gone = true;
       clearTimeout(timer);
+      clearPending();
+      retrySection.current = null;
+      if (lifecycle.acceptActivation === acceptActivation) lifecycle.acceptActivation = null;
+      stopTrackingSection();
       unlisten?.();
     };
-  }, []);
-  return ready;
+  }, [lifecycleRef]);
+  return { ready, trackPrompt };
 }
 
 /**
@@ -117,56 +260,116 @@ function useReveal(ready: boolean): void {
 /**
  * Closing the window (its close button, ⌘W, Alt+F4, the title bar's) writes the preferences and
  * themes still waiting for their debounced save first: a change made just before closing is kept
- * and reaches the other windows. The listener holds the native close while it writes, then
- * destroys the window (`core:window:allow-destroy`): the Settings window has nothing to ask.
+ * and reaches the other windows. App Quit carries its attempt ID separately so a late request
+ * cannot close Settings after that quit was cancelled.
  */
-function useFlushOnClose(): void {
+function useFlushOnClose(lifecycleRef: RefObject<SettingsLifecycle>): void {
   useEffect(() => {
     if (!isTauri()) return;
+    const lifecycle = lifecycleRef.current;
     let gone = false;
-    let unlisten: (() => void) | undefined;
+    let acceptedQuit: string | null = null;
+    const unlisteners: (() => void)[] = [];
+    const keep = (off: () => void) => {
+      if (gone) off();
+      else unlisteners.push(off);
+    };
     void (async () => {
       const win = await currentWindow();
-      const off = await win.onCloseRequested(async (event) => {
-        event.preventDefault();
-        await flushSettings();
-        await win.destroy();
-      });
-      if (gone) off();
-      else unlisten = off;
+      if (gone) return;
+      const close = async (quit: string | null, expectedRevision?: CloseRevisionAtIntent) => {
+        if (gone) return;
+        try {
+          if (quit !== null) {
+            const current = await ipc.app.activeSettingsQuit();
+            if (gone || current !== quit || acceptedQuit === quit) return;
+            acceptedQuit = quit;
+          }
+          const previous = lifecycle.close;
+          if (quit === null && previous?.manual) return;
+
+          const previousWrite = previous?.write;
+          const write = previousWrite?.pending
+            ? previousWrite
+            : { pending: true, result: flushSettings() };
+          if (write !== previousWrite) {
+            const settled = () => {
+              write.pending = false;
+            };
+            void write.result.then(settled, settled);
+          }
+          const request: SettingsCloseRequest = {
+            quit: quit ?? previous?.quit ?? null,
+            manual: quit === null || previous?.manual === true,
+            write,
+            dispatchingClose: false,
+          };
+          lifecycle.close = request;
+          const isCurrent = () => !gone && lifecycle.close === request;
+          try {
+            const saved = await request.write.result;
+            if (!isCurrent()) return;
+            if (!saved) {
+              if (request.quit !== null) await ipc.windows.cancelQuit(request.quit);
+              return;
+            }
+            if (!request.manual && (await ipc.app.activeSettingsQuit()) !== request.quit) return;
+            if (!isCurrent()) return;
+            if (isWindows && request.manual && request.quit === null) {
+              const revision = await expectedRevision;
+              if (!isCurrent()) return;
+              if (revision === undefined)
+                throw new Error("The active Settings revision is unavailable.");
+              request.dispatchingClose = true;
+              try {
+                const activation =
+                  revision === null
+                    ? await ipc.windows.closeSettings()
+                    : await ipc.windows.closeSettings(revision);
+                if (activation) lifecycle.acceptActivation?.(activation, true);
+                return;
+              } catch (error) {
+                // A local preview may still be running a backend without the close command.
+                if (toIpcError(error).message !== "Command window_close_settings not found")
+                  throw error;
+                if (!isCurrent()) return;
+              }
+            }
+            request.dispatchingClose = true;
+            await win.destroy();
+          } finally {
+            if (lifecycle.close === request) lifecycle.close = null;
+          }
+        } catch (error) {
+          console.warn("[settings] could not close the window", error);
+        }
+      };
+      keep(
+        await win.onCloseRequested(async (event) => {
+          event.preventDefault();
+          const posted = lifecycle.postedClose;
+          lifecycle.postedClose = null;
+          if (posted?.superseded) return;
+          await close(
+            null,
+            posted ? posted.revision : (lifecycle.revision ?? lifecycle.startupRevision),
+          );
+        }),
+      );
+      if (gone) return;
+      keep(await listenWindowEvent("settings:quit-close", (quit) => void close(quit)));
+      if (gone) return;
+      // A Settings window still mounting may have missed the targeted event.
+      const quit = await ipc.app.activeSettingsQuit();
+      if (quit !== null) await close(quit);
     })().catch((e: unknown) => console.warn("[settings] cannot guard the close", e));
     return () => {
       gone = true;
-      unlisten?.();
+      lifecycle.close = null;
+      lifecycle.postedClose = null;
+      unlisteners.forEach((off) => off());
     };
-  }, []);
-}
-
-/**
- * A quit (the menu's Quit, ⌘Q, the Dock, an exit request) asks every window: Settings has nothing
- * unsaved, so it writes its pending saves and agrees at once. The quit does not wait for its
- * answer, but the backend closes it before exiting (`exit_after_settings`), and that close writes
- * the pending saves (`useFlushOnClose`); when it is the only window left its answer is what quits.
- */
-function useAnswerQuit(): void {
-  useEffect(() => {
-    let gone = false;
-    let unlisten: (() => void) | undefined;
-    void listenEvent("app:quit-requested", () => {
-      void (async () => {
-        await flushSettings();
-        await ipc.app.setUnsaved(false).catch(() => undefined);
-        await ipc.app.quit().catch(() => undefined);
-      })();
-    }).then((u) => {
-      if (gone) u();
-      else unlisten = u;
-    });
-    return () => {
-      gone = true;
-      unlisten?.();
-    };
-  }, []);
+  }, [lifecycleRef]);
 }
 
 /** Areas that start a window drag must not swallow clicks on the controls inside them. */
@@ -194,21 +397,48 @@ function startDragFrom(e: MouseEvent<HTMLDivElement>): void {
  * Windows: no native title bar, so it draws its close button and drags by its headers.
  */
 export function SettingsWindow() {
-  const ready = useRequestedSection();
+  const lifecycle = useRef<SettingsLifecycle>({
+    close: null,
+    postedClose: null,
+    revision: undefined,
+    startupRevision: undefined,
+    acceptActivation: null,
+  });
+  const { ready, trackPrompt } = useRequestedSection(lifecycle);
   const keysRef = useRef<SettingsKeys>(null);
   useReveal(ready);
-  useFlushOnClose();
-  useAnswerQuit();
-  useAction("settings.open", stayHere);
+  useFlushOnClose(lifecycle);
+  const stayOpen = useCallback(() => keepSettingsOpen(lifecycle.current), []);
+  const closeSettingsWindow = useCallback(() => {
+    const state = lifecycle.current;
+    if (!isTauri() || state.postedClose) return;
+    // The close-request event goes through the native queue. Snapshot the revision
+    // from this click or shortcut before another window's activation can arrive.
+    const posted = { revision: state.revision ?? state.startupRevision, superseded: false };
+    state.postedClose = posted;
+    void currentWindow()
+      .then((window) => window.close())
+      .catch((error: unknown) => {
+        if (state.postedClose === posted) state.postedClose = null;
+        console.warn("[settings] could not close the window", error);
+      });
+  }, []);
+  useAction("settings.open", stayOpen);
   useAction("tab.close", closeSettingsWindow);
   useEffect(() => {
     document.title = "Settings";
+    // This window also handles its navigation keys from the page and its portaled controls.
+    const page = document.documentElement;
+    page.dataset.localShortcuts = SETTINGS_LOCAL_SHORTCUTS;
     // Keys with nothing focused (after a click on empty space) still reach the panel: ⌘1…⌘9.
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target === document.body || e.target === document.documentElement) keysRef.current?.(e);
+      if (e.target === document.body || e.target === page) keysRef.current?.(e);
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      delete page.dataset.localShortcuts;
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
   const ownTitleBar = windowsChrome && isTauri();
 
@@ -218,11 +448,13 @@ export function SettingsWindow() {
       onMouseDown={ownTitleBar ? startDragFrom : undefined}
       onKeyDown={(e) => keysRef.current?.(e.nativeEvent)}
     >
-      <SettingsPanel
-        variant="window"
-        keysRef={keysRef}
-        title={<h1 className="px-2 pt-1 pb-1.5 text-sm font-medium">Settings</h1>}
-      />
+      <NativePromptOwner.Provider value={trackPrompt}>
+        <SettingsPanel
+          variant="window"
+          keysRef={keysRef}
+          title={<h1 className="px-2 pt-1 pb-1.5 text-sm font-medium">Settings</h1>}
+        />
+      </NativePromptOwner.Provider>
       {ownTitleBar && (
         <button
           type="button"

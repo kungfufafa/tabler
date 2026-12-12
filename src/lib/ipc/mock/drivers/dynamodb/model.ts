@@ -82,18 +82,29 @@ export function valueOf(a: unknown): Value | null {
   if (!entry || Object.keys(a).length !== 1) return null;
   const [tag, v] = entry;
   if (tag === "S" && typeof v === "string") return { t: "text", v };
-  if (tag === "N" && typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v))
-    return /^-?\d+$/.test(v)
+  if (tag === "N" && typeof v === "string" && /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(v))
+    return /^[+-]?\d+$/.test(v)
       ? Number.isSafeInteger(Number(v))
         ? { t: "int", v: Number(v) }
         : { t: "bigInt", v }
       : { t: "decimal", v };
+  if (tag === "B" && typeof v === "string") {
+    try {
+      const binary = atob(v.trim());
+      return { t: "bytes", v: { base64: btoa(binary), len: binary.length, truncated: false } };
+    } catch {
+      return null;
+    }
+  }
   if (tag === "BOOL" && typeof v === "boolean") return { t: "bool", v };
   if (tag === "NULL" && v === true) return { t: "null" };
   if ((tag === "M" || tag === "L") && typeof v === "object" && v !== null)
     return { t: "json", v: JSON.stringify(v) };
-  if (tag === "SS" && Array.isArray(v) && v.every((x) => typeof x === "string"))
-    return { t: "array", v: v.map((x: string) => ({ t: "text", v: x })) };
+  if ((tag === "SS" || tag === "NS" || tag === "BS") && Array.isArray(v)) {
+    const members = v.map((x: unknown) => valueOf({ [tag[0]!]: x }));
+    if (members.every((member): member is Value => member !== null))
+      return { t: "array", v: members };
+  }
   return null;
 }
 

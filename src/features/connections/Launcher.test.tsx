@@ -1,14 +1,21 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { usePaletteStore } from "@/features/palette/store";
+import {
+  checkAtLaunch,
+  checkForUpdates,
+  resetUpdaterStore,
+  useUpdaterStore,
+} from "@/features/updater/store";
 import { ipc, type ConnectionInfo } from "@/lib/ipc";
 import { DEMO_IMPORT_PATH, resetMockConnectionFiles } from "@/lib/ipc/mock/connections_io";
 import { SEED_PROFILES } from "@/lib/ipc/mock/fixtures";
 import { resetMockSettings } from "@/lib/ipc/mock/settings";
+import { resetMockUpdater, setMockUpdate } from "@/lib/ipc/mock/updater";
 import { isMac } from "@/lib/keys/combo";
 import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { WindowHost } from "@/features/tabs/WindowHost";
@@ -16,13 +23,23 @@ import { useConnectionsStore } from "@/stores/connections";
 import { useBackupStore } from "@/features/backup/store";
 import { useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
+import { useWindowShape } from "@/stores/windowShape";
 import { Launcher } from "./Launcher";
 import { ConnectionDialogHost } from "./ConnectionDialogHost";
 import { useConnectionsIo } from "./ioStore";
 import { useConnectionDialog, useLauncherPrefs } from "./store";
 
 vi.mock("sonner", () => ({
-  toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn(), message: vi.fn() }),
+  toast: Object.assign(vi.fn(), {
+    success: vi.fn(),
+    error: vi.fn(),
+    message: vi.fn(),
+    dismiss: vi.fn(),
+  }),
+}));
+vi.mock("@/app/titleBar", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/app/titleBar")>()),
+  ownTitleBar: true,
 }));
 
 function renderLauncher() {
@@ -87,6 +104,8 @@ beforeAll(async () => {
 describe("Launcher", () => {
   beforeEach(() => {
     resetMockSettings();
+    resetMockUpdater();
+    resetUpdaterStore();
     resetMockConnectionFiles();
     useConnectionsIo.setState({ exportScope: null, importPath: null, groupDialog: null });
     useLauncherPrefs.setState({ sortBy: "manual" });
@@ -94,7 +113,15 @@ describe("Launcher", () => {
     useTabsStore.setState({ tabs: [], activeId: null, closed: [], closeRequest: null });
     usePaletteStore.setState({ connecting: [] });
     useUiStore.setState({ view: "launcher" });
-    useConnectionDialog.setState({ open: false, profile: null, prefill: null, urlOpen: false });
+    useWindowShape.setState({ shape: null });
+    useConnectionDialog.setState({
+      open: false,
+      profile: null,
+      prefill: null,
+      urlOpen: false,
+      savedId: null,
+      restoreInlineFocus: null,
+    });
     useLauncherPrefs.setState({ collapsedGroups: [] });
   });
   afterEach(() => {
@@ -114,6 +141,95 @@ describe("Launcher", () => {
       expect(within(bottom).getByRole("button", { name: /Backup…/ })).toBeEnabled();
       expect(within(bottom).getByRole("button", { name: /Restore…/ })).toBeEnabled();
     });
+
+    it.each(["welcome", "workspace", null] as const)(
+      "keeps the launcher actions above the branding with window shape %s",
+      async (shape) => {
+        const popup = vi.spyOn(ipc.menu, "popup").mockResolvedValue();
+        const download = vi.spyOn(ipc.updater, "download");
+        const install = vi.spyOn(ipc.updater, "install");
+        useWindowShape.setState({ shape });
+        if (shape === "workspace") useConnectionsStore.getState().add(info("open", "sqlite"));
+        renderLauncher();
+
+        const sidebarElement = screen.getByRole("complementary");
+        const sidebar = within(sidebarElement);
+        const branding = [
+          sidebar.getByAltText(""),
+          sidebar.getByRole("heading", { name: "Tabler" }),
+          await sidebar.findByText("Version 0.1.0"),
+        ];
+        const menu = screen.getByRole("button", { name: "Menu" });
+        const actions = menu.closest<HTMLElement>('[data-slot="launcher-actions"]')!;
+        const launcher = within(actions);
+        const connections = launcher.getByRole("button", { name: "Connections" });
+        const backups = launcher.getByRole("button", { name: "Backups" });
+        expect(sidebarElement).toContainElement(actions);
+        for (const item of branding) expect(actions.nextElementSibling).toContainElement(item);
+        expect(menu).toAppearBefore(connections);
+        expect(connections).toAppearBefore(backups);
+        if (shape === "welcome") {
+          const maximize = screen.getByRole("button", { name: "Maximize" });
+          const caption = maximize.closest<HTMLElement>('[data-slot="window-controls"]');
+          const search = screen.getByRole("textbox", { name: "Search connections" });
+          const listToolbar = search.closest<HTMLElement>('[data-slot="welcome-toolbar"]')!;
+          const more = screen.getByRole("button", { name: "More connection actions" });
+          expect(actions).toHaveAttribute("data-tauri-drag-region");
+          expect(listToolbar).toHaveAttribute("data-tauri-drag-region");
+          expect(listToolbar.lastElementChild).toBe(caption);
+          expect(listToolbar).toContainElement(more);
+          expect(listToolbar).toHaveClass("max-[704px]:grid", "max-[704px]:grid-rows-[3rem_auto]");
+          expect(listToolbar.children[2]).toContainElement(search);
+          expect(listToolbar.children[2]).toHaveClass(
+            "max-[704px]:row-start-2",
+            "max-[704px]:col-span-full",
+          );
+          expect(caption).toHaveClass("max-[704px]:row-start-1", "max-[704px]:justify-self-end");
+          expect(maximize).toBeDisabled();
+        }
+        fireEvent.click(menu);
+        expect(popup).toHaveBeenCalledTimes(1);
+        expect(sidebar.queryByRole("button", { name: "Minimize" })).toBeNull();
+        expect(screen.queryByRole("button", { name: /Download update|Sync Database/ })).toBeNull();
+
+        setMockUpdate({ version: "0.1.3" });
+        await act(() => checkAtLaunch(() => false));
+
+        const update = await launcher.findByRole("button", { name: "Download update 0.1.3" });
+        expect(actions).toContainElement(update);
+        expect(backups).toAppearBefore(update);
+        for (const item of branding) expect(update).toAppearBefore(item);
+        expect(screen.getAllByRole("button", { name: "Download update 0.1.3" })).toHaveLength(1);
+        expect(update).toHaveClass("bg-emerald-600");
+        expect(update.querySelector("svg")).toHaveClass("lucide-download");
+        expect(screen.queryByRole("button", { name: "Sync Database" })).toBeNull();
+        expect(useUpdaterStore.getState().phase.kind).toBe("closed");
+        expect(download).not.toHaveBeenCalled();
+        expect(install).not.toHaveBeenCalled();
+        fireEvent.click(update);
+        expect(useUpdaterStore.getState().phase).toMatchObject({
+          kind: "downloading",
+          update: { version: "0.1.3" },
+        });
+        fireEvent.click(update);
+        expect(download).toHaveBeenCalledExactlyOnceWith(
+          "0.1.3",
+          useUpdaterStore.getState().availableUpdate?.offerId,
+          expect.any(Function),
+          expect.any(String),
+        );
+
+        const ready = await screen.findByRole("button", { name: "Install update 0.1.3" });
+        expect(actions).toContainElement(ready);
+        fireEvent.click(ready);
+        expect(useUpdaterStore.getState().phase).toMatchObject({ kind: "ready" });
+        expect(install).not.toHaveBeenCalled();
+
+        setMockUpdate(null);
+        await act(() => checkForUpdates());
+        expect(ready).not.toBeInTheDocument();
+      },
+    );
 
     it("Backup… / Restore… open the backup window for the selected connection", async () => {
       const user = userEvent.setup();
@@ -324,6 +440,47 @@ describe("Launcher", () => {
       expect(useConnectionsStore.getState().order).toEqual([]);
     });
 
+    it("keeps the filtered Connect button ready for a fresh Enter after a failed attempt", async () => {
+      let rejectConnect!: (error: Error) => void;
+      const pendingConnect = new Promise<ConnectionInfo>((_, reject) => {
+        rejectConnect = reject;
+      });
+      const connect = vi
+        .spyOn(ipc.connections, "connect")
+        .mockReturnValueOnce(pendingConnect)
+        .mockResolvedValueOnce(info("retry", "p-shop-mysql"));
+      const user = userEvent.setup();
+      renderLauncher();
+      await row("Shop MySQL");
+      const search = screen.getByRole("textbox", { name: "Search connections" });
+      await user.type(search, "shop");
+      const button = screen.getByRole("button", { name: "Connect" });
+      act(() => button.focus());
+
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(connect).toHaveBeenCalledExactlyOnceWith("p-shop-mysql"));
+      expect(screen.getByRole("button", { name: "Connecting…" })).toBe(button);
+      expect(button).toBeEnabled();
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      expect(button).toHaveFocus();
+
+      await user.keyboard("{Enter}");
+      expect(connect).toHaveBeenCalledTimes(1);
+      await act(() =>
+        rejectConnect(Object.assign(new Error("refused"), { code: "CONNECT_FAILED" })),
+      );
+      await waitFor(() => expect(button).not.toHaveAttribute("aria-busy"));
+      expect(button).toHaveFocus();
+      expect(search).toHaveValue("shop");
+      expect(selectedId()).toBe("p-shop-mysql");
+
+      expect(fireEvent.keyDown(button, { key: "Enter", code: "Enter", repeat: true })).toBe(false);
+      expect(connect).toHaveBeenCalledTimes(1);
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(useUiStore.getState().view).toBe("workspace"));
+      expect(connect.mock.calls).toEqual([["p-shop-mysql"], ["p-shop-mysql"]]);
+    });
+
     it("a failed connect says why and offers Edit… to fix the connection", async () => {
       vi.spyOn(ipc.connections, "connect").mockRejectedValue(
         Object.assign(new Error("password authentication failed"), { code: "CONNECT_FAILED" }),
@@ -398,6 +555,30 @@ describe("Launcher", () => {
       expect(selectedId()).toBe("p-sample-sqlite");
     });
 
+    it("reopens the group just closed with Left when another closed group is closer", async () => {
+      const user = userEvent.setup();
+      renderLauncher();
+      const production = await row("Production (read-only)");
+      const local = within(list()).getByRole("button", { name: /Local\s*2/ });
+      await user.click(local);
+      await user.click(production);
+
+      await user.keyboard("{ArrowLeft}");
+      expect(selectedId()).toBe("p-sample-sqlite");
+      expect(useLauncherPrefs.getState().collapsedGroups).toEqual(["Local", "Production"]);
+      await user.keyboard("{ArrowRight}");
+
+      expect(useLauncherPrefs.getState().collapsedGroups).toEqual(["Local"]);
+      expect(await row("Production (read-only)")).toBeVisible();
+      expect(local).toHaveAttribute("aria-expanded", "false");
+      expect(selectedId()).toBe("p-sample-sqlite");
+      expect(list()).toHaveFocus();
+
+      await user.keyboard("{ArrowRight}");
+      expect(useLauncherPrefs.getState().collapsedGroups).toEqual([]);
+      expect(local).toHaveAttribute("aria-expanded", "true");
+    });
+
     it("⌘C (Ctrl+C on Windows) copies the selected connection as a URL", async () => {
       renderLauncher();
       fireEvent.click(await row("Shop MySQL"));
@@ -414,6 +595,46 @@ describe("Launcher", () => {
       fireEvent.keyDown(list(), isMac ? mod("I") : { key: "F2", code: "F2" });
       expect(useConnectionDialog.getState()).toMatchObject({ open: true });
       expect(useConnectionDialog.getState().profile?.id).toBe("p-shop-mysql");
+    });
+
+    it("returns focus to search after editing away the last matching tag", async () => {
+      let profiles = SEED_PROFILES.map((profile) =>
+        profile.id === "p-shop-mysql"
+          ? { ...profile, options: { ...profile.options, tag: "Canary Fixture" } }
+          : profile,
+      );
+      vi.spyOn(ipc.profiles, "list").mockImplementation(async () => profiles);
+      const save = vi.spyOn(ipc.profiles, "save").mockImplementation(async ({ profile }) => {
+        profiles = profiles.map((previous) => (previous.id === profile.id ? profile : previous));
+        return profile;
+      });
+      const user = userEvent.setup();
+      renderLauncher();
+      const search = screen.getByRole("textbox", { name: "Search connections" });
+      await user.type(search, "Canary Fixture");
+      const match = await row("Shop MySQL");
+      const filteredList = list();
+      expect(within(filteredList).getAllByRole("option")).toEqual([match]);
+      filteredList.focus();
+      expect(filteredList).toHaveFocus();
+
+      fireEvent.keyDown(filteredList, isMac ? mod("I") : { key: "F2", code: "F2" });
+      const form = await screen.findByRole("dialog", { name: "Edit Shop MySQL" });
+      within(form).getByRole("combobox", { name: "Tag" }).focus();
+      await user.keyboard("{Enter}");
+      await user.click(await screen.findByRole("option", { name: "Testing" }));
+      await user.click(within(form).getByRole("button", { name: "Save" }));
+
+      await waitFor(() => expect(form).not.toBeInTheDocument());
+      expect(await screen.findByText("No matches")).toBeVisible();
+      expect(save.mock.calls[0]?.[0].profile.options.tag).toBe("testing");
+      expect(search).toHaveValue("Canary Fixture");
+      await waitFor(() => expect(search).toHaveFocus());
+
+      await user.keyboard("{Escape}");
+      expect(search).toHaveValue("");
+      expect(await row("Shop MySQL")).toBeVisible();
+      expect(selectedId()).toBe("p-shop-mysql");
     });
 
     it("⌫ asks before deleting the selected connection", async () => {
@@ -449,6 +670,37 @@ describe("Launcher", () => {
       // Let the connect finish inside this test.
       await vi.waitFor(() => expect(usePaletteStore.getState().connecting).toEqual([]));
     });
+
+    it.each(["Enter", "Escape"])(
+      "leaves %s to the IME while composing a connection search",
+      async (key) => {
+        const connect = vi.spyOn(ipc.connections, "connect");
+        const user = userEvent.setup();
+        renderLauncher();
+        await row("Local Postgres");
+        const search = screen.getByRole("textbox", { name: "Search connections" });
+        await user.click(search);
+        fireEvent.compositionStart(search);
+        fireEvent.change(search, { target: { value: "shop" } });
+        expect(selectedId()).toBe("p-shop-mysql");
+
+        await act(async () => {
+          fireEvent.keyDown(search, { key, isComposing: true });
+        });
+
+        expect(connect).not.toHaveBeenCalled();
+        expect(search).toHaveValue("shop");
+        expect(search).toHaveFocus();
+        fireEvent.compositionEnd(search, { data: "shop" });
+        fireEvent.keyDown(search, { key, repeat: true });
+        expect(search).toHaveValue("shop");
+        expect(connect).not.toHaveBeenCalled();
+
+        await user.keyboard("{Enter}");
+        expect(connect).toHaveBeenCalledExactlyOnceWith("p-shop-mysql");
+        await vi.waitFor(() => expect(usePaletteStore.getState().connecting).toEqual([]));
+      },
+    );
 
     it("↩ on the focused list connects its marked row even before a selection", async () => {
       const connect = vi.spyOn(ipc.connections, "connect");
@@ -745,6 +997,52 @@ describe("Launcher", () => {
       };
       afterEach(restoreSeedGroups);
 
+      it("can retry a rename with an icon change after the settings write fails", async () => {
+        const before = [{ path: "Staging", icon: "cloud" }];
+        const after = [{ path: "Archive", icon: "home" }];
+        await ipc.settings.set("connectionGroups", before);
+        const originalWrite = ipc.settings.set;
+        let failed = false;
+        const write = vi.spyOn(ipc.settings, "set").mockImplementation((key, value) => {
+          if (
+            !failed &&
+            key === "connectionGroups" &&
+            JSON.stringify(value) === JSON.stringify(after)
+          ) {
+            failed = true;
+            return Promise.reject(new Error("Settings disk is full"));
+          }
+          return originalWrite(key, value);
+        });
+        const user = userEvent.setup();
+        renderLauncher();
+        await row("Staging via SSH");
+        fireEvent.contextMenu(header("Staging"));
+        await user.click(await screen.findByRole("menuitem", { name: "Rename Group…" }));
+        const dialog = await screen.findByRole("dialog", { name: "Rename Group" });
+        const name = within(dialog).getByRole("textbox", { name: "Group name" });
+        await user.clear(name);
+        await user.type(name, "Archive");
+        await user.click(within(dialog).getByRole("radio", { name: "Home" }));
+        const rename = within(dialog).getByRole("button", { name: "Rename" });
+
+        await user.click(rename);
+        expect(await within(dialog).findByRole("alert")).toHaveTextContent("Settings disk is full");
+        expect(rename).toBeEnabled();
+        expect((await ipc.settings.get()).connectionGroups).toEqual(before);
+        expect((await ipc.profiles.get("p-staging-ssh")).group).toBe("Staging");
+        expect((await ipc.profiles.get("p-rotated-ssh")).group).toBe("Staging");
+        expect(name).toHaveValue("Archive");
+        expect(within(dialog).getByRole("radio", { name: "Home" })).toBeChecked();
+
+        await user.click(rename);
+        await within(list()).findByRole("group", { name: "Archive" });
+        expect((await ipc.settings.get()).connectionGroups).toEqual(after);
+        expect((await ipc.profiles.get("p-staging-ssh")).group).toBe("Archive");
+        expect((await ipc.profiles.get("p-rotated-ssh")).group).toBe("Archive");
+        expect(write).toHaveBeenCalledTimes(2);
+      });
+
       it("New Subgroup… nests a group with an icon; counts include the subgroups", async () => {
         const user = userEvent.setup();
         renderLauncher();
@@ -945,8 +1243,9 @@ describe("Launcher", () => {
         );
         // Like New ▸ Connection…, it starts at the driver picker and keeps the group for the form.
         const picker = await screen.findByRole("dialog");
+        await user.click(within(picker).getByRole("radio", { name: "PostgreSQL" }));
         await user.click(within(picker).getByRole("button", { name: "Create" }));
-        const form = await screen.findByRole("dialog", { name: /New MySQL Connection/ });
+        const form = await screen.findByRole("dialog", { name: /New PostgreSQL Connection/ });
         expect(within(form).getByLabelText("Group")).toHaveValue("Staging");
       });
 

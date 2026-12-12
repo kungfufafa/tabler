@@ -1,4 +1,5 @@
 import { RotateCw, TriangleAlert } from "lucide-react";
+import { useRef } from "react";
 import { FormField } from "@/components/FormField";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,14 +12,11 @@ import {
 import type { DumpBinary, DumpTool, ParsedVersion } from "@/lib/ipc";
 import { InstallHelpNote } from "./InstallHelp";
 import { installHelp } from "./install";
-import { binaryLabel, versionWarning } from "./options";
-
-const folder = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
+import { binaryLabel, dirname, versionWarning } from "./options";
 
 /**
- * "Choose version": every binary of `tool` found on this Mac, with the warning when the chosen
- * one is older than the server. When none can serve the server, "Install with Homebrew…", the
- * download page and Rescan (TablePlus bundles the binaries; Tabler uses the installed ones).
+ * "Choose version": every installed binary of `tool`, with a warning when the chosen one is
+ * older than the server. When none can serve the server, offer installation help and Rescan.
  */
 export function VersionPicker({
   tool,
@@ -39,6 +37,13 @@ export function VersionPicker({
   onRescan: () => void;
   disabled?: boolean;
 }) {
+  const rescanButton = useRef<HTMLButtonElement>(null);
+  const rescan = () => {
+    if (loading || disabled) return;
+    // The installation note goes away during the scan, so keep focus on the persistent control.
+    rescanButton.current?.focus();
+    onRescan();
+  };
   const list = binaries.filter((b) => b.tool === tool);
   const help = loading ? null : installHelp(tool, binaries, server);
   // The install note says it already when every binary is too old.
@@ -80,7 +85,7 @@ export function VersionPicker({
                     {binaryLabel(b)} <span className="text-muted-foreground">— {tool}</span>
                   </span>
                   <span className="text-muted-foreground max-w-80 truncate font-mono text-xs">
-                    {folder(b.path)}
+                    {dirname(b.path) ?? "/"}
                   </span>
                 </span>
               </SelectItem>
@@ -88,19 +93,22 @@ export function VersionPicker({
           </SelectContent>
         </Select>
         <Button
+          ref={rescanButton}
           type="button"
           variant="ghost"
           size="icon-sm"
+          className="aria-disabled:opacity-50"
           aria-label="Rescan for binaries"
           title="Rescan for binaries"
-          onClick={onRescan}
-          disabled={disabled || loading}
+          onClick={rescan}
+          disabled={disabled}
+          aria-disabled={loading || undefined}
         >
           <RotateCw />
         </Button>
       </div>
       {help && (
-        <InstallHelpNote help={help} loading={loading} onRescan={onRescan} disabled={disabled} />
+        <InstallHelpNote help={help} loading={loading} onRescan={rescan} disabled={disabled} />
       )}
       {warning && (
         <div role="note" className="text-warning flex items-start gap-1.5 text-xs leading-4">

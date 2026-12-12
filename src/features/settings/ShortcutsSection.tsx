@@ -1,5 +1,14 @@
 import { Lock, RotateCcw, Search, TriangleAlert } from "lucide-react";
-import { memo, useEffect, useMemo, useState, type KeyboardEvent, type Ref } from "react";
+import {
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
 import { toast } from "sonner";
 import { Kbd } from "@/components/Kbd";
 import { Button } from "@/components/ui/button";
@@ -79,13 +88,13 @@ function SlotKey({
   onCancel,
 }: {
   row: KeymapRow;
-  slot: KeymapSlot | null;
+  slot: KeymapSlot;
   recording: boolean;
   onRecord: () => void;
   onKey: (e: KeyboardEvent<HTMLButtonElement>) => void;
   onCancel: () => void;
 }) {
-  if (slot?.fixed) {
+  if (slot.fixed) {
     return (
       <span
         title={`${formatCombo(slot.keys)} cannot be changed`}
@@ -96,10 +105,11 @@ function SlotKey({
       </span>
     );
   }
-  const keys = slot?.keys ?? "";
+  const keys = slot.keys;
   return (
     <button
       type="button"
+      data-shortcut-slot=""
       aria-label={
         recording
           ? `${row.label}: type a shortcut`
@@ -139,7 +149,7 @@ interface RowActions {
   record: (row: KeymapRow, slot: number) => void;
   key: (row: KeymapRow, slot: KeymapSlot, e: KeyboardEvent<HTMLButtonElement>) => void;
   stop: () => void;
-  reset: (row: KeymapRow) => void;
+  reset: (row: KeymapRow, button: HTMLButtonElement) => void;
 }
 
 /** One editable row; memoised so recording in one row does not re-render the whole list. */
@@ -159,7 +169,8 @@ const KeymapRowView = memo(function KeymapRowView({
   actions: RowActions;
 }) {
   const shown = row.slots.filter((s) => s.keys !== "" || recordingSlot === s.slot);
-  const empty = row.slots.find((s) => s.keys === "");
+  // Keep the same button when the last binding is removed so it can be rebound from the keyboard.
+  if (shown.length === 0 && row.slots[0]) shown.push(row.slots[0]);
   return (
     <div
       data-row={row.id}
@@ -172,7 +183,7 @@ const KeymapRowView = memo(function KeymapRowView({
             type="button"
             aria-label={`Reset ${row.label}`}
             title="Reset to the default"
-            onClick={() => actions.reset(row)}
+            onClick={(e) => actions.reset(row, e.currentTarget)}
             className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/50 inline-flex items-center gap-1 rounded px-1 text-xs transition-colors outline-none focus-visible:ring-2"
           >
             <RotateCcw className="size-3" aria-hidden />
@@ -191,16 +202,6 @@ const KeymapRowView = memo(function KeymapRowView({
               onCancel={actions.stop}
             />
           ))}
-          {shown.length === 0 && empty && (
-            <SlotKey
-              row={row}
-              slot={null}
-              recording={false}
-              onRecord={() => actions.record(row, empty.slot)}
-              onKey={() => undefined}
-              onCancel={actions.stop}
-            />
-          )}
         </span>
       </div>
       {(message || conflicts) && (
@@ -240,13 +241,19 @@ export function ShortcutsSection({
 }: {
   query: string;
   onQueryChange: (query: string) => void;
-  searchRef?: Ref<HTMLInputElement>;
+  searchRef?: RefObject<HTMLInputElement | null>;
 }) {
   // KEYMAP changes in place: re-render (and regroup) whenever it does.
   useKeymapVersion();
   const overrides = usePrefs((p) => p.keymapOverrides);
   const [recording, setRecording] = useState<Recording | null>(null);
   const [problem, setProblem] = useState<{ row: string; message: string } | null>(null);
+  const ownSearchRef = useRef<HTMLInputElement>(null);
+  const inputRef = searchRef ?? ownSearchRef;
+  const focusAfterBindingChange = useRef<{
+    button: HTMLButtonElement;
+    row: HTMLElement | null;
+  } | null>(null);
   const rows = useMemo(() => keymapRows(DEFAULT_KEYMAP, overrides), [overrides]);
   const groups = buildGroups(rows, query);
   const modified = Object.keys(overrides).length > 0;
@@ -254,19 +261,41 @@ export function ShortcutsSection({
   // While recording, keys reach the recorder instead of running their actions.
   useEffect(() => (recording ? beginShortcutCapture() : undefined), [recording]);
 
+  useLayoutEffect(() => {
+    const previous = focusAfterBindingChange.current;
+    focusAfterBindingChange.current = null;
+    if (previous && !previous.button.isConnected && document.activeElement === document.body) {
+      // Continue editing the same row, or return to search if it left the filter.
+      const row = previous.row;
+      const binding = row?.isConnected
+        ? row.querySelector<HTMLButtonElement>("[data-shortcut-slot]")
+        : null;
+      (binding ?? inputRef.current)?.focus({ preventScroll: true });
+    }
+  });
+
   // Stable, so the memoised rows only re-render when their own props change. They read the
   // overrides at call time.
   const actions = useMemo<RowActions>(() => {
     const stop = () => setRecording(null);
     const update = (fn: (o: KeymapOverrides) => KeymapOverrides) =>
       setPref("keymapOverrides", fn(getPrefs().keymapOverrides));
+    const rememberFocus = (button: HTMLButtonElement) => {
+      if (document.activeElement === button) {
+        focusAfterBindingChange.current = {
+          button,
+          row: button.closest<HTMLElement>("[data-row]"),
+        };
+      }
+    };
     return {
       stop,
       record: (row, slot) => {
         setProblem(null);
         setRecording({ row: rowKey(row.id, row.label), slot });
       },
-      reset: (row) => {
+      reset: (row, button) => {
+        rememberFocus(button);
         setProblem(null);
         update((o) =>
           resetBindings(
@@ -293,6 +322,7 @@ export function ShortcutsSection({
           }
         }
         setProblem(null);
+        rememberFocus(e.currentTarget);
         update((o) => setBinding(DEFAULT_KEYMAP, o, row.id, slot.slot, next));
         stop();
       },
@@ -310,7 +340,7 @@ export function ShortcutsSection({
               className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2"
             />
             <Input
-              ref={searchRef}
+              ref={inputRef}
               type="search"
               value={query}
               onChange={(e) => onQueryChange(e.target.value)}
@@ -325,7 +355,9 @@ export function ShortcutsSection({
             variant="outline"
             size="xs"
             disabled={!modified}
-            onClick={() => {
+            onClick={(event) => {
+              if (document.activeElement === event.currentTarget)
+                inputRef.current?.focus({ preventScroll: true });
               setProblem(null);
               // One click wipes every custom key: Undo brings them back instead of a confirm.
               const before = getPrefs().keymapOverrides;

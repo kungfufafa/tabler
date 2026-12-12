@@ -15,7 +15,7 @@ import { installRecentTracking } from "./track";
  * registry's lock gate (`LockHost`), and the native menu is not covered by the lock screen.
  */
 export function RecentHost() {
-  const openProfile = useOpenProfile();
+  const openProfile = useOpenProfile(true);
   const openProfileRef = useRef(openProfile);
   openProfileRef.current = openProfile;
 

@@ -1,6 +1,19 @@
 import type { ViewRow } from "@/features/datagrid/types";
 import type { BrowsePage, Value } from "@/lib/ipc";
-import type { StagingState } from "./types";
+import type { RowChange, StagingState } from "./types";
+
+function overlayDocumentFields(cells: Value[], change: RowChange, columns: BrowsePage["columns"]) {
+  const changed = new Set(change.patch.keys());
+  if (change.documentPatch) {
+    columns.forEach((column, i) => {
+      const value = change.documentPatch?.get(column.name);
+      if (!value || changed.has(i)) return;
+      cells[i] = value;
+      changed.add(i);
+    });
+  }
+  return changed;
+}
 
 /** Combines the fetched page with staged edits into what the grid renders. */
 export function mergeRows(page: BrowsePage, keys: string[], staging: StagingState): ViewRow[] {
@@ -14,7 +27,7 @@ export function mergeRows(page: BrowsePage, keys: string[], staging: StagingStat
       key,
       cells: merged,
       status: change.status,
-      changed: new Set(change.patch.keys()),
+      changed: overlayDocumentFields(merged, change, page.columns),
       error: change.error,
     };
   });
@@ -26,7 +39,7 @@ export function mergeRows(page: BrowsePage, keys: string[], staging: StagingStat
       key,
       cells,
       status: "inserted",
-      changed: new Set(change.patch.keys()),
+      changed: overlayDocumentFields(cells, change, page.columns),
       error: change.error,
     });
   }

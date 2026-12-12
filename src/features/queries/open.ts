@@ -7,11 +7,14 @@ import { HISTORY_KEY } from "@/features/editor/historyGroups";
 import { openSqlInNewQueryTab } from "@/features/editor/openSql";
 import { invalidateConnectionSchema, reportHeldTables } from "@/features/structure/invalidate";
 import { writeClipboard } from "@/features/datagrid/clipboard";
-import { openImport } from "@/features/import/store";
+import { importDatabase, openImport, useImportStore } from "@/features/import/store";
+import { useLockStore } from "@/features/lock/store";
 import { ipc, toIpcError, type SavedQuery } from "@/lib/ipc";
-import type { OpenConnection } from "@/stores/connections";
-import { useTabsStore } from "@/stores/tabs";
+import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
+import { prepareNewQueryTab, useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
+
+let savedImportAttempt = 0;
 
 function hooks(qc: QueryClient, connectionId: string) {
   return {
@@ -22,7 +25,7 @@ function hooks(qc: QueryClient, connectionId: string) {
 
 /**
  * "Open in New Tab": a new query tab of the connection, titled after the query; null when the
- * connection has no SQL editor (a driver beyond the core ones).
+ * connection has no SQL editor or the current tab has a draft that needs attention.
  */
 export function openSavedQuery(connection: OpenConnection, query: SavedQuery): string | null {
   const { connectionId } = connection.info;
@@ -31,6 +34,7 @@ export function openSavedQuery(connection: OpenConnection, query: SavedQuery): s
     toast.error(notAvailableFor(sessionKind(connection.info), "The SQL editor"));
     return null;
   }
+  if (!prepareNewQueryTab(connectionId)) return null;
   const tabId = openSqlInNewQueryTab(connectionId, query.sql, editor.dialect, query.name);
   useUiStore.getState().setView("workspace");
   return tabId;
@@ -41,9 +45,11 @@ export function runSavedQuery(
   qc: QueryClient,
   connection: OpenConnection,
   query: SavedQuery,
-): void {
+): boolean {
   const tabId = openSavedQuery(connection, query);
-  if (tabId) void runQuery(tabId, "auto", hooks(qc, connection.info.connectionId));
+  if (tabId === null) return false;
+  void runQuery(tabId, "auto", hooks(qc, connection.info.connectionId));
+  return true;
 }
 
 /**
@@ -79,10 +85,43 @@ export async function importSavedQuery(
   connection: OpenConnection,
   query: SavedQuery,
 ): Promise<void> {
+  const { connectionId, profileId, driver, currentDatabase } = connection.info;
+  const attempt = ++savedImportAttempt;
+  const session = useImportStore.getState().session;
+  const lockCount = useLockStore.getState().lockCount;
+  const targetStillAvailable = () => {
+    const lock = useLockStore.getState();
+    if (
+      attempt !== savedImportAttempt ||
+      useImportStore.getState().session !== session ||
+      lock.lockCount !== lockCount ||
+      lock.status !== "unlocked" ||
+      useUiStore.getState().view !== "workspace"
+    )
+      return false;
+    const { byId, activeId } = useConnectionsStore.getState();
+    const live = byId[connectionId];
+    if (
+      activeId === connectionId &&
+      live?.info.profileId === profileId &&
+      live.info.driver === driver &&
+      !live.switchingDatabase &&
+      importDatabase(connectionId) === currentDatabase
+    )
+      return true;
+    toast.error("The import target changed", {
+      description: "Choose the workspace and database you want, then open Import again.",
+    });
+    return false;
+  };
+
+  if (!targetStillAvailable()) return;
   try {
     const path = await ipc.savedQueries.path(query.id);
-    openImport({ connectionId: connection.info.connectionId, kind: "sql", table: null }, path);
+    if (targetStillAvailable()) openImport({ connectionId, kind: "sql", table: null }, path);
   } catch (e) {
-    toast.error("Could not import the query", { description: toIpcError(e).message });
+    if (targetStillAvailable()) {
+      toast.error("Could not import the query", { description: toIpcError(e).message });
+    }
   }
 }

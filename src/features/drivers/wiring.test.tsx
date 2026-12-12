@@ -34,10 +34,11 @@ import { StructureTab } from "@/features/structure/StructureTab";
 import { TableTab } from "@/features/table-tab/TableTab";
 import { TabBody } from "@/features/tabs/TabContent";
 import { ipc, type ConnectionInfo, type Driver, type SqlDialectId } from "@/lib/ipc";
-import { isMac } from "@/lib/keys/combo";
 import { fakeMockDriver } from "@/lib/ipc/mock/drivers/fake";
 import { buildMockDrivers, registerMockDriver, resetMockBuild } from "@/lib/ipc/mock/drivers";
 import { mockProfiles } from "@/lib/ipc/mock/handlers";
+import { isMac } from "@/lib/keys/combo";
+import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useConnectionsStore } from "@/stores/connections";
 import { useInspectorStore } from "@/stores/inspector";
@@ -85,8 +86,6 @@ const gridProps = () => grid.props!;
 const { DataGrid: RealDataGrid } = await vi.importActual<
   typeof import("@/features/datagrid/DataGrid")
 >("@/features/datagrid/DataGrid");
-
-const mod = { [isMac ? "metaKey" : "ctrlKey"]: true };
 
 /** jsdom has no layout: gives the grid a size so its virtualizers render rows and columns. */
 function sizeTheGrid() {
@@ -152,6 +151,10 @@ const shownIds = () =>
   });
 
 beforeAll(async () => {
+  // CodeMirror measures editor text, which jsdom does not lay out.
+  Range.prototype.getClientRects ??= () =>
+    Object.assign([], { item: () => null }) as unknown as DOMRectList;
+  Range.prototype.getBoundingClientRect ??= () => new DOMRect();
   Element.prototype.scrollIntoView ??= () => {};
   await import("@/lib/ipc/mock");
 });
@@ -249,17 +252,21 @@ describe("a document store's table tab", () => {
     wrap(<TableTab tab={tab} />);
     await waitFor(() => expect(shownIds()).toHaveLength(10));
     const status = gridProps().columns.findIndex((c) => c.name === "status");
+    const failedRow = gridProps().getRow(1)!;
+    expect(failedRow.cells[0]).toEqual({ t: "text", v: "o2" });
     act(() => gridProps().onEditCommit!(0, status, { t: "text", v: "shipped" }));
     act(() => gridProps().onEditCommit!(1, status, { t: "text", v: "__fail__" }));
     expect(await applyWorkspace(info.connectionId)).toBe(false);
     const staging = useTableTabsStore.getState().slices[tab.id]!.staging;
-    expect([...staging.changes.keys()]).toEqual(["pk:o2"]);
-    expect(staging.changes.get("pk:o2")!.error).toBe("document failed validation");
+    expect([...staging.changes.keys()]).toEqual([failedRow.key]);
+    expect(staging.changes.get(failedRow.key)!.error).toBe("document failed validation");
     // An applied change cannot come back by undo, to be sent twice.
     expect(staging.undo).toEqual([]);
     expect(toast.error).toHaveBeenCalledWith(
       "The commit stopped partway",
-      expect.objectContaining({ description: expect.stringContaining("1 change before it") }),
+      expect.objectContaining({
+        description: "orders: document failed validation\n1 change was committed.",
+      }),
     );
   });
 
@@ -363,6 +370,38 @@ describe("the console of a document store", () => {
     expect(await sessionWrites(info, guard.calls[0]!)).toBe(false);
     const write: GuardRequest = { kind: "query", statements: ["find orders", "delete orders o1"] };
     expect(await sessionWrites(info, write)).toBe(true);
+  });
+
+  it("only runs from a focused console result grid after IME composition finishes", async () => {
+    const info = await connect("documents");
+    const tabId = useTabsStore.getState().newQuery(info.connectionId);
+    const tab = useTabsStore.getState().tabs.find((item) => item.id === tabId)!;
+    seedEditor(tabId, "find orders");
+    await runQuery(tabId);
+    const { container } = wrap(
+      <KeyboardProvider>
+        <TabBody tab={tab} />
+      </KeyboardProvider>,
+    );
+    const result = await waitFor(() => {
+      const grid = container.querySelector<HTMLElement>('[data-scope="grid"]');
+      expect(grid).not.toBeNull();
+      return grid!;
+    });
+    act(() => result.focus());
+    expect(result).toHaveFocus();
+    const execute = vi.spyOn(ipc.query, "run");
+    const shortcut = { key: "Enter", code: "Enter", ctrlKey: !isMac, metaKey: isMac };
+    let allowedDefault = false;
+    await act(async () => {
+      allowedDefault = fireEvent.keyDown(result, { ...shortcut, isComposing: true });
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(allowedDefault).toBe(true);
+
+    expect(fireEvent.keyDown(result, shortcut)).toBe(false);
+    await waitFor(() => expect(execute).toHaveBeenCalledOnce());
+    await waitFor(() => expect(getQueryTab(tabId).run?.status).toBe("done"));
   });
 });
 
@@ -489,8 +528,8 @@ describe("panes and menus reachable from either fake session (critique A10)", ()
       });
       await waitFor(() => expect(result.current).toBeTruthy());
 
-      // The grid's Copy As: its formats, and no SQL INSERTs in a dialect the session does not
-      // speak (they would be PostgreSQL's). The real grid, with the props the table tab gives it.
+      // The grid's TablePlus right-click Copy Rows As list, and no SQL INSERTs in a dialect the
+      // session does not speak (they would be PostgreSQL's). Use the real table grid.
       const tableView = wrap(<TableTab tab={tableTab(info, 10)} />);
       await waitFor(() => expect(shownIds()).toHaveLength(10));
       const props = gridProps();
@@ -500,21 +539,22 @@ describe("panes and menus reachable from either fake session (critique A10)", ()
       const realGrid = wrap(<RealDataGrid {...props} active={false} />);
       const first = document.querySelector<HTMLElement>('[data-cell][data-r="0"][data-c="0"]')!;
       fireEvent.pointerDown(first, { button: 0 });
-      const scope = document.querySelector<HTMLElement>('[data-scope="grid"]')!;
-      fireEvent.keyDown(scope, { key: "ç", code: "KeyC", ...mod, altKey: true });
-      const offered = screen
-        .getAllByRole("menuitem")
-        .map((el) => el.textContent?.replace(/\d$/, "").trim());
+      fireEvent.pointerDown(first, { button: 2 });
+      fireEvent.contextMenu(first);
+      const copyRowsAs = screen.getByRole("menuitem", { name: "Copy Rows As" });
+      fireEvent.pointerDown(copyRowsAs, { button: 0 });
+      fireEvent.keyDown(copyRowsAs, { key: "ArrowRight" });
+      const offered = [
+        ...screen.getAllByRole("menu").at(-1)!.querySelectorAll<HTMLElement>("[role=menuitem]"),
+      ].map((el) => el.textContent?.replace(/\d$/, "").trim());
       expect(offered).toEqual([
-        "Plain text",
+        "Plain Text",
         "JSON",
-        "HTML",
-        "Markdown",
+        "Markdown Table",
         "TSV",
-        "TSV with header",
+        "TSV with Header",
         "CSV",
-        "CSV with header",
-        "Raw",
+        "CSV with Header",
       ]);
       realGrid.unmount();
 

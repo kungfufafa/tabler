@@ -1,3 +1,4 @@
+import { isEsArrayProjection } from "@/features/drivers/elasticsearch/cellValues";
 import type { ColumnMeta, ForeignKeyMeta, Value, ValueKind } from "@/lib/ipc";
 
 /**
@@ -106,9 +107,24 @@ export interface ViewRow {
   key: string;
   cells: Value[];
   status?: RowStatus;
+  /** Why this row can be inspected but cannot be changed. */
+  readOnlyReason?: string;
   /** Column indexes with a staged edit. */
   changed?: ReadonlySet<number>;
   error?: string;
+}
+
+export function canEditViewRow(row: ViewRow | undefined): row is ViewRow {
+  return !!row && row.status !== "deleted" && !row.readOnlyReason;
+}
+
+/** A projected array field can be read alongside the array but cannot identify a single write. */
+export function viewCellReadOnlyReason(value: Value | undefined): string | undefined {
+  return isEsArrayProjection(value) ? "Edit the complete array to change this field." : undefined;
+}
+
+export function canEditViewCell(row: ViewRow | undefined, sourceColumn: number): row is ViewRow {
+  return canEditViewRow(row) && !viewCellReadOnlyReason(row.cells[sourceColumn]);
 }
 
 /** A cell position. Whether `c` is a visual or a source column index depends on the API (see each use). */

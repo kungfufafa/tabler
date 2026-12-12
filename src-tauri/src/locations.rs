@@ -20,6 +20,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::appdb::sqlite_path;
 use crate::error::AppError;
 use crate::query_files;
 use crate::types::locations::{LocationChange, LocationInspection, LocationKind, LocationsInfo};
@@ -121,16 +122,17 @@ fn copy_db_checked(src: &Path, dst: &Path) -> Result<PathBuf, AppError> {
     let db = |e: rusqlite::Error| AppError::AppDb(e.to_string());
     let tmp = moving_file(dst);
     let _ = std::fs::remove_file(&tmp);
+    let tmp_db = sqlite_path(&tmp);
     let copied = (|| {
         {
-            let conn = rusqlite::Connection::open(src).map_err(db)?;
+            let conn = rusqlite::Connection::open(sqlite_path(src)).map_err(db)?;
             conn.busy_timeout(std::time::Duration::from_secs(5))
                 .map_err(db)?;
-            conn.execute("VACUUM INTO ?1", [display(&tmp)])
+            conn.execute("VACUUM INTO ?1", [display(&tmp_db)])
                 .map_err(db)?;
         }
         let check = (|| {
-            let conn = rusqlite::Connection::open(&tmp)?;
+            let conn = rusqlite::Connection::open(&tmp_db)?;
             conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
         })();
         match check {
@@ -683,6 +685,40 @@ mod tests {
             .count();
         assert!(backups >= 1);
         assert_eq!(read_pointer(&default).unwrap().data_dir, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn app_data_moves_in_and_out_of_a_long_windows_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default = tmp.path().join("default");
+        let cloud = (0..5).fold(tmp.path().join("cloud"), |dir, _| {
+            dir.join("project settings and archive data ".repeat(2) + "données")
+        });
+        assert!(cloud.as_os_str().len() > 260);
+        std::fs::create_dir_all(&cloud).unwrap();
+
+        let (db, locations) = open_app_db(default.clone()).unwrap();
+        let original = serde_json::json!("original");
+        db.set_setting("location-test", &original).unwrap();
+        locations
+            .set_data(Some(&cloud), LocationChange::Move)
+            .unwrap();
+        drop(db);
+
+        let (db, locations) = open_app_db(default.clone()).unwrap();
+        assert_eq!(locations.info().data_dir, display(&cloud));
+        assert!(!locations.info().data_fallback);
+        assert_eq!(db.get_setting("location-test").unwrap(), Some(original));
+        let edited = serde_json::json!("updated");
+        db.set_setting("location-test", &edited).unwrap();
+        locations.set_data(None, LocationChange::Replace).unwrap();
+        drop(db);
+
+        let (db, locations) = open_app_db(default.clone()).unwrap();
+        assert_eq!(locations.info().data_dir, display(&default));
+        assert!(!locations.info().data_fallback);
+        assert_eq!(db.get_setting("location-test").unwrap(), Some(edited));
     }
 
     fn backups_in(dir: &Path) -> Vec<String> {

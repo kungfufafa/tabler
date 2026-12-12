@@ -1,9 +1,16 @@
-import { useEffect, type RefObject } from "react";
+import { useEffect, type FocusEvent, type RefObject } from "react";
 
 /** Where the caret goes when an editor takes focus: select everything, the end, or an offset. */
 export type CaretPlacement = "all" | "end" | number;
 
 type Focusable = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+
+/** Opening a navigation prompt or leaving the window should leave the cell edit in progress. */
+export function preserveDraftOnBlur(event: FocusEvent<Focusable>): boolean {
+  const next = event.relatedTarget;
+  if (next instanceof Element) return next.closest("[data-preserve-cell-draft]") !== null;
+  return next === null && !event.currentTarget.ownerDocument.hasFocus();
+}
 
 /**
  * Focuses a freshly mounted editor. A double-click's trailing click (or the grid refocusing itself)
@@ -24,9 +31,15 @@ export function useGrabFocus(ref: RefObject<Focusable | null>, caret: CaretPlace
         el.setSelectionRange(at, at);
       }
     };
+    const recover = () => {
+      const el = ref.current;
+      // A panel that preserves the draft may already have taken focus intentionally.
+      const panel = el?.ownerDocument.activeElement?.closest("[data-preserve-cell-draft]");
+      if (el && (!panel || panel.contains(el))) grab();
+    };
     grab();
-    const id = requestAnimationFrame(grab);
-    const id2 = window.setTimeout(grab, 50);
+    const id = requestAnimationFrame(recover);
+    const id2 = window.setTimeout(recover, 50);
     return () => {
       cancelAnimationFrame(id);
       window.clearTimeout(id2);

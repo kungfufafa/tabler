@@ -1,21 +1,20 @@
 import { Plug, SlidersHorizontal } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { EmptyState } from "@/components/EmptyState";
 import { Kbd } from "@/components/Kbd";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuLabel,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+import { DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
   searchMenu,
   searchSettingsEntries,
   settingsEntries,
   type MenuEntry,
 } from "@/features/objects/menu";
-import { DropdownMenuEntries } from "@/features/objects/MenuEntries";
+import {
+  DropdownMenuEntries,
+  ObjectDropdownMenuContent,
+  ObjectMenu,
+} from "@/features/objects/MenuEntries";
 import { searchHint } from "@/features/objects/search";
 import { useAction } from "@/features/palette/actions";
 import { usePaletteStore } from "@/features/palette/store";
@@ -31,6 +30,7 @@ import { capsOf } from "@/lib/caps";
 import { useActiveConnection, type OpenConnection } from "@/stores/connections";
 import { pinScope, usePinned } from "@/stores/pins";
 import { EMPTY_RECENT, useRecent } from "@/stores/recent";
+import { useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { GroupDialogHost } from "./GroupDialog";
 import { useGroups } from "./groups";
@@ -55,8 +55,26 @@ const PANES: Array<{ id: SidebarPaneId; label: string }> = [
  * active one on a small filled pill.
  */
 function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing) return;
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>("[role=radio]")];
+    const current = buttons.findIndex((button) => button === e.target);
+    if (current < 0) return;
+    const step = e.key === "ArrowRight" ? 1 : -1;
+    const next = (current + step + PANES.length) % PANES.length;
+    buttons[next]?.focus();
+    showSidebarPane(PANES[next]!.id);
+  };
   return (
-    <div role="radiogroup" aria-label="Sidebar pane" className="grid w-full grid-cols-3">
+    <div
+      role="radiogroup"
+      aria-label="Sidebar pane"
+      aria-orientation="horizontal"
+      className="grid w-full grid-cols-3"
+      onKeyDown={onKeyDown}
+    >
       {PANES.map((p) => {
         const checked = p.id === pane;
         return (
@@ -65,6 +83,7 @@ function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
             type="button"
             role="radio"
             aria-checked={checked}
+            tabIndex={checked ? 0 : -1}
             onClick={() => showSidebarPane(p.id)}
             className={cn(
               "focus-visible:ring-sidebar-ring mx-1 h-[19px] min-w-0 truncate rounded-[4px] border-0 px-1 text-xs leading-[19px] font-normal transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset",
@@ -89,7 +108,7 @@ function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
  */
 function SidebarOptionsMenu({ entries }: { entries: () => MenuEntry[] }) {
   return (
-    <DropdownMenu>
+    <ObjectMenu kind="dropdown">
       <DropdownMenuTrigger
         aria-label="Sidebar options"
         title="Sidebar options"
@@ -97,11 +116,11 @@ function SidebarOptionsMenu({ entries }: { entries: () => MenuEntry[] }) {
       >
         <SlidersHorizontal aria-hidden className="size-4" />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-52">
+      <ObjectDropdownMenuContent align="end" className="w-52">
         <DropdownMenuLabel>Sidebar</DropdownMenuLabel>
         <OptionEntries build={entries} />
-      </DropdownMenuContent>
-    </DropdownMenu>
+      </ObjectDropdownMenuContent>
+    </ObjectMenu>
   );
 }
 
@@ -127,6 +146,7 @@ function DatabaseItemsPane({
   const [search, setSearch] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
   const treeRef = useRef<SchemaTreeHandle>(null);
+  const searchDraft = useRef<{ editor: HTMLElement; tabId: string } | null>(null);
   const connectionId = connection.info.connectionId;
   const lazy = useLazyLoad(connection);
   const schemas = useSchemas(connectionId);
@@ -206,6 +226,20 @@ function DatabaseItemsPane({
     searchRef.current?.select();
   }, [focusSearch]);
 
+  const openSearchResult = () => {
+    const result = treeRef.current?.openFirstRow();
+    if (result === "opened") searchDraft.current = null;
+    const draft = searchDraft.current;
+    if (
+      result === "rejected" &&
+      draft?.editor.isConnected &&
+      !draft.editor.closest("[inert]") &&
+      useTabsStore.getState().activeId === draft.tabId &&
+      draft.editor.ownerDocument.activeElement === searchRef.current
+    )
+      draft.editor.focus({ preventScroll: true });
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col" hidden={hidden}>
       <div className="flex shrink-0 items-center gap-2 pr-2 pb-[3px] pl-[9px]">
@@ -213,8 +247,19 @@ function DatabaseItemsPane({
           ref={searchRef}
           value={search}
           onChange={setSearch}
+          onFocus={(event) => {
+            const editor = event.relatedTarget;
+            const tabId = useTabsStore.getState().activeId;
+            if (
+              tabId &&
+              editor instanceof HTMLElement &&
+              editor.closest('[data-scope="grid-edit"]')
+            )
+              searchDraft.current = { editor, tabId };
+          }}
           onArrowDown={() => treeRef.current?.focusFirstRow()}
-          onEnter={() => treeRef.current?.openFirstRow()}
+          onEnter={openSearchResult}
+          preserveCellDraftOnFocus
           hint={searchHint(strategy)}
           menu={menu}
         />
@@ -288,8 +333,8 @@ export function Sidebar() {
             <PaneSwitch pane={pane} />
           </div>
           <ItemsPane
-            // Search text, scroll position and focus belong to one connection's tree.
-            key={active.info.connectionId}
+            // An in-place switch keeps the connection ID but shows a different tree.
+            key={JSON.stringify([active.info.connectionId, active.info.currentDatabase])}
             connection={active}
             hidden={pane !== "items"}
             focusSearch={focusSearch}

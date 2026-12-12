@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { setCommitting } from "@/features/commit/store";
 import { emptyStaging, insertRow } from "@/features/staging/model";
 import { useStructureStore } from "@/features/structure/store";
 import type { DdlOp } from "@/lib/ipc";
@@ -10,8 +11,12 @@ import {
   groupTabs,
   isTableTab,
   maxQueryNumber,
+  onConfirmedClose,
   pickNeighbour,
+  registerConnectionWork,
+  registerRunningSource,
   registerUnsavedSource,
+  registerWindowWork,
   setWindowCloseHooks,
   unsavedCount,
   useTabsStore,
@@ -272,7 +277,27 @@ describe("tabs store", () => {
     expect(unsavedCount(tabOf(q))).toBe(0);
     const remove = registerUnsavedSource((tab) => (tab.id === q ? 3 : 0));
     expect(unsavedCount(tabOf(q))).toBe(3);
-    expect(dirtyTabs(state().tabs)).toEqual([{ id: q, kind: "query", title: "Query 1", count: 3 }]);
+    expect(dirtyTabs(state().tabs)).toEqual([
+      { id: q, kind: "query", title: "Query 1", count: 3, workspaceId: "c1" },
+    ]);
+    remove();
+    expect(unsavedCount(tabOf(q))).toBe(0);
+  });
+
+  it("counts a running tab as work flagged running, without marking the tab dirty", () => {
+    const s = state();
+    const q = s.newQuery("c1");
+    let running = true;
+    const remove = registerRunningSource((tab) => tab.id === q && running);
+    expect(unsavedCount(tabOf(q))).toBe(1);
+    expect((tabOf(q) as { dirty?: boolean }).dirty).toBeFalsy();
+    expect(dirtyTabs(state().tabs)).toEqual([
+      { id: q, kind: "query", title: "Query 1", count: 1, workspaceId: "c1", running: true },
+    ]);
+    running = false;
+    expect(unsavedCount(tabOf(q))).toBe(0);
+    expect(dirtyTabs(state().tabs)).toEqual([]);
+    running = true;
     remove();
     expect(unsavedCount(tabOf(q))).toBe(0);
   });
@@ -289,8 +314,8 @@ describe("tabs store", () => {
     expect(unsavedCount(tabOf(q))).toBe(0);
     s.setDirty(q, true);
     expect(dirtyTabs(state().tabs)).toEqual([
-      { id: a, kind: "structure", title: "users", count: 5 },
-      { id: q, kind: "query", title: "Query 1", count: 1 },
+      { id: a, kind: "structure", title: "users", count: 5, workspaceId: "c1" },
+      { id: q, kind: "query", title: "Query 1", count: 1, workspaceId: "c1" },
     ]);
     s.closeAll();
     expect(state().closeRequest?.total).toBe(6);
@@ -387,6 +412,26 @@ describe("tabs store", () => {
   });
 
   describe("close guard", () => {
+    it("keeps a tab and its submitted edits open while its workspace is committing", () => {
+      const tabs = state();
+      const writing = tabs.openTable("c1", users);
+      const other = tabs.openTable("c2", posts);
+      stage(writing, 1);
+      setCommitting("c1", true);
+      try {
+        expect(tabs.requestClose([writing])).toBe(false);
+        expect(state().closeRequest).toBeNull();
+        expect(unsavedCount(tabOf(writing))).toBe(1);
+        expect(tabs.requestClose([other])).toBe(true);
+        expect(ids()).toEqual([writing]);
+      } finally {
+        setCommitting("c1", false);
+        tabs.cancelClose();
+      }
+      expect(tabs.requestClose([writing])).toBe(false);
+      expect(state().closeRequest?.ids).toEqual([writing]);
+    });
+
     it("closes clean tabs immediately", () => {
       const s = state();
       const a = s.openTable("c1", users);
@@ -556,6 +601,229 @@ describe("tabs store", () => {
       expect(state().confirmClose()?.kind).toBe("window");
       expect(ids()).toEqual([a]);
     });
+
+    describe.each(["c1", "c2"])("window close while %s commits", (writingConnection) => {
+      function openWorkspaces() {
+        const tabs = state();
+        const visible = tabs.openTable("c1", users);
+        const other = tabs.openTable("c2", posts);
+        tabs.activate(visible);
+        return { tabs, visible, other, writing: writingConnection === "c1" ? visible : other };
+      }
+
+      it("refuses new approval before saving drafts or opening a discard prompt", () => {
+        const { tabs, visible, other } = openWorkspaces();
+        setCommitting(writingConnection, true);
+        const hasDraftsToSave = vi.fn(() => false);
+        const save = vi.fn();
+        const uninstall = setWindowCloseHooks({
+          hasDraftsToSave,
+          save,
+          closeAfterSave: save,
+        });
+        try {
+          expect(tabs.requestWindowClose()).toBe(false);
+          expect(state().closeRequest).toBeNull();
+          expect(hasDraftsToSave).not.toHaveBeenCalled();
+          expect(save).not.toHaveBeenCalled();
+          expect(ids()).toEqual([visible, other]);
+        } finally {
+          uninstall();
+          setCommitting(writingConnection, false);
+        }
+        expect(tabs.requestWindowClose()).toBe(true);
+      });
+
+      it("dismisses a discard answer if a commit started after the prompt opened", () => {
+        const { tabs, writing } = openWorkspaces();
+        stage(writing, 1);
+        expect(tabs.requestWindowClose()).toBe(false);
+        const original = state().closeRequest;
+        const discard = vi.fn();
+        const unregister = onConfirmedClose(discard);
+        try {
+          setCommitting(writingConnection, true);
+          expect(tabs.confirmClose()).toBeNull();
+          expect(state().closeRequest).toBeNull();
+          expect(unsavedCount(tabOf(writing))).toBe(1);
+          expect(discard).not.toHaveBeenCalled();
+
+          setCommitting(writingConnection, false);
+          expect(tabs.requestWindowClose()).toBe(false);
+          expect(state().closeRequest).not.toBe(original);
+          expect(state().closeRequest?.dirty.map(({ id }) => id)).toEqual([writing]);
+        } finally {
+          unregister();
+          setCommitting(writingConnection, false);
+          tabs.cancelClose();
+        }
+      });
+
+      it("vetoes a replay after approved Discard and permits a fresh close after the commit", () => {
+        const { tabs, visible, other, writing } = openWorkspaces();
+        stage(writing, 1);
+        expect(tabs.requestWindowClose()).toBe(false);
+        const approved = tabs.confirmClose()!;
+        expect(approved.kind).toBe("window");
+        const discard = vi.fn();
+        const unregister = onConfirmedClose(discard);
+        try {
+          setCommitting(writingConnection, true);
+          expect(tabs.completeWindowClose(approved)).toBe(false);
+          expect(state().closeRequest).toBeNull();
+          expect(ids()).toEqual([visible, other]);
+          expect(unsavedCount(tabOf(writing))).toBe(1);
+          expect(discard).not.toHaveBeenCalled();
+
+          setCommitting(writingConnection, false);
+          expect(tabs.requestWindowClose()).toBe(false);
+          const retry = tabs.confirmClose()!;
+          expect(retry).not.toBe(approved);
+          expect(tabs.completeWindowClose(retry)).toBe(true);
+          expect(discard).toHaveBeenCalledOnce();
+        } finally {
+          unregister();
+          setCommitting(writingConnection, false);
+          tabs.cancelClose();
+        }
+      });
+    });
+
+    it("guards the window during a commit owned by a workspace without tabs", () => {
+      setCommitting("tabless", true);
+      try {
+        expect(state().requestWindowClose()).toBe(false);
+        expect(state().closeRequest).toBeNull();
+      } finally {
+        setCommitting("tabless", false);
+      }
+      expect(state().requestWindowClose()).toBe(true);
+    });
+
+    it("scopes an open editor draft to its tab and connection and counts it once for the window", () => {
+      const tabs = state();
+      const edited = tabs.openTable("c1", users);
+      const other = tabs.openTable("c2", posts);
+      const remove = registerWindowWork(() => [
+        { id: "cell-editor", title: "Edit of email", count: 1, tabId: edited },
+      ]);
+      try {
+        expect(tabs.requestClose([other])).toBe(true);
+        expect(ids()).toEqual([edited]);
+
+        expect(tabs.requestCloseConnection("c1", { keepTabs: true })).toBe(false);
+        expect(state().closeRequest?.dirty).toMatchObject([
+          { id: "window:cell-editor", tabId: edited, workspaceId: "c1", count: 1 },
+        ]);
+        tabs.cancelClose();
+        expect(tabs.requestWindowClose()).toBe(false);
+        expect(state().closeRequest?.total).toBe(1);
+        expect(state().closeRequest?.dirty).toHaveLength(1);
+        tabs.cancelClose();
+      } finally {
+        remove();
+      }
+    });
+
+    it("asks again when another tab becomes dirty while a window close is pending", () => {
+      const s = state();
+      const table = s.openTable("c1", users);
+      const query = s.newQuery("c2");
+      stage(table, 1);
+      expect(s.requestWindowClose()).toBe(false);
+      const original = state().closeRequest;
+      const discard = vi.fn();
+      const unsubscribe = onConfirmedClose(discard);
+      try {
+        s.setDirty(query, true);
+        expect(s.confirmClose()).toBeNull();
+        expect(state().closeRequest).not.toBe(original);
+        expect(state().closeRequest?.dirty.map((item) => item.id)).toEqual([table, query]);
+        expect(discard).not.toHaveBeenCalled();
+        const approved = s.confirmClose()!;
+        expect(approved.kind).toBe("window");
+        expect(discard).not.toHaveBeenCalled();
+        expect(s.completeWindowClose(approved)).toBe(true);
+        expect(discard).toHaveBeenCalledOnce();
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    it("asks about new staged edits before closing a connection and leaves other connections alone", () => {
+      const s = state();
+      const table = s.openTable("c1", users);
+      const other = s.openTable("c2", posts);
+      stage(table, 1);
+      const confirmed = vi.fn();
+      expect(s.requestCloseConnection("c1", { onConfirm: confirmed })).toBe(false);
+      const newTab = s.openTable("c1", orders);
+      stage(newTab, 2);
+      stage(other, 3);
+
+      expect(s.confirmClose()).toBeNull();
+      expect(confirmed).not.toHaveBeenCalled();
+      expect(state().closeRequest).toMatchObject({
+        ids: [table, newTab],
+        total: 3,
+      });
+      expect(s.confirmClose()?.ids).toEqual([table, newTab]);
+      expect(confirmed).toHaveBeenCalledOnce();
+      expect(ids()).toEqual([other]);
+    });
+
+    it("asks again when a staged schema change is replaced while the connection close is pending", () => {
+      const tabs = state();
+      const tab = tabs.openTable("c1", users, "structure");
+      stageDdl(tab, 1);
+      const confirmed = vi.fn();
+      expect(tabs.requestCloseConnection("c1", { onConfirm: confirmed })).toBe(false);
+      useStructureStore
+        .getState()
+        .replace(tab, [{ op: "renameTable", table: users, newName: "archived_users" }]);
+
+      expect(tabs.confirmClose()).toBeNull();
+      expect(confirmed).not.toHaveBeenCalled();
+      expect(state().closeRequest).toMatchObject({ ids: [tab], total: 1 });
+      expect(tabs.confirmClose()?.ids).toEqual([tab]);
+      expect(confirmed).toHaveBeenCalledOnce();
+      expect(ids()).toEqual([]);
+    });
+
+    it.each([
+      ["field name", "country", "original"],
+      ["field value", "region", "replacement"],
+    ])("asks again when the staged document %s changes during close", (_, field, value) => {
+      const tabs = state();
+      const document = tabs.openTable("c1", { schema: null, name: "documents" });
+      const stageField = (name: string, text: string) =>
+        useTableTabsStore.getState().update(document, {
+          staging: {
+            ...emptyStaging(),
+            changes: new Map([
+              [
+                "document:1",
+                {
+                  status: "updated",
+                  original: [],
+                  patch: new Map(),
+                  documentPatch: new Map([[name, { t: "text", v: text }]]),
+                },
+              ],
+            ]),
+          },
+        });
+      stageField("region", "original");
+      tabs.close(document);
+      expect(state().closeRequest?.total).toBe(1);
+      stageField(field, value);
+
+      expect(tabs.confirmClose()).toBeNull();
+      expect(ids()).toEqual([document]);
+      expect(state().closeRequest).toMatchObject({ ids: [document], total: 1, reconfirm: true });
+      expect(tabs.confirmClose()?.ids).toEqual([document]);
+      expect(ids()).toEqual([]);
+    });
   });
 
   it("closing the last tab of a connection leaves no tab active, even if others remain", () => {
@@ -697,6 +965,54 @@ describe("tabs store", () => {
     expect(useStructureStore.getState().byTab[st]).toBeUndefined();
   });
 
+  it("keeps another connection's tabless close request when a background connection closes", () => {
+    const s = state();
+    s.openTable("c1", users);
+    const remove = registerConnectionWork(() => [
+      { connectionId: "c2", title: "Pending sidebar operations", count: 1 },
+    ]);
+    const confirmed = vi.fn();
+    try {
+      expect(s.requestCloseConnection("c2", { onConfirm: confirmed })).toBe(false);
+      const request = state().closeRequest;
+      expect(request).toMatchObject({ connectionId: "c2", ids: [], total: 1 });
+
+      s.closeForConnection("c1");
+
+      expect(state().closeRequest).toBe(request);
+      expect(confirmed).not.toHaveBeenCalled();
+      expect(s.confirmClose()?.connectionId).toBe("c2");
+      expect(confirmed).toHaveBeenCalledOnce();
+    } finally {
+      remove();
+    }
+  });
+
+  it("keeps window-level work in the close prompt after the last connection's tabs close", () => {
+    const s = state();
+    const tab = s.openTable("c1", users);
+    stage(tab, 1);
+    const remove = registerWindowWork(() => [
+      { id: "cell", title: "Cell draft", tabId: tab, count: 1 },
+      { id: "viewer", title: "SQL Viewer draft", count: 1 },
+    ]);
+    try {
+      expect(s.requestWindowClose()).toBe(false);
+      expect(state().closeRequest?.total).toBe(3);
+
+      s.closeForConnection("c1");
+
+      expect(state().closeRequest).toMatchObject({
+        kind: "window",
+        ids: [],
+        dirty: [{ id: "window:viewer" }],
+        total: 1,
+      });
+    } finally {
+      remove();
+    }
+  });
+
   describe("back / forward history", () => {
     it("walks back and forward through previously active tabs", () => {
       const s = state();
@@ -823,7 +1139,7 @@ describe("tabs store", () => {
       ).toBe(4);
     });
 
-    it("lets the session keep auto-saved query tabs out of the window-close prompt", () => {
+    it("lets the session keep auto-saved query drafts out of the window-close prompt", () => {
       const s = state();
       const q = s.newQuery("c1");
       const f = s.newQuery("c1");
@@ -831,7 +1147,7 @@ describe("tabs store", () => {
       const save = vi.fn();
       const closeAfterSave = vi.fn();
       const uninstall = setWindowCloseHooks({
-        survivesClose: (tab) => tab.id === q,
+        hasDraftsToSave: (tabs) => tabs.some((tab) => tab.id === q),
         save,
         closeAfterSave,
       });
@@ -840,7 +1156,9 @@ describe("tabs store", () => {
       expect(state().closeRequest).toBeNull();
       s.setDirty(f, true);
       expect(s.requestWindowClose()).toBe(false);
-      expect(save).toHaveBeenCalledTimes(1);
+      expect(closeAfterSave).toHaveBeenCalledTimes(2);
+      expect(s.requestWindowClose(new Map([[q, { main: () => true }]]))).toBe(false);
+      expect(save).not.toHaveBeenCalled();
       expect(state().closeRequest?.dirty.map((d) => d.id)).toEqual([f]);
       s.cancelClose();
       uninstall();
@@ -953,6 +1271,126 @@ describe("split workspace", () => {
     // Opening a table that is open in the other group shows it there.
     s.openTable("c1", users);
     expect(state().activeId).toBe(a);
+  });
+
+  it("stages only the tab being replaced during navigation between split panes", () => {
+    const s = state();
+    const left = s.openTable("c1", users);
+    const replacement = s.openTable("c1", posts);
+    s.activate(left);
+    const right = s.splitRight()!;
+    const stageLeft = vi.fn(() => true);
+    const stageRight = vi.fn(() => true);
+    const unregister = registerWindowWork(() => [
+      { id: "left", title: "Edit of name", tabId: left, count: 1, stage: stageLeft },
+      { id: "right", title: "Edit of email", tabId: right, count: 1, stage: stageRight },
+    ]);
+    try {
+      expect(s.navigate(left)).toBe(true);
+      expect(s.navigate(right)).toBe(true);
+      expect(stageLeft).not.toHaveBeenCalled();
+      expect(stageRight).not.toHaveBeenCalled();
+
+      expect(s.navigate(replacement)).toBe(true);
+      expect(state().splits.c1!.shown).toEqual([replacement, right]);
+      expect(stageLeft).toHaveBeenCalledOnce();
+      expect(stageRight).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+    }
+  });
+
+  it("stages the outgoing inspector even while its split tab stays visible", () => {
+    const tabs = state();
+    const left = tabs.openTable("c1", users);
+    const right = tabs.splitRight()!;
+    const stageInspector = vi.fn(() => false);
+    const stageGrid = vi.fn(() => true);
+    const unregister = registerWindowWork(() => [
+      {
+        id: "inspector",
+        title: "Edit of document",
+        tabId: right,
+        count: 1,
+        surface: "inspector",
+        stage: stageInspector,
+      },
+      { id: "grid", title: "Edit of name", tabId: right, count: 1, stage: stageGrid },
+    ]);
+    try {
+      expect(tabs.navigate(left)).toBe(false);
+      expect(state().activeId).toBe(right);
+      expect(stageInspector).toHaveBeenCalledOnce();
+      expect(stageGrid).not.toHaveBeenCalled();
+
+      stageInspector.mockReturnValue(true);
+      expect(tabs.navigate(left)).toBe(true);
+      expect(state().splits.c1!.shown).toEqual([left, right]);
+      expect(stageInspector).toHaveBeenCalledTimes(2);
+      expect(stageGrid).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+    }
+  });
+
+  it("keeps the current layout when opening a split would abandon an inspector draft", () => {
+    const tabs = state();
+    const left = tabs.openTable("c1", users);
+    const other = tabs.openTable("c1", posts);
+    tabs.activate(left);
+    const stage = vi.fn(() => false);
+    const unregister = registerWindowWork(() => [
+      {
+        id: "draft",
+        title: "Edit of document",
+        tabId: left,
+        count: 1,
+        surface: "inspector",
+        stage,
+      },
+    ]);
+    try {
+      expect(tabs.splitRight()).toBeNull();
+      expect(state().splits).toEqual({});
+      expect(ids()).toEqual([left, other]);
+      tabs.moveToGroup(other, 1);
+      expect(state().splits).toEqual({});
+      expect(state().activeId).toBe(left);
+      expect(stage).toHaveBeenCalledTimes(2);
+
+      stage.mockReturnValue(true);
+      tabs.moveToGroup(other, 1);
+      expect(state().splits.c1!.shown).toEqual([left, other]);
+      expect(state().activeId).toBe(other);
+      expect(stage).toHaveBeenCalledTimes(3);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("keeps the tab history in place when a draft blocks Back", () => {
+    const s = state();
+    const first = s.openTable("c1", users);
+    const second = s.openTable("c1", posts);
+    const stageDraft = vi.fn(() => false);
+    const unregister = registerWindowWork(() => [
+      { id: "draft", title: "Edit of name", tabId: second, count: 1, stage: stageDraft },
+    ]);
+    try {
+      const initialIndex = state().historyIndex;
+      s.back();
+      expect(state().activeId).toBe(second);
+      expect(state().historyIndex).toBe(initialIndex);
+
+      stageDraft.mockReturnValue(true);
+      s.back();
+      expect(state().activeId).toBe(first);
+      s.forward();
+      expect(state().activeId).toBe(second);
+      expect(stageDraft).toHaveBeenCalledTimes(2);
+    } finally {
+      unregister();
+    }
   });
 
   it("keeps a preview tab per group", () => {

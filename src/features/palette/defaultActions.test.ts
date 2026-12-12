@@ -1,9 +1,10 @@
 import { QueryClient } from "@tanstack/react-query";
-import { renderHook } from "@testing-library/react";
+import { fireEvent, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCell } from "@/features/staging/model";
 import { getToolTab } from "@/features/tabs/toolTabs";
 import { ipc, type ConnectionInfo } from "@/lib/ipc";
+import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore } from "@/stores/tabs";
@@ -53,6 +54,30 @@ const info = (id: string): ConnectionInfo => ({
   currentUser: "me",
   tunnel: null,
   readOnly: false,
+});
+
+it("opens a new query only when its workspace is ready", async () => {
+  renderHook(() => useDefaultActions());
+  const connections = useConnectionsStore.getState();
+  connections.add(info("c1"));
+  connections.add(info("c2"));
+  connections.setSwitchingDatabase("c1", true);
+  connections.setActive("c1");
+  useUiStore.setState({ view: "launcher" });
+
+  await actions.run("tab.new-query");
+  expect(useTabsStore.getState().tabs).toEqual([]);
+  expect(useUiStore.getState().view).toBe("launcher");
+
+  connections.setActive("c2");
+  await actions.run("tab.new-query");
+  expect(useTabsStore.getState().tabs.map((tab) => tab.connectionId)).toEqual(["c2"]);
+  expect(useUiStore.getState().view).toBe("workspace");
+
+  connections.setActive("c1");
+  connections.setSwitchingDatabase("c1", false);
+  await actions.run("tab.new-query");
+  expect(useTabsStore.getState().tabs.map((tab) => tab.connectionId)).toEqual(["c2", "c1"]);
 });
 
 describe("default tab.close (⌘W: close tab / window)", () => {
@@ -149,6 +174,41 @@ describe("default tab.close (⌘W: close tab / window)", () => {
     expect(windowClose).not.toHaveBeenCalled();
     unmount();
   });
+});
+
+describe("tab navigation on the Connection Manager", () => {
+  it.each([
+    ["Ctrl+Tab", { key: "Tab", code: "Tab", ctrlKey: true }, 2],
+    ["Ctrl+Shift+Tab", { key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true }, 0],
+    ["Ctrl+1", { key: "1", code: "Digit1", ctrlKey: true }, 0],
+    ["Alt+Left", { key: "ArrowLeft", code: "ArrowLeft", altKey: true }, 0],
+    ["Alt+Right", { key: "ArrowRight", code: "ArrowRight", altKey: true }, 2],
+  ])(
+    "keeps the workspace tab when pressed on the Connection Manager with %s",
+    async (_, key, index) => {
+      platform.windows = true;
+      renderHook(() => useDefaultActions(), { wrapper: KeyboardProvider });
+      useConnectionsStore.getState().add(info("c1"));
+      const tabs = useTabsStore.getState();
+      const ids = Array.from({ length: 3 }, () => tabs.newQuery("c1"));
+      tabs.back();
+      expect(useTabsStore.getState().activeId).toBe(ids[1]);
+      const before = useTabsStore.getState();
+      await actions.run("ui.launcher");
+      expect(useUiStore.getState().view).toBe("launcher");
+
+      fireEvent.keyDown(document.body, key);
+      expect(useTabsStore.getState()).toMatchObject({
+        activeId: ids[1],
+        history: before.history,
+        historyIndex: before.historyIndex,
+      });
+
+      await actions.run("ui.launcher");
+      fireEvent.keyDown(document.body, key);
+      expect(useTabsStore.getState().activeId).toBe(ids[index]);
+    },
+  );
 });
 
 describe("Reload Workspace (⌘R)", () => {

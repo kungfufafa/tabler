@@ -17,6 +17,8 @@ import { THEME_TOKEN_NAMES, type ThemeTokens } from "./tokens";
 /** A theme being made or edited: what the theme editor holds before Save. */
 export type ThemeDraft = Pick<CustomTheme, "name" | "base" | "tokens">;
 
+export const CUSTOM_THEME_LIMIT_ERROR = "There is no room for more custom themes.";
+
 /** The label of a theme choice (Auto, Light, a custom theme's name…). */
 export function themeLabel(
   pref: ThemePref,
@@ -96,7 +98,7 @@ export function importThemeText(text: string): ImportResult {
   const parsed = parseThemeFile(text);
   if (!parsed.ok) return parsed;
   const theme = saveNewTheme(parsed.theme);
-  if (!theme) return { ok: false, error: "There is no room for more custom themes." };
+  if (!theme) return { ok: false, error: CUSTOM_THEME_LIMIT_ERROR };
   return { ok: true, theme };
 }
 
@@ -132,9 +134,10 @@ export async function exportThemeToFile(
   selection: ThemeSelection,
   name: string,
 ): Promise<string | null> {
+  const text = exportText(selection, name);
   const path = (await pickThemeSavePath(name))?.trim();
   if (!path) return null;
-  await ipc.files.writeText(path, exportText(selection, name));
+  await ipc.files.writeText(path, text);
   return path;
 }
 

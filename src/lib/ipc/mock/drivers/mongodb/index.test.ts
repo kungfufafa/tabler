@@ -16,7 +16,7 @@ import { mockProfiles } from "../../handlers";
 import { mockInvoke } from "../../transport";
 import { enableMockDrivers, resetMockBuild } from "..";
 import lane from ".";
-import { databases, oidOf, resetDatabases } from "./data";
+import { databases, MISSING, oidOf, resetDatabases } from "./data";
 import { FILTER_OPS, mongoCaps, READ_ONLY_MESSAGE } from "./session";
 
 // The mock's MongoDB against the backend (drivers/mongodb/session.rs, calls.rs and their
@@ -229,6 +229,39 @@ describe("the mock MongoDB driver", () => {
     const docs = databases.get("shop")!.get("orders")!.docs;
     expect(docs[0]!.status).toEqual({ t: "text", v: "shipped" });
     expect(docs).toHaveLength(60);
+  });
+
+  it("previews and compares explicit BSON integer widths as numbers", async () => {
+    const { connectionId } = await connect("p-mock-mongodb");
+    const count: Value = { t: "other", v: { ty: "numberLong", text: "12" } };
+    const total: Value = { t: "other", v: { ty: "numberInt", text: "41" } };
+    const result = await apply(connectionId, [
+      { op: "update", rowId: "r1", key: pk(1), changes: { count, total } },
+    ]);
+    expect(result.success).toBe(true);
+    expect(result.sql[0]).toContain('"count": {"$numberLong": "12"}');
+    expect(result.sql[0]).toContain('"total": {"$numberInt": "41"}');
+    const match = await page(connectionId, {
+      filter: { conjunction: "and", items: [{ kind: "raw", sql: '{count: {$numberLong: "12"}}' }] },
+    });
+    const index = match.columns.findIndex((column) => column.name === "count");
+    expect(match.columns[index]?.dataType).toContain("long");
+    expect(match.rows.map((row) => row[index])).toEqual([count]);
+  });
+
+  it("keeps a field named __proto__ separate from a missing field", async () => {
+    const { connectionId } = await connect("p-mock-mongodb");
+    const value: Value = { t: "text", v: "field value" };
+    const result = await apply(connectionId, [
+      { op: "update", rowId: "r1", key: pk(1), changes: { ["__proto__"]: value } },
+    ]);
+    expect(result.success).toBe(true);
+    const browse = await page(connectionId, { limit: 2 });
+    const index = browse.columns.findIndex((column) => column.name === "__proto__");
+    expect(browse.rows.map((row) => row[index])).toEqual([value, MISSING]);
+    const query = await run(connectionId, "db.orders.find().limit(2)");
+    const queryIndex = query.results[0]!.columns.findIndex((column) => column.name === "__proto__");
+    expect(query.rows.map((row) => row[queryIndex])).toEqual([value, MISSING]);
   });
 
   it("applies all or nothing on a replica set", async () => {

@@ -1,3 +1,4 @@
+import type { Feature } from "../bindings/Feature";
 import { registerMock } from "./transport";
 
 /** Native menu accelerators as the backend last received them (the browser has no menu bar). */
@@ -12,9 +13,21 @@ registerMock("set_menu_accelerators", ({ accelerators }) => {
 });
 
 /** Where the app menu was last popped up (the browser has no native menu to show). */
-export const mockMenuPopups: { x: number; y: number }[] = [];
+export const mockMenuPopups: {
+  x: number;
+  y: number;
+  labels?: Record<string, string>;
+  importFeatures?: readonly Feature[];
+  exportAvailable?: boolean;
+}[] = [];
 
-registerMock("popup_app_menu", ({ x, y }) => {
-  mockMenuPopups.push({ x: x as number, y: y as number });
+registerMock("popup_app_menu", ({ x, y, labels, importFeatures, exportAvailable }) => {
+  mockMenuPopups.push({
+    x: x as number,
+    y: y as number,
+    ...(labels ? { labels: labels as Record<string, string> } : {}),
+    ...(importFeatures == null ? {} : { importFeatures: importFeatures as Feature[] }),
+    ...(typeof exportAvailable === "boolean" ? { exportAvailable } : {}),
+  });
   return null;
 });

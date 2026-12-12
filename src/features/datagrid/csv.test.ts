@@ -113,10 +113,12 @@ describe("CSV default options", () => {
     expect(importDelimiter(",", 0, "\t")).toBe("\t");
     expect(importQuote('"', "ifNeeded")).toBe('"');
     expect(importQuote('"', "double")).toBe('"');
-    expect(importQuote('"', "single")).toBe("'");
+    // A remembered printable quote wins over the CSV default options' preference.
+    expect(importQuote('"', "single")).toBe('"');
+    expect(importQuote("", "single")).toBe("'");
     expect(importQuote("'", "ifNeeded")).toBe("'");
     // The Space quote of the CSV default options (and of the last import) starts the wizard too.
-    expect(importQuote('"', "space")).toBe(" ");
+    expect(importQuote("", "space")).toBe(" ");
     expect(importQuote(" ", "ifNeeded")).toBe(" ");
     expect(importQuote("'", "space")).toBe("'");
   });

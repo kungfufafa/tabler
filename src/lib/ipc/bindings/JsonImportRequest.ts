@@ -13,6 +13,10 @@ export type JsonImportRequest = {
  */
 importId: string, path: string, 
 /**
+ * The source revision used for the preview and mapping.
+ */
+sourceRevision?: string, 
+/**
  * As the preview resolved it.
  */
 encoding: TextEncoding | null, 

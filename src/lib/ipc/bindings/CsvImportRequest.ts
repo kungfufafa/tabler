@@ -9,9 +9,17 @@ export type CsvImportRequest = {
  */
 importId: string, path: string, 
 /**
+ * The source revision used for the preview and mapping.
+ */
+sourceRevision?: string, 
+/**
  * Delimiter and encoding resolved (as the preview showed them).
  */
-format: CsvFormat, target: ImportTarget, 
+format: CsvFormat, 
+/**
+ * The decoded header this positional mapping was chosen against.
+ */
+expectedHeader?: Array<string>, target: ImportTarget, 
 /**
  * For each CSV column by position: the table column it goes into, or `None` ("Do not
  * import"). CSV columns past the end are not imported.

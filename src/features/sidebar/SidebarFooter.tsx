@@ -12,7 +12,11 @@ import {
 import { capsOf, connectionDialect } from "@/lib/caps";
 import { runNew, type ObjectContext } from "@/features/objects/actions";
 import { plusMenu, settingsEntries } from "@/features/objects/menu";
-import { DropdownMenuEntries } from "@/features/objects/MenuEntries";
+import {
+  DropdownMenuEntries,
+  ObjectDropdownMenuContent,
+  ObjectMenu,
+} from "@/features/objects/MenuEntries";
 import { PG_SYSTEM_SCHEMAS, useSystemSchemas } from "@/features/objects/queries";
 import { TableDialogs, type TableDialogState } from "@/features/structure/TableDialogs";
 import { shortcutFor, useKeymapVersion } from "@/lib/keys/keymap";
@@ -108,7 +112,9 @@ export function SidebarFooter({ connection }: { connection: OpenConnection }) {
   const { settings, set } = useSidebarSettings(connection);
   const lazy = settings.lazyLoad === true;
   const currentSchema = useCurrentSchema(connection.info.connectionId);
-  const [dialog, setDialog] = useState<TableDialogState | null>(null);
+  const [dialog, setDialog] = useState<{ connectionId: string; state: TableDialogState } | null>(
+    null,
+  );
   const { driver, readOnly, connectionId } = connection.info;
   // The table dialog writes a core dialect's DDL: none for another session.
   const dialect = connectionDialect(connection.info);
@@ -130,7 +136,9 @@ export function SidebarFooter({ connection }: { connection: OpenConnection }) {
           ctx,
           what,
           // Without the dialog (another driver), New ▸ Table… says it is not available.
-          dialect ? () => setDialog({ kind: "create", schema: currentSchema }) : undefined,
+          dialect
+            ? () => setDialog({ connectionId, state: { kind: "create", schema: currentSchema } })
+            : undefined,
         ),
     },
     newQueryCombo,
@@ -139,7 +147,7 @@ export function SidebarFooter({ connection }: { connection: OpenConnection }) {
   );
   return (
     <div className="flex h-9 shrink-0 items-center gap-1 px-2">
-      <DropdownMenu>
+      <ObjectMenu kind="dropdown">
         <DropdownMenuTrigger
           className={cn(iconButton, "text-muted-foreground/75 gap-[11px]")}
           aria-label="New item"
@@ -148,21 +156,22 @@ export function SidebarFooter({ connection }: { connection: OpenConnection }) {
           <Plus aria-hidden className="size-3.5" />
           <ChevronDown aria-hidden className="size-3.5" />
         </DropdownMenuTrigger>
-        <DropdownMenuContent side="top" align="start" className="w-56">
+        <ObjectDropdownMenuContent side="top" align="start" className="w-56">
           <DropdownMenuEntries entries={plus} />
-        </DropdownMenuContent>
-      </DropdownMenu>
+        </ObjectDropdownMenuContent>
+      </ObjectMenu>
       <div className="ml-auto flex min-w-0 justify-end">
         {/* Lazy load lists the schemas in the tree itself. */}
         {!lazy && <SchemaPicker connection={connection} />}
       </div>
       {/* Their SQL is a core dialect's: none for other drivers. */}
-      {dialect && (
+      {dialect && dialog && (
         <TableDialogs
+          key={dialog.connectionId}
           connectionId={connectionId}
           dialect={dialect}
-          state={dialog}
-          onClose={() => setDialog(null)}
+          state={dialog.state}
+          onClose={() => setDialog((current) => (current === dialog ? null : current))}
         />
       )}
     </div>

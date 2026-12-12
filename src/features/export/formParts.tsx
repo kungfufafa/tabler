@@ -1,4 +1,8 @@
+import { Copy } from "lucide-react";
 import type { Dispatch, ReactNode, SetStateAction } from "react";
+import { toast } from "sonner";
+import { FormError } from "@/components/FormError";
+import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Select,
@@ -7,12 +11,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { writeClipboard } from "@/features/datagrid/clipboard";
 import { Segmented } from "@/features/settings/controls";
+import type { TableScriptFlags } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { DelimiterChoice } from "./DelimiterChoice";
 import { DecimalChoice } from "./DecimalChoice";
-import { glyphOptions } from "./glyph";
 import {
-  CSV_DELIMITERS,
   CSV_LINE_BREAKS,
   CSV_QUOTES,
   ENCODINGS,
@@ -21,6 +26,36 @@ import {
   encodingApplies,
   type ExportOptions,
 } from "./options";
+
+/** Keep the footer compact while allowing full recovery reports to be copied. */
+export function ExportRunError({ message }: { message: string }) {
+  const alert = (
+    <FormError clamp title={message}>
+      {message}
+    </FormError>
+  );
+  if (!message.includes("\n")) return alert;
+  return (
+    <div className="flex min-w-0 items-center gap-1">
+      {alert}
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-xs"
+        aria-label="Copy error details"
+        title="Copy error details"
+        onClick={() =>
+          void writeClipboard(message).then(
+            () => toast.success("Error details copied"),
+            () => toast.error("Could not copy error details"),
+          )
+        }
+      >
+        <Copy aria-hidden />
+      </Button>
+    </div>
+  );
+}
 
 /**
  * Label column + control column: the side-column form of `FormField` (docs/ui-conventions.md,
@@ -149,6 +184,7 @@ export function FormatOptions(props: {
   setOptions: Dispatch<SetStateAction<ExportOptions>>;
   tableSource: boolean;
   sqlExtra?: ReactNode;
+  onScriptFlagChange?: (field: keyof TableScriptFlags, value: boolean) => void;
   /** The encoding follows Connection ▸ View Using Encoding: what to say about it. */
   encodingFollows?: ReactNode;
   /** The user picked an encoding in the select. */
@@ -180,19 +216,26 @@ function FormatSpecificOptions({
   setOptions,
   tableSource,
   sqlExtra,
+  onScriptFlagChange,
 }: {
   options: ExportOptions;
   setOptions: Dispatch<SetStateAction<ExportOptions>>;
   tableSource: boolean;
   sqlExtra?: ReactNode;
+  onScriptFlagChange?: (field: keyof TableScriptFlags, value: boolean) => void;
 }) {
   const set = <K extends "csv" | "json" | "sql" | "xlsx">(
     key: K,
     patch: Partial<ExportOptions[K]>,
   ) => setOptions((o) => ({ ...o, [key]: { ...o[key], ...patch } }));
+  const setScriptFlag = (field: keyof TableScriptFlags, value: boolean) => {
+    set("sql", { [field]: value });
+    onScriptFlagChange?.(field, value);
+  };
   const structureTitle = tableSource ? undefined : "Only table exports carry a structure";
   const decimalIssue = decimalProblem(options.csv.decimal, options.csv.delimiter);
-  const spaceQuoteIssue = decimalIssue === null ? csvProblem(options.csv) : null;
+  const spaceQuoteIssue =
+    options.csv.quote === "space" && options.csv.delimiter === " " ? csvProblem(options.csv) : null;
 
   switch (options.format) {
     case "csv":
@@ -226,11 +269,10 @@ function FormatSpecificOptions({
             </div>
           </Row>
           <Row id="export-delimiter" label="Delimiter">
-            <Segmented
+            <DelimiterChoice
               id="export-delimiter"
               value={options.csv.delimiter}
               onChange={(delimiter) => set("csv", { delimiter })}
-              options={glyphOptions(CSV_DELIMITERS)}
             />
           </Row>
           <Row
@@ -240,20 +282,68 @@ function FormatSpecificOptions({
               spaceQuoteIssue ? <span className="text-warning">{spaceQuoteIssue}</span> : undefined
             }
           >
-            <Segmented
-              id="export-quote"
+            <Select
               value={options.csv.quote}
-              onChange={(quote) => set("csv", { quote })}
-              options={glyphOptions(CSV_QUOTES)}
-            />
+              onValueChange={(quote) =>
+                set("csv", { quote: quote as ExportOptions["csv"]["quote"] })
+              }
+            >
+              <SelectTrigger
+                id="export-quote"
+                size="sm"
+                aria-label="Quote"
+                className="w-32 text-xs"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {CSV_QUOTES.map((quote) => (
+                  <SelectItem
+                    key={quote.value}
+                    value={quote.value}
+                    title={quote.title}
+                    className="text-xs"
+                  >
+                    {quote.value === "double"
+                      ? '"'
+                      : quote.value === "single"
+                        ? "'"
+                        : quote.value === "space"
+                          ? "Space"
+                          : "Quote if needed"}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </Row>
           <Row id="export-line-break" label="Line break">
-            <Segmented
-              id="export-line-break"
+            <Select
               value={options.csv.lineBreak}
-              onChange={(lineBreak) => set("csv", { lineBreak })}
-              options={glyphOptions(CSV_LINE_BREAKS)}
-            />
+              onValueChange={(lineBreak) =>
+                set("csv", { lineBreak: lineBreak as ExportOptions["csv"]["lineBreak"] })
+              }
+            >
+              <SelectTrigger
+                id="export-line-break"
+                size="sm"
+                aria-label="Line break"
+                className="w-32 text-xs"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {CSV_LINE_BREAKS.map((lineBreak) => (
+                  <SelectItem
+                    key={lineBreak.value}
+                    value={lineBreak.value}
+                    title={lineBreak.title}
+                    className="text-xs"
+                  >
+                    {lineBreak.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </Row>
           <Row
             id="export-decimal"
@@ -316,7 +406,7 @@ function FormatSpecificOptions({
                 checked={tableSource && options.sql.dropTable}
                 disabled={!tableSource}
                 title={structureTitle}
-                onChange={(dropTable) => set("sql", { dropTable })}
+                onChange={(dropTable) => setScriptFlag("dropTable", dropTable)}
               >
                 Drop table if exists
               </Check>
@@ -324,11 +414,14 @@ function FormatSpecificOptions({
                 checked={tableSource && options.sql.structure}
                 disabled={!tableSource}
                 title={structureTitle}
-                onChange={(structure) => set("sql", { structure })}
+                onChange={(structure) => setScriptFlag("structure", structure)}
               >
                 Include table structure
               </Check>
-              <Check checked={options.sql.content} onChange={(content) => set("sql", { content })}>
+              <Check
+                checked={options.sql.content}
+                onChange={(content) => setScriptFlag("content", content)}
+              >
                 Include table content
               </Check>
               <Check checked={options.sql.gzip} onChange={(gzip) => set("sql", { gzip })}>

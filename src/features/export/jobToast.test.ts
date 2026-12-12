@@ -71,6 +71,32 @@ describe("createJobToast", () => {
     expect(toast.loading).toHaveBeenCalledTimes(2);
   });
 
+  it("switches actions immediately and ignores the action from an earlier display", () => {
+    const onShow = vi.fn();
+    const onCancel = vi.fn();
+    const job = createJobToast({ id: "job", onShow, now });
+    const progress = { title: "Exporting results", description: "10 rows" };
+    job.sync(progress);
+    const show = toast.loading.mock.lastCall![1].action;
+
+    job.sync({ ...progress, action: { label: "Cancel Export", onClick: onCancel } });
+    expect(toast.loading).toHaveBeenCalledTimes(2);
+    const cancel = toast.loading.mock.lastCall![1].action;
+    expect(cancel.label).toBe("Cancel Export");
+    const event = { preventDefault: vi.fn() };
+    show.onClick(event);
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    expect(onShow).not.toHaveBeenCalled();
+
+    cancel.onClick(event);
+    expect(onCancel).toHaveBeenCalledExactlyOnceWith(event);
+    job.sync(null);
+    job.sync(progress);
+    cancel.onClick(event);
+    expect(event.preventDefault).toHaveBeenCalledTimes(2);
+    expect(onCancel).toHaveBeenCalledOnce();
+  });
+
   it("does not take the late report of its own dismissal for the user closing it", () => {
     const job = createJobToast({ id: "job", onShow: () => undefined, now });
     job.sync({ title: "Backing up db", description: "1 KB written" });

@@ -1,6 +1,7 @@
 import { EmptyState } from "@/components/EmptyState";
 import { QuietLoading } from "@/components/QuietLoading";
 import { LacksFieldsContext } from "@/features/datagrid/lacksFields";
+import { CellDraftTabContext } from "@/features/datagrid/useDraftWork";
 import { rowsCanLackFields } from "@/features/drivers/catalog";
 import { useDriverUi } from "@/features/drivers/registry";
 import { QueryTab } from "@/features/editor/QueryTab";
@@ -78,6 +79,9 @@ function TableTabBody({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
 export function TabBody({ tab, focused = true }: { tab: Tab; focused?: boolean }) {
   // Whether its rows can lack a field (`isMissingValue`): a session of a driver beyond the core ones.
   const lacksFields = useConnectionsStore((s) => rowsCanLackFields(s.byId[tab.connectionId]?.info));
+  const switching = useConnectionsStore(
+    (s) => s.byId[tab.connectionId]?.switchingDatabase === true,
+  );
   let body;
   switch (tab.kind) {
     case "table":
@@ -94,8 +98,10 @@ export function TabBody({ tab, focused = true }: { tab: Tab; focused?: boolean }
       break;
   }
   return (
-    <ActionsEnabledContext.Provider value={focused}>
-      <LacksFieldsContext.Provider value={lacksFields}>{body}</LacksFieldsContext.Provider>
+    <ActionsEnabledContext.Provider value={focused && !switching}>
+      <CellDraftTabContext.Provider value={tab.id}>
+        <LacksFieldsContext.Provider value={lacksFields}>{body}</LacksFieldsContext.Provider>
+      </CellDraftTabContext.Provider>
     </ActionsEnabledContext.Provider>
   );
 }

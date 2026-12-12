@@ -293,13 +293,71 @@ fn is_old(profile: &ConnectionProfile) -> bool {
     profile.options.mysql_version == Some(MysqlVersion::Old)
 }
 
-/// Whether the TLS handshake of `profile` goes through the platform's TLS library (TLS 1.0 and
-/// up) instead of rustls (TLS 1.2 and up): the Old MySQL variant, whose servers (5.5 / 5.6) often
-/// offer nothing newer than TLS 1.1. Secure Transport cannot take the PEM client certificate, so
-/// a profile with one stays on rustls. Only macOS builds have the platform path (the `legacy-tls`
-/// feature of the vendored driver); elsewhere the option is ignored.
-fn uses_legacy_tls(profile: &ConnectionProfile, has_client_identity: bool) -> bool {
-    is_old(profile) && !has_client_identity
+/// Whether the TLS handshake uses the platform connector: an explicit range containing TLS 1.0
+/// or 1.1, or an older Old MySQL profile with no saved range. The platform connector cannot take
+/// the PEM client certificate. The `legacy-tls` feature of the vendored driver selects the native
+/// TLS implementation available on the build platform.
+fn uses_legacy_tls(
+    profile: &ConnectionProfile,
+    has_client_identity: bool,
+    versions: Option<&[u16]>,
+) -> bool {
+    match versions {
+        Some(versions) => versions.first().is_some_and(|version| *version < 12),
+        None => is_old(profile) && !has_client_identity,
+    }
+}
+
+/// A custom SNI name sent to MySQL proxies such as a shared TLS endpoint. Kept in the existing
+/// driver-parameter map so old builds preserve it and the shared profile bindings stay stable.
+fn sni_routing(profile: &ConnectionProfile) -> Option<&str> {
+    profile
+        .options
+        .driver_params
+        .as_ref()?
+        .0
+        .get("mysqlSniRouting")?
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// An explicit, continuous TLS version range from Connection ▸ TLS versions. Absent settings keep
+/// the pre-selector connector defaults for profiles created by older Tabler builds.
+fn mysql_tls_versions(profile: &ConnectionProfile) -> Result<Option<Vec<u16>>, AppError> {
+    let Some(value) = profile
+        .options
+        .driver_params
+        .as_ref()
+        .and_then(|params| params.0.get("mysqlTlsVersions"))
+    else {
+        return Ok(None);
+    };
+    let values = value.as_array().ok_or_else(|| {
+        AppError::InvalidInput("MySQL TLS versions must be a list of TLS version strings".into())
+    })?;
+    let mut versions = values
+        .iter()
+        .map(|value| match value.as_str() {
+            Some("1.0") => Ok(10),
+            Some("1.1") => Ok(11),
+            Some("1.2") => Ok(12),
+            Some("1.3") => Ok(13),
+            _ => Err(AppError::InvalidInput(
+                "MySQL TLS versions must be TLS 1.0, 1.1, 1.2 or 1.3".into(),
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    versions.sort_unstable();
+    if versions.is_empty()
+        || versions.windows(2).any(|pair| pair[0] == pair[1])
+        || versions.windows(2).any(|pair| pair[1] != pair[0] + 1)
+    {
+        return Err(AppError::InvalidInput(
+            "Select a non-empty, continuous range of MySQL TLS versions".into(),
+        ));
+    }
+    Ok(Some(versions))
 }
 
 fn ssl_opts(target: &ConnectTarget<'_>) -> Result<Option<SslOpts>, AppError> {
@@ -308,7 +366,22 @@ fn ssl_opts(target: &ConnectTarget<'_>) -> Result<Option<SslOpts>, AppError> {
         return Ok(None);
     }
     let identity = client_identity(profile)?;
-    let legacy = uses_legacy_tls(profile, identity.is_some());
+    let versions = mysql_tls_versions(profile)?;
+    let legacy = uses_legacy_tls(profile, identity.is_some(), versions.as_deref());
+    if legacy && identity.is_some() {
+        return Err(AppError::InvalidInput(
+            "TLS 1.0/1.1 cannot use PEM client certificates; select TLS 1.2 or newer".into(),
+        ));
+    }
+    let sni = sni_routing(profile);
+    if legacy
+        && profile.ssl == SslMode::VerifyFull
+        && sni.is_some_and(|name| !name.eq_ignore_ascii_case(&target.tls_host()))
+    {
+        return Err(AppError::InvalidInput(
+            "Platform TLS uses SNI for certificate name checks; use VERIFY-CA for a separate SNI routing name".into(),
+        ));
+    }
     let opts = match profile.ssl {
         SslMode::Disable => return Ok(None),
         // Encrypt without authenticating the server (self-signed certs are common).
@@ -327,7 +400,10 @@ fn ssl_opts(target: &ConnectTarget<'_>) -> Result<Option<SslOpts>, AppError> {
             .with_danger_tls_hostname_override(Some(target.tls_host())),
     };
     Ok(Some(
-        opts.with_client_identity(identity).with_legacy_tls(legacy),
+        opts.with_client_identity(identity)
+            .with_legacy_tls(legacy)
+            .with_tls_protocol_versions(versions)
+            .with_danger_tls_sni_servername(sni.map(str::to_owned)),
     ))
 }
 
@@ -966,9 +1042,12 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        // Secure Transport takes no PEM client certificate: that profile stays on rustls.
-        assert!(uses_legacy_tls(&p, false));
-        assert!(!uses_legacy_tls(&p, true));
+        // Profiles without a saved range keep the old default unless they use a PEM identity.
+        assert!(uses_legacy_tls(&p, false, None));
+        assert!(!uses_legacy_tls(&p, true, None));
+        // A saved range takes precedence over the Old MySQL default.
+        assert!(!uses_legacy_tls(&p, false, Some(&[12, 13])));
+        assert!(uses_legacy_tls(&p, false, Some(&[11, 12])));
     }
 
     /// The Old variant verifies like the others: its roots are the CA file only (the platform

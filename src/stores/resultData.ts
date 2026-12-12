@@ -16,7 +16,10 @@ export interface ResultBuffer {
 export class ResultStore {
   private readonly buffers = new Map<string, ResultBuffer>();
 
-  constructor(private readonly onChange: (id: string) => void = () => {}) {}
+  constructor(
+    private readonly onChange: (id: string) => void = () => {},
+    private readonly onDrop: (ids: readonly string[]) => void = () => {},
+  ) {}
 
   get(id: string): ResultBuffer | undefined {
     return this.buffers.get(id);
@@ -71,6 +74,10 @@ export class ResultStore {
     return true;
   }
 
+  drop(id: string): void {
+    if (this.buffers.delete(id)) this.onDrop([id]);
+  }
+
   /** Drops every buffer whose id matches `pred` (e.g. all results of a previous run). */
   dropWhere(pred: (id: string) => boolean): string[] {
     const dropped: string[] = [];
@@ -80,11 +87,12 @@ export class ResultStore {
         dropped.push(id);
       }
     }
+    if (dropped.length > 0) this.onDrop(dropped);
     return dropped;
   }
 
   clear(): void {
-    this.buffers.clear();
+    this.dropWhere(() => true);
   }
 }
 
@@ -124,19 +132,21 @@ function bump(id: string): void {
   schedule(flushResultVersions);
 }
 
-/** The app-wide result buffers. */
-export const resultData = new ResultStore(bump);
-
-/** Drops buffers (and their version counters) matching `pred`. */
-export function dropResults(pred: (id: string) => boolean): void {
-  const dropped = resultData.dropWhere(pred);
-  if (dropped.length === 0) return;
+function dropVersions(dropped: readonly string[]): void {
   for (const id of dropped) pending.delete(id);
   useResultVersions.setState((s) => {
     const versions = { ...s.versions };
     for (const id of dropped) delete versions[id];
     return { versions };
   });
+}
+
+/** The app-wide result buffers. */
+export const resultData = new ResultStore(bump, dropVersions);
+
+/** Drops buffers (and their version counters) matching `pred`. */
+export function dropResults(pred: (id: string) => boolean): void {
+  resultData.dropWhere(pred);
 }
 
 /** Re-renders the caller whenever the buffer `id` changed (at most once per frame). */

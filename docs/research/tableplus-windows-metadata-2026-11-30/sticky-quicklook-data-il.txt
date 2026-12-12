@@ -1,0 +1,356 @@
+SHA256 F3310CB3A7382E606ECB150E404B743EC299B0D012E984AA641C4BD7AC81BF3F
+METHOD SetData TOKEN 0x06006f8f LENGTH 593
+0000: ldarg.0 
+0001: call 0x06006f88 CommitCurrentValue
+0006: ldarg.0 
+0007: ldfld 0x04002bb7 EditorController
+000c: ldfld 0x040030da QueryEditor
+0011: ldarg.0 
+0012: ldftn 0x06006f91 EditorTextChanged
+0018: newobj 0x0a00047b .ctor
+001d: callvirt 0x06000184 remove_TextChanged
+0022: ldarg.0 
+0023: ldfld 0x04002bb7 EditorController
+0028: ldfld 0x040030da QueryEditor
+002d: callvirt 0x06000187 get_TextArea
+0032: ldarg.0 
+0033: ldftn 0x06006fa6 EditorCaretPositionChanged
+0039: newobj 0x0600a79d .ctor
+003e: callvirt 0x06000be3 remove_TACaretPositionChanged
+0043: ldarg.0 
+0044: ldfld 0x04002bbc JsonEditor
+0049: ldarg.0 
+004a: ldftn 0x06006f9b JsonEditorDidEdit
+0050: newobj 0x0a00047b .ctor
+0055: callvirt 0x06005d85 remove_JsonEditorDidEdit
+005a: ldarg.0 
+005b: ldfld 0x04002bbc JsonEditor
+0060: ldfld 0x04002258 JsonViewer
+0065: ldarg.0 
+0066: ldftn 0x06006f9c JsonViewerLoaded
+006c: newobj 0x0a00047b .ctor
+0071: callvirt 0x06001060 remove_JsonViewerLoaded
+0076: ldarg.0 
+0077: ldc.i4.0 
+0078: stfld 0x04002baa HasBoundData
+007d: ldarg.0 
+007e: call 0x06006f98 ResetJsonDocumentState
+0083: ldarg.0 
+0084: ldarg.s 05
+0086: stfld 0x04002bb5 DatabaseSv
+008b: ldarg.0 
+008c: ldarg.s 07
+008e: stfld 0x04002ba5 Dismiss
+0093: ldarg.0 
+0094: ldarg.s 06
+0096: stfld 0x04002ba7 Binary
+009b: ldarg.0 
+009c: ldarg.1 
+009d: brtrue.s 03
+009f: ldc.i4.0 
+00a0: br.s 06
+00a2: ldarg.1 
+00a3: callvirt 0x06008f4b IsGeometry
+00a8: stfld 0x04002ba6 IsGeometry
+00ad: ldarg.0 
+00ae: ldarg.3 
+00af: stfld 0x04002bb2 Table
+00b4: ldarg.0 
+00b5: ldarg.1 
+00b6: stfld 0x04002bb0 Column
+00bb: ldarg.0 
+00bc: ldarg.2 
+00bd: stfld 0x04002bb1 Row
+00c2: ldarg.0 
+00c3: ldarg.s 04
+00c5: stfld 0x04002bb3 Type
+00ca: ldarga.s 08
+00cc: call 0x0a003284 get_HasValue
+00d1: brfalse.s 0e
+00d3: ldarg.0 
+00d4: ldarga.s 08
+00d6: call 0x0a003285 get_Value
+00db: ldc.i4.0 
+00dc: call 0x06006f94 SwitchMode
+00e1: ldarg.0 
+00e2: ldfld 0x04002bb7 EditorController
+00e7: ldfld 0x040030da QueryEditor
+00ec: call 0x060007df get_Instance
+00f1: ldstr 0x700015f8
+00f6: callvirt 0x060007da GetDefinition
+00fb: callvirt 0x0600018c set_SyntaxHighlighting
+0100: ldarg.0 
+0101: ldfld 0x04002bb7 EditorController
+0106: ldfld 0x040030da QueryEditor
+010b: ldarg.0 
+010c: ldftn 0x06006f91 EditorTextChanged
+0112: newobj 0x0a00047b .ctor
+0117: callvirt 0x06000183 add_TextChanged
+011c: ldarg.0 
+011d: ldfld 0x04002bb7 EditorController
+0122: ldfld 0x040030da QueryEditor
+0127: callvirt 0x06000187 get_TextArea
+012c: ldarg.0 
+012d: ldftn 0x06006fa6 EditorCaretPositionChanged
+0133: newobj 0x0600a79d .ctor
+0138: callvirt 0x06000be2 add_TACaretPositionChanged
+013d: ldarg.0 
+013e: call 0x06006fa6 EditorCaretPositionChanged
+0143: ldarg.0 
+0144: ldfld 0x04002bbc JsonEditor
+0149: ldarg.0 
+014a: ldftn 0x06006f9b JsonEditorDidEdit
+0150: newobj 0x0a00047b .ctor
+0155: callvirt 0x06005d84 add_JsonEditorDidEdit
+015a: ldarg.0 
+015b: ldfld 0x04002bbc JsonEditor
+0160: ldfld 0x04002258 JsonViewer
+0165: ldarg.0 
+0166: ldftn 0x06006f9c JsonViewerLoaded
+016c: newobj 0x0a00047b .ctor
+0171: callvirt 0x0600105f add_JsonViewerLoaded
+0176: ldarg.0 
+0177: ldfld 0x04002bc0 FKEditorController
+017c: ldfld 0x040030da QueryEditor
+0181: call 0x060007df get_Instance
+0186: ldstr 0x700015f8
+018b: callvirt 0x060007da GetDefinition
+0190: callvirt 0x0600018c set_SyntaxHighlighting
+0195: ldsfld 0x0400225e AppSetting
+019a: ldfld 0x04001e86 ForeignKeyPaneHeight
+019f: ldc.r8 
+01a8: ble.un.s 1a
+01aa: ldarg.0 
+01ab: ldfld 0x04002bbf FKPaneRowDefinition
+01b0: ldsfld 0x0400225e AppSetting
+01b5: ldfld 0x04001e86 ForeignKeyPaneHeight
+01ba: newobj 0x0a001c3c .ctor
+01bf: callvirt 0x0a002eb2 set_Height
+01c4: ldarg.0 
+01c5: call 0x0a000bc7 get_IsLoaded
+01ca: brfalse.s 72
+01cc: ldarg.0 
+01cd: call 0x06006f90 RenderData
+01d2: ldarg.0 
+01d3: ldfld 0x04002bb4 Mode
+01d8: ldc.i4.3 
+01d9: bne.un.s 38
+01db: ldarg.0 
+01dc: ldfld 0x04002bc0 FKEditorController
+01e1: ldfld 0x040030da QueryEditor
+01e6: callvirt 0x0a0004bb Focus
+01eb: pop 
+01ec: ldarg.0 
+01ed: ldfld 0x04002bc0 FKEditorController
+01f2: ldfld 0x040030da QueryEditor
+01f7: ldarg.0 
+01f8: ldfld 0x04002bc0 FKEditorController
+01fd: ldfld 0x040030da QueryEditor
+0202: callvirt 0x06000180 get_Text
+0207: callvirt 0x0a0001e0 get_Length
+020c: ldc.i4.0 
+020d: callvirt 0x060001c6 Select
+0212: ret 
+0213: ldarg.0 
+0214: ldfld 0x04002bb4 Mode
+0219: brtrue.s 35
+021b: ldarg.0 
+021c: ldfld 0x04002bb7 EditorController
+0221: ldfld 0x040030da QueryEditor
+0226: callvirt 0x0a0004bb Focus
+022b: pop 
+022c: ldarg.0 
+022d: ldfld 0x04002bb7 EditorController
+0232: ldfld 0x040030da QueryEditor
+0237: call 0x0a00028d Focus
+023c: pop 
+023d: ret 
+023e: ldarg.0 
+023f: ldarg.0 
+0240: ldftn 0x06006fb0 <SetData>b__28_0
+0246: newobj 0x0a0009bd .ctor
+024b: call 0x0a000bb3 add_Loaded
+0250: ret 
+METHOD CommitCurrentValue TOKEN 0x06006f88 LENGTH 39
+0000: ldarg.0 
+0001: ldfld 0x04002baa HasBoundData
+0006: brtrue.s 01
+0008: ret 
+0009: ldarg.0 
+000a: ldfld 0x04002bbc JsonEditor
+000f: dup 
+0010: brtrue.s 03
+0012: pop 
+0013: br.s 05
+0015: call 0x06005d8c CommitPendingEdit
+001a: ldarg.0 
+001b: call 0x06006fa1 UpdateJsonRawIfNeeded
+0020: ldarg.0 
+0021: call 0x06006f89 UpdateChangeData
+0026: ret 
+METHOD UpdateChangeData TOKEN 0x06006f89 LENGTH 474
+0000: ldarg.0 
+0001: ldfld 0x04002bb1 Row
+0006: brfalse.s 08
+0008: ldarg.0 
+0009: ldfld 0x04002bb0 Column
+000e: brtrue.s 3a
+0010: ldstr 0x7004841c
+0015: call 0x0600321a Localized
+001a: ldstr 0x7000809d
+001f: call 0x0600321a Localized
+0024: ldloca.s 00
+0026: initobj 0x1b000405
+002c: ldloc.0 
+002d: call 0x06003209 ShowInMain
+0032: ldarg.0 
+0033: ldfld 0x04002ba5 Dismiss
+0038: dup 
+0039: brtrue.s 02
+003b: pop 
+003c: ret 
+003d: ldc.i4.0 
+003e: box 0x010003f5
+0043: ldnull 
+0044: callvirt 0x0a000268 Invoke
+0049: ret 
+004a: ldarg.0 
+004b: ldfld 0x04002bb1 Row
+0050: ldarg.0 
+0051: ldfld 0x04002bb0 Column
+0056: callvirt 0x06008f38 get_Index
+005b: callvirt 0x06008f7e LastRaw
+0060: stloc.1 
+0061: ldarg.0 
+0062: call 0x06006f95 GetEditedValue
+0067: stloc.2 
+0068: ldloc.1 
+0069: ldloc.2 
+006a: call 0x0a0001e1 op_Equality
+006f: brtrue.s 0b
+0071: ldloc.1 
+0072: brtrue.s 20
+0074: ldloc.2 
+0075: call 0x0a000306 IsNullOrEmpty
+007a: brfalse.s 18
+007c: ldarg.0 
+007d: ldfld 0x04002ba5 Dismiss
+0082: dup 
+0083: brtrue.s 02
+0085: pop 
+0086: ret 
+0087: ldc.i4.0 
+0088: box 0x010003f5
+008d: ldnull 
+008e: callvirt 0x0a000268 Invoke
+0093: ret 
+0094: ldarg.0 
+0095: ldfld 0x04002bb3 Type
+009a: ldc.i4.4 
+009b: bne.un 0x000000ab
+00a0: ldarg.0 
+00a1: ldfld 0x04002bb0 Column
+00a6: callvirt 0x06008f33 get_Name
+00ab: ldstr 0x7001bbcc
+00b0: call 0x0a0001e1 op_Equality
+00b5: brfalse 0x00000091
+00ba: newobj 0x0600c699 .ctor
+00bf: stloc.3 
+00c0: ldloc.3 
+00c1: ldarg.0 
+00c2: ldfld 0x04002bb1 Row
+00c7: ldstr 0x70001716
+00cc: callvirt 0x06008f7c Raw
+00d1: stfld 0x0400669b itemName
+00d6: ldloc.3 
+00d7: ldfld 0x0400669b itemName
+00dc: brfalse 0x000000f8
+00e1: ldarg.0 
+00e2: ldfld 0x04002bb5 DatabaseSv
+00e7: dup 
+00e8: brtrue.s 04
+00ea: pop 
+00eb: ldnull 
+00ec: br.s 16
+00ee: ldfld 0x04001446 Tables
+00f3: ldloc.3 
+00f4: ldftn 0x0600c69a <UpdateChangeData>b__0
+00fa: newobj 0x0a001fef .ctor
+00ff: callvirt 0x0a001ffc Find
+0104: stloc.s 04
+0106: ldloc.s 04
+0108: brfalse 0x000000cc
+010d: ldloc.s 04
+010f: ldloc.2 
+0110: callvirt 0x0600926e UpdateComment
+0115: ldarg.0 
+0116: ldfld 0x04002bb1 Row
+011b: ldloc.2 
+011c: ldarg.0 
+011d: ldfld 0x04002bb0 Column
+0122: callvirt 0x06008f38 get_Index
+0127: callvirt 0x06008f8b Update
+012c: ldarg.0 
+012d: ldloc.2 
+012e: call 0x06006f99 AcceptCommittedValue
+0133: ldarg.0 
+0134: ldfld 0x04002ba5 Dismiss
+0139: dup 
+013a: brtrue.s 02
+013c: pop 
+013d: ret 
+013e: ldc.i4.1 
+013f: box 0x010003f5
+0144: ldnull 
+0145: callvirt 0x0a000268 Invoke
+014a: ret 
+014b: ldarg.0 
+014c: ldfld 0x04002bb2 Table
+0151: brtrue.s 3a
+0153: ldstr 0x700593c3
+0158: call 0x0600321a Localized
+015d: ldstr 0x7000809d
+0162: call 0x0600321a Localized
+0167: ldloca.s 00
+0169: initobj 0x1b000405
+016f: ldloc.0 
+0170: call 0x06003209 ShowInMain
+0175: ldarg.0 
+0176: ldfld 0x04002ba5 Dismiss
+017b: dup 
+017c: brtrue.s 02
+017e: pop 
+017f: ret 
+0180: ldc.i4.0 
+0181: box 0x010003f5
+0186: ldnull 
+0187: callvirt 0x0a000268 Invoke
+018c: ret 
+018d: ldarg.0 
+018e: ldfld 0x04002bb1 Row
+0193: ldloc.2 
+0194: ldarg.0 
+0195: ldfld 0x04002bb0 Column
+019a: callvirt 0x06008f38 get_Index
+019f: callvirt 0x06008f8b Update
+01a4: ldarg.0 
+01a5: ldfld 0x04002bb2 Table
+01aa: ldarg.0 
+01ab: ldfld 0x04002bb3 Type
+01b0: ldarg.0 
+01b1: ldfld 0x04002bb1 Row
+01b6: callvirt 0x0600925b AddUpdateRow
+01bb: ldarg.0 
+01bc: ldloc.2 
+01bd: call 0x06006f99 AcceptCommittedValue
+01c2: ldarg.0 
+01c3: ldfld 0x04002ba5 Dismiss
+01c8: dup 
+01c9: brtrue.s 02
+01cb: pop 
+01cc: ret 
+01cd: ldc.i4.1 
+01ce: box 0x010003f5
+01d3: ldnull 
+01d4: callvirt 0x0a000268 Invoke
+01d9: ret 

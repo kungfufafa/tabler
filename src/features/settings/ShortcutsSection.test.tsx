@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { actions } from "@/features/palette/actions";
 import { formatCombo } from "@/lib/keys/combo";
@@ -38,8 +39,8 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
 
   it("records a new shortcut for the clicked binding", () => {
     renderSection();
-    fireEvent.click(slot("New Query Tab", "Mod+T"));
-    const recorder = screen.getByLabelText("New Query Tab: type a shortcut");
+    fireEvent.click(slot("New Tab", "Mod+T"));
+    const recorder = screen.getByLabelText("New Tab: type a shortcut");
     expect(recorder).toHaveFocus();
     expect(recorder).toHaveTextContent("Type a shortcut…");
     // A modifier alone keeps waiting.
@@ -47,7 +48,7 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
     fireEvent.keyDown(recorder, { key: "y", code: "KeyY", ...mod });
     expect(getPrefs().keymapOverrides).toEqual({ "tab.new-query": ["Mod+Y", "Mod+E"] });
     expect(shortcutFor("tab.new-query")).toBe("Mod+Y");
-    expect(slot("New Query Tab", "Mod+Y")).toBeInTheDocument();
+    expect(slot("New Tab", "Mod+Y")).toBeInTheDocument();
     // Its alternative row (Open SQL editor ⌘E) is untouched.
     expect(slot("Open SQL Editor", "Mod+E")).toBeInTheDocument();
   });
@@ -68,10 +69,33 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
     });
     expect(getPrefs().keymapOverrides).toEqual({ "tab.back": [""] });
     // With every binding gone the row offers "None" to bind it again.
-    expect(within(row("tab.back")).getByRole("button", { name: /no shortcut/ })).toHaveTextContent(
-      "None",
-    );
+    const emptyBinding = within(row("tab.back")).getByRole("button", { name: /no shortcut/ });
+    expect(emptyBinding).toHaveTextContent("None");
+    expect(emptyBinding).toHaveFocus();
   });
+
+  it.each([
+    { query: "next tab", staysVisible: true },
+    { query: "ctrl+y", staysVisible: false },
+  ])(
+    "restores focus after clearing an alternative with search '$query'",
+    async ({ query, staysVisible }) => {
+      setPref("keymapOverrides", { "tab.next": ["Mod+Y", "Mod+Tab"] });
+      const user = userEvent.setup();
+      renderSection(query);
+      act(() => slot("Next Tab", "Mod+Y").focus());
+      await user.keyboard("{Enter}{Delete}");
+
+      expect(getPrefs().keymapOverrides).toEqual({ "tab.next": ["", "Mod+Tab"] });
+      if (staysVisible) {
+        expect(slot("Next Tab", "Mod+Tab")).toHaveFocus();
+        await user.keyboard("{Enter}");
+        expect(screen.getByLabelText("Next Tab: type a shortcut")).toHaveFocus();
+      } else {
+        expect(screen.getByRole("searchbox", { name: "Search shortcuts" })).toHaveFocus();
+      }
+    },
+  );
 
   it("warns about a combo another action of the scope uses, and refuses reserved ones", () => {
     renderSection();
@@ -103,7 +127,7 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
 
   it("resets a row and everything", () => {
     renderSection();
-    fireEvent.click(slot("New Query Tab", "Mod+T"));
+    fireEvent.click(slot("New Tab", "Mod+T"));
     fireEvent.keyDown(screen.getByLabelText(/type a shortcut/), {
       key: "y",
       code: "KeyY",
@@ -117,7 +141,7 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
       altKey: true,
     });
     expect(Object.keys(getPrefs().keymapOverrides)).toEqual(["tab.new-query", "tab.next"]);
-    fireEvent.click(screen.getByLabelText("Reset New Query Tab"));
+    fireEvent.click(screen.getByLabelText("Reset New Tab"));
     expect(getPrefs().keymapOverrides).toEqual({
       "tab.next": ["Mod+Alt+J", "Mod+Tab"],
     });
@@ -135,6 +159,44 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
       "tab.next": ["Mod+Alt+J", "Mod+Tab"],
     });
     expect(screen.getByText("Reset All")).toBeEnabled();
+  });
+
+  it.each([
+    { query: "", focus: "the restored binding" },
+    { query: "ctrl+y", focus: "the search field if the reset row is filtered out" },
+  ])("returns focus to $focus after a keyboard reset", async ({ query }) => {
+    setPref("keymapOverrides", { "tab.new-query": ["Mod+Y", "Mod+E"] });
+    const user = userEvent.setup();
+    renderSection(query);
+    const reset = screen.getByRole("button", { name: "Reset New Tab" });
+    act(() => reset.focus());
+    await user.keyboard("{Enter}");
+
+    expect(getPrefs().keymapOverrides).toEqual({});
+    if (query) {
+      expect(screen.getByRole("searchbox", { name: "Search shortcuts" })).toHaveFocus();
+    } else {
+      expect(slot("New Tab", "Mod+T")).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(screen.getByLabelText("New Tab: type a shortcut")).toHaveFocus();
+    }
+  });
+
+  it("returns focus to the active search after keyboard Reset All disables its button", async () => {
+    setPref("keymapOverrides", { "tab.new-query": ["Mod+Y", "Mod+E"] });
+    const user = userEvent.setup();
+    renderSection("ctrl+y");
+    const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
+    const reset = screen.getByRole("button", { name: "Reset All" });
+    act(() => reset.focus());
+    expect(reset).toHaveFocus();
+
+    await user.keyboard("{Enter}");
+
+    expect(reset).toBeDisabled();
+    expect(screen.getByText("No matches")).toBeVisible();
+    expect(search).toHaveValue("ctrl+y");
+    expect(search).toHaveFocus();
   });
 
   it("explains how to record a shortcut above the list", () => {
@@ -165,7 +227,33 @@ describe("ShortcutsSection (keymap editor)", { timeout: 20_000 }, () => {
   it("searches the current keys", () => {
     setPref("keymapOverrides", { "tab.new-query": ["Mod+Y", "Mod+E"] });
     renderSection("ctrl+y");
-    expect(screen.getByText("New Query Tab")).toBeInTheDocument();
+    expect(screen.getByText("New Tab")).toBeInTheDocument();
     expect(screen.queryByText("Open SQL Editor")).not.toBeInTheDocument();
+  });
+
+  it("lists and searches the effective cell commit shortcut after remapping or disabling it", () => {
+    const view = (query: string) => (
+      <ShortcutsSection query={query} onQueryChange={() => undefined} />
+    );
+    const label = "Stage the Edit and Commit Changes";
+    const { rerender } = render(view("cell editor ctrl+s"));
+    expect(screen.getByText(label)).toBeVisible();
+
+    act(() => setPref("keymapOverrides", { "grid.commit": ["Mod+Alt+S"] }));
+    expect(screen.queryByText(label)).toBeNull();
+    rerender(view("cell editor ctrl+alt+s"));
+    const reference = screen.getByText(label).parentElement!;
+    expect(within(reference).getByText(formatCombo("Mod+Alt+S"))).toBeVisible();
+
+    act(() => setPref("keymapOverrides", { "grid.commit": ["Mod+W"] }));
+    rerender(view("cell editor ctrl+w"));
+    expect(screen.queryByText(label)).toBeNull();
+
+    act(() => setPref("keymapOverrides", { "grid.commit": [""] }));
+    rerender(view("commit changes"));
+    expect(screen.queryByText(label)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Commit Changes: no shortcut. Change shortcut" }),
+    ).toBeEnabled();
   });
 });

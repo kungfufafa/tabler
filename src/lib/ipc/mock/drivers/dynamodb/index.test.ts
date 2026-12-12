@@ -278,6 +278,27 @@ describe("the mock DynamoDB driver", () => {
     });
   });
 
+  it("stores an explicit String over a numeric attribute and filters by the stored type", async () => {
+    const { connectionId } = await connect("p-mock-dynamodb");
+    const key = songKey("Acme Band", "Song 01");
+    const result = await apply(connectionId, [
+      {
+        op: "update",
+        rowId: "r1",
+        key,
+        changes: { Price: { t: "other", v: { ty: "dynamodbAttribute", text: '{"S":"42"}' } } },
+      },
+    ]);
+    expect(result.success).toBe(true);
+    expect(result.sql[0]).toMatch(/"S": "42"/);
+    expect(
+      await mockInvoke<Value>("fetch_cell", { connectionId, table: music, key, column: "Price" }),
+    ).toEqual(S("42"));
+    const results = await browse(connectionId, { table: music, filter: eq("Price", S("42")) });
+    const title = results.columns.findIndex((column) => column.name === "SongTitle");
+    expect(results.rows.map((row) => row[title])).toEqual([S("Song 01")]);
+  });
+
   it("applies several changes as one transaction: all or nothing, a reason per change", async () => {
     const { connectionId } = await connect("p-mock-dynamodb");
     const before = tables().get("Music")!.items.length;

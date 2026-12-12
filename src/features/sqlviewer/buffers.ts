@@ -76,7 +76,30 @@ export function getViewerView(key: string): EditorView | null {
 
 /** The buffer's text (live view first). */
 export function viewerText(key: string): string {
-  return (views.get(key)?.state ?? states.get(key))?.doc.toString() ?? "";
+  return viewerDocument(key).toString();
+}
+
+/** The immutable editor document, for detecting text changes during asynchronous work. */
+export function viewerDocument(key: string): Text {
+  return (views.get(key)?.state ?? states.get(key))?.doc ?? Text.empty;
+}
+
+/** The file-backed text used to decide whether the current buffer has unsaved changes. */
+export function viewerSavedText(key: string): string {
+  return savedTexts.get(key)?.toString() ?? "";
+}
+
+/** Reconstructs a standalone viewer buffer in a native child window. */
+export function hydrateViewerBuffer(
+  key: string,
+  text: string,
+  savedText: string,
+  dialect: SqlDialect,
+): void {
+  const state = createViewerState(key, text, dialect);
+  states.set(key, state);
+  savedTexts.set(key, toText(savedText));
+  syncDirty(key, state.doc);
 }
 
 /**
