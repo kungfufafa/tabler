@@ -1,8 +1,10 @@
 //! Display a PowerShell diagnostic without including its formatted source-code excerpts.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use quick_xml::{Reader, escape::unescape, events::Event};
+use regex::Regex;
 
 const HEADER: &str = "#< CLIXML";
 const ROOT: &str = "<Objs ";
@@ -10,6 +12,8 @@ const END: &str = "</Objs>";
 const NAMESPACE: &str = "http://schemas.microsoft.com/powershell/2004/04";
 const GENERIC_ERROR: &str = "PowerShell reported an error.";
 const SYNTAX_ERROR: &str = "PowerShell could not parse the command.";
+static ANSI_STYLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\x1b\[[0-9:;]*m").expect("valid ANSI style regex"));
 
 pub(super) fn decode<'a>(text: &'a str, script: &str, tail_was_cut: bool) -> Cow<'a, str> {
     let mut output = String::new();
@@ -173,6 +177,11 @@ fn decode_escapes(text: &str) -> String {
     }
     units.extend(text.encode_utf16());
     let mut decoded = String::from_utf16_lossy(&units);
+    // PowerShell 7 can put ANSI styling inside CLIXML even when stderr is redirected.
+    // Remove whole style sequences so the error prefixes and source layout can be recognized.
+    if decoded.contains('\x1b') {
+        decoded = ANSI_STYLE.replace_all(&decoded, "").into_owned();
+    }
     decoded.retain(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'));
     decoded
 }
@@ -339,6 +348,20 @@ mod tests {
             "<S S=\"Error\">2 | Write-Output 'private value'_x000D__x000A_</S>"
         ));
         assert_eq!(decode(&format!("{HEADER}\n{xml}"), "", false), SYNTAX_ERROR);
+    }
+
+    #[test]
+    fn concise_error_preserves_the_message_when_powershell_styles_redirected_output() {
+        let xml = document(concat!(
+            "<S S=\"Error\">_x001B_[31;1mWrite-Error: _x001B_[31;1m",
+            "proxy déjà 雪 _xD83E__xDDEA_ &amp; &lt;offline&gt; : retry",
+            "_x001B_[0m_x000D__x000A_</S>"
+        ));
+        let framed = format!("native diagnostic\r\n{HEADER}\r\n{xml}");
+        assert_eq!(
+            decode(&framed, "", false),
+            "native diagnostic\r\nWrite-Error: proxy déjà 雪 🧪 & <offline> : retry"
+        );
     }
 
     #[test]
