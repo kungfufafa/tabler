@@ -30,7 +30,9 @@ use crate::error::AppError;
 use crate::state::AppState;
 use crate::types::driver::KindId;
 use crate::types::profile::PasswordMode;
-use crate::types::window::{SettingsActivation, WindowHandoff};
+#[cfg(any(desktop, test))]
+use crate::types::window::SettingsActivation;
+use crate::types::window::WindowHandoff;
 
 #[cfg(target_os = "windows")]
 mod modal_focus;
@@ -519,8 +521,10 @@ struct PendingTabMove {
     source_connection_id: Uuid,
     child: String,
     /// Taken when the child reports its preparation result.
+    #[cfg(any(desktop, test))]
     readiness: Option<oneshot::Sender<bool>>,
     /// Installed with the child's readiness report, before the source is woken up.
+    #[cfg(any(desktop, test))]
     decision: Option<oneshot::Sender<bool>>,
     /// Installed before the child gets the go-ahead to activate the tab.
     activation: Option<oneshot::Sender<bool>>,
@@ -538,6 +542,7 @@ struct ConnectionPage {
     unreported: HashSet<Uuid>,
 }
 
+#[cfg(any(desktop, test))]
 #[derive(Debug)]
 enum TabMoveDecision {
     Aborted,
@@ -787,6 +792,7 @@ impl WindowRegistry {
     }
 
     /// Parks a caller-bound move and its initial tab before the child can start its renderer.
+    #[cfg(any(desktop, test))]
     fn reserve_tab_move(
         &self,
         source: &str,
@@ -849,6 +855,7 @@ impl WindowRegistry {
     }
 
     /// The child reports once. A successful preparation waits for the source's decision.
+    #[cfg(any(desktop, test))]
     fn prepare_tab_move(
         &self,
         child: &str,
@@ -877,6 +884,7 @@ impl WindowRegistry {
 
     /// Gives the destination permission to activate the prepared tab. The source still owns the
     /// original until the destination confirms activation.
+    #[cfg(any(desktop, test))]
     fn decide_tab_move(
         &self,
         source: &str,
@@ -930,6 +938,7 @@ impl WindowRegistry {
         sent
     }
 
+    #[cfg(any(desktop, test))]
     fn tab_move_pending(&self, child: &str, move_id: Uuid) -> bool {
         self.lock()
             .tab_moves
@@ -938,6 +947,7 @@ impl WindowRegistry {
     }
 
     /// Removes only this attempt, regardless of whether a stale request reused the move ID.
+    #[cfg(any(desktop, test))]
     fn cancel_tab_move(&self, child: &str, move_id: Uuid) {
         let mut inner = self.lock();
         if inner
@@ -1378,6 +1388,7 @@ impl WindowRegistry {
         self.lock().exports.get(label).cloned()
     }
 
+    #[cfg(any(desktop, test))]
     fn export_child(&self, owner: &str) -> Option<String> {
         self.lock()
             .exports
@@ -1385,6 +1396,7 @@ impl WindowRegistry {
             .find_map(|(child, parent)| (parent == owner).then(|| child.clone()))
     }
 
+    #[cfg(any(desktop, test))]
     async fn wait_for_export_retirement(&self, label: &str) {
         loop {
             let retired = self.export_retired.notified();
@@ -1429,6 +1441,7 @@ impl WindowRegistry {
     }
 
     /// Reserves a native Backup / Restore window and parks its initial form request.
+    #[cfg(any(desktop, test))]
     fn reserve_backup(
         &self,
         owner: &str,

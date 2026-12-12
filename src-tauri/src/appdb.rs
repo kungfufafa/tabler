@@ -526,17 +526,17 @@ impl AppDb {
             match (&existing, expected.trim().is_empty()) {
                 (Some(_), true) => return Err(profile_edit_conflict()),
                 (None, false) => return Err(deleted_profile()),
-                (Some(current), false) if expected != current.updated_at => {
-                    if !preserve_tag
-                        || !profile_revision_precedes_only_tag_renames(
-                            &tx,
-                            p.id,
-                            expected,
-                            &current.updated_at,
-                        )?
-                    {
-                        return Err(profile_edit_conflict());
-                    }
+                (Some(current), false)
+                    if expected != current.updated_at
+                        && (!preserve_tag
+                            || !profile_revision_precedes_only_tag_renames(
+                                &tx,
+                                p.id,
+                                expected,
+                                &current.updated_at,
+                            )?) =>
+                {
+                    return Err(profile_edit_conflict());
                 }
                 _ => {}
             }

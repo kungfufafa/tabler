@@ -123,6 +123,32 @@ export async function decodeImageFile(file: Blob): Promise<DecodedImage> {
   return { source: img, width, height };
 }
 
+function checkGroupImageSource(type: string, size: number): void {
+  if (!GROUP_IMAGE_TYPES.includes(type))
+    throw new GroupImageError("Choose a PNG, JPEG, WebP, SVG or GIF image");
+  if (size > MAX_GROUP_IMAGE_SOURCE_BYTES)
+    throw new GroupImageError("Choose an image smaller than 2 MB");
+}
+
+/** The native prompt sends a FileReader data URI. Decode it locally under the app's CSP. */
+export async function loadGroupImageDataUri(uri: string): Promise<string> {
+  const header = /^data:([^;,]+);base64,/.exec(uri);
+  if (!header) throw new GroupImageError("That image could not be read");
+  const [prefix, mime = ""] = header;
+  const type = mime.toLowerCase();
+  const encoded = uri.slice(prefix.length);
+  const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
+  checkGroupImageSource(type, Math.floor((encoded.length * 3) / 4) - padding);
+
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    bytes = Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0));
+  } catch {
+    throw new GroupImageError("That image could not be read");
+  }
+  return loadGroupImage(new Blob([bytes], { type }));
+}
+
 /**
  * The group image of a picture file: a PNG data URI of the picture drawn onto 64x64. Refuses (a
  * `GroupImageError` with the reason) a file of another type, one over 2 MB, one that cannot be
@@ -135,10 +161,7 @@ export async function loadGroupImage(
     canvas?: (size: number) => CanvasLike;
   } = {},
 ): Promise<string> {
-  if (!GROUP_IMAGE_TYPES.includes(file.type))
-    throw new GroupImageError("Choose a PNG, JPEG, WebP, SVG or GIF image");
-  if (file.size > MAX_GROUP_IMAGE_SOURCE_BYTES)
-    throw new GroupImageError("Choose an image smaller than 2 MB");
+  checkGroupImageSource(file.type, file.size);
   let decoded: DecodedImage;
   try {
     decoded = await (deps.decode ?? decodeImageFile)(file);

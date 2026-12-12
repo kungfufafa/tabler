@@ -15,7 +15,7 @@ import { Input } from "@/components/ui/input";
 import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import { toIpcError } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
-import { GROUP_IMAGE_ACCEPT, loadGroupImage } from "./groupImage";
+import { GROUP_IMAGE_ACCEPT, loadGroupImage, loadGroupImageDataUri } from "./groupImage";
 import {
   childNames,
   childPath,
@@ -258,10 +258,7 @@ export function GroupNameDialog({
       let nextImage = image;
       if (removeImage === true) nextImage = null;
       else if (removeImage === false) nextImage ??= savedImage;
-      if (imageData) {
-        const response = await fetch(imageData);
-        nextImage = await loadGroupImage(await response.blob());
-      }
+      if (imageData) nextImage = await loadGroupImageDataUri(imageData);
       if (activeRequest.current === request) setImage(nextImage);
       const appearance = {
         ...(nextIcon !== savedIcon ? { icon: nextIcon } : {}),
