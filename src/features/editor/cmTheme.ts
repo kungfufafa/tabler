@@ -167,6 +167,13 @@ export const editorTheme = EditorView.theme({
   },
   ".cm-gutter-lint": { width: "12px" },
   ".cm-gutter-lint .cm-gutterElement": { padding: "0 2px" },
+  ".cm-gutter-lint .cm-lint-marker-error": {
+    width: "8px",
+    height: "8px",
+    marginTop: "5px",
+    borderRadius: "50%",
+    backgroundColor: "var(--syn-error)",
+  },
 });
 
 export const sqlHighlightStyle = HighlightStyle.define([

@@ -461,15 +461,17 @@ it("destroys the child and restores owner focus after a completed stay-open acti
     expect(native.enabled.mock.calls).toEqual([[false]]);
 
     session.complete?.(answer);
+    // The successful workspace commit unmounts its prompt gate immediately.
+    controller.abort();
     await expect(opening).resolves.toEqual(answer);
     expect(native.destroy).toHaveBeenCalledExactlyOnceWith(label);
     expect(native.enabled.mock.calls).toEqual([[false], [true]]);
     expect(native.ownerFocus).toHaveBeenCalledExactlyOnceWith("workspace");
-    expect(native.destroy.mock.invocationCallOrder[0]!).toBeLessThan(
-      native.enabled.mock.invocationCallOrder[1]!,
-    );
     expect(native.enabled.mock.invocationCallOrder[1]!).toBeLessThan(
       native.ownerFocus.mock.invocationCallOrder[0]!,
+    );
+    expect(native.ownerFocus.mock.invocationCallOrder[0]!).toBeLessThan(
+      native.destroy.mock.invocationCallOrder[0]!,
     );
   } finally {
     controller.abort();

@@ -64,6 +64,23 @@ it("focuses Name in the native form opened from the MySQL tile", async () => {
   expect(name).toHaveValue("Local draft");
 });
 
+it("keeps Edit Profile hidden until its loaded form has had a frame to render", async () => {
+  vi.useFakeTimers();
+  try {
+    renderForm(true);
+    await act(async () => undefined);
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue(SEED_PROFILES[0]!.name);
+    expect(show).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersToNextFrame());
+    expect(show).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersToNextFrame());
+    expect(show).toHaveBeenCalledOnce();
+    expect(setFocus).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("focuses an invalid Port before Test can save or attempt a connection", async () => {
   const user = userEvent.setup();
   const save = vi.spyOn(ipc.profiles, "save");

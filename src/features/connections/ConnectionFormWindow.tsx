@@ -5,6 +5,7 @@ import { requestWindowClose, useUnsavedGuard } from "@/hooks/useUnsavedGuard";
 import { LockHost } from "@/features/lock/LockHost";
 import { Button } from "@/components/ui/button";
 import { kindOf } from "@/features/drivers/catalog";
+import { afterWindowLayout } from "@/lib/afterWindowLayout";
 import { useUiText } from "@/lib/i18n/messages";
 import { ipc, type ConnectionProfile, type DatabaseKind } from "@/lib/ipc";
 import { hasUnsaved, useTabsStore } from "@/stores/tabs";
@@ -70,12 +71,17 @@ export function ConnectionFormWindow() {
 
   useEffect(() => {
     if (!initial && !loadError) return;
-    void import("@tauri-apps/api/window")
-      .then(({ getCurrentWindow }) => {
+    let gone = false;
+    void Promise.all([import("@tauri-apps/api/window"), afterWindowLayout()])
+      .then(([{ getCurrentWindow }]) => {
+        if (gone) return;
         const window = getCurrentWindow();
         return window.show().then(() => window.setFocus());
       })
       .catch((error: unknown) => console.warn("[connection-form] could not show window", error));
+    return () => {
+      gone = true;
+    };
   }, [initial, loadError]);
 
   const saved = (profile: ConnectionProfile, connect: boolean) =>

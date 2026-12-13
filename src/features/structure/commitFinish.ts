@@ -37,7 +37,9 @@ export async function reloadStructure(
   try {
     let fresh: TableMeta | undefined;
     try {
-      await ipc.schema.invalidate(connectionId, target);
+      // The authoritative read bypasses the backend cache even if cache invalidation fails.
+      if (applied) await ipc.schema.invalidate(connectionId, target).catch(() => undefined);
+      else await ipc.schema.invalidate(connectionId, target);
       const metadata = await ipc.schema.table(connectionId, target, true);
       // A previously started metadata refetch must not overwrite the fresh structure.
       await qc.cancelQueries({ queryKey: key, exact: true });
@@ -53,7 +55,7 @@ export async function reloadStructure(
     if (applied) followColumnChanges(connectionId, applied.table, target, applied.ops);
     if (fresh) qc.setQueryData(key, fresh);
     const discarded = discard();
-    if (!fresh) void qc.invalidateQueries({ queryKey: key });
+    if (!fresh) await qc.invalidateQueries({ queryKey: key, exact: true });
     invalidateSchema(qc, connectionId);
     void qc.invalidateQueries({ queryKey: ddlKey(connectionId, target) });
     if (tablesWithPendingEdits(connectionId).some((t) => sameTable(t, target))) {

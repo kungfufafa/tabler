@@ -3758,19 +3758,6 @@ fn on_desktop_page_load<R: Runtime>(
         return;
     }
     if payload.event() == tauri::webview::PageLoadEvent::Finished
-        && webview.label().starts_with(CONNECTION_FORM_PREFIX)
-    {
-        if let Some(window) = app.get_webview_window(webview.label()) {
-            if let Err(error) = window.show() {
-                log::warn!("could not show the connection form after loading: {error}");
-            }
-            if let Err(error) = window.set_focus() {
-                log::warn!("could not focus the connection form after loading: {error}");
-            }
-        }
-        return;
-    }
-    if payload.event() == tauri::webview::PageLoadEvent::Finished
         && webview.label().starts_with(QUICK_LOOK_WINDOW_PREFIX)
     {
         if let Some(window) = app.get_webview_window(webview.label()) {

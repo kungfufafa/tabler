@@ -183,6 +183,24 @@ describe("saved shapes", () => {
 });
 
 describe("applyShape", () => {
+  it("waits for the first rendered frame before revealing the native startup window", async () => {
+    native.isTauri.mockReturnValue(true);
+    const driver = (await windowDriver())!;
+    vi.useFakeTimers();
+    try {
+      const revealing = driver.reveal();
+      expect(native.window.show).not.toHaveBeenCalled();
+      await vi.advanceTimersToNextFrame();
+      expect(native.window.show).not.toHaveBeenCalled();
+      await vi.advanceTimersToNextFrame();
+      await revealing;
+      expect(native.window.show).toHaveBeenCalledOnce();
+      expect(native.window.setFocus).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("turns a workspace window into the Welcome window, hidden while it resizes", async () => {
     const { driver, state, calls } = fakeWindow();
     const sized: string[] = [];

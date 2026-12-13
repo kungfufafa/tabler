@@ -488,7 +488,7 @@ export function WorkspaceSheet() {
   const close = () => {
     if (isCurrent() && !isCommitting(connectionId)) closeWorkspaceSheet();
   };
-  const commit = (fromNative = false) => {
+  const commit = (completeNative?: () => void) => {
     if (
       !isCurrent() ||
       !isCurrentPlan() ||
@@ -512,14 +512,15 @@ export function WorkspaceSheet() {
       })
     )
       return;
-    if (fromNative) setNativeCommitConnection(connectionId);
+    if (completeNative) setNativeCommitConnection(connectionId);
     void applyWorkspace(connectionId, {
       plan,
+      onApplied: completeNative,
       onPlanChanged: (next) => {
         if (isCurrent()) replacePreview(next);
       },
     }).finally(() => {
-      if (fromNative)
+      if (completeNative)
         setNativeCommitConnection((current) => (current === connectionId ? null : current));
     });
   };
@@ -679,10 +680,14 @@ export function WorkspaceSheet() {
     }
   };
 
-  const handleNativeAction = (buttonId: string, values: Record<string, NativePromptFieldValue>) => {
+  const handleNativeAction = (
+    buttonId: string,
+    values: Record<string, NativePromptFieldValue>,
+    complete: () => void,
+  ) => {
     if (!isCurrent() || isCommitting(connectionId)) return;
     if (buttonId === commitButtonId) {
-      commit(true);
+      commit(complete);
       return;
     }
     if (buttonId === "retryPreview") {

@@ -212,6 +212,7 @@ async function showNativePrompt(
     },
     complete: (value) => {
       if (settled || destroyed || signal?.aborted) return;
+      completedAction = true;
       childAnswered = true;
       finish(value);
     },
@@ -228,6 +229,7 @@ async function showNativePrompt(
   const nativeDestroyed = new Promise<true>((resolve) => (confirmDestroyed = resolve));
   let showRequested = false;
   let childAnswered = false;
+  let completedAction = false;
   let destroyedTimer: ReturnType<typeof setTimeout> | null = null;
   let child: InstanceType<typeof WebviewWindow> | null = null;
   let pendingCreation: Promise<void> | undefined;
@@ -340,14 +342,23 @@ async function showNativePrompt(
       cleanup();
     }
     const closing = child;
+    const shouldRestoreFocus = () => completedAction || !signal?.aborted;
     const childHadFocus =
       childAnswered &&
       showRequested &&
       disabled &&
       closing &&
       !destroyed &&
-      !signal?.aborted &&
+      shouldRestoreFocus() &&
       (await nativeWindowHasFocus(closing));
+    if (isWindows && disabled && completedAction && childHadFocus) {
+      // Keep the foreground in Tabler while Windows still has the focused child.
+      if (await restoreNativeOwnerInput(owner, getAllWindows)) {
+        disabled = false;
+        if (await nativeWindowHasFocus(closing))
+          await restoreNativeOwnerFocus(owner, label, getAllWindows, shouldRestoreFocus);
+      }
+    }
     let retired = destroyed;
     if (closing && !destroyed) {
       if (pendingCreation) {
@@ -358,9 +369,9 @@ async function showNativePrompt(
     }
     if (disabled) {
       const enabled = await restoreNativeOwnerInput(owner, getAllWindows);
-      if (enabled && (retired || destroyed) && childHadFocus && !signal?.aborted) {
+      if (enabled && (retired || destroyed) && childHadFocus && shouldRestoreFocus()) {
         // Destroying an owned window while its owner is disabled can leave neither focused.
-        await restoreNativeOwnerFocus(owner, label, getAllWindows, () => !signal?.aborted);
+        await restoreNativeOwnerFocus(owner, label, getAllWindows, shouldRestoreFocus);
       }
     }
   }
