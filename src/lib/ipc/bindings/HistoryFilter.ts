@@ -5,6 +5,10 @@
  */
 export type HistoryFilter = { profileId: string | null, 
 /**
+ * Limit to this database and entries without a recorded database. Empty means all databases.
+ */
+database?: string | null, 
+/**
  * Substring match on the SQL text (case-insensitive unless `match_case`).
  */
 search: string | null, 

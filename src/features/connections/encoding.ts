@@ -4,14 +4,19 @@ import { create } from "zustand";
 import { tablesWithPendingEdits } from "@/features/structure/invalidate";
 import { ipc, toIpcError } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
+import { beginConnectionSessionChange, useConnectionSessionChanges } from "./sessionChange";
 
-/** Connection ▸ View Using Encoding…: which connection's dialog is open (see EncodingDialog). */
-export const useEncodingDialog = create<{ connectionId: string | null }>()(() => ({
+/** Connection ▸ View Using Encoding… */
+export const useEncodingDialog = create<{
+  connectionId: string | null;
+  session: number;
+}>()(() => ({
   connectionId: null,
+  session: 0,
 }));
 
 export function openEncodingDialog(connectionId: string): void {
-  useEncodingDialog.setState({ connectionId });
+  useEncodingDialog.setState((state) => ({ connectionId, session: state.session + 1 }));
 }
 
 /** UTF-8 encoding names of MySQL and PostgreSQL (case-insensitive); none or blank: the default. */
@@ -30,6 +35,8 @@ export function isUtf8Encoding(name: string | null | undefined): boolean {
 export const NON_UTF8_NOTE =
   "Tabler reads and writes text as UTF-8. With another encoding the session is read-only, so edits cannot be stored mis-encoded. Use Reset to leave it.";
 
+export const WAIT_FOR_DATABASE_SWITCH = "Wait for the database switch to finish.";
+
 export const encodingKey = (connectionId: string) => ["connectionEncoding", connectionId] as const;
 
 /** Every cached query of the connection refetches (tabs, sidebar, completion…). */
@@ -45,6 +52,11 @@ export async function applyEncoding(
   connectionId: string,
   encoding: string | null,
 ): Promise<boolean> {
+  const pending = useConnectionSessionChanges.getState().pending.get(connectionId);
+  if (pending !== undefined) {
+    if (pending === "database") toast.error(WAIT_FOR_DATABASE_SWITCH);
+    return false;
+  }
   const held = tablesWithPendingEdits(connectionId);
   if (held.length > 0) {
     toast.error("Commit or discard the changes first", {
@@ -52,13 +64,23 @@ export async function applyEncoding(
     });
     return false;
   }
+  const endChange = beginConnectionSessionChange(connectionId, "encoding");
+  if (!endChange) return false;
+  const name = useConnectionsStore.getState().byId[connectionId]?.info.name;
   try {
     const info = await ipc.connections.setEncoding(connectionId, encoding);
     useConnectionsStore.getState().setInfo(info);
+    reloadConnection(qc, connectionId);
+    return true;
   } catch (err) {
-    toast.error("Could not change the encoding", { description: toIpcError(err).message });
+    toast.error(
+      name ? `Could not change the encoding of ${name}` : "Could not change the encoding",
+      {
+        description: toIpcError(err).message,
+      },
+    );
     return false;
+  } finally {
+    endChange();
   }
-  reloadConnection(qc, connectionId);
-  return true;
 }

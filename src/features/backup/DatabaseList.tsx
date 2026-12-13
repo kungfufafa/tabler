@@ -1,5 +1,5 @@
 import { RotateCw, Search } from "lucide-react";
-import { useMemo, useState, type KeyboardEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { FormError } from "@/components/FormError";
 import { QuietStatus } from "@/components/QuietLoading";
 import { Button } from "@/components/ui/button";
@@ -13,6 +13,7 @@ export function DatabaseList({
   selected,
   current,
   loading,
+  fetching,
   error,
   onSelect,
   onRetry,
@@ -23,23 +24,53 @@ export function DatabaseList({
   /** The connection's default database (marked). */
   current: string | null;
   loading: boolean;
+  fetching: boolean;
   error: string | null;
   onSelect: (name: string) => void;
-  onRetry: () => void;
+  onRetry: () => Promise<unknown>;
   disabled?: boolean;
 }) {
   const [query, setQuery] = useState("");
+  const [retry, setRetry] = useState<{ error: string; pending: boolean } | null>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const shownError = error ?? retry?.error ?? null;
+  useLayoutEffect(() => {
+    if (retry === null || retry.pending || fetching) return;
+    const input = search.current;
+    if (error === null && input && input.ownerDocument.activeElement === retryButton.current)
+      input.focus({ preventScroll: true });
+    setRetry(null);
+  }, [error, fetching, retry]);
+
+  const retryInventory = async () => {
+    if (disabled || fetching || retry !== null || error === null) return;
+    setRetry({ error, pending: true });
+    try {
+      await onRetry();
+    } finally {
+      setRetry({ error, pending: false });
+    }
+  };
+
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
     return q ? databases.filter((d) => d.toLowerCase().includes(q)) : databases;
   }, [databases, query]);
+  const selectedIndex = selected === null ? -1 : shown.indexOf(selected);
+  const selectedRow = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    selectedRow.current?.scrollIntoView?.({ block: "nearest" });
+  }, [selected, selectedIndex]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
-    const i = selected === null ? -1 : shown.indexOf(selected);
-    const next =
-      shown[e.key === "ArrowDown" ? Math.min(shown.length - 1, i + 1) : Math.max(0, i - 1)];
+    const nextIndex =
+      e.key === "ArrowDown"
+        ? Math.min(shown.length - 1, selectedIndex + 1)
+        : Math.max(0, selectedIndex - 1);
+    const next = shown[nextIndex];
     if (next !== undefined) onSelect(next);
   };
 
@@ -53,6 +84,7 @@ export function DatabaseList({
             className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2"
           />
           <Input
+            ref={search}
             aria-label="Search databases"
             placeholder="Search"
             value={query}
@@ -69,25 +101,32 @@ export function DatabaseList({
         role="listbox"
         aria-label="Databases"
         tabIndex={0}
-        aria-activedescendant={selected ? `backup-db-${selected}` : undefined}
+        aria-activedescendant={selectedIndex >= 0 ? `backup-db-${selected}` : undefined}
         onKeyDown={onKeyDown}
         className={cn(
           "focus-visible:ring-ring/50 min-h-0 flex-1 overflow-y-auto pb-1 outline-none focus-visible:ring-2 focus-visible:ring-inset",
           disabled && "pointer-events-none opacity-50",
         )}
       >
-        {loading && (
+        {loading && retry === null && (
           <QuietStatus delay={400} className="block px-3 py-1.5">
             Loading databases
           </QuietStatus>
         )}
-        {error !== null && (
+        {shownError !== null && (
           <div className="flex flex-col items-start gap-2 px-3 py-2">
-            <FormError title={error} className="[&>span]:line-clamp-4">
-              {error}
+            <FormError title={shownError} className="[&>span]:line-clamp-4">
+              {shownError}
             </FormError>
-            <Button type="button" variant="outline" size="xs" onClick={onRetry}>
-              <RotateCw /> Try Again
+            <Button
+              ref={retryButton}
+              type="button"
+              variant="outline"
+              size="xs"
+              aria-disabled={disabled || fetching || retry?.pending || undefined}
+              onClick={() => void retryInventory()}
+            >
+              <RotateCw /> {retry?.pending ? "Retrying…" : "Try Again"}
             </Button>
           </div>
         )}
@@ -99,6 +138,7 @@ export function DatabaseList({
         {shown.map((name) => (
           <div
             key={name}
+            ref={name === selected ? selectedRow : undefined}
             id={`backup-db-${name}`}
             role="option"
             aria-selected={name === selected}

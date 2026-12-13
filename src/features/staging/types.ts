@@ -7,6 +7,8 @@ export interface RowChange {
   original?: Value[];
   /** Column index → new value. */
   patch: ReadonlyMap<number, Value>;
+  /** Document fields staged by name while absent from the sampled columns. */
+  documentPatch?: ReadonlyMap<string, Value>;
   /** Last apply error for this row. */
   error?: string;
 }
@@ -20,10 +22,12 @@ export interface UndoEntry {
   insertOrderBefore?: string[];
 }
 
-/** One cell of a batch edit (`setCells`); `col` is the source column index. */
+/** One cell of a batch edit. A field name here starts out missing from the sampled grid. */
 export interface CellEdit {
   rowKey: string;
-  col: number;
+  col: number | string;
+  /** An indexed edit can replace a named edit if the field is now in the sampled grid. */
+  columnName?: string;
   value: Value;
   original: Value[] | undefined;
 }

@@ -1,7 +1,19 @@
+import type { Text } from "@codemirror/state";
 import { create, type StateCreator } from "zustand";
+import { useShallow } from "zustand/react/shallow";
+import { blockWhileCommitting, blockWhileWindowCommitting } from "@/features/commit/store";
+import { getEditorState } from "@/features/editor/editorStates";
+import { hasSplitDraft, splitKey } from "@/features/editor/split";
 import { pendingCount } from "@/features/staging/model";
+import type { StagingState } from "@/features/staging/types";
 import { structurePendingCount, useStructureStore } from "@/features/structure/store";
-import type { TableRef } from "@/lib/ipc";
+import type { DdlOp, TableRef } from "@/lib/ipc";
+import { valuesEqual } from "@/lib/values";
+import {
+  isConnectionTransitioning,
+  useConnectionsStore,
+  type ConnectionAvailability,
+} from "./connections";
 import { useTableTabsStore } from "./tableTabs";
 
 /**
@@ -103,6 +115,14 @@ export interface DirtyTab {
    * truncates): it survives closing tabs and is lost only on disconnect or quit.
    */
   connectionId?: string;
+  /** The sidebar operations covered by the close request. */
+  operationIds?: readonly string[];
+  /** The connection a tab belongs to, so the close dialog can tell equal titles apart. */
+  workspaceId?: string;
+  /** The owning tab of an open editor whose draft has not been staged. */
+  tabId?: string;
+  /** The tab is still executing a query; it counts one of `count` and is lost on close. */
+  running?: boolean;
 }
 
 /**
@@ -116,12 +136,48 @@ export interface CloseRequest {
   dirty: DirtyTab[];
   /** Sum of `dirty[].count`. */
   total: number;
+  /** Snapshots of the staged edits covered by this prompt. */
+  tableEdits: ReadonlyMap<string, StagedTableEdits>;
+  /** Staged query results covered by this prompt, by tab and result. */
+  resultEdits: ReadonlyMap<string, ReadonlyMap<string, StagedRows>>;
+  /** Unsaved SQL covered by this prompt, by editor pane. */
+  queryDrafts: ReadonlyMap<string, Text>;
+  /** The user needs to confirm again because the pending work changed. */
+  reconfirm?: boolean;
+  /** A connection close covers all of its current tabs and staged object operations. */
+  connectionId?: string;
+  /** Query contents already written when the window close was requested. */
+  savedQueryDrafts?: ReadonlyMap<string, SavedQueryDraft>;
   /** Tab to activate once the close went through ("Close Others" keeps and shows this one). */
   activateAfter?: string;
+  /**
+   * A check only: confirming closes no tab and tells no discard hook (the caller decides what
+   * goes, e.g. after a database switch succeeded); `onConfirm` is the only thing that runs.
+   */
+  keepTabs?: boolean;
+  /** Called by `confirmClose`, after the request is cleared and before the tabs go. */
+  onConfirm?: () => void;
+}
+
+type StagedRows = StagingState["changes"];
+
+interface StagedTableEdits {
+  rows: StagedRows | undefined;
+  operations: readonly DdlOp[] | undefined;
+}
+
+/** What `requestCloseConnection` does besides asking. */
+export interface CloseConnectionOptions {
+  keepTabs?: boolean;
+  onConfirm?: () => void;
+  /** Runs when nothing needs asking, before the clean tabs close (not for keepTabs). */
+  beforeClose?: () => void;
 }
 
 interface TabsState {
   tabs: Tab[];
+  /** The source tab is out of the strip during the final move IPC. Its state stays available for rollback. */
+  transferring: { tab: Tab; index: number } | null;
   activeId: string | null;
   closed: Tab[];
   queryCounter: number;
@@ -146,6 +202,13 @@ interface TabsState {
     kind?: TableView,
     options?: OpenTableOptions,
   ) => string;
+  /** Opens an object after validating edits in the tabs it will hide or change. */
+  navigateTable: (
+    connectionId: string,
+    table: TableRef,
+    kind?: TableView,
+    options?: OpenTableOptions & { changesFilters?: boolean },
+  ) => string | null;
   /**
    * Switches a table tab between its rows and its structure; `section` picks what the structure
    * view shows (the indexes alone for the footer's Index segment; everything by default).
@@ -178,20 +241,26 @@ interface TabsState {
    * Closes every tab of a connection before it disconnects or switches database: also asks for the
    * connection's own unsaved work (see `registerConnectionWork`), even when it has no tab open.
    */
-  requestCloseConnection: (connectionId: string) => boolean;
-  /** Same check for the whole window. True when the window may close right away. */
-  requestWindowClose: () => boolean;
+  requestCloseConnection: (connectionId: string, opts?: CloseConnectionOptions) => boolean;
+  /** Checks the whole window. After saving, `drafts` contains only confirmed saved SQL buffers. */
+  requestWindowClose: (drafts?: ReadonlyMap<string, SavedQueryDraft>) => boolean;
   /** Discards the pending request's work; closes its tabs (kind "tabs") and returns the request. */
   confirmClose: () => CloseRequest | null;
-  cancelClose: () => void;
+  /** Rechecks an approved close when the native window is about to be destroyed. */
+  completeWindowClose: (approved: CloseRequest) => boolean;
+  cancelClose: (opts?: { resumeOwnedDialogs?: boolean }) => void;
   /** Unguarded removal (drops staged edits). Prefer `requestClose`. */
-  forceClose: (ids: string[]) => void;
+  forceClose: (ids: string[], opts?: { keepHistory?: boolean }) => void;
+  /** Removes one tab from the strip while the destination takes ownership. */
+  holdForMove: (id: string) => ((moved: boolean) => void) | null;
   /** Connection went away: drops its tabs (and their history) without asking. */
   closeForConnection: (connectionId: string) => void;
   /** Points every tab of `oldId` at `newId` (after a reconnect opened a fresh connection). */
   retargetConnection: (oldId: string, newId: string) => void;
   setDirty: (id: string, dirty: boolean) => void;
   activate: (id: string) => void;
+  /** Selects an open tab after staging edits in the tab it replaces. */
+  navigate: (id: string) => boolean;
   /** No tab active (the active connection has none open); the workspace shows its empty state. */
   clearActive: () => void;
   /**
@@ -202,7 +271,7 @@ interface TabsState {
   next: (connectionId?: string | null) => void;
   prev: (connectionId?: string | null) => void;
   move: (from: number, to: number) => void;
-  reopenClosed: () => void;
+  reopenClosed: (connectionId?: string) => void;
   rename: (id: string, title: string) => void;
   /**
    * Split Right: a copy of the tab (default: the active one) opens in the right group, which is
@@ -224,22 +293,28 @@ interface TabsState {
   forward: () => void;
   /**
    * Appends tabs rebuilt from the saved session (none of them active) and moves the "Query N"
-   * counter past their titles.
+   * counter past their titles. A saved split fills an empty workspace or adds to an existing split.
    */
-  restoreTabs: (tabs: readonly Tab[]) => void;
+  restoreTabs: (tabs: readonly Tab[], layout?: { connectionId: string; split: Split }) => void;
 }
 
 /**
- * What the window-close guard asks the session layer (installed by it): which tabs' unsaved work
- * the session keeps anyway (auto-saved SQL query tabs, restored on the next start), so closing the
- * window does not ask about them, and how to close once that work is written.
+ * Identifies query drafts kept by the session and how to save them when closing the window.
  */
 export interface WindowCloseHooks {
-  survivesClose: (tab: Tab, tabs: readonly Tab[]) => boolean;
+  hasDraftsToSave: (tabs: readonly Tab[]) => boolean;
   /** Starts writing the session now (the close dialog may close the window right after). */
   save: () => void;
-  /** Writes the session, then closes the window (the guard was told not to close yet). */
+  /** Writes the draft before confirming the close with the window guard again. */
   closeAfterSave: () => void;
+  /** True when the workspace has a current checkpoint or does not need one. */
+  saveBeforeClose?: () => Promise<boolean>;
+}
+
+/** Checks that the current query buffers still match the saved session. */
+export interface SavedQueryDraft {
+  main?: () => boolean;
+  split?: () => boolean;
 }
 
 let windowCloseHooks: WindowCloseHooks | null = null;
@@ -250,6 +325,10 @@ export function setWindowCloseHooks(hooks: WindowCloseHooks): () => void {
   return () => {
     if (windowCloseHooks === hooks) windowCloseHooks = null;
   };
+}
+
+export async function saveSessionBeforeClose(): Promise<boolean> {
+  return (await windowCloseHooks?.saveBeforeClose?.()) ?? true;
 }
 
 /** Highest N of the "Query N" titles in `tabs` (0 when there is none). */
@@ -316,7 +395,7 @@ export function focusedGroup(s: GroupState, connectionId: string): TabGroup {
  * What ⌘1…9, ⌘] / ⌘[ and Close Others / to the Right move within: a split workspace's focused
  * group (the group of `anchor`, default the active tab), else the whole workspace.
  */
-function scopeTabs(s: GroupState, connectionId: string | null, anchor?: Tab): Tab[] {
+export function scopeTabs(s: GroupState, connectionId: string | null, anchor?: Tab): Tab[] {
   if (connectionId === null) return [...s.tabs];
   if (!s.splits[connectionId]) return workspaceTabs(s.tabs, connectionId);
   const group = anchor ? groupOf(s.splits, anchor) : focusedGroup(s, connectionId);
@@ -329,25 +408,51 @@ export function sameTable(a: TableRef, b: TableRef): boolean {
 
 /**
  * Pending staged row edits plus staged DDL ops of a table tab (both views keep their work while the
- * other one shows), 1 for a dirty query tab.
+ * other one shows), or the unsaved buffers of a query tab.
  */
 export function unsavedCount(tab: Tab): number {
-  const extra = unsavedSources.reduce((n, count) => n + count(tab), 0);
-  if (tab.kind === "query") return (tab.dirty ? 1 : 0) + extra;
+  const extra = unsavedSources.reduce((n, source) => n + source.count(tab), 0);
+  if (tab.kind === "query") return Number(!!tab.dirty) + Number(hasSplitDraft(tab.id)) + extra;
   if (tab.kind === "tool") return extra;
   const slice = useTableTabsStore.getState().slices[tab.id];
   return (slice ? pendingCount(slice.staging) : 0) + structurePendingCount(tab.id) + extra;
 }
 
 /** Unsaved work counted by features this store cannot import (staged edits of query results). */
-const unsavedSources: ((tab: Tab) => number)[] = [];
+type UnsavedSource = {
+  count: (tab: Tab) => number;
+  stagedResults?: (tab: Tab) => Iterable<readonly [string, StagedRows]>;
+};
+const unsavedSources: UnsavedSource[] = [];
 
-/** Adds a counter to `unsavedCount` (and so to every close / quit guard); returns its removal. */
-export function registerUnsavedSource(count: (tab: Tab) => number): () => void {
-  unsavedSources.push(count);
+/** Adds a counter and optional staged-result snapshots to every close and quit guard. */
+export function registerUnsavedSource(
+  count: UnsavedSource["count"],
+  stagedResults?: UnsavedSource["stagedResults"],
+): () => void {
+  const source = { count, stagedResults };
+  unsavedSources.push(source);
   return () => {
-    const i = unsavedSources.indexOf(count);
+    const i = unsavedSources.indexOf(source);
     if (i >= 0) unsavedSources.splice(i, 1);
+  };
+}
+
+/** Tabs whose work is still executing (a running query): closing them would kill it. */
+const runningSources: ((tab: Tab) => boolean)[] = [];
+
+/**
+ * Counts a tab that is still running something as one unit of unsaved work, so every close /
+ * disconnect / switch-database / quit guard asks first. It never marks the tab dirty in the strip
+ * (that reads `tab.dirty`). Returns its removal.
+ */
+export function registerRunningSource(isRunning: (tab: Tab) => boolean): () => void {
+  runningSources.push(isRunning);
+  const removeCount = registerUnsavedSource((tab) => (isRunning(tab) ? 1 : 0));
+  return () => {
+    removeCount();
+    const i = runningSources.indexOf(isRunning);
+    if (i >= 0) runningSources.splice(i, 1);
   };
 }
 
@@ -356,6 +461,7 @@ export interface ConnectionWork {
   connectionId: string;
   title: string;
   count: number;
+  operationIds?: readonly string[];
 }
 
 /** Lists of connection-level unsaved work (staged sidebar operations). */
@@ -382,17 +488,33 @@ export function connectionWork(only: ReadonlySet<string> | null = null): DirtyTa
         title: w.title,
         count: w.count,
         connectionId: w.connectionId,
+        ...(w.operationIds && { operationIds: w.operationIds }),
       });
     }
   return out;
 }
 
-/** Unsaved work of the window that belongs to no tab and no connection (the standalone SQL Viewer). */
+/** The connection and table an unstaged cell edit was opened against. */
+export interface TableDraftTarget {
+  connectionId: string;
+  database: string | null;
+  table: TableRef;
+}
+
+/** Unsaved work kept in an open editor or dialog, outside the staged changes of a tab. */
 export interface WindowWork {
   /** Stable key of the work (the close dialog lists it as `window:<id>`). */
   id: string;
   title: string;
   count: number;
+  /** When present, closing this tab or its connection also loses the draft. */
+  tabId?: string;
+  /** Base table for a draft whose tab does not identify its write target. */
+  tableTarget?: TableDraftTarget;
+  /** The editor can be dismissed independently of its tab. */
+  surface?: "inspector";
+  /** Stages the draft before navigation. Invalid input stays in its editor. */
+  stage?: () => boolean;
 }
 
 const windowWorkSources: (() => WindowWork[])[] = [];
@@ -425,15 +547,57 @@ export function subscribeWindowWork(onChange: () => void): () => void {
   return () => void windowWorkListeners.delete(onChange);
 }
 
+/** The known write targets of unstaged edits outside table tabs. */
+export function windowTableDraftTargets(): TableDraftTarget[] {
+  const targets: TableDraftTarget[] = [];
+  for (const list of windowWorkSources)
+    for (const work of list())
+      if (work.count > 0 && work.tableTarget) targets.push(work.tableTarget);
+  return targets;
+}
+
 /** Window-level unsaved work as close-dialog entries. */
 export function windowWork(): DirtyTab[] {
   const out: DirtyTab[] = [];
   for (const list of windowWorkSources)
     for (const w of list()) {
       if (w.count <= 0) continue;
-      out.push({ id: `window:${w.id}`, kind: "query", title: w.title, count: w.count });
+      out.push({
+        id: `window:${w.id}`,
+        kind: "query",
+        title: w.title,
+        count: w.count,
+        ...(w.tabId !== undefined ? { tabId: w.tabId } : {}),
+      });
     }
   return out;
+}
+
+/** The active tab's inspector can be hidden even when the tab stays visible in a split. */
+export function stageTabDrafts(tabIds: readonly string[], inspectorTabId?: string | null): boolean {
+  const ids = new Set(tabIds);
+  const drafts = windowWorkSources
+    .flatMap((list) => list())
+    .filter(
+      (work) =>
+        work.count > 0 &&
+        work.tabId !== undefined &&
+        (ids.has(work.tabId) || (work.surface === "inspector" && work.tabId === inspectorTabId)),
+    );
+  return drafts.every((work) => work.stage?.() === true);
+}
+
+/** Finishes Details fields before hiding them, independently of any grid editor. */
+export function stageInspectorDrafts(): boolean {
+  return windowWorkSources
+    .flatMap((list) => list())
+    .filter((work) => work.surface === "inspector" && work.count > 0)
+    .every((work) => work.stage?.() === true);
+}
+
+/** The window work already associated with an open tab is counted by `dirtyTabs`. */
+function windowOnlyWork(): DirtyTab[] {
+  return windowWork().filter((work) => work.tabId === undefined);
 }
 
 /** Told about every close the user confirmed (Discard), before its tabs go. */
@@ -445,6 +609,16 @@ export function onConfirmedClose(hook: (request: CloseRequest) => void): () => v
   return () => {
     const i = confirmedCloseHooks.indexOf(hook);
     if (i >= 0) confirmedCloseHooks.splice(i, 1);
+  };
+}
+
+const cancelledCloseHooks = new Set<(request: CloseRequest) => void>();
+
+/** Restores owned dialogs suspended for a close that the user explicitly cancelled. */
+export function onCancelledClose(hook: (request: CloseRequest) => void): () => void {
+  cancelledCloseHooks.add(hook);
+  return () => {
+    cancelledCloseHooks.delete(hook);
   };
 }
 
@@ -480,11 +654,34 @@ function dropTabState(ids: readonly string[]): void {
   useStructureStore.getState().remove(ids);
 }
 
-export function dirtyTabs(tabs: readonly Tab[]): DirtyTab[] {
+export function dirtyTabs(
+  tabs: readonly Tab[],
+  savedQueryDrafts?: ReadonlyMap<string, SavedQueryDraft>,
+): DirtyTab[] {
   const out: DirtyTab[] = [];
   for (const t of tabs) {
-    const count = unsavedCount(t);
-    if (count > 0) out.push({ id: t.id, kind: t.kind, title: t.title, count });
+    let count = unsavedCount(t);
+    if (t.kind === "query") {
+      const saved = savedQueryDrafts?.get(t.id);
+      if (t.dirty && saved?.main?.()) count--;
+      if (hasSplitDraft(t.id) && saved?.split?.()) count--;
+    }
+    if (count > 0) {
+      const running = runningSources.some((isRunning) => isRunning(t));
+      out.push({
+        id: t.id,
+        kind: t.kind,
+        title: t.title,
+        count,
+        workspaceId: t.connectionId,
+        ...(running ? { running: true } : {}),
+      });
+    }
+  }
+  for (const work of windowWork()) {
+    if (work.tabId === undefined) continue;
+    const owner = tabs.find((tab) => tab.id === work.tabId);
+    if (owner) out.push({ ...work, workspaceId: owner.connectionId });
   }
   return out;
 }
@@ -494,11 +691,21 @@ export function dirtyTabs(tabs: readonly Tab[]): DirtyTab[] {
  * unsaved work (the window-close guard).
  */
 export function hasUnsaved(): boolean {
+  const { tabs, transferring } = useTabsStore.getState();
   return (
-    useTabsStore.getState().tabs.some((t) => unsavedCount(t) > 0) ||
+    transferring !== null ||
+    tabs.some((t) => unsavedCount(t) > 0) ||
     connectionWork().length > 0 ||
     windowWork().length > 0
   );
+}
+
+/** Tabs whose per-tab stores must stay alive, including the one the transfer can roll back. */
+export function retainedTabs(s: Pick<TabsState, "tabs" | "transferring">): readonly Tab[] {
+  if (!s.transferring) return s.tabs;
+  const tabs = [...s.tabs];
+  tabs.splice(s.transferring.index, 0, s.transferring.tab);
+  return tabs;
 }
 
 /**
@@ -611,16 +818,143 @@ function withSplits(s: TabsState, patch: Partial<TabsState>): Partial<TabsState>
 function buildRequest(
   kind: CloseRequest["kind"],
   targets: readonly Tab[],
-  extra: readonly DirtyTab[] = [],
+  dirty = dirtyTabs(targets),
+  savedQueryDrafts?: ReadonlyMap<string, SavedQueryDraft>,
 ): CloseRequest | null {
-  const dirty = [...dirtyTabs(targets), ...extra];
   if (dirty.length === 0) return null;
   return {
     kind,
     ids: targets.map((t) => t.id),
     dirty,
     total: dirty.reduce((n, d) => n + d.count, 0),
+    tableEdits: captureTableEdits(dirty),
+    resultEdits: captureResultEdits(targets),
+    queryDrafts: captureQueryDrafts(targets, savedQueryDrafts),
+    ...(savedQueryDrafts ? { savedQueryDrafts } : {}),
   };
+}
+
+function captureQueryDrafts(
+  tabs: readonly Tab[],
+  savedDrafts?: ReadonlyMap<string, SavedQueryDraft>,
+): CloseRequest["queryDrafts"] {
+  const drafts = new Map<string, Text>();
+  for (const tab of tabs) {
+    if (tab.kind !== "query") continue;
+    const saved = savedDrafts?.get(tab.id);
+    if (tab.dirty && !saved?.main?.()) {
+      const main = getEditorState(tab.id)?.doc;
+      if (main) drafts.set(tab.id, main);
+    }
+    if (hasSplitDraft(tab.id) && !saved?.split?.()) {
+      const key = splitKey(tab.id);
+      const split = getEditorState(key)?.doc;
+      if (split) drafts.set(key, split);
+    }
+  }
+  return drafts;
+}
+
+function captureTableEdits(dirty: readonly DirtyTab[]): CloseRequest["tableEdits"] {
+  const tableTabs = useTableTabsStore.getState().slices;
+  const structureTabs = useStructureStore.getState().byTab;
+  const edits = new Map<string, StagedTableEdits>();
+  for (const item of dirty) {
+    if (item.kind !== "table" && item.kind !== "structure") continue;
+    if (item.connectionId !== undefined) continue;
+    const rows = tableTabs[item.id]?.staging.changes;
+    const operations = structureTabs[item.id]?.ops;
+    if (rows?.size || operations?.length) edits.set(item.id, { rows, operations });
+  }
+  return edits;
+}
+
+function captureResultEdits(tabs: readonly Tab[]): CloseRequest["resultEdits"] {
+  const snapshots = new Map<string, ReadonlyMap<string, StagedRows>>();
+  for (const tab of tabs) {
+    if (tab.kind !== "query") continue;
+    const results = new Map<string, StagedRows>();
+    for (const source of unsavedSources) {
+      for (const [id, rows] of source.stagedResults?.(tab) ?? []) {
+        if (rows.size > 0) results.set(id, rows);
+      }
+    }
+    if (results.size > 0) snapshots.set(tab.id, results);
+  }
+  return snapshots;
+}
+
+/** Current work in the same scope as the close the user saw. */
+function refreshCloseRequest(request: CloseRequest, tabs: readonly Tab[]): CloseRequest {
+  const { kind, connectionId } = request;
+  const targets =
+    kind === "window"
+      ? tabs
+      : connectionId !== undefined
+        ? tabs.filter((tab) => tab.connectionId === connectionId)
+        : tabs.filter((tab) => request.ids.includes(tab.id));
+  const dirty = dirtyTabs(targets, request.savedQueryDrafts);
+  if (kind === "window") dirty.push(...connectionWork(), ...windowOnlyWork());
+  else if (connectionId !== undefined) dirty.push(...connectionWork(new Set([connectionId])));
+  return {
+    ...request,
+    ids: targets.map((tab) => tab.id),
+    dirty,
+    total: dirty.reduce((sum, item) => sum + item.count, 0),
+    tableEdits: captureTableEdits(dirty),
+    resultEdits: captureResultEdits(targets),
+    queryDrafts: captureQueryDrafts(targets, request.savedQueryDrafts),
+  };
+}
+
+/** A substituted edit needs approval too, even when the displayed count stays the same. */
+function hasUnapprovedRowEdits(approved?: StagedRows, current?: StagedRows): boolean {
+  if (!current || current === approved) return false;
+  for (const [key, row] of current) {
+    const prior = approved?.get(key);
+    if (row === prior) continue;
+    if (!prior || row.status !== prior.status) return true;
+    for (const [column, value] of row.patch) {
+      const allowed = prior.patch.get(column);
+      if (!allowed || (value !== allowed && !valuesEqual(value, allowed))) return true;
+    }
+    for (const [field, value] of row.documentPatch ?? []) {
+      const allowed = prior.documentPatch?.get(field);
+      if (!allowed || (value !== allowed && !valuesEqual(value, allowed))) return true;
+    }
+  }
+  return false;
+}
+
+function hasUnapprovedTableEdits(
+  approved: StagedTableEdits | undefined,
+  current: StagedTableEdits | undefined,
+): boolean {
+  if (hasUnapprovedRowEdits(approved?.rows, current?.rows)) return true;
+  if (!current?.operations || current.operations === approved?.operations) return false;
+  const approvedOperations = new Set(approved?.operations);
+  return current.operations.some((op) => !approvedOperations.has(op));
+}
+
+function hasUnapprovedWork(approved: CloseRequest, current: CloseRequest): boolean {
+  for (const [key, draft] of current.queryDrafts)
+    if (!approved.queryDrafts.get(key)?.eq(draft)) return true;
+  for (const [tabId, results] of current.resultEdits) {
+    const prior = approved.resultEdits.get(tabId);
+    for (const [id, rows] of results) if (hasUnapprovedRowEdits(prior?.get(id), rows)) return true;
+  }
+  const previous = new Map(approved.dirty.map((item) => [item.id, item]));
+  return current.dirty.some((item) => {
+    const seen = previous.get(item.id);
+    return (
+      !seen ||
+      seen.workspaceId !== item.workspaceId ||
+      (item.running && !seen.running) ||
+      item.count - Number(item.running === true) > seen.count - Number(seen.running === true) ||
+      item.operationIds?.some((id) => !seen.operationIds?.includes(id)) ||
+      hasUnapprovedTableEdits(approved.tableEdits.get(item.id), current.tableEdits.get(item.id))
+    );
+  });
 }
 
 type HistoryState = Pick<TabsState, "tabs" | "activeId" | "history" | "historyIndex">;
@@ -665,32 +999,99 @@ function withHistory(s: TabsState, patch: Partial<TabsState>): Partial<TabsState
   return { ...patch, history, historyIndex };
 }
 
-/** Where `back` goes: the nearest earlier entry that is still open and not the visible tab. */
-function backTarget(s: HistoryState): number {
-  const tabs = new Set(s.tabs.map((t) => t.id));
+function tabConnectionTransitioning(connections: ConnectionAvailability, tab: Tab): boolean {
+  return isConnectionTransitioning(
+    connections.byId[tab.connectionId],
+    connections.disconnecting.includes(tab.connectionId),
+  );
+}
+
+/** Skips busy workspaces without removing their tabs from history. */
+function historyTarget(s: HistoryState, connections: ConnectionAvailability, dir: -1 | 1): number {
+  const tabs = new Map(s.tabs.map((tab) => [tab.id, tab]));
   // With no tab showing (its last one closed), the current entry itself is "back".
-  const from = s.history[s.historyIndex] === s.activeId ? s.historyIndex - 1 : s.historyIndex;
-  for (let i = Math.min(from, s.history.length - 1); i >= 0; i--) {
-    const id = s.history[i]!;
-    if (tabs.has(id) && id !== s.activeId) return i;
+  const from =
+    dir === -1
+      ? Math.min(
+          s.history[s.historyIndex] === s.activeId ? s.historyIndex - 1 : s.historyIndex,
+          s.history.length - 1,
+        )
+      : Math.max(s.historyIndex + 1, 0);
+  for (let i = from; i >= 0 && i < s.history.length; i += dir) {
+    const tab = tabs.get(s.history[i]!);
+    if (tab && tab.id !== s.activeId && !tabConnectionTransitioning(connections, tab)) return i;
   }
   return -1;
 }
 
-/** Where `forward` goes: the nearest later entry that is still open and not the visible tab. */
-function forwardTarget(s: HistoryState): number {
-  const tabs = new Set(s.tabs.map((t) => t.id));
-  for (let i = Math.max(s.historyIndex + 1, 0); i < s.history.length; i++) {
-    const id = s.history[i]!;
-    if (tabs.has(id) && id !== s.activeId) return i;
-  }
-  return -1;
-}
-
-export const canGoBack = (s: HistoryState): boolean => backTarget(s) >= 0;
-export const canGoForward = (s: HistoryState): boolean => forwardTarget(s) >= 0;
+export const canGoBack = (
+  s: HistoryState,
+  connections: ConnectionAvailability = useConnectionsStore.getState(),
+): boolean => historyTarget(s, connections, -1) >= 0;
+export const canGoForward = (
+  s: HistoryState,
+  connections: ConnectionAvailability = useConnectionsStore.getState(),
+): boolean => historyTarget(s, connections, 1) >= 0;
 
 type SetTabs = (update: Partial<TabsState> | ((s: TabsState) => Partial<TabsState>)) => void;
+
+function hiddenTabIds(
+  s: TabsState,
+  connectionId: string,
+  group: TabGroup,
+  nextId?: string,
+): string[] {
+  const active = s.tabs.find((tab) => tab.id === s.activeId);
+  if (!active) return [];
+  if (connectionId !== active.connectionId)
+    return workspaceTabs(s.tabs, active.connectionId).map((tab) => tab.id);
+
+  const split = s.splits[connectionId];
+  const shown = split ? split.shown[group] : active.id;
+  return shown === null || shown === nextId ? [] : [shown];
+}
+
+/** Finishes edits in the group a user-created query is about to replace. */
+export function prepareNewQueryTab(connectionId: string): boolean {
+  const s = useTabsStore.getState();
+  return (
+    !s.closeRequest &&
+    stageTabDrafts(hiddenTabIds(s, connectionId, focusedGroup(s, connectionId)), s.activeId)
+  );
+}
+
+function navigateTab(s: TabsState, set: SetTabs, id: string | undefined, historyIndex?: number) {
+  const target = s.tabs.find((tab) => tab.id === id);
+  if (
+    !target ||
+    s.closeRequest ||
+    tabConnectionTransitioning(useConnectionsStore.getState(), target)
+  )
+    return false;
+  if (target.id === s.activeId) return true;
+  if (
+    !stageTabDrafts(
+      hiddenTabIds(s, target.connectionId, groupOf(s.splits, target), target.id),
+      s.activeId,
+    )
+  )
+    return false;
+  set({ activeId: target.id, ...(historyIndex === undefined ? {} : { historyIndex }) });
+  return true;
+}
+
+function findTableTab(
+  tabs: readonly Tab[],
+  connectionId: string,
+  table: TableRef,
+  options: OpenTableOptions,
+): TableTab | undefined {
+  if (options.newTab) return undefined;
+  return tabs.find(
+    (tab): tab is TableTab =>
+      isTableTab(tab) && tab.connectionId === connectionId && sameTable(tab.table, table),
+  );
+}
 
 /** Routes every change the store's own actions make through the history bookkeeping. */
 const tracked =
@@ -708,6 +1109,7 @@ const tracked =
 export const useTabsStore = create<TabsState>()(
   tracked((set, get) => ({
     tabs: [],
+    transferring: null,
     activeId: null,
     closed: [],
     queryCounter: 0,
@@ -726,16 +1128,11 @@ export const useTabsStore = create<TabsState>()(
       const s = get();
       // "Open in New Tab" never looks for the table's tab, and is never a preview.
       const preview = options.preview === true && options.newTab !== true;
-      const existing =
-        options.newTab === true
-          ? undefined
-          : s.tabs.find(
-              (t) => isTableTab(t) && t.connectionId === connectionId && sameTable(t.table, table),
-            );
-      if (isTableTab(existing)) {
+      const existing = findTableTab(s.tabs, connectionId, table, options);
+      if (existing) {
         // A single click keeps a preview tab a preview; any other open pins it.
         const updated = { ...existing, kind };
-        if (!(preview && existing.preview)) delete updated.preview;
+        if (!(preview && existing.preview && unsavedCount(existing) === 0)) delete updated.preview;
         set({
           tabs: s.tabs.map((t) => (t.id === existing.id ? updated : t)),
           activeId: existing.id,
@@ -789,12 +1186,27 @@ export const useTabsStore = create<TabsState>()(
       return id;
     },
 
-    setView: (id, kind, section = "columns") =>
+    navigateTable: (connectionId, table, kind = "table", options = {}) => {
+      const s = get();
+      if (s.closeRequest) return null;
+      const existing = findTableTab(s.tabs, connectionId, table, options);
+      const group = existing ? groupOf(s.splits, existing) : focusedGroup(s, connectionId);
+      const hidden = hiddenTabIds(s, connectionId, group, existing?.id);
+      if (existing && (existing.kind !== kind || options.changesFilters)) hidden.push(existing.id);
+      if (!stageTabDrafts(hidden, existing?.id === s.activeId ? null : s.activeId)) return null;
+      return get().openTable(connectionId, table, kind, options);
+    },
+
+    setView: (id, kind, section = "columns") => {
+      const before = get();
+      const current = before.tabs.find((tab) => tab.id === id);
+      if (!isTableTab(current) || before.closeRequest) return;
+      const was = current.kind === "structure" ? (current.section ?? "columns") : "columns";
+      if (current.kind === kind && (kind === "table" || was === section)) return;
+      if (!stageTabDrafts([id])) return;
       set((s) => {
         const tab = s.tabs.find((t) => t.id === id);
         if (!isTableTab(tab)) return s;
-        const was = tab.kind === "structure" ? (tab.section ?? "columns") : "columns";
-        if (tab.kind === kind && (kind === "table" || was === section)) return s;
         const common: {
           id: string;
           connectionId: string;
@@ -802,7 +1214,7 @@ export const useTabsStore = create<TabsState>()(
           title: string;
           preview?: boolean;
         } = { id: tab.id, connectionId: tab.connectionId, table: tab.table, title: tab.title };
-        if (tab.preview !== undefined) common.preview = tab.preview;
+        if (tab.preview && unsavedCount(tab) === 0) common.preview = true;
         const next: Tab =
           kind === "table"
             ? { ...common, kind: "table" }
@@ -810,7 +1222,8 @@ export const useTabsStore = create<TabsState>()(
               ? { ...common, kind: "structure", section }
               : { ...common, kind: "structure" };
         return { tabs: s.tabs.map((t) => (t.id === id ? next : t)) };
-      }),
+      });
+    },
 
     pin: (id) =>
       set((s) => {
@@ -894,6 +1307,7 @@ export const useTabsStore = create<TabsState>()(
       if (s.closeRequest) return false;
       const wanted = new Set(ids);
       const targets = s.tabs.filter((t) => wanted.has(t.id));
+      if (targets.some((tab) => blockWhileCommitting(tab.connectionId))) return false;
       if (targets.length > 0) {
         const request = buildRequest("tabs", targets);
         if (request) {
@@ -906,52 +1320,105 @@ export const useTabsStore = create<TabsState>()(
       return true;
     },
 
-    requestCloseConnection: (connectionId) => {
+    requestCloseConnection: (connectionId, opts = {}) => {
       const s = get();
-      if (s.closeRequest) return false;
+      if (s.closeRequest || s.transferring?.tab.connectionId === connectionId) return false;
+      if (blockWhileCommitting(connectionId)) return false;
       const targets = s.tabs.filter((t) => t.connectionId === connectionId);
-      const request = buildRequest("tabs", targets, connectionWork(new Set([connectionId])));
+      const request = buildRequest("tabs", targets, [
+        ...dirtyTabs(targets),
+        ...connectionWork(new Set([connectionId])),
+      ]);
       if (request) {
-        set({ closeRequest: request });
+        set({
+          closeRequest: {
+            ...request,
+            connectionId,
+            ...(opts.keepTabs ? { keepTabs: true } : {}),
+            ...(opts.onConfirm ? { onConfirm: opts.onConfirm } : {}),
+          },
+        });
         return false;
       }
+      if (opts.keepTabs) return true;
+      opts.beforeClose?.();
       if (targets.length > 0) get().forceClose(targets.map((t) => t.id));
       return true;
     },
 
-    requestWindowClose: () => {
+    requestWindowClose: (drafts) => {
       const s = get();
+      if (s.transferring || s.closeRequest?.kind === "window") return false;
+      if (blockWhileWindowCommitting()) return false;
       const hooks = windowCloseHooks;
-      const guarded = hooks ? s.tabs.filter((t) => !hooks.survivesClose(t, s.tabs)) : s.tabs;
-      const request = buildRequest("window", guarded, [...connectionWork(), ...windowWork()]);
-      if (!request) {
-        // Only auto-saved query text is unsaved: write the session first, then close.
-        if (hooks && guarded.length < s.tabs.length && dirtyTabs(s.tabs).length > 0) {
-          hooks.closeAfterSave();
-          return false;
-        }
-        return true;
+      if (drafts === undefined && hooks?.hasDraftsToSave(s.tabs)) {
+        hooks.closeAfterSave();
+        return false;
       }
-      hooks?.save();
-      if (s.closeRequest?.kind !== "window") set({ closeRequest: request });
+      const request = buildRequest(
+        "window",
+        s.tabs,
+        [...dirtyTabs(s.tabs, drafts), ...connectionWork(), ...windowOnlyWork()],
+        drafts,
+      );
+      if (!request) return true;
+      if (drafts === undefined) hooks?.save();
+      set({ closeRequest: request });
       return false;
     },
 
     confirmClose: () => {
-      const request = get().closeRequest;
+      const { closeRequest: request, tabs } = get();
       if (!request) return null;
-      set({ closeRequest: null });
-      for (const hook of [...confirmedCloseHooks]) hook(request);
-      if (request.kind === "tabs") {
-        get().forceClose(request.ids);
-        if (request.activateAfter) get().activate(request.activateAfter);
+      const blocked =
+        request.kind === "window"
+          ? blockWhileWindowCommitting()
+          : request.connectionId !== undefined
+            ? blockWhileCommitting(request.connectionId)
+            : tabs.some(
+                (tab) => request.ids.includes(tab.id) && blockWhileCommitting(tab.connectionId),
+              );
+      if (blocked) {
+        set({ closeRequest: null });
+        return null;
       }
-      return request;
+      const current = refreshCloseRequest(request, tabs);
+      if (hasUnapprovedWork(request, current)) {
+        set({ closeRequest: { ...current, reconfirm: true } });
+        return null;
+      }
+      set({ closeRequest: null });
+      if (current.kind === "window") return current;
+      current.onConfirm?.();
+      if (current.keepTabs) return current;
+      for (const hook of [...confirmedCloseHooks]) hook(current);
+      get().forceClose(current.ids);
+      if (current.activateAfter) get().activate(current.activateAfter);
+      return current;
     },
 
-    cancelClose: () => set({ closeRequest: null }),
+    completeWindowClose: (approved) => {
+      const { closeRequest, tabs, transferring } = get();
+      if (approved.kind !== "window" || closeRequest || transferring) return false;
+      if (blockWhileWindowCommitting()) return false;
+      const current = refreshCloseRequest(approved, tabs);
+      if (hasUnapprovedWork(approved, current)) {
+        set({ closeRequest: { ...current, reconfirm: true } });
+        return false;
+      }
+      for (const hook of [...confirmedCloseHooks]) hook(current);
+      return true;
+    },
 
-    forceClose: (ids) => {
+    cancelClose: (opts) => {
+      const { closeRequest } = get();
+      set({ closeRequest: null });
+      if (closeRequest && opts?.resumeOwnedDialogs) {
+        for (const hook of [...cancelledCloseHooks]) hook(closeRequest);
+      }
+    },
+
+    forceClose: (ids, opts) => {
       const closing = new Set(ids);
       const s = get();
       const removed = s.tabs.filter((t) => closing.has(t.id));
@@ -960,8 +1427,71 @@ export const useTabsStore = create<TabsState>()(
       set({
         tabs: s.tabs.filter((t) => !closing.has(t.id)),
         activeId: pickNeighbour(s.tabs, s.activeId, closing, s.splits),
-        closed: [...s.closed, ...removed].slice(-MAX_CLOSED),
+        ...(opts?.keepHistory === false
+          ? {}
+          : { closed: [...s.closed, ...removed].slice(-MAX_CLOSED) }),
       });
+    },
+
+    holdForMove: (id) => {
+      const before = get();
+      const index = before.tabs.findIndex((t) => t.id === id);
+      const tab = before.tabs[index];
+      if (!tab || before.transferring || before.closeRequest) return null;
+      const closing = new Set([id]);
+      set({
+        transferring: { tab, index },
+        tabs: before.tabs.filter((t) => t.id !== id),
+        activeId: pickNeighbour(before.tabs, before.activeId, closing, before.splits),
+      });
+      const held = get();
+      const heldConnection = useConnectionsStore.getState().activeId;
+      let selectionChanged = false;
+      const watchSelection = (
+        current: Pick<TabsState, "activeId">,
+        previous: Pick<TabsState, "activeId">,
+      ) => {
+        if (current.activeId !== previous.activeId) selectionChanged = true;
+      };
+      const stopWatchingTabs = useTabsStore.subscribe(watchSelection);
+      const stopWatchingConnections = useConnectionsStore.subscribe(watchSelection);
+      return (moved) => {
+        stopWatchingTabs();
+        stopWatchingConnections();
+        const current = get();
+        const transferring = current.transferring?.tab;
+        if (transferring?.id !== id) return;
+        if (moved) {
+          dropTabState([id]);
+          set({ transferring: null });
+          return;
+        }
+
+        const tabs = [...current.tabs];
+        const next = before.tabs[index + 1];
+        const nextIndex = next ? tabs.findIndex((t) => t.id === next.id) : -1;
+        tabs.splice(nextIndex >= 0 ? nextIndex : Math.min(index, tabs.length), 0, transferring);
+        const connectionId = transferring.connectionId;
+        const split = before.splits[connectionId];
+        // Returning to the same tab or empty workspace is still a deliberate selection.
+        const restoreActive =
+          !selectionChanged &&
+          current.activeId === held.activeId &&
+          useConnectionsStore.getState().activeId === heldConnection;
+        set({
+          tabs,
+          transferring: null,
+          ...(restoreActive ? { activeId: before.activeId } : {}),
+          ...(restoreActive &&
+          current.history === held.history &&
+          current.historyIndex === held.historyIndex
+            ? { history: before.history, historyIndex: before.historyIndex }
+            : {}),
+          ...(split && current.splits[connectionId] === held.splits[connectionId]
+            ? { splits: { ...current.splits, [connectionId]: split } }
+            : {}),
+        });
+      };
     },
 
     closeForConnection: (connectionId) => {
@@ -970,17 +1500,32 @@ export const useTabsStore = create<TabsState>()(
         s.tabs.filter((t) => t.connectionId === connectionId).map((t) => t.id),
       );
       dropTabState([...closing]);
-      const request = s.closeRequest;
-      const ids = request?.ids.filter((id) => !closing.has(id)) ?? [];
-      const dirty = request?.dirty.filter((d) => !closing.has(d.id)) ?? [];
+      let closeRequest = s.closeRequest;
+      if (closeRequest?.connectionId === connectionId) {
+        closeRequest = null;
+      } else if (closeRequest) {
+        const ids = closeRequest.ids.filter((id) => !closing.has(id));
+        const dirty = closeRequest.dirty.filter(
+          (entry) => entry.connectionId !== connectionId && entry.workspaceId !== connectionId,
+        );
+        if (dirty.length === 0) closeRequest = null;
+        else if (
+          ids.length !== closeRequest.ids.length ||
+          dirty.length !== closeRequest.dirty.length
+        ) {
+          closeRequest = {
+            ...closeRequest,
+            ids,
+            dirty,
+            total: dirty.reduce((n, d) => n + d.count, 0),
+          };
+        }
+      }
       set({
         tabs: s.tabs.filter((t) => !closing.has(t.id)),
         activeId: pickNeighbour(s.tabs, s.activeId, closing),
         closed: s.closed.filter((t) => t.connectionId !== connectionId),
-        closeRequest:
-          request && ids.length > 0 && dirty.length > 0
-            ? { ...request, ids, dirty, total: dirty.reduce((n, d) => n + d.count, 0) }
-            : null,
+        closeRequest,
       });
     },
 
@@ -995,6 +1540,10 @@ export const useTabsStore = create<TabsState>()(
         if (split) splits[newId] = split;
         return {
           tabs: s.tabs.map(retarget),
+          transferring:
+            s.transferring?.tab.connectionId === oldId
+              ? { ...s.transferring, tab: retarget(s.transferring.tab) }
+              : s.transferring,
           closed: s.closed.map(retarget),
           ...(split ? { splits } : {}),
         };
@@ -1010,31 +1559,32 @@ export const useTabsStore = create<TabsState>()(
 
     activate: (id) => set((s) => (s.tabs.some((t) => t.id === id) ? { activeId: id } : s)),
 
+    navigate: (id) => navigateTab(get(), set, id),
+
     clearActive: () => set((s) => (s.activeId === null ? s : { activeId: null })),
 
-    activateIndex: (index, connectionId) =>
-      set((s) => {
-        const tabs = scopeTabs(s, scopeOf(s, connectionId));
-        if (tabs.length === 0) return s;
-        const i = index >= 9 ? tabs.length - 1 : Math.min(index, tabs.length - 1);
-        return { activeId: tabs[i]?.id ?? s.activeId };
-      }),
+    activateIndex: (index, connectionId) => {
+      const s = get();
+      const tabs = scopeTabs(s, scopeOf(s, connectionId));
+      const i = index >= 9 ? tabs.length - 1 : Math.min(index, tabs.length - 1);
+      navigateTab(s, set, tabs[i]?.id);
+    },
 
-    next: (connectionId) =>
-      set((s) => {
-        const tabs = scopeTabs(s, scopeOf(s, connectionId));
-        if (tabs.length === 0) return s;
-        const i = tabs.findIndex((t) => t.id === s.activeId);
-        return { activeId: tabs[(i + 1) % tabs.length]?.id ?? s.activeId };
-      }),
+    next: (connectionId) => {
+      const s = get();
+      const tabs = scopeTabs(s, scopeOf(s, connectionId));
+      if (tabs.length === 0) return;
+      const i = tabs.findIndex((t) => t.id === s.activeId);
+      navigateTab(s, set, tabs[(i + 1) % tabs.length]?.id);
+    },
 
-    prev: (connectionId) =>
-      set((s) => {
-        const tabs = scopeTabs(s, scopeOf(s, connectionId));
-        if (tabs.length === 0) return s;
-        const i = tabs.findIndex((t) => t.id === s.activeId);
-        return { activeId: tabs[(i - 1 + tabs.length) % tabs.length]?.id ?? s.activeId };
-      }),
+    prev: (connectionId) => {
+      const s = get();
+      const tabs = scopeTabs(s, scopeOf(s, connectionId));
+      if (tabs.length === 0) return;
+      const i = tabs.findIndex((t) => t.id === s.activeId);
+      navigateTab(s, set, tabs[(i - 1 + tabs.length) % tabs.length]?.id);
+    },
 
     move: (from, to) =>
       set((s) => {
@@ -1046,22 +1596,39 @@ export const useTabsStore = create<TabsState>()(
         return { tabs };
       }),
 
-    reopenClosed: () =>
+    reopenClosed: (connectionId) => {
+      const before = get();
+      if (before.closeRequest || before.transferring) return;
+      const tab = [...before.closed]
+        .reverse()
+        .find((entry) => connectionId === undefined || entry.connectionId === connectionId);
+      if (!tab) return;
+      if (connectionId !== undefined) {
+        const connections = useConnectionsStore.getState();
+        if (
+          connections.byId[connectionId]?.status !== "connected" ||
+          tabConnectionTransitioning(connections, tab) ||
+          !prepareNewQueryTab(connectionId)
+        )
+          return;
+      }
       set((s) => {
-        const tab = s.closed[s.closed.length - 1];
-        if (!tab) return s;
+        const index = s.closed.lastIndexOf(tab);
+        if (index < 0 || s.closeRequest || s.transferring) return s;
         let restored: Tab;
-        if (tab.kind === "query") restored = { ...tab, dirty: false };
+        // The query editor keeps its buffer in the closed-tab history along with the saved state.
+        if (tab.kind === "query") restored = { ...tab, dirty: tab.dirty ?? false };
         else if (isTableTab(tab)) {
           const { preview: _preview, ...rest } = tab;
           restored = rest;
         } else restored = tab;
         return {
-          closed: s.closed.slice(0, -1),
+          closed: s.closed.filter((_, position) => position !== index),
           tabs: s.tabs.some((t) => t.id === tab.id) ? s.tabs : [...s.tabs, restored],
           activeId: tab.id,
         };
-      }),
+      });
+    },
 
     rename: (id, title) =>
       set((s) => {
@@ -1074,7 +1641,7 @@ export const useTabsStore = create<TabsState>()(
     splitRight: (id) => {
       const s = get();
       const source = s.tabs.find((t) => t.id === (id ?? s.activeId));
-      if (!source) return null;
+      if (!source || !stageTabDrafts([], s.activeId)) return null;
       const copyId = newId();
       let copy: Tab;
       let queryCounter = s.queryCounter;
@@ -1120,6 +1687,11 @@ export const useTabsStore = create<TabsState>()(
       const split = s.splits[connectionId] ?? { right: [], shown: [null, null] };
       const own = workspaceTabs(s.tabs, connectionId);
       if (group === 1 && own.length < 2) return;
+      if (
+        (s.activeId !== id || groupOf(s.splits, tab) !== group) &&
+        !stageTabDrafts([], s.activeId)
+      )
+        return;
       const right =
         group === 1
           ? [...split.right.filter((r) => r !== id), id]
@@ -1160,26 +1732,35 @@ export const useTabsStore = create<TabsState>()(
         return { splits };
       }),
 
-    back: () =>
-      set((s) => {
-        const i = backTarget(s);
-        return i < 0 ? s : { activeId: s.history[i]!, historyIndex: i };
-      }),
+    back: () => {
+      const s = get();
+      const i = historyTarget(s, useConnectionsStore.getState(), -1);
+      navigateTab(s, set, s.history[i], i);
+    },
 
-    forward: () =>
-      set((s) => {
-        const i = forwardTarget(s);
-        return i < 0 ? s : { activeId: s.history[i]!, historyIndex: i };
-      }),
+    forward: () => {
+      const s = get();
+      const i = historyTarget(s, useConnectionsStore.getState(), 1);
+      navigateTab(s, set, s.history[i], i);
+    },
 
-    restoreTabs: (restored) =>
+    restoreTabs: (restored, layout) =>
       set((s) => {
         const known = new Set(s.tabs.map((t) => t.id));
         const added = restored.filter((t) => !known.has(t.id));
         if (added.length === 0) return s;
+        const existing = layout && s.splits[layout.connectionId];
+        const split =
+          layout &&
+          (existing
+            ? { right: [...existing.right, ...layout.split.right], shown: existing.shown }
+            : workspaceTabs(s.tabs, layout.connectionId).length === 0
+              ? layout.split
+              : undefined);
         return {
           tabs: [...s.tabs, ...added],
           queryCounter: Math.max(s.queryCounter, maxQueryNumber(added)),
+          ...(layout && split ? { splits: { ...s.splits, [layout.connectionId]: split } } : {}),
         };
       }),
   })),
@@ -1187,4 +1768,14 @@ export const useTabsStore = create<TabsState>()(
 
 export function useActiveTab(): Tab | null {
   return useTabsStore((s) => s.tabs.find((t) => t.id === s.activeId) ?? null);
+}
+
+/** Subscribes to transitions even when the tabs and history have not changed. */
+export function useTabHistoryAvailability(): { back: boolean; forward: boolean } {
+  const connections = useConnectionsStore(
+    useShallow(({ byId, disconnecting }) => ({ byId, disconnecting })),
+  );
+  return useTabsStore(
+    useShallow((s) => ({ back: canGoBack(s, connections), forward: canGoForward(s, connections) })),
+  );
 }

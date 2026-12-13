@@ -91,8 +91,8 @@ export interface WorkerRun {
   handler: string | null;
   snapshot: PluginSnapshot;
   /**
-   * The services for this run. `userWait` pauses the time-out, `onQuery` records queries, `dialog`
-   * shows a counted dialog that goes when the run ends.
+   * The services for this run. `userWait` pauses the time-out, `onQuery` tracks active queries,
+   * `dialog` shows a counted dialog that goes when the run ends.
    */
   services: (hooks: RunHooks) => HostServices;
   timeoutMs?: number;
@@ -102,11 +102,10 @@ export interface WorkerRun {
 
 /**
  * Runs a sandboxed command in a fresh worker and answers its bridge calls. Resolves when the
- * script finished; rejects with its error, after `timeoutMs` (the worker is killed and its queries
- * cancelled), or with `PluginCancelled` when the script stopped because the user declined (Safe
- * Mode, a link). A command is also stopped when it has too many calls waiting at once, opens too
- * many dialogs, or runs longer than `maxRunMs` in all; whichever way a run ends, the dialogs it
- * still has open go with it.
+ * script finished; rejects with its error, after `timeoutMs`, or with `PluginCancelled` when the
+ * script stopped because the user declined (Safe Mode, a link). A command is also stopped when it
+ * has too many calls waiting at once, opens too many dialogs, or runs longer than `maxRunMs` in all.
+ * When a run ends, its worker and dialogs are closed. Failed runs also cancel outstanding queries.
  */
 export function runInWorker(run: WorkerRun): Promise<void> {
   return new Promise<void>((resolve, reject) => {
@@ -114,7 +113,7 @@ export function runInWorker(run: WorkerRun): Promise<void> {
     const runId = newPluginRunId();
     const timeoutMs = run.timeoutMs ?? PLUGIN_TIMEOUT_MS;
     const maxRunMs = run.maxRunMs ?? MAX_RUN_MS;
-    const queries: Array<{ connectionId: string; queryId: string }> = [];
+    const queries = new Map<string, string>();
     let settled = false;
     let declined: string | null = null;
     let inFlight = 0;
@@ -124,6 +123,11 @@ export function runInWorker(run: WorkerRun): Promise<void> {
       settled = true;
       deadline.clear();
       clearTimeout(ceiling);
+      if (error) {
+        for (const [queryId, connectionId] of queries)
+          void ipc.query.cancel(connectionId, queryId, true).catch(() => {});
+      }
+      queries.clear();
       worker.onmessage = null;
       worker.onerror = null;
       worker.terminate();
@@ -134,7 +138,6 @@ export function runInWorker(run: WorkerRun): Promise<void> {
     };
     /** Ends the run with `message`: its queries are cancelled, its worker killed. */
     const stop = (message: string): Error => {
-      for (const q of queries) void ipc.query.cancel(q.connectionId, q.queryId).catch(() => {});
       const error = new Error(message);
       end(error);
       return error;
@@ -160,7 +163,10 @@ export function runInWorker(run: WorkerRun): Promise<void> {
     try {
       services = run.services({
         userWait,
-        onQuery: (connectionId, queryId) => queries.push({ connectionId, queryId }),
+        onQuery: (connectionId, queryId) => {
+          queries.set(queryId, connectionId);
+          return () => queries.delete(queryId);
+        },
         runId,
         dialog: async <T>(show: () => Promise<T>): Promise<T> => {
           if (settled) throw new Error("The command already finished");

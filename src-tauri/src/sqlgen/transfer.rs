@@ -8,7 +8,7 @@ use crate::error::AppError;
 use crate::sqlgen::Dialect;
 use crate::sqlgen::ddl::create_table_sql;
 use crate::sqlgen::narrow::Narrowing;
-use crate::sqlgen::select::{BuiltSql, SelectSpec, build_select, pg_cast_type};
+use crate::sqlgen::select::{BuiltSql, SelectSpec, build_select_for_export, pg_cast_type};
 use crate::types::import::{ImportColumnDef, ImportType, InsertMode};
 use crate::types::schema::{ColumnMeta, TableKind, TableMeta, TableRef, ValueKind};
 use crate::types::value::{BYTES_PREVIEW_CAP, Value};
@@ -177,10 +177,8 @@ pub(crate) fn export_alias(i: usize) -> String {
     format!("_tabler_c{i}")
 }
 
-/// `sql::export_select` of a core dialect: the browse SELECT without paging when none is asked
-/// for (`limit` `u32::MAX`, `offset` 0), a page of a table without a key ordered by its `rowid`
-/// (a SQLite table of `kind` Table) or by every selected column, PostgreSQL's columns as text, and
-/// the hex of MySQL's and SQLite's blobs beyond `BYTES_PREVIEW_CAP`.
+/// `sql::export_select` of a core dialect: the browse order for paged exports, PostgreSQL columns
+/// as text, and the hex of MySQL and SQLite blobs beyond `BYTES_PREVIEW_CAP`.
 pub fn export_select(spec: &SelectSpec<'_>, kind: TableKind) -> Result<ExportSelect, AppError> {
     let dialect = spec.dialect;
     let cols: Vec<&ColumnMeta> = match spec.selected {
@@ -195,7 +193,12 @@ pub fn export_select(spec: &SelectSpec<'_>, kind: TableKind) -> Result<ExportSel
             .collect::<Result<_, _>>()?,
         None => spec.columns.iter().collect(),
     };
-    let built = build_select(spec)?;
+    let sqlite_rowid = if dialect == Dialect::Sqlite && kind == TableKind::Table {
+        crate::sqlgen::sqlite_rowid_alias(spec.columns)
+    } else {
+        None
+    };
+    let built = build_select_for_export(spec, sqlite_rowid)?;
     let mut sql = built.sql;
     let unbounded = spec.limit == u32::MAX && spec.offset == 0;
     if unbounded {
@@ -203,25 +206,6 @@ pub fn export_select(spec: &SelectSpec<'_>, kind: TableKind) -> Result<ExportSel
         let paging = format!("\nLIMIT {} OFFSET 0", u32::MAX);
         if let Some(stripped) = sql.strip_suffix(&paging) {
             sql = stripped.to_string();
-        }
-    } else if spec.pk.is_empty() {
-        // No key to order by: `rowid` on a SQLite table, else the selected columns (by position,
-        // which also orders PostgreSQL's text cells, and JSON columns that have no ordering).
-        let terms = if dialect == Dialect::Sqlite && kind == TableKind::Table {
-            "rowid ASC".to_string()
-        } else {
-            (1..=cols.len())
-                .map(|i| i.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        if let Some(at) = sql.rfind("\nLIMIT ") {
-            let glue = if spec.sort.is_empty() {
-                " ORDER BY "
-            } else {
-                ", "
-            };
-            sql.insert_str(at, &format!("{glue}{terms}"));
         }
     }
 
@@ -380,11 +364,11 @@ pub fn create_import_table(
                 "every column of the new table needs a name".into(),
             ));
         }
-        // MySQL and SQLite compare column names case-insensitively.
-        let key = if dialect == Dialect::Postgres {
-            name.to_string()
-        } else {
-            name.to_lowercase()
+        let key = match dialect {
+            Dialect::Postgres => name.to_string(),
+            Dialect::Mysql => name.to_lowercase(),
+            // SQLite folds ASCII case when comparing identifiers.
+            Dialect::Sqlite => name.to_ascii_lowercase(),
         };
         if seen.contains(&key) {
             return Err(AppError::InvalidInput(format!(
@@ -1142,6 +1126,22 @@ mod tests {
         assert!(create_import_table(Dialect::Postgres, &t, &dup).is_ok());
         assert!(create_import_table(Dialect::Mysql, &t, &dup).is_err());
         assert!(create_import_table(Dialect::Sqlite, &t, &[def(" ", ImportType::Text)]).is_err());
+    }
+
+    #[test]
+    fn sqlite_import_column_names_only_fold_ascii_case() {
+        let table = TableRef::new(None, "notes");
+        let ascii = [def("memo", ImportType::Text), def("Memo", ImportType::Text)];
+        assert!(matches!(
+            create_import_table(Dialect::Sqlite, &table, &ascii),
+            Err(AppError::InvalidInput(message)) if message == "the new table has two columns named \"Memo\""
+        ));
+
+        let unicode = [def("é", ImportType::Text), def("É", ImportType::Text)];
+        assert_eq!(
+            create_import_table(Dialect::Sqlite, &table, &unicode).unwrap(),
+            "CREATE TABLE \"notes\" (\n  \"é\" TEXT,\n  \"É\" TEXT\n)"
+        );
     }
 
     fn meta(dialect_ddl: Option<&str>) -> TableMeta {

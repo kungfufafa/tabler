@@ -278,41 +278,41 @@ any column IN with 6001 values
 
 ## postgres select
 all columns
-  sql: "SELECT \"id\"::text AS \"id\", \"name\"::text AS \"name\", \"age\"::text AS \"age\", \"status\"::text AS \"status\", \"price\"::text AS \"price\", \"payload\"::text AS \"payload\", \"data\"::text AS \"data\", \"geom\"::text AS \"geom\", \"code\"::text AS \"code\", \"Odd \"\"Name\"\"\"::text AS \"Odd \"\"Name\"\"\", \"created\"::text AS \"created\", \"tags\"::text AS \"tags\"\nFROM \"app\".\"users\" ORDER BY \"id\" ASC\nLIMIT 200 OFFSET 400"
+  sql: "SELECT \"id\"::text AS \"id\", \"name\"::text AS \"name\", \"age\"::text AS \"age\", \"status\"::text AS \"status\", \"price\"::text AS \"price\", \"payload\"::text AS \"payload\", \"data\"::text AS \"data\", \"geom\"::text AS \"geom\", \"code\"::text AS \"code\", \"Odd \"\"Name\"\"\"::text AS \"Odd \"\"Name\"\"\", \"created\"::text AS \"created\", \"tags\"::text AS \"tags\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"id\" ASC\nLIMIT 200 OFFSET 400"
 subset, two sorts, nested filter, no schema
-  sql: "SELECT \"name\"::text AS \"name\", \"age\"::text AS \"age\"\nFROM \"users\"\nWHERE (\"status\" = $1::user_status AND \"age\" >= $2::integer) OR \"name\"::text LIKE $3 OR (age > 1) OR (COALESCE(\"id\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"name\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"age\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"status\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"price\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"payload\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"code\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"Odd \"\"Name\"\"\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"created\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"tags\"::text, '') LIKE $4 ESCAPE '!') ORDER BY \"name\" DESC NULLS LAST, \"age\" ASC NULLS FIRST\nLIMIT 50 OFFSET 0"
+  sql: "SELECT \"name\"::text AS \"name\", \"age\"::text AS \"age\"\nFROM \"users\"\nWHERE (\"status\" = $1::user_status AND \"age\" >= $2::integer) OR \"name\"::text LIKE $3 OR (age > 1) OR (COALESCE(\"id\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"name\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"age\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"status\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"price\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"payload\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"code\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"Odd \"\"Name\"\"\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"created\"::text, '') LIKE $4 ESCAPE '!' OR COALESCE(\"tags\"::text, '') LIKE $4 ESCAPE '!') ORDER BY \"users\".\"name\" DESC NULLS LAST, \"users\".\"age\" ASC NULLS FIRST, \"users\".\"id\" ASC\nLIMIT 50 OFFSET 0"
   params: [{"t":"text","v":"active"},{"t":"int","v":18},{"t":"text","v":"%bob%"},{"t":"text","v":"%x%"}]
-  preview: "SELECT \"name\"::text AS \"name\", \"age\"::text AS \"age\"\nFROM \"users\"\nWHERE (\"status\" = 'active'::user_status AND \"age\" >= 18::integer) OR \"name\"::text LIKE '%bob%' OR (age > 1) OR (COALESCE(\"id\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"name\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"age\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"status\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"price\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"payload\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"code\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"Odd \"\"Name\"\"\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"created\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"tags\"::text, '') LIKE '%x%' ESCAPE '!') ORDER BY \"name\" DESC NULLS LAST, \"age\" ASC NULLS FIRST\nLIMIT 50 OFFSET 0"
+  preview: "SELECT \"name\"::text AS \"name\", \"age\"::text AS \"age\"\nFROM \"users\"\nWHERE (\"status\" = 'active'::user_status AND \"age\" >= 18::integer) OR \"name\"::text LIKE '%bob%' OR (age > 1) OR (COALESCE(\"id\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"name\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"age\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"status\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"price\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"payload\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"code\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"Odd \"\"Name\"\"\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"created\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"tags\"::text, '') LIKE '%x%' ESCAPE '!') ORDER BY \"users\".\"name\" DESC NULLS LAST, \"users\".\"age\" ASC NULLS FIRST, \"users\".\"id\" ASC\nLIMIT 50 OFFSET 0"
 sort [{"column":"age","dir":"asc","nulls":null}]
-  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" ASC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"age\" ASC, \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"asc","nulls":"first"}]
-  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" ASC NULLS FIRST\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"age\" ASC NULLS FIRST, \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"asc","nulls":"last"}]
-  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" ASC NULLS LAST\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"age\" ASC NULLS LAST, \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"desc","nulls":null}]
-  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" DESC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"age\" DESC, \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"desc","nulls":"first"}]
-  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" DESC NULLS FIRST\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"age\" DESC NULLS FIRST, \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"desc","nulls":"last"}]
-  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" DESC NULLS LAST\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"age\" DESC NULLS LAST, \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"status","dir":"asc","nulls":null},{"column":"Odd \"Name\"","dir":"desc","nulls":null}]
-  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"status\" ASC, \"Odd \"\"Name\"\"\" DESC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"::text AS \"id\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"status\" ASC, \"app\".\"users\".\"Odd \"\"Name\"\"\" DESC, \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
 pk ["id"] identity Pk
-  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\" ORDER BY \"id\" ASC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
 pk ["id","name"] identity Pk
-  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\" ORDER BY \"id\" ASC, \"name\" ASC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"id\" ASC, \"app\".\"users\".\"name\" ASC\nLIMIT 100 OFFSET 0"
 pk [] identity Rowid
-  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\"\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"id\" ASC, \"app\".\"users\".\"name\" ASC, \"app\".\"users\".\"age\" ASC, \"app\".\"users\".\"status\" ASC, \"app\".\"users\".\"price\" ASC, \"app\".\"users\".\"payload\"::text ASC, \"app\".\"users\".\"data\" ASC, \"app\".\"users\".\"geom\"::text ASC, \"app\".\"users\".\"code\" ASC, \"app\".\"users\".\"Odd \"\"Name\"\"\" ASC, \"app\".\"users\".\"created\" ASC, \"app\".\"users\".\"tags\"::text ASC\nLIMIT 100 OFFSET 0"
 pk [] identity None
-  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\"\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"id\" ASC, \"app\".\"users\".\"name\" ASC, \"app\".\"users\".\"age\" ASC, \"app\".\"users\".\"status\" ASC, \"app\".\"users\".\"price\" ASC, \"app\".\"users\".\"payload\"::text ASC, \"app\".\"users\".\"data\" ASC, \"app\".\"users\".\"geom\"::text ASC, \"app\".\"users\".\"code\" ASC, \"app\".\"users\".\"Odd \"\"Name\"\"\" ASC, \"app\".\"users\".\"created\" ASC, \"app\".\"users\".\"tags\"::text ASC\nLIMIT 100 OFFSET 0"
 pk ["id"] identity Rowid
-  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\" ORDER BY \"id\" ASC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
 pk [] identity Pk
-  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\"\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"name\"::text AS \"name\"\nFROM \"app\".\"users\" ORDER BY \"app\".\"users\".\"id\" ASC, \"app\".\"users\".\"name\" ASC, \"app\".\"users\".\"age\" ASC, \"app\".\"users\".\"status\" ASC, \"app\".\"users\".\"price\" ASC, \"app\".\"users\".\"payload\"::text ASC, \"app\".\"users\".\"data\" ASC, \"app\".\"users\".\"geom\"::text ASC, \"app\".\"users\".\"code\" ASC, \"app\".\"users\".\"Odd \"\"Name\"\"\" ASC, \"app\".\"users\".\"created\" ASC, \"app\".\"users\".\"tags\"::text ASC\nLIMIT 100 OFFSET 0"
 all columns, any column contains
-  sql: "SELECT \"id\"::text AS \"id\", \"name\"::text AS \"name\", \"age\"::text AS \"age\", \"status\"::text AS \"status\", \"price\"::text AS \"price\", \"payload\"::text AS \"payload\", \"data\"::text AS \"data\", \"geom\"::text AS \"geom\", \"code\"::text AS \"code\", \"Odd \"\"Name\"\"\"::text AS \"Odd \"\"Name\"\"\", \"created\"::text AS \"created\", \"tags\"::text AS \"tags\"\nFROM \"app\".\"users\"\nWHERE (COALESCE(\"id\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"name\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"age\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"status\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"price\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"payload\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"code\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"Odd \"\"Name\"\"\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"created\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"tags\"::text, '') LIKE $1 ESCAPE '!') ORDER BY \"id\" ASC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"::text AS \"id\", \"name\"::text AS \"name\", \"age\"::text AS \"age\", \"status\"::text AS \"status\", \"price\"::text AS \"price\", \"payload\"::text AS \"payload\", \"data\"::text AS \"data\", \"geom\"::text AS \"geom\", \"code\"::text AS \"code\", \"Odd \"\"Name\"\"\"::text AS \"Odd \"\"Name\"\"\", \"created\"::text AS \"created\", \"tags\"::text AS \"tags\"\nFROM \"app\".\"users\"\nWHERE (COALESCE(\"id\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"name\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"age\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"status\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"price\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"payload\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"code\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"Odd \"\"Name\"\"\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"created\"::text, '') LIKE $1 ESCAPE '!' OR COALESCE(\"tags\"::text, '') LIKE $1 ESCAPE '!') ORDER BY \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
   params: [{"t":"text","v":"%x%"}]
-  preview: "SELECT \"id\"::text AS \"id\", \"name\"::text AS \"name\", \"age\"::text AS \"age\", \"status\"::text AS \"status\", \"price\"::text AS \"price\", \"payload\"::text AS \"payload\", \"data\"::text AS \"data\", \"geom\"::text AS \"geom\", \"code\"::text AS \"code\", \"Odd \"\"Name\"\"\"::text AS \"Odd \"\"Name\"\"\", \"created\"::text AS \"created\", \"tags\"::text AS \"tags\"\nFROM \"app\".\"users\"\nWHERE (COALESCE(\"id\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"name\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"age\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"status\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"price\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"payload\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"code\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"Odd \"\"Name\"\"\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"created\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"tags\"::text, '') LIKE '%x%' ESCAPE '!') ORDER BY \"id\" ASC\nLIMIT 100 OFFSET 0"
+  preview: "SELECT \"id\"::text AS \"id\", \"name\"::text AS \"name\", \"age\"::text AS \"age\", \"status\"::text AS \"status\", \"price\"::text AS \"price\", \"payload\"::text AS \"payload\", \"data\"::text AS \"data\", \"geom\"::text AS \"geom\", \"code\"::text AS \"code\", \"Odd \"\"Name\"\"\"::text AS \"Odd \"\"Name\"\"\", \"created\"::text AS \"created\", \"tags\"::text AS \"tags\"\nFROM \"app\".\"users\"\nWHERE (COALESCE(\"id\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"name\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"age\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"status\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"price\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"payload\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"code\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"Odd \"\"Name\"\"\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"created\"::text, '') LIKE '%x%' ESCAPE '!' OR COALESCE(\"tags\"::text, '') LIKE '%x%' ESCAPE '!') ORDER BY \"app\".\"users\".\"id\" ASC\nLIMIT 100 OFFSET 0"
 unknown selected column
   error INVALID_INPUT "unknown column \"nope\""
 empty selection
@@ -576,35 +576,35 @@ any column IN with 6001 values
 all columns
   sql: "SELECT `id`, `name`, `age`, `status`, `price`, `payload`, `data`, `geom`, `code`, `Odd \"Name\"`, `created`, `tags`\nFROM `app`.`users` ORDER BY `id` ASC\nLIMIT 200 OFFSET 400"
 subset, two sorts, nested filter, no schema
-  sql: "SELECT `name`, `age`\nFROM `users`\nWHERE (`status` = ? AND `age` >= ?) OR `name` LIKE ? OR (age > 1) OR (COALESCE(CAST(`id` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`name` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`age` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`status` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`price` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`payload` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`code` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`Odd \"Name\"` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`created` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`tags` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!') ORDER BY (`name` IS NULL) ASC, `name` DESC, (`age` IS NULL) DESC, `age` ASC\nLIMIT 50 OFFSET 0"
+  sql: "SELECT `name`, `age`\nFROM `users`\nWHERE (`status` = ? AND `age` >= ?) OR `name` LIKE ? OR (age > 1) OR (COALESCE(CAST(`id` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`name` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`age` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`status` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`price` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`payload` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`code` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`Odd \"Name\"` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`created` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`tags` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!') ORDER BY (`name` IS NULL) ASC, `name` DESC, (`age` IS NULL) DESC, `age` ASC, `id` ASC\nLIMIT 50 OFFSET 0"
   params: [{"t":"text","v":"active"},{"t":"int","v":18},{"t":"text","v":"%bob%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"}]
-  preview: "SELECT `name`, `age`\nFROM `users`\nWHERE (`status` = 'active' AND `age` >= 18) OR `name` LIKE '%bob%' OR (age > 1) OR (COALESCE(CAST(`id` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`name` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`age` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`status` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`price` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`payload` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`code` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`Odd \"Name\"` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`created` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`tags` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!') ORDER BY (`name` IS NULL) ASC, `name` DESC, (`age` IS NULL) DESC, `age` ASC\nLIMIT 50 OFFSET 0"
+  preview: "SELECT `name`, `age`\nFROM `users`\nWHERE (`status` = 'active' AND `age` >= 18) OR `name` LIKE '%bob%' OR (age > 1) OR (COALESCE(CAST(`id` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`name` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`age` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`status` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`price` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`payload` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`code` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`Odd \"Name\"` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`created` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!' OR COALESCE(CAST(`tags` AS CHAR CHARACTER SET utf8mb4), '') LIKE '%x%' ESCAPE '!') ORDER BY (`name` IS NULL) ASC, `name` DESC, (`age` IS NULL) DESC, `age` ASC, `id` ASC\nLIMIT 50 OFFSET 0"
 sort [{"column":"age","dir":"asc","nulls":null}]
-  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY `age` ASC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY `age` ASC, `id` ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"asc","nulls":"first"}]
-  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY (`age` IS NULL) DESC, `age` ASC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY (`age` IS NULL) DESC, `age` ASC, `id` ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"asc","nulls":"last"}]
-  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY (`age` IS NULL) ASC, `age` ASC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY (`age` IS NULL) ASC, `age` ASC, `id` ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"desc","nulls":null}]
-  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY `age` DESC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY `age` DESC, `id` ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"desc","nulls":"first"}]
-  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY (`age` IS NULL) DESC, `age` DESC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY (`age` IS NULL) DESC, `age` DESC, `id` ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"desc","nulls":"last"}]
-  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY (`age` IS NULL) ASC, `age` DESC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY (`age` IS NULL) ASC, `age` DESC, `id` ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"status","dir":"asc","nulls":null},{"column":"Odd \"Name\"","dir":"desc","nulls":null}]
-  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY `status` ASC, `Odd \"Name\"` DESC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT `id`\nFROM `app`.`users` ORDER BY `status` ASC, `Odd \"Name\"` DESC, `id` ASC\nLIMIT 100 OFFSET 0"
 pk ["id"] identity Pk
   sql: "SELECT `name`\nFROM `app`.`users` ORDER BY `id` ASC\nLIMIT 100 OFFSET 0"
 pk ["id","name"] identity Pk
   sql: "SELECT `name`\nFROM `app`.`users` ORDER BY `id` ASC, `name` ASC\nLIMIT 100 OFFSET 0"
 pk [] identity Rowid
-  sql: "SELECT `name`\nFROM `app`.`users`\nLIMIT 100 OFFSET 0"
+  sql: "SELECT `name`\nFROM `app`.`users` ORDER BY `id` ASC, `name` ASC, `age` ASC, `status` ASC, `price` ASC, `payload` ASC, `data` ASC, `geom` ASC, `code` ASC, `Odd \"Name\"` ASC, `created` ASC, `tags` ASC\nLIMIT 100 OFFSET 0"
 pk [] identity None
-  sql: "SELECT `name`\nFROM `app`.`users`\nLIMIT 100 OFFSET 0"
+  sql: "SELECT `name`\nFROM `app`.`users` ORDER BY `id` ASC, `name` ASC, `age` ASC, `status` ASC, `price` ASC, `payload` ASC, `data` ASC, `geom` ASC, `code` ASC, `Odd \"Name\"` ASC, `created` ASC, `tags` ASC\nLIMIT 100 OFFSET 0"
 pk ["id"] identity Rowid
   sql: "SELECT `name`\nFROM `app`.`users` ORDER BY `id` ASC\nLIMIT 100 OFFSET 0"
 pk [] identity Pk
-  sql: "SELECT `name`\nFROM `app`.`users`\nLIMIT 100 OFFSET 0"
+  sql: "SELECT `name`\nFROM `app`.`users` ORDER BY `id` ASC, `name` ASC, `age` ASC, `status` ASC, `price` ASC, `payload` ASC, `data` ASC, `geom` ASC, `code` ASC, `Odd \"Name\"` ASC, `created` ASC, `tags` ASC\nLIMIT 100 OFFSET 0"
 all columns, any column contains
   sql: "SELECT `id`, `name`, `age`, `status`, `price`, `payload`, `data`, `geom`, `code`, `Odd \"Name\"`, `created`, `tags`\nFROM `app`.`users`\nWHERE (COALESCE(CAST(`id` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`name` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`age` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`status` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`price` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`payload` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`code` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`Odd \"Name\"` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`created` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!' OR COALESCE(CAST(`tags` AS CHAR CHARACTER SET utf8mb4), '') LIKE ? ESCAPE '!') ORDER BY `id` ASC\nLIMIT 100 OFFSET 0"
   params: [{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"},{"t":"text","v":"%x%"}]
@@ -872,23 +872,23 @@ any column IN with 6001 values
 all columns
   sql: "SELECT \"id\", \"name\", \"age\", \"status\", \"price\", \"payload\", \"data\", \"geom\", \"code\", \"Odd \"\"Name\"\"\", \"created\", \"tags\"\nFROM \"app\".\"users\" ORDER BY \"id\" ASC\nLIMIT 200 OFFSET 400"
 subset, two sorts, nested filter, no schema
-  sql: "SELECT \"name\", \"age\"\nFROM \"users\"\nWHERE (\"status\" = ?1 AND \"age\" >= ?2) OR \"name\" LIKE ?3 OR (age > 1) OR (instr(COALESCE(CAST(\"id\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"name\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"age\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"status\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"price\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"payload\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"code\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"Odd \"\"Name\"\"\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"created\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"tags\" AS TEXT), ''), ?4) > 0) ORDER BY \"name\" DESC NULLS LAST, \"age\" ASC NULLS FIRST\nLIMIT 50 OFFSET 0"
+  sql: "SELECT \"name\", \"age\"\nFROM \"users\"\nWHERE (\"status\" = ?1 AND \"age\" >= ?2) OR \"name\" LIKE ?3 OR (age > 1) OR (instr(COALESCE(CAST(\"id\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"name\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"age\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"status\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"price\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"payload\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"code\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"Odd \"\"Name\"\"\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"created\" AS TEXT), ''), ?4) > 0 OR instr(COALESCE(CAST(\"tags\" AS TEXT), ''), ?4) > 0) ORDER BY \"name\" DESC NULLS LAST, \"age\" ASC NULLS FIRST, \"id\" ASC\nLIMIT 50 OFFSET 0"
   params: [{"t":"text","v":"active"},{"t":"int","v":18},{"t":"text","v":"%bob%"},{"t":"text","v":"x"}]
-  preview: "SELECT \"name\", \"age\"\nFROM \"users\"\nWHERE (\"status\" = 'active' AND \"age\" >= 18) OR \"name\" LIKE '%bob%' OR (age > 1) OR (instr(COALESCE(CAST(\"id\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"name\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"age\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"status\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"price\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"payload\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"code\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"Odd \"\"Name\"\"\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"created\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"tags\" AS TEXT), ''), 'x') > 0) ORDER BY \"name\" DESC NULLS LAST, \"age\" ASC NULLS FIRST\nLIMIT 50 OFFSET 0"
+  preview: "SELECT \"name\", \"age\"\nFROM \"users\"\nWHERE (\"status\" = 'active' AND \"age\" >= 18) OR \"name\" LIKE '%bob%' OR (age > 1) OR (instr(COALESCE(CAST(\"id\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"name\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"age\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"status\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"price\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"payload\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"code\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"Odd \"\"Name\"\"\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"created\" AS TEXT), ''), 'x') > 0 OR instr(COALESCE(CAST(\"tags\" AS TEXT), ''), 'x') > 0) ORDER BY \"name\" DESC NULLS LAST, \"age\" ASC NULLS FIRST, \"id\" ASC\nLIMIT 50 OFFSET 0"
 sort [{"column":"age","dir":"asc","nulls":null}]
-  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" ASC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" ASC, \"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"asc","nulls":"first"}]
-  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" ASC NULLS FIRST\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" ASC NULLS FIRST, \"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"asc","nulls":"last"}]
-  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" ASC NULLS LAST\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" ASC NULLS LAST, \"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"desc","nulls":null}]
-  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" DESC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" DESC, \"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"desc","nulls":"first"}]
-  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" DESC NULLS FIRST\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" DESC NULLS FIRST, \"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"age","dir":"desc","nulls":"last"}]
-  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" DESC NULLS LAST\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"age\" DESC NULLS LAST, \"id\" ASC\nLIMIT 100 OFFSET 0"
 sort [{"column":"status","dir":"asc","nulls":null},{"column":"Odd \"Name\"","dir":"desc","nulls":null}]
-  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"status\" ASC, \"Odd \"\"Name\"\"\" DESC\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"id\"\nFROM \"app\".\"users\" ORDER BY \"status\" ASC, \"Odd \"\"Name\"\"\" DESC, \"id\" ASC\nLIMIT 100 OFFSET 0"
 pk ["id"] identity Pk
   sql: "SELECT \"name\"\nFROM \"app\".\"users\" ORDER BY \"id\" ASC\nLIMIT 100 OFFSET 0"
 pk ["id","name"] identity Pk
@@ -896,11 +896,11 @@ pk ["id","name"] identity Pk
 pk [] identity Rowid
   sql: "SELECT \"name\", rowid AS \"_tabler_rowid\"\nFROM \"app\".\"users\" ORDER BY rowid ASC\nLIMIT 100 OFFSET 0"
 pk [] identity None
-  sql: "SELECT \"name\"\nFROM \"app\".\"users\"\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"name\"\nFROM \"app\".\"users\" ORDER BY \"id\" ASC, \"name\" ASC, \"age\" ASC, \"status\" ASC, \"price\" ASC, \"payload\" ASC, \"data\" ASC, \"geom\" ASC, \"code\" ASC, \"Odd \"\"Name\"\"\" ASC, \"created\" ASC, \"tags\" ASC\nLIMIT 100 OFFSET 0"
 pk ["id"] identity Rowid
   sql: "SELECT \"name\", rowid AS \"_tabler_rowid\"\nFROM \"app\".\"users\" ORDER BY \"id\" ASC\nLIMIT 100 OFFSET 0"
 pk [] identity Pk
-  sql: "SELECT \"name\"\nFROM \"app\".\"users\"\nLIMIT 100 OFFSET 0"
+  sql: "SELECT \"name\"\nFROM \"app\".\"users\" ORDER BY \"id\" ASC, \"name\" ASC, \"age\" ASC, \"status\" ASC, \"price\" ASC, \"payload\" ASC, \"data\" ASC, \"geom\" ASC, \"code\" ASC, \"Odd \"\"Name\"\"\" ASC, \"created\" ASC, \"tags\" ASC\nLIMIT 100 OFFSET 0"
 all columns, any column contains
   sql: "SELECT \"id\", \"name\", \"age\", \"status\", \"price\", \"payload\", \"data\", \"geom\", \"code\", \"Odd \"\"Name\"\"\", \"created\", \"tags\"\nFROM \"app\".\"users\"\nWHERE (instr(COALESCE(CAST(\"id\" AS TEXT), ''), ?1) > 0 OR instr(COALESCE(CAST(\"name\" AS TEXT), ''), ?1) > 0 OR instr(COALESCE(CAST(\"age\" AS TEXT), ''), ?1) > 0 OR instr(COALESCE(CAST(\"status\" AS TEXT), ''), ?1) > 0 OR instr(COALESCE(CAST(\"price\" AS TEXT), ''), ?1) > 0 OR instr(COALESCE(CAST(\"payload\" AS TEXT), ''), ?1) > 0 OR instr(COALESCE(CAST(\"code\" AS TEXT), ''), ?1) > 0 OR instr(COALESCE(CAST(\"Odd \"\"Name\"\"\" AS TEXT), ''), ?1) > 0 OR instr(COALESCE(CAST(\"created\" AS TEXT), ''), ?1) > 0 OR instr(COALESCE(CAST(\"tags\" AS TEXT), ''), ?1) > 0) ORDER BY \"id\" ASC\nLIMIT 100 OFFSET 0"
   params: [{"t":"text","v":"x"}]

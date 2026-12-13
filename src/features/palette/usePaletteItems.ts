@@ -4,7 +4,11 @@ import { useShallow } from "zustand/react/shallow";
 import { openCreateDatabase, openCreateSchema } from "@/features/admin/store";
 import { useThemes } from "@/features/appearance/themesStore";
 import { connectionSummary } from "@/features/connections/schema";
+import { pickWorkspace } from "@/features/connections/openProfile";
+import { useConnectionSessionChanges } from "@/features/connections/sessionChange";
+import { useExportAvailable } from "@/features/export/availability";
 import { useProfiles } from "@/features/connections/useConnections";
+import { useAvailableImportKinds } from "@/features/import/store";
 import { openRoutine } from "@/features/objects/actions";
 import { objectKeys, useRoutines } from "@/features/objects/queries";
 import { openSavedQuery, runSavedQuery } from "@/features/queries/open";
@@ -27,11 +31,16 @@ import { ipc, type Feature, type RoutineSummary, type TableSummary } from "@/lib
 import { KEYMAP } from "@/lib/keys/keymap";
 import { useActiveConnection, useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
-import { useTabsStore, type Tab } from "@/stores/tabs";
+import { useTabHistoryAvailability, useTabsStore, type Tab } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { actions, type ActionId } from "./actions";
 import { databaseMenu, schemaMenu } from "./adminItems";
-import { PALETTE_ONLY_ACTIONS, paletteCommandItems, type PaletteCommands } from "./commands";
+import {
+  isPaletteConnectionCurrent,
+  PALETTE_ONLY_ACTIONS,
+  paletteCommandItems,
+  type PaletteCommands,
+} from "./commands";
 import { extraPaletteItems } from "./extraItems";
 import {
   actionApplies,
@@ -47,6 +56,7 @@ import {
   savedQueryItems,
   schemaItems,
   showSchemaInObjects,
+  tabConnectionLabels,
   tabItems,
   tableItems,
   type PaletteGroupId,
@@ -92,6 +102,7 @@ export function usePaletteItems(
 ): PaletteData {
   const active = useActiveConnection();
   const connectionId = active?.info.connectionId ?? null;
+  const exportAvailable = useExportAvailable(connectionId);
   const profileId = active?.info.profileId ?? "";
   const driver = active?.info.driver ?? null;
   // What the session offers is ANDed in (every feature for the core sessions).
@@ -125,11 +136,28 @@ export function usePaletteItems(
   const profiles = useProfiles();
   const tabs = useTabsStore((s) => s.tabs);
   const activeTabId = useTabsStore((s) => s.activeId);
-  const closedCount = useTabsStore((s) => s.closed.length);
+  const history = useTabHistoryAvailability();
   const slices = useTableTabsStore((s) => s.slices);
   const structure = useStructureStore((s) => s.byTab);
   const openConnections = useConnectionsStore(
     useShallow((s) => s.order.map((id) => s.byId[id]).filter((c) => c !== undefined)),
+  );
+  const disconnecting = useConnectionsStore((s) => s.disconnecting);
+  const sessionChanges = useConnectionSessionChanges((s) => s.pending);
+  const connectionTransitions = useMemo(() => {
+    const transitions = new Map<string, string>();
+    for (const c of openConnections)
+      if (c.switchingDatabase) transitions.set(c.info.connectionId, "Switching database…");
+    for (const id of disconnecting) transitions.set(id, "Disconnecting…");
+    return transitions;
+  }, [openConnections, disconnecting]);
+  const workspaceVisible = useUiStore((s) => s.view === "workspace");
+  const importKinds = useAvailableImportKinds(workspaceVisible ? connectionId : null);
+  const hasClosedTab = useTabsStore(
+    (s) =>
+      !s.closeRequest &&
+      !s.transferring &&
+      s.closed.some((tab) => tab.connectionId === connectionId),
   );
   const themePref = useUiStore((s) => s.themePref);
   const customThemes = useThemes((s) => s.themes);
@@ -177,8 +205,9 @@ export function usePaletteItems(
       profileId,
       showSchema,
       open: (t, options) => {
+        if (!commands.openTable(connectionId, t, options)) return false;
         reveal(t.schema);
-        commands.openTable(connectionId, t, options);
+        return true;
       },
     });
   }, [
@@ -235,7 +264,7 @@ export function usePaletteItems(
     () =>
       active
         ? savedQueryItems(queriesFor(savedQueries, active.info.profileId), {
-            open: (q) => openSavedQuery(active, q),
+            open: (q) => openSavedQuery(active, q) !== null,
             run: (q) => runSavedQuery(qc, active, q),
           })
         : [],
@@ -243,7 +272,7 @@ export function usePaletteItems(
   );
 
   const tabGroup = useMemo(() => {
-    const names = new Map(openConnections.map((c) => [c.info.connectionId, c.info.name]));
+    const names = tabConnectionLabels(openConnections.map((c) => c.info));
     // Same rule as the tab strip (`unsavedCount`), read from the subscribed slices: a table tab
     // keeps its staged rows and its staged DDL whichever view it shows.
     const isDirty = (tab: Tab) => {
@@ -252,13 +281,16 @@ export function usePaletteItems(
       const rows = staging !== undefined ? pendingCount(staging) : 0;
       return rows + (structure[tab.id]?.ops.length ?? 0) > 0;
     };
-    return tabItems(tabs, {
-      activeId: activeTabId,
-      isDirty,
-      connectionName: names.size > 1 ? (id) => names.get(id) ?? null : undefined,
-      activate: commands.activateTab,
-    });
-  }, [tabs, activeTabId, slices, structure, openConnections, commands]);
+    return tabItems(
+      tabs.filter((tab) => !connectionTransitions.has(tab.connectionId)),
+      {
+        activeId: activeTabId,
+        isDirty,
+        connectionName: names.size > 0 ? (id) => names.get(id) ?? null : undefined,
+        activate: commands.activateTab,
+      },
+    );
+  }, [tabs, activeTabId, slices, structure, openConnections, connectionTransitions, commands]);
 
   // Same rules as the sidebar's DatabasePicker: PostgreSQL schemas and SQLite attached databases
   // (only when there is a choice), PostgreSQL / MySQL databases.
@@ -280,15 +312,36 @@ export function usePaletteItems(
     if (!connectionId || driver === null || driver === "sqlite") return [];
     // Opening another database is switching to it.
     if (features && !features.includes("switchDatabase")) return [];
-    // ↩ / double-click open a new workspace; "Open in Current Workspace" switches this one.
-    const open = (name: string) => commands.switchDatabase(connectionId, name);
+    const open = (name: string) => commands.openDatabase(connectionId, name);
+    const switchInPlace = (name: string) => commands.switchDatabase(connectionId, name);
     return databaseItems(databases.data ?? [], {
       profileId,
       current: currentDatabase,
       switching,
-      switchTo: (name) => commands.openDatabase(connectionId, name),
-      menu: (name, current) =>
-        databaseMenu({ connectionId, driver, open, features }, name, current),
+      switchTo: open,
+      menu: (name, current) => {
+        const existing =
+          !current &&
+          openConnections.some(
+            ({ info }) =>
+              info.connectionId !== connectionId &&
+              info.profileId === profileId &&
+              info.currentDatabase === name &&
+              !connectionTransitions.has(info.connectionId) &&
+              sessionChanges.get(info.connectionId) !== "database",
+          );
+        return databaseMenu(
+          {
+            connectionId,
+            driver,
+            open: switchInPlace,
+            openExisting: existing ? open : undefined,
+            features,
+          },
+          name,
+          current,
+        );
+      },
     });
   }, [
     databases.data,
@@ -299,6 +352,9 @@ export function usePaletteItems(
     switching,
     commands,
     features,
+    openConnections,
+    connectionTransitions,
+    sessionChanges,
   ]);
 
   // ⌘K's "+" rows: New Database… (PostgreSQL, MySQL) once the list is in, New Schema… (PG).
@@ -319,36 +375,67 @@ export function usePaletteItems(
   }, [connectionId, driver, profileId, databases.data, schemas.data, features]);
 
   const connectionGroup = useMemo(() => {
-    const openByProfile = new Map(
-      openConnections.map((c) => [c.info.profileId, c.info.connectionId]),
-    );
+    const ready = openConnections.filter((c) => !connectionTransitions.has(c.info.connectionId));
+    const readyById = new Map(ready.map((c) => [c.info.connectionId, c]));
+    const transitioning = new Map<string, string>();
+    const openByProfile = new Map<string, string>();
+    for (const p of profiles.data ?? []) {
+      const id = pickWorkspace(ready, connectionId, p.id, p.database);
+      if (id) {
+        openByProfile.set(p.id, id);
+        continue;
+      }
+      const pending = pickWorkspace(openConnections, connectionId, p.id, p.database);
+      const status = pending ? connectionTransitions.get(pending) : undefined;
+      if (status) transitioning.set(p.id, status);
+    }
     return connectionItems(profiles.data ?? [], {
       openByProfile,
       connecting: new Set(connecting),
+      transitioning,
       activeConnectionId: connectionId,
-      summary: connectionSummary,
+      summary: (p, id) => {
+        const target = id ? readyById.get(id) : undefined;
+        return connectionSummary(target ? { ...p, database: target.info.currentDatabase } : p);
+      },
       connect: commands.connect,
-      switchTo: commands.switchConnection,
+      switchDestinationAvailable: (id) => {
+        const target = readyById.get(id);
+        return target !== undefined && isPaletteConnectionCurrent(target);
+      },
+      switchTo: (id, choice) => commands.switchConnection(id, choice, readyById.get(id)),
       menu: (p) => [{ label: "Open in New Window", run: () => void openProfileInNewWindow(p.id) }],
     });
-  }, [profiles.data, openConnections, connecting, connectionId, commands]);
+  }, [profiles.data, openConnections, connectionTransitions, connecting, connectionId, commands]);
 
   const activeName = active?.info.name ?? null;
+  const switchingDatabase = active?.switchingDatabase === true;
+  const canReopenClosedTab =
+    workspaceVisible &&
+    connectionId !== null &&
+    active?.status === "connected" &&
+    !connectionTransitions.has(connectionId) &&
+    hasClosedTab;
   const actionGroup = useMemo(() => {
-    const ctx = { hasConnection: connectionId !== null, tabCount: tabs.length, closedCount };
+    const ctx = {
+      hasConnection: connectionId !== null,
+      exportAvailable,
+      importKinds,
+      switchingDatabase,
+      canReopenClosedTab,
+      tabCount: tabs.length,
+      history: workspaceVisible && connectionId !== null ? history : undefined,
+    };
+    const hasAction = (id: ActionId) => available.has(id) && actionApplies(id, ctx);
     return [
-      ...keymapActionItems(
-        KEYMAP,
-        (id) => available.has(id) && actionApplies(id, ctx),
-        commands.runAction,
-      ),
+      ...keymapActionItems(KEYMAP, hasAction, commands.runAction),
       ...paletteCommandItems({
         themePref,
         customThemes,
         active:
           connectionId && activeName !== null ? { connectionId, name: activeName, schema } : null,
         commands,
-        has: (id) => available.has(id),
+        has: hasAction,
       }),
       // Other features' commands (Plugins: ">Plugin: <name>: <command>").
       ...extraPaletteItems(),
@@ -356,10 +443,15 @@ export function usePaletteItems(
   }, [
     available,
     tabs.length,
-    closedCount,
     themePref,
     customThemes,
     connectionId,
+    exportAvailable,
+    importKinds,
+    switchingDatabase,
+    canReopenClosedTab,
+    history,
+    workspaceVisible,
     activeName,
     schema,
     commands,

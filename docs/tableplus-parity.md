@@ -6,15 +6,18 @@ tracker, plus hands-on use.
 
 Legend: ✅ done · 🟡 partial · ⬜ todo. **B1–B4** = implementation batch.
 
+The [Windows runtime QA matrix](research/windows-dialog-real-qa-matrix.md) records the paired
+TablePlus checks, Tabler-only regression runs, and conditions still open for Windows release verification.
+
 ## B1 — Muscle memory and layout ✅
 
 Done in M8 B1. Every row below is the default behaviour now; the old Tabler keys stay as
-alternatives where they do not collide (⌘B, ⌘L, ⌘N, ⌥⇧F, ⇧⌘[ / ⇧⌘]).
+alternatives where they do not collide (⌘L, ⌘N, ⌥⇧F, ⇧⌘[ / ⇧⌘]).
 
 | TablePlus behaviour                                                                                                                                                                         | Tabler                                                                 | Status |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------ |
 | Data / Structure toggle in the same tab (bottom segmented control, `⌃⌘[` / `⌃⌘]`)                                                                                                           | `setView` switches the tab in place; both views keep their staged work | ✅     |
-| Preview tabs: a single click (or ↑/↓) in the sidebar reuses an _italic_ tab; editing, filtering, staged DDL or a double-click pins it; middle-click / "Open in New Tab" opens a regular tab | same; also "Keep Open" in the tab menu                                 | ✅     |
+| Preview tabs: a single click (or ↑/↓) in the sidebar reuses an _italic_ tab; editing, filtering, staged DDL or a double-click pins it; middle-click / "Open in New Tab" opens a regular tab | same                                                                   | ✅     |
 | `⌘P` Open Anything (tables, tabs, schemas, databases, connections, actions), `⌘K` switch database, `⇧⌘K` switch connection                                                                  | palette modes; ↩ opens in the preview tab, ⌘↩ in a new tab             | ✅     |
 | `⌘↩` runs the current statement (or the selection), `⇧⌘↩` runs all; the Run button's default is selectable                                                                                  | same                                                                   | ✅     |
 | `⌘I` / `⇧⌘I` beautify / uglify the current statement                                                                                                                                        | same                                                                   | ✅     |
@@ -31,7 +34,7 @@ alternatives where they do not collide (⌘B, ⌘L, ⌘N, ⌥⇧F, ⇧⌘[ / ⇧
 | Filter bar keys: ↩ / ⌘↩ apply, ⌘I duplicate, ⇧⌘I remove, ⎋ close                                                                                                                            | "filter" keymap scope                                                  | ✅     |
 | Double-click the blank grid area inserts a row                                                                                                                                              | same                                                                   | ✅     |
 | Sidebar "Recent" section (last 5 opened items)                                                                                                                                              | per connection and database                                            | ✅     |
-| Console log (`⇧⌘C`) of executed SQL, filterable                                                                                                                                             | All / Data / Structure / Query, with timings, rows and errors          | ✅     |
+| Console log (`⌃⌘C` on macOS; `Ctrl+Shift+C` on Windows) of executed SQL, filterable                                                                                                         | All / Data / Structure / Query, with timings, rows and errors          | ✅     |
 
 ## UX pass — TablePlus layout and flow ✅
 
@@ -80,34 +83,35 @@ Built from the public-source checklist in [`research/tableplus-functional-spec.m
 | Import / export connections, optionally with passwords and a file password (§1.9)         | `.tablerconnections`, AES-256-GCM + PBKDF2 when a file password is set                      | ✅     |
 | Migrating from TablePlus: its `.tableplusconnection` exports (§1.9)                       | Import Connections… reads them (RNCryptor v3 + JSON, `src-tauri/src/tableplus/`)            | ✅     |
 | Groups: New Group…, drag in / out, rename, delete, export a group (§1.8)                  | persisted group list with nested `A / B / C` paths, 24 icons or an image of your own        | ✅     |
-| Password: Store in keychain / Ask every time / No password (§1.2)                         | same (Command Line / IAM: todo)                                                             | 🟡     |
+| Password: Store in keychain / Ask every time / No password (§1.2)                         | same, termasuk autentikasi Command Line / IAM (login-shell; cache token 10 menit)           | ✅     |
 | SSL Key… / Cert… / CA Cert…, Bootstrap commands… (§1.2, §1.6)                             | same; SQLite runs bootstrap SQL too                                                         | ✅     |
 | SSH: `~/.ssh/config` fallback, local port, keep-alive (§1.7)                              | HostName / User / Port / IdentityFile from the config (`Include` and `Match` since wave 3)  | ✅     |
 | Keep connection alive (ping every 30 s), query time out 300 s (§1.11)                     | prefs in Settings → Connections                                                             | ✅     |
-| Reopen closed workspaces at startup, Auto Save SQL Query Tab (§2.1, §5.1)                 | "At launch" ▸ Reopen previous workspaces; staged edits are never restored                   | ✅     |
+| Reopen closed workspaces at startup, Auto Save SQL Query Tab (§2.1, §5.1)                 | Reopens previous workspaces by default; staged edits are never restored                     | ✅     |
 | Editable row-detail panel with bulk edit ("Multiple values") (§3.5)                       | same                                                                                        | ✅     |
 | Keymap: remap any shortcut (§10.1)                                                        | Settings → Shortcuts, also updates the native menu accelerators                             | ✅     |
 
 ### B3 — SQL workflow and objects
 
-| TablePlus behaviour (spec §)                                                                       | Tabler                                                              | Status |
-| -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------ |
-| Queries pane (favorites) with folders and keyword binding (§5.5, §5.2)                             | stored in the app DB (no `.sql` folder on disk, no Show in Finder)  | ✅     |
-| History pane, Add to Queries from history (§5.5)                                                   | same                                                                | ✅     |
-| Query parameters with the six regex choices (§5.3)                                                 | same, with per-tab remembered values                                | ✅     |
-| ⚙ editor menu, Return on Error, multiple carets, split pane, Save selected as (§5.1)               | same                                                                | ✅     |
-| Editable query results when the source table and PK are detectable (§5.4)                          | PG table OID, MySQL org_table, SQLite column metadata               | ✅     |
-| Results footer, pin result, append all results in one tab (§5.4)                                   | same                                                                | ✅     |
-| Functions / procedures / sequences in the sidebar, open and drop (§2.3, §4.5)                      | same; open = definition in a SQL tab                                | ✅     |
-| Item menus, Clone…, Truncate / Delete modifiers, Copy Script As (§2.4)                             | same; truncate / delete confirm in a dialog instead of being staged | 🟡     |
-| Item Overview with editable comments (§11.2)                                                       | a large dialog, not a tab                                           | ✅     |
-| Open Anything over functions and saved queries (§11.1)                                             | same                                                                | ✅     |
-| Filter operators incl. Contains / Has prefix / case variants, Any column, Apply All with OR (§3.8) | same; filter defaults in the bar's ⚙                                | ✅     |
-| Quick Look editor, Set Value ▸ NOW() / Add a file…, Copy Rows As formats (§3.3, §3.4, §3.6)        | same                                                                | ✅     |
-| Structure header, CHECKs, triggers, MySQL table options, view definitions (§4)                     | same; table-level CHECKs are shown too                              | ✅     |
+| TablePlus behaviour (spec §)                                                                         | Tabler                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Status |
+| ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
+| Queries pane (favorites) with folders and keyword binding (§5.5, §5.2)                               | stored in the app DB (no `.sql` folder on disk, no Show in Finder)                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | ✅     |
+| History pane, Add to Queries from history (§5.5)                                                     | same                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | ✅     |
+| Query parameters with the six regex choices (§5.3)                                                   | same, with per-tab remembered values                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | ✅     |
+| ⚙ editor menu, Return on Error, multiple carets, split pane, Save selected as (§5.1)                 | same                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | ✅     |
+| Editable query results when the source table and PK are detectable (§5.4)                            | PG table OID, MySQL org_table, SQLite column metadata                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | ✅     |
+| Results footer, pin result, append all results in one tab (§5.4)                                     | same                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | ✅     |
+| Functions / procedures / sequences in the sidebar, open and drop (§2.3, §4.5)                        | same; open = definition in a SQL tab                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | ✅     |
+| Table context menu order, Export submenu, Clone…, Truncate / Delete modifiers, Copy Script As (§2.4) | TablePlus 27.2 SQLite order observed; Tabler matches `New`, `New group`, and `Select top 100`, and keeps unsupported SQLite Function / Procedure / Materialized View choices visible but disabled. Laravel Migration and PostgreSQL/MySQL submenu comparison remain open                                                                                                                                                                                                                                                                  | 🟡     |
+| Item Overview with editable comments (§11.2)                                                         | a large dialog, not a tab                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | ✅     |
+| Open Anything over functions and saved queries (§11.1)                                               | same                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | ✅     |
+| Filter operators incl. Contains / Has prefix / case variants, Any column, Apply All with OR (§3.8)   | same; filter defaults in the bar's ⚙                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | ✅     |
+| Quick Look editor, Set Value ▸ NOW() / Add a file…, Copy Rows As formats (§3.3, §3.4, §3.6)          | Windows Ctrl+Enter, labels, and order verified. Menu removal after restore previously added 20 px to the window height every time it opened. At first open, the content viewport was 760 × 560 px. [Four native reopens at 96 DPI](research/windows-dialog-real-qa-matrix.md#quick-look-dibuka-ulang-empat-kali-di-windows-2026-12-11) retained 720 × 510 px content, a 736 × 549 px frame, and the same position. Each Escape returned focus to the original grid and SQLite session. TablePlus detach and mixed-DPI checks remain open. | 🟡     |
+| Structure header, CHECKs, triggers, MySQL table options, view definitions (§4)                       | same; table-level CHECKs are shown too                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | ✅     |
 
 Editor and commit gap-fix notes (wave 3, editor-commit): the History pane's click only selects and its
-double-click opens a new SQL tab without running it (the ⌘H sheet: double-click inserts, ⌘↩ runs); a
+double-click opens a new SQL tab without running it (the editor's History sheet: double-click inserts,
+⌘↩ runs); a
 saved query's menu has Import… (its `.sql` file through the SQL import wizard) and the folder / +
 menus say "Add Files to Queries…"; a new SQL tab starts at No limit (100 / 300 / 500 / 1,000 /
 10,000 on offer, footer "N rows (auto limited N rows)") and the bar shows "Line, Column, Location";
@@ -120,14 +124,16 @@ commit every other open tab of a written table reloads.
 
 ### B4 — Data transfer and admin
 
-| TablePlus behaviour (spec §)                                            | Tabler                                                                          | Status |
-| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------ |
-| Export CSV / JSON / SQL options, Gzip, Excel, multi-table export (§6.1) | multi-table export lists the current schema only                                | ✅     |
-| Import CSV wizard, Import SQL dump (§6.2)                               | large CSVs commit in chunks (the report says so); `COPY … FROM stdin` → Restore | ✅     |
-| Backup / Restore through dump binaries (§7)                             | uses the installed binaries (Homebrew, Postgres.app…) instead of bundled ones   | ✅     |
-| Create / rename / drop databases, schemas (§8.1)                        | from ⌘K; rename is PostgreSQL only, as in TablePlus                             | ✅     |
-| Process list with Kill (§8.3)                                           | Running Queries (⌘.), Kill Query / Kill Connection                              | ✅     |
-| User management (§8.2)                                                  | MySQL and PostgreSQL; passwords never reach history or the console              | ✅     |
+| TablePlus behaviour (spec §)                                            | Tabler                                                                                                                                                                                                                                                                                                                                                                                                                                | Status |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
+| Export CSV / JSON / SQL options, Gzip, Excel, multi-table export (§6.1) | CSV page and query-result exports, multi-table CSV / JSON / SQL / XLSX output, multi-database XLSX output, and Gzip SQL verified on Windows. Multi-database selection, table/page/query/filter exports, editable file names, tokens, CSV options, remembered patterns, and a native Windows filename editor are implemented                                                                                                           | 🟡     |
+| Import CSV / JSON wizard, Import SQL dump (§6.2)                        | Windows runtime verified CSV / JSON mapping and preview plus SQL Auto Detect encoding and dump execution; paired comparison of post-file wizard behavior remains open                                                                                                                                                                                                                                                                 | 🟡     |
+| Backup / Restore through dump binaries (§7)                             | uses the installed binaries (Homebrew, Postgres.app…) instead of bundled ones                                                                                                                                                                                                                                                                                                                                                         | ✅     |
+| Sync Database between connections or folders (Windows 27.2)             | `Sync Database…` copies one or multiple whole databases or selected tables between saved connections; multi-database sync previews Skip / Replace / Create / Kept, supports skip / override / keep-both conflicts, and saves recovery backups for replaced targets                                                                                                                                                                    | 🟡     |
+| Schedule Sync jobs and view task history (Windows 27.2)                 | saved hourly / daily / weekly / monthly / one-time / manual schedules, exact-plan approval, target table inventory checks, Run Now, bounded run history and launch catch-up; only the backend session-owner window polls schedules across workspaces and reloads their saved state before checking; recurring Create plans require explicit approval and a recovery folder before later runs replace targets created by that schedule | 🟡     |
+| Create / rename / drop databases, schemas (§8.1)                        | from ⌘K; rename is PostgreSQL only, as in TablePlus                                                                                                                                                                                                                                                                                                                                                                                   | ✅     |
+| Process list with Kill (§8.3)                                           | Running Queries (⌘.), Kill Query / Kill Connection                                                                                                                                                                                                                                                                                                                                                                                    | ✅     |
+| User management (§8.2)                                                  | MySQL and PostgreSQL; passwords never reach history or the console                                                                                                                                                                                                                                                                                                                                                                    | ✅     |
 
 ### Review pass
 
@@ -149,21 +155,21 @@ found ~45 issues; all were fixed with regression tests. Notable behaviour that c
 
 ## Wave 2 — the "Still open" list ✅
 
-| TablePlus behaviour (spec §)                                                              | Tabler                                                                                                                 | Status |
-| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------ |
-| Password storage "Command Line (IAM authentication)" (§1.2, §1.3)                         | login-shell command; token cached 10 min and refreshed for new pool connections; MySQL needs TLS                       | ✅     |
-| MySQL "Use socket" (§1.4)                                                                 | auto-detects the usual socket paths; backups use the socket too                                                        | ✅     |
-| SSH keyboard-interactive / 2FA prompts (§1.7)                                             | the server's questions in a dialog; works without a saved SSH password                                                 | ✅     |
-| SQLCipher (§1.5)                                                                          | a clear "encrypted database" error (no SQLCipher build yet)                                                            | 🟡     |
-| Nested connection groups with icons or images; drag groups; export / import groups (§1.8) | `A / B / C` paths, 24 icons or an image of your own (64x64 PNG, up to 24 KB), `.tablerconnections` v2                  | ✅     |
-| Sidebar groups with filter rules, per-table column list (§2.3)                            | rules (prefix / suffix / contains / regex / kind / schema) or manual folders; Show Columns                             | ✅     |
-| Staged truncate / drop from the sidebar, committed with ⌘S (§2.4, §9)                     | tables, functions / procedures and sequences; they belong to the connection (disconnect, database switch and quit ask) | ✅     |
-| Copy Script As ▸ Laravel Migration; ER diagram (§2.4, §11.4, §11.5)                       | migration classes; a native diagram with crow's-foot relations, auto layout, SVG / PNG export                          | ✅     |
-| Native menus incl. Navigate, ⌘F to the last filter, CSV default options (§0, §3.8, §10.1) | Edit / View / Navigate menus, Select Next / Previous Pane (⇧⌘] / ⇧⌘[)                                                  | ✅     |
-| Search and replace in results, RAISE NOTICE, comment-driven charts (§3.9, §5.1, §5.3)     | find bar (⌘F in results), notice toasts + Messages, Bar / Line / Pie charts                                            | ✅     |
-| Re-run with staged result edits asks first (§5.4)                                         | "Discard N uncommitted result changes and run?"                                                                        | ✅     |
-| PG trigger enable / disable, index INCLUDE columns (§4.4, §4.5)                           | staged; INCLUDE editable for new indexes                                                                               | ✅     |
-| Export: partitions with their own indexes / triggers, shared sequences (§6.1)             | pg_dump-like script                                                                                                    | ✅     |
+| TablePlus behaviour (spec §)                                                              | Tabler                                                                                                                                                                                        | Status |
+| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
+| Password storage "Command Line (IAM authentication)" (§1.2, §1.3)                         | login-shell command; token cached 10 min and refreshed for new pool connections; MySQL needs TLS                                                                                              | ✅     |
+| MySQL "Use socket" (§1.4)                                                                 | auto-detects the usual socket paths; backups use the socket too                                                                                                                               | ✅     |
+| SSH keyboard-interactive / 2FA prompts (§1.7)                                             | the server's questions in a dialog; works without a saved SSH password                                                                                                                        | ✅     |
+| SQLCipher (§1.5)                                                                          | bundled SQLCipher 4; key storage modes, compatibility 1–4, encrypted open/create, clear wrong-key errors and encrypted file copies are implemented; paired Windows runtime check remains open | 🟡     |
+| Nested connection groups with icons or images; drag groups; export / import groups (§1.8) | `A / B / C` paths, 24 icons or an image of your own (64x64 PNG, up to 24 KB), `.tablerconnections` v2                                                                                         | ✅     |
+| Sidebar groups with filter rules, per-table column list (§2.3)                            | rules (prefix / suffix / contains / regex / kind / schema) or manual folders; Show Columns                                                                                                    | ✅     |
+| Staged truncate / drop from the sidebar, committed with ⌘S (§2.4, §9)                     | tables, functions / procedures and sequences; they belong to the connection (disconnect, database switch and quit ask)                                                                        | ✅     |
+| Copy Script As ▸ Laravel Migration; ER diagram (§2.4, §11.4, §11.5)                       | migration classes; a native diagram with crow's-foot relations, auto layout, SVG / PNG export                                                                                                 | ✅     |
+| Native menus incl. Navigate, ⌘F to the last filter, CSV default options (§0, §3.8, §10.1) | File shortcut now reads New Workspace; Connection has Import Connection; Tools includes scheduled-task history and MCP activity; Language runtime is verified, paired menu checks remain open | 🟡     |
+| Search and replace in results, RAISE NOTICE, comment-driven charts (§3.9, §5.1, §5.3)     | find bar (⌘F in results), notice toasts + Messages, Bar / Line / Pie charts                                                                                                                   | ✅     |
+| Re-run with staged result edits asks first (§5.4)                                         | "Discard N uncommitted result changes and run?"                                                                                                                                               | ✅     |
+| PG trigger enable / disable, index INCLUDE columns (§4.4, §4.5)                           | staged; INCLUDE editable for new indexes                                                                                                                                                      | ✅     |
+| Export: partitions with their own indexes / triggers, shared sequences (§6.1)             | pg_dump-like script                                                                                                                                                                           | ✅     |
 
 Real-server checks (`docs/verify-servers.md`, compose services `pg-ssl` / `mysql-ssl`): client-certificate
 SSL works with PEM keys (PKCS#8 / PKCS#1 / SEC1, leaf first); MySQL VERIFY-CA checks the chain but not the
@@ -172,16 +178,17 @@ CSV import and the dump import over SSH work. A second review pass fixed 23 more
 needing the cleartext plugin, IAM tokens in pools, password commands in imported files, diagram
 partitions, INCLUDE quoting, the staged-ops commit chain, chart tick hangs, find in hidden columns…).
 
-## Wave 3 — everything the gap audit found ✅
+## Follow-up gap audit and remaining verification
 
-A line-by-line audit of the 363-item checklist (228 done, 77 partial, 63 missing, 8 not applicable
-after wave 2) was worked off in three groups. A second, independent line-by-line audit of the whole
-checklist (10 sections, about 700 items checked, every reported gap re-checked by a skeptic) then found 75
-further gaps, mostly details; they are the "last audit" sections below. Highlights, by spec section:
+The post-wave-2 checklist audit was worked off in three groups. A second, independent line-by-line
+audit of all 10 sections (about 700 items checked, with every reported gap re-checked by a skeptic)
+then found 75 further gaps, mostly details; they are the "last audit" sections below. Partial rows and
+runtime notes remain open where behavior differs or has not yet been verified. Highlights, by spec
+section:
 
 | TablePlus behaviour (spec §)                                                                                                                                                | Tabler                                                                                                                                                                                                                                                                                                                                                              | Status |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
-| Multiple windows, Move Tab to New Window, ⌘N, Open in New Window (§0, §1.1, §2.1)                                                                                           | each window connects again; moving a tab hands its payload over; quit waits for every window; the oldest window owns the saved session                                                                                                                                                                                                                              | ✅     |
+| Multiple windows, Move Tab to New Window, ⌘N, Open in New Window (§0, §1.1, §2.1)                                                                                           | Windows verified Ctrl+N, Move Tab, reopen, and [Open in New Window](research/windows-dialog-real-qa-matrix.md#open-in-new-window-dari-welcome-di-windows-2026-12-11). Closing the second connection preserved the first draft, caret, and editor focus. Win32 foreground and the paired TablePlus check remain open.                                                | 🟡     |
 | Each database in its own workspace, DB icon bar with reorder and name toggles (§2.1, §2.2, §8.1)                                                                            | ⌘K ↩ opens a new workspace (Open in Current Workspace keeps the old behaviour); rail icons persist their order                                                                                                                                                                                                                                                      | ✅     |
 | Split workspace (§2.1)                                                                                                                                                      | ⇧⌘D (not in the SQL editor or a cell editor): two tab groups, drag tabs across; Set DEFAULT is ⌥⌘D                                                                                                                                                                                                                                                                  | ✅     |
 | Item Overview as a tab (§11.2); generic tool tabs                                                                                                                           | `tool` tab kind with a registry (Overview, Metrics Board, SQL Viewer)                                                                                                                                                                                                                                                                                               | ✅     |
@@ -199,18 +206,20 @@ further gaps, mostly details; they are the "last audit" sections below. Highligh
 | JSON viewer with sorted keys (§3.6 b117, b210)                                                                                                                              | Sort keys in Quick Look (Json, Tree), the Cell view and Details; display only, literals and layout kept                                                                                                                                                                                                                                                             | ✅     |
 | Auto convert empty Numeric, UUID, JSON or Array to NULL, in the Details fields too (§3.4, §10.1)                                                                            | follows the preference like the grid editor (off: the same error; NOT NULL keeps its own)                                                                                                                                                                                                                                                                           | ✅     |
 | Multiple carets and syntax highlighting in fields (§3.5 b300)                                                                                                               | every text-like Details field (text, JSON, XML, enum, set, array, spatial; one line or many) is a compact Quick Look CodeMirror: ⌘-click carets, ⌃⇧↑ / ⌃⇧↓, ⌘F, JSON / XML colours; its undo history restarts with each row / value                                                                                                                                 | ✅     |
-| ⌘S in a cell editor commits; ⇧⌘C copies the cell value in a grid (§10.2, §3.3 b446)                                                                                         | editors stage the edit, then commit the tab (invalid text stays open); outside a grid ⇧⌘C is the console                                                                                                                                                                                                                                                            | ✅     |
+| ⌘S in a cell editor commits; ⇧⌘C copies selected cells in a grid (§10.2, §3.3)                                                                                              | editors stage the edit, then commit the tab (invalid text stays open); ⇧⌘C copies the selected range or focused cell                                                                                                                                                                                                                                                | ✅     |
 | Exact count with a custom estimate threshold; "N of ~M rows selected" in the footer (§3.1)                                                                                  | the exact count lands under the shown count's key; the selection reads against the table total                                                                                                                                                                                                                                                                      | ✅     |
 | Filter bar: ⌘I clones column + operator, SQL shows the generated query, ⌘↑ / ⌘↓ between bar and data (§3.8, §10.2)                                                          | blank value ready to type; full SELECT highlighted with Copy and a WHERE-only view; ⌘↑ on the first row / ⌘↓ on the last filter                                                                                                                                                                                                                                     | ✅     |
 | Export result… in a result grid's right-click menu; ⌘V pastes CSV / TSV into the grid (§5.4, §6.2)                                                                          | Export Result… for the clicked result (pinned ones too); comma / semicolon CSV with RFC 4180 quotes, whole rows become new rows                                                                                                                                                                                                                                     | ✅     |
+| Grid context menu order; **Paste to Selected Cells** (`Ctrl+Shift+V` / ⇧⌘V, TablePlus Windows 27.2)                                                                         | primary order and shortcut match; paste starts at range top-left, stays inside it, and reports skipped source values                                                                                                                                                                                                                                                | 🟡     |
 | Editor: function completion, `alias.*`, JOIN suggestions, autocomplete options, `.sql.gz`, history search / retention, queries as `.sql` files, Locations (§3.7, §5, §10.1) | movable data folder with a safe fallback; one `.sql` file per saved query                                                                                                                                                                                                                                                                                           | ✅     |
-| HTML export, JSON import, multi-database export, file encodings, notifications, Homebrew help for dump tools (§6, §7, §11.7)                                                | UTF-8 / BOM / UTF-16 / Windows-1252 / Latin-1; macOS notifications when Tabler is in the background                                                                                                                                                                                                                                                                 | ✅     |
+| JSON import, multi-database export, file encodings, notifications, Homebrew help for dump tools (§6, §7, §11.7)                                                             | UTF-8 / BOM / UTF-16 / Windows-1252 / Latin-1; macOS notifications when Tabler is in the background                                                                                                                                                                                                                                                                 | ✅     |
 | One commit for the whole workspace; server-side NOW(); routine ⌘S; column order and bulk edit (§9, §3.4, §4.5, §4.1, §4.2)                                                  | `apply_workspace_changes` in one transaction on PG / SQLite; whitelisted server expressions; DROP + CREATE with a preview                                                                                                                                                                                                                                           | ✅     |
 | Lazy-load schema items, search menu, direct-stage ⌥⌫ / ⇧⌫ / ⌘⌫ (§1.3, §2.3, §2.4, §11.1)                                                                                    | schema nodes load on expand; ⌘P over loaded schemas plus "Load all schemas"; Undo toast after staging                                                                                                                                                                                                                                                               | ✅     |
 | File ▸ Open Recent, New Workspace, ⌘R vs ⌥⌘R, ⌘↩ from non-SQL tabs, SQL Viewer, remappable comment keys (§0, §5.1, §10)                                                     | all keys listed in `docs/shortcuts.md`                                                                                                                                                                                                                                                                                                                              | ✅     |
+| File ▸ Reopen last closed workspace… (§0)                                                                                                                                   | native File action reconnects the most recently closed profile/database and restores its saved tabs; Windows runtime verified with the local SQLite fixture                                                                                                                                                                                                         | ✅     |
 | Metrics Board (§8.4)                                                                                                                                                        | boards of 8 object types with a 12-column canvas, variables, wiring, refresh modes, `.tablerboard` import / export                                                                                                                                                                                                                                                  | ✅     |
 | Plugins (§0, §5.6, §11.4)                                                                                                                                                   | Web Worker sandbox, `context.*` API, ⌘L manager, built-ins: SQL Format, Open URL, Copy as UPDATE, Dummy Data, UUID                                                                                                                                                                                                                                                  | ✅     |
-| LLM assistant (§3.5, §10.1, §11.6)                                                                                                                                          | right-sidebar tab; Anthropic / OpenAI-compatible / Ollama / Claude Code / Codex; database tools (connection_status, read_query, execute_query) with approval and safe mode                                                                                                                                                                                          | ✅     |
+| LLM assistant (§3.5, §10.1, §11.6)                                                                                                                                          | right-sidebar tab; Enter sends / Shift+Enter inserts a line; Anthropic / OpenAI-compatible (OpenAI, Google AI, OpenRouter, DeepSeek presets) / Ollama / Claude Code / Codex / GitHub Copilot CLI; custom Copilot model IDs; database tools with approval and safe mode; searchable per-connection history saved in Tabler app data; ACP still public preview        | 🟡     |
 | MCP server (§11.6)                                                                                                                                                          | `tabler --mcp`; read-only by default; one-click install for Claude Code, Codex, Cursor, VS Code (+ Insiders)                                                                                                                                                                                                                                                        | ✅     |
 | Fonts & Colors, themes, change-marker colours (§9, §10.1)                                                                                                                   | Light / Dark / Solarized + custom `.tablertheme` files; editor and grid fonts; 12 syntax colours; AA contrast tests                                                                                                                                                                                                                                                 | ✅     |
 | ALTERs of one table grouped into one statement for MySQL / PG; on an error "All changes were reverted" (§4.6 b388)                                                          | `ALTER TABLE t a, b, c` in op order (a clause the server would run out of order, a rename, comment, option or other table starts a new one); a MySQL plan of one statement is all or nothing, the Structure tab says "All changes were reverted"; several statements keep "stopped partway"                                                                         | ✅     |
@@ -218,12 +227,18 @@ further gaps, mostly details; they are the "last audit" sections below. Highligh
 | MySQL index column length; ON UPDATE CURRENT_TIMESTAMP precision (§4.4 b228, §4.2)                                                                                          | a `len` field per char / text / blob chip (`name(10)`; TEXT / BLOB need one: the Preview refuses the plan); `datetime(3)` → `CURRENT_TIMESTAMP(3)` for ON UPDATE and DEFAULT, re-emitted when the type's precision changes                                                                                                                                          | ✅     |
 | ⌘↩ from a structure tab; ⇧⌘[ / ⇧⌘] with a split editor or split workspace (§10.2)                                                                                           | opens the SQL editor; the panes cycle through both groups of a split workspace and both editors of a split SQL tab                                                                                                                                                                                                                                                  | ✅     |
 
+### Reopen last closed workspace verified at runtime (Windows, 2026-12-05)
+
+From the connection launcher, File ▸ Reopen last closed workspace… reopened the local `TABLER SAMPLE`
+SQLite workspace and restored both `main.users` and the saved `Query 1` tab with its unsaved-change
+marker. The grid showed all 61 fixture rows. No database data was changed.
+
 Export (§5.4, §6.1, §10.1, §10.2), the last audit's fixes:
 
 - Several results at once: a run with two or more finished results offers **This result / All results
-  (N)** in the export dialog. Excel writes one workbook with a sheet per result (`Result 1`…), HTML one
-  page with a heading per result, SQL one script, CSV / JSON a file per result (`<name>-1.csv`…) in a
-  folder (`export_results`; the rows are the renderer's, nothing runs on the server). Results cut at the
+  (N)** in the export dialog. Excel writes one workbook with a sheet per result (`Result 1`…), SQL one
+  script, CSV / JSON a file per result (`<name>-1.csv`…) in a folder (`export_results`; the rows are
+  the renderer's, nothing runs on the server). Results cut at the
   row limit or stopped early keep their warnings; a cut binary preview is refused as for one result.
 - A result of an unknown table (a join, a computed column) exports as SQL into `untitled` without
   asking for a name (the field can still be typed in; the backend also writes `untitled` for an empty
@@ -245,6 +260,17 @@ Export (§5.4, §6.1, §10.1, §10.2), the last audit's fixes:
   Copy as CSV and the CSV import (its quote select accepts a space too).
 - ⇧⌘E / File ▸ Export… is the multi-table export ("Export tables") with the active table checked; the
   table tab's own Export buttons keep exporting that table's filtered rows.
+- Single-table, result, and multi-table exports let the file name be edited and offer a Customize
+  file name editor with TablePlus's connection/database/schema/table/tag/date/time and separator
+  tokens, plus a live preview; multi-table export applies the pattern per table.
+- Single-table and result export offer CSV, JSON, SQL, and Excel, with an optional comma-separated
+  field list and an empty value to export all fields; HTML stays internal and is not offered by the
+  dialog.
+- Grid ▸ Export current page… opens a fixed-page dialog titled Export result, with no all-rows
+  selector. Query result dialogs are also titled Export result and use `result_1`, `result_2`, … as
+  file names.
+- The CSV/JSON import controls are grouped as destination/import behavior and file parsing options;
+  TablePlus-style CSV mapping and row preview remain in the same wizard.
 
 Connections and Help (§0, §1.1, §1.4, §1.5, §1.7, §1.10, §1.11), the last audit's fixes:
 
@@ -262,14 +288,124 @@ reporting, the DBngin companion app, and licensing.
 
 ### Still open
 
-Nothing from the checklist is left unimplemented. Known limits, all documented in the feature's own
-section of the README or `docs/shortcuts.md`:
+The previous checklist audit found no unimplemented items. The user's 2026-12-01 daily-use trial has
+reopened this follow-up: improve transfer comfort and keep auditing real shortcut/context-menu use.
+Known items still to close:
 
-- One MySQL driver serves every "Ver." choice: Old MySQL adds the `mysql_old_password` login and TLS 1.0 / 1.1
-  (macOS Secure Transport, not with a client certificate; see the README's connection details), SingleStore DB
-  uses the MariaDB-style SSL list; `driverVersion` / `tLSMode` URL values are mapped by guess because TablePlus
-  does not document them.
-- The assistant has no GitHub Copilot, Google AI, DeepSeek or OpenRouter presets (OpenAI-compatible covers the last two) and no saved conversation history; TablePlus Windows has both.
+- On the Windows primary monitor at 96 DPI, Ctrl+, opens Settings with a 900×660 px outer frame
+  centered in the 2880×1498 px work area. The measured Win32 client and WebView2 viewport are both
+  884×651 px, with all nine sections present. Mixed-DPI placement still needs a desktop check.
+- CSV export was rechecked end to end on the local SQLite fixture: Export current page wrote all
+  61 rows and 16 fields, and the completion dialog reported 20.1 KB / 7 ms. Reading the scratch
+  CSV back preserved the first and last IDs and large integer text. Windows runtime passes also
+  verified CSV, JSON and SQL dump imports, multi-table JSON, SQL and Excel exports on SQLite,
+  and multi-database Excel exports on PostgreSQL. A paired Windows check for one SQLite query
+  result matched TablePlus for typed JSON records, data-only SQL replay and Excel headers and
+  values. A paired multi-table SQLite check also matched JSON data and replayed SQL structure and
+  rows. In Excel, TablePlus wrote a source NULL as empty text. Tabler preserves a blank cell for
+  NULL and a text cell for an empty string. See the [paired Windows export QA](research/windows-dialog-real-qa-matrix.md#perbandingan-ekspor-json-sql-dan-excel-untuk-beberapa-tabel-2026-12-10).
+  Export formats appear as tabs. CSV export provides Delimiter, Quote, Line break and Decimal
+  dropdowns and accepts a custom delimiter. CSV import accepts custom delimiter and quote characters.
+- TablePlus **Sync Database** is a distinct workflow from its legacy Backup / Restore actions. Its
+  documented scope is PostgreSQL, MySQL and MariaDB: copy a whole database or selected tables
+  between connections, or save/restore dumps through a folder. Tabler now copies whole databases or
+  selected tables between saved connections, supports one or multiple source databases, saves
+  source dumps to a folder, and restores one or more chosen dump files to mapped target databases. It previews Create /
+  Replace / Kept for connection copies and Skip / Replace / Create / Kept for multi-database copies;
+  multi-copy conflicts can skip, override, or keep both with a unique target name. It requires explicit replacement acknowledgement, saves a
+  recovery dump for existing targets, reports progress/cancel, checks Safe Mode and refreshes target
+  sessions. Folder restore accepts PostgreSQL custom and tar archives as well as plain PostgreSQL
+  and MySQL SQL dumps. Selected-table sync now detects foreign-key
+  requirements on PostgreSQL, MySQL and MariaDB, PostgreSQL view dependencies and partition
+  families, and MySQL view dependencies when the server exposes `VIEW_TABLE_USAGE`. It offers
+  Add dependencies, includes PostgreSQL partition children with their parent, and blocks references
+  outside the selected database or visible source inventory. MariaDB and older MySQL servers warn
+  when a selected view's dependencies cannot be inspected; user-defined types and other non-table
+  objects still need to exist on the target. Scheduled runs can be set hourly, daily, weekly, monthly, once, or manual;
+  they run while Tabler is open, catch up once at launch, and keep bounded history. They start paused
+  until the user approves the exact plan. One-time schedules can Create a missing target and run
+  once. Recurring schedules can Create a missing target after the user explicitly approves future
+  replacement of only targets that schedule creates; each later replacement saves a recovery dump.
+  Existing Replace actions still require their own acknowledgement and recovery folder. A target
+  that appears from another source or gains/loses tables after approval pauses the schedule for
+  review. A successful run refreshes the approved target-table inventory for its next run.
+  Manual Sync with one source database now offers a choice of existing destination database
+  alongside Automatic. The Windows PostgreSQL check copied a selected table into a differently
+  named database on the same saved connection. A repeat in the same dialog refreshed the plan
+  and required confirmation and a recovery archive for Replace.
+  See the [Windows Sync check](research/windows-dialog-real-qa-matrix.md#sync-manual-ke-database-tujuan-yang-sudah-ada-di-windows-2026-12-10).
+  Windows also verified Copy and Replace for an ordinary selected MySQL table mapped to a
+  differently named database. Tabler can save a paused Copy or Replace schedule for selected
+  tables from one source database to one existing destination. Approval shows the exact
+  mapping and selected tables. A successful scheduled Copy pauses for review before any future
+  replacement. A changed source selection or destination inventory also pauses for review.
+  TablePlus retained the explicit destination and selected table after restart, with approval
+  pending and zero runs. See the
+  [mapped schedule evidence](research/windows-dialog-real-qa-matrix.md#jadwal-sync-untuk-tabel-dan-tujuan-pilihan-2026-12-10).
+  A MySQL Sync to a differently named database validates its private input before Restore.
+  Windows runtime verified that a trigger with a direct source database reference stops the
+  restore. A locally scoped trigger restored and wrote to the destination audit table. See the
+  [Windows trigger Sync check](research/windows-dialog-real-qa-matrix.md#perlindungan-trigger-mysql-saat-sync-ke-database-lain-di-windows-2026-12-10).
+  See the official [Sync Database guide](https://tableplus.com/docs/gui-tools/sync-database) and
+  [Schedule Tasks guide](https://tableplus.com/docs/gui-tools/schedule-tasks) for the workflow and
+  scheduled runs.
+- GitHub Copilot now runs through the local `copilot --acp --stdio` process. The settings link to
+  GitHub's install guide when the CLI is missing, accept known model suggestions and custom model
+  IDs, and launch the CLI's browser sign-in flow. The CLI stores credentials through Windows Credential
+  Manager. The ACP integration is still public preview, so a Windows runtime
+  pass remains open for sign-in, model selection, streaming, cancellation, and approved database
+  tools. See GitHub's [ACP server guide](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server)
+  and [authentication guide](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli).
+- TablePlus opens **Customize file name** as a third native window above Export. Tabler now creates
+  the matching owned native child on Windows, including the query/table preview, token insertion,
+  accept/cancel return path, and owner-close cleanup. A paired Windows run verified that Export
+  cannot receive input while the editor is open. Cancel preserved the original pattern, Apply
+  used the draft, and focus returned to the export controls. On Tabler, repeating Export brought
+  the existing editor forward and preserved the draft. Alt+Tab, workspace closure with the editor
+  open, and placement on mixed-DPI monitors remain open. See the
+  [paired Windows file-name editor QA](research/windows-dialog-real-qa-matrix.md#uji-ulang-editor-nama-file-ekspor-di-windows-2026-12-07).
+- Quick Look's **Open in Window** is now an owned, resizable native window. It keeps the source row
+  identity, stages edits back into the original table tab, supports full-value and FK reads, and
+  reports an in-progress edit to the workspace close guard. A Windows runtime pass (2026-12-05)
+  displayed the selected value in the native child and verified the `Ctrl+Enter` hint for Save. A
+  later Windows pass at 96 DPI resized the client to 720×510. Four reopens kept that client size,
+  a 736×549 outer frame, and the same position and owner. Escape returned WebView focus to the same
+  grid without changing the SQLite data. Paired detached-window resize, focus, and editing in
+  TablePlus remain open. See the [Windows Quick Look replay](research/windows-dialog-real-qa-matrix.md#quick-look-dibuka-ulang-empat-kali-di-windows-2026-12-11).
+- SQL import uses TablePlus's **Import** action, leaves **Ignore errors and continue** unchecked,
+  previews up to 100,000 raw decoded characters and offers an encoding selector. The Windows live
+  pass verified the Auto Detect (UTF-8) preview and executed a two-statement dump successfully;
+  paired comparison of the post-file wizard with TablePlus remains open.
+- On macOS, `⌘H` now reaches the native Hide command like TablePlus; Query History remains available from the editor toolbar and More Query Actions menu. The source change still needs a live shortcut check.
+- Removed Tabler's extra global `⌘B` sidebar toggle; `⌘B` now only checks or unchecks a filter, matching TablePlus's scope.
+- The native menu now has a Tools menu for Process List, Diagram, Metrics, User Management, and Manage Plugins; on Windows/Linux Settings is a root item. Plugin commands remain under Plugins. Runtime menu parity still needs a paired check.
+- File ▸ Open now uses TablePlus's **Open…** label and keeps its SQL-file action; runtime label parity still needs a paired check.
+- Paired Windows runtime check on the sample SQLite fixture (TablePlus 27.2.0 (412), Tabler
+  0.1.37-dev): TablePlus's cell context menu ends at Delete Rows. Tabler adds a Plugins submenu after
+  a separator when a grid plugin is enabled. This conditional extension still needs a matched-plugin
+  comparison before treating it as a parity defect. No sample data was changed.
+- On the local fixture, Return opened the selected cell editor and Tab moved to the next cell; Escape
+  left no staged changes. WebView2 on Windows also verified that F2 leaves the grid in navigation
+  mode, **Copy Name** sends the header name, and **Copy All Column Values** sends the current page's
+  values one per line. Text was quoted and numeric IDs were bare on the tested SQLite grid. Focus
+  returned to the grid after the menu closed. The harness captured the clipboard write payload.
+- TablePlus 27.2.0 on Windows uses Ctrl+Left and Ctrl+Right to jump to the first and last columns
+  of the selected row. The paired Tabler check matched those jumps and verified Ctrl+Page Up and
+  Ctrl+Page Down for paging. Tabler uses these page shortcuts as the Windows and Linux defaults.
+- Removed Tabler-only `⌥⌘C`, the numbered format picker, and the extra Edit menu item for **Copy Rows As**. The grid's right-click submenu remains; runtime menu parity still needs a paired check.
+- Review the remaining daily-use shortcuts and context menus against the current TablePlus build.
+
+Other documented limits:
+
+- One MySQL driver serves every "Ver." choice: Old MySQL adds the `mysql_old_password` login and platform-native
+  TLS 1.0 / 1.1 fallback (not with a PEM client certificate). The Windows form stores **SNI Routing** and
+  sends it separately from certificate identity checks on the regular Rustls path; platform TLS requires the
+  SNI name to match Host/IP under `VERIFY-FULL` (use `VERIFY-CA` for a separate routing name). The **TLS
+  versions** selector is enforced as a continuous protocol range (new Old MySQL profiles start with TLS 1.1 / 1.2):
+  TLS 1.2 / 1.3 use Rustls, while ranges that include TLS 1.0 / 1.1 use platform TLS and cannot use PEM client
+  certificates. SingleStore DB uses the MariaDB-style SSL list;
+  `driverVersion` / `tLSMode` URL values are mapped by guess because TablePlus does not document them.
+- The assistant uses its OpenAI-compatible provider for Google AI, OpenRouter and DeepSeek. GitHub Copilot is supported through the local Copilot CLI, so sign-in opens a terminal for the CLI's GitHub flow rather than using TablePlus's built-in connection UI; its ACP support is public preview. Conversation history can be searched and resumed per saved connection and database; it is stored in Tabler's app data and can be deleted from History. TablePlus's assistant providers are listed in its [LLM Plugin guide](https://tableplus.com/docs/llm-plugin).
 - SpatiaLite / GeoPackage blobs stay binary.
 - Not yet tried against real servers: SSH 2FA against a PAM / OTP bastion, IAM against RDS, PG
   `sslnegotiation=direct` against a live TLS server, PostGIS (parser unit-tested only).
@@ -285,9 +421,9 @@ Deliberate differences:
   a `blob:` worker cannot start. Checked in WebKit against the production CSP (`dev/csp-worker-check`); the
   sandbox removes the network APIs itself, since the CSP does not reach the worker.
 
-- TablePlus reopens the workspaces of the last quit by default (since b556); Tabler starts on the Welcome
-  window and reconnects them only with General ▸ "At launch" ▸ Reopen previous workspaces. Remembered tabs
-  still come back when a connection is picked ("Restore workspace tabs").
+- TablePlus reopens the workspaces of the last quit by default (since b556); Tabler now uses that as
+  its default too. Users can still select **Show the welcome screen** or a specific connection in
+  General ▸ Application ▸ At launch. Existing saved startup choices are preserved.
 
 Out of scope: iCloud sync (Locations can point at an iCloud Drive folder instead).
 
@@ -370,3 +506,222 @@ out of the repository: its screenshots show the user's hosts) against the mock b
 - Short windows: no dialog grows past the window (a base-layer cap; dialogs with their own
   fixed header and footer keep them). The sidebar search hides its shortcut badge where it would
   cover the placeholder, and the Structure footer's order button keeps only its icon when tight.
+
+## Known differences found in the 2026-12-02 audit
+
+- TablePlus Windows 27.2 has a root **Language** menu. Tabler offers those Windows choices plus Bahasa Indonesia in the menu and in Settings ▸ General. The selected language follows the workspace and auxiliary windows. The connection picker, connection form controls, and native and inline workspace pickers have labels in all supported languages. Catalogs also cover the app shell, launcher, common editor and grid controls, filter feedback, and parts of Settings. Native Windows runtime verification on 2026-12-05 confirmed French launcher labels and a return to English with Auto. The additional menu choice and picker labels have renderer and native-menu contract coverage. Full UI localization and a desktop pass for the additional labels remain open.
+
+## TablePlus Windows 27.2 menu bar read at runtime (2026-12-02)
+
+Read through UI Automation from a running TablePlus (build 412, no connection open; items marked
+(off) were disabled). This is the first runtime evidence for the menu bar; earlier entries came from
+screenshots.
+
+- Root: File, Edit, View, Tools, Connection, Plugins, Navigate, Language, Settings…, Help.
+- File: Open file… (off), New workspace… (off), Reopen last closed workspace…, Import, Close.
+- Edit: Commit (off), Preview… (off), Discard (off).
+- View: Increase font size, Decrease font size, Toggle Left / Right / Bottom Sidebar (all off).
+- Tools: User management… (off), Process List… (off), Search in database… (off), Sync database…,
+  Backup database (Legacy)…, Restore database (Legacy)…, Schedule Task History…, MCP Activity….
+- Connection: New, Import Connection, Edit… (off), Reload (off), Reconnect (off), Open a database… (off),
+  Open a connection… (off), Disconnect (off).
+- Plugins: Manage Plugins…, Install Plugin From….
+- Navigate: Open Anything… (off), Jump… (off).
+- Language: Auto, English (United States), Tiếng Việt, Chinese (Simplified), Japanese, French, German.
+- Help: About, Register license…, Changelogs, Check for updates…, Enable SSH Debug Log, Report an issue &
+  request a feature.
+
+Tabler after this pass: View now has Increase / Decrease Font Size (SQL editor font, like the
+editor's ⌘+ / ⌘−). Tools ▸ MCP Activity… shows MCP tool calls and their SQL statements. Tool-call
+records include the client name and a small allowlist of request fields; SQL arguments and tool
+results are excluded from those records. It does not keep a live client-session list. Tools ▸
+Schedule Task History… shows recent scheduled Sync Database runs; TablePlus's history also covers
+task types Tabler does not schedule. A native Windows pass on 2026-12-05 confirmed the original Tabler
+Language menu choices. Selecting French translated the launcher, and Auto returned it to English.
+The menu now also offers Bahasa Indonesia. Common filter-bar, table, and data-grid labels have
+catalogs and still need a desktop language pass.
+Other screens and remaining grid notices still fall back to English. In a later native Windows pass, Connection ▸
+Import Connection opened the Import Connections file picker; it was canceled without selecting a
+file. TablePlus's import/export dialog details were not read at runtime: its update dialog blocked
+synthetic clicks, and opening a connection was not attempted. Sync Database is available from File and the
+command palette. Tools ▸ Search in Database… now exists (no default key). Tabler's Navigate menu holds
+more items than TablePlus's two. TablePlus context menu items and its full import/export dialogs still
+need paired runtime reads.
+
+- File ▸ Open (⌘O) reuses an empty, clean query tab for the file instead of always opening a new tab (TablePlus: always a new tab). Kept on purpose: it avoids a stray empty tab.
+
+## Removed in the Windows 27.2 alignment (not regressions)
+
+The working-tree rework follows the TablePlus Windows 27.2 menus recorded in
+`docs/research/tableplus-functional-spec.md`. These Tabler extras are gone on purpose:
+
+- Tab menu: Keep Open and Duplicate Tab (TablePlus lists New Tab, Close Tab, Close other Tabs, Close Tabs to the Right, Close all Tabs, Rename Tab).
+- Grid menu: the Copy as… popup with HTML and Raw formats (Copy Rows As lists Plain Text, JSON, Markdown Table, TSV, TSV with Header, CSV, CSV with Header, INSERT Statement) and the per-row Discard item (discard is in the toolbar and the Edit menu).
+- Export dialog: the HTML format is not offered; "Only visible columns" and "Columns in grid order" are no longer choices (the grid's shown columns and order are always used).
+
+If a user misses one of these, bring it back as an addition, not as a change to the TablePlus-shaped menu.
+
+## Context menus compared at runtime (2026-12-02)
+
+Tabler (mock mode, Windows, Chromium) against the stored TablePlus Windows 27.2 screenshots
+(`tableplus-windows-2026-11-06-transfer/screenshots/01, 02, 14, 17`). Same items, same order, same
+shortcuts; Tabler adds a trailing Plugins entry.
+
+- Grid cell menu: Quick Look Editor (Ctrl+Enter), Set Value ▸, Refresh (Ctrl+Alt+R), Paste (Ctrl+V),
+  Paste to Selected Cells (Ctrl+Shift+V), Add row (Ctrl+I), Duplicate (Ctrl+D), Copy Rows (Ctrl+C),
+  Copy Rows As ▸, Copy Selected Cells (Ctrl+Shift+C), Copy Selected Cells As ▸, Copy All Column Values,
+  Quick Filter ▸, Import ▸, Export current page…, Delete Rows (Delete).
+- Sidebar table menu: Open in new tab, Open structure, Item overview, Show diagram, Copy name,
+  Pin to top, Export ▸, Import ▸, New ▸, Copy Script As ▸, Clone…, Truncate…, Delete….
+- Export ▸: Export Tables… (Ctrl+Shift+E), Export this Table with Column Selection…. Import ▸: From CSV…,
+  From JSON…, From SQL dump….
+
+Not compared at runtime: the export and import dialogs (screenshots 03-13, 18), the submenus Set Value,
+Copy Rows As, Quick Filter, New and Copy Script As, and TablePlus with a connection open (synthetic input
+into TablePlus is refused here).
+
+### Submenus and the Export dialog (runtime, 2026-12-02)
+
+- Copy Rows As ▸ and Copy Selected Cells As ▸ in Tabler list Plain Text, JSON, Markdown Table, TSV,
+  TSV with Header, CSV, CSV with Header, INSERT Statement, as in screenshot 16.
+- Set Value ▸ in Tabler: EMPTY, NULL (Ctrl+Shift+N), DEFAULT (Ctrl+Alt+D; disabled when the column has no
+  default). Quick Filter ▸ on a cell: `column = value` and `column ≠ value`. TablePlus's own submenu
+  contents were not captured, so only presence and Tabler's items are recorded.
+- Export Tables (Ctrl+Shift+E) in Tabler: table list with checkboxes and search, File name + Customize,
+  CSV / JSON / SQL / Excel tabs, CSV options Convert NULL to EMPTY (on), Convert line break to space,
+  Put field names in the first row (on), Delimiter, Quote ("Quote if needed"), Line break (\n). This is
+  the same set as screenshot 03. Layout differs on purpose: file name on top, Export… with
+  Ctrl+Enter, row counts and an "Export Single Table…" link.
+- Not compared: JSON / SQL / Excel option panes (screenshots 05-07), file-name customization (08),
+  column selection (10-11), query-result export (12-13), current-page export (15), the import
+  file pickers and wizards (17-18).
+
+### Export dialog panes, compared at runtime (2026-12-02)
+
+Against screenshots 05-08, 10, 12 and 15 of the Windows 27.2 transfer set.
+
+- JSON: TablePlus has no options. Tabler adds Layout (Array / NDJSON), Pretty print and Encoding.
+- Excel: TablePlus has no options. Tabler adds One file / One file per table (one workbook with a sheet per
+  table) and "Put field names in the first row".
+- CSV: same options as TablePlus plus Encoding.
+- Customize file name: same patterns (connection name, database name, schema name, table name, tag, year,
+  month, month pretty, day, hour, minute, second, `-`/`_`, `/`, space).
+- Export Single Table… / Export result / Export current page…: file name, Customize, "Select fields to
+  export (separate by , and without space)", format tabs and options, as in screenshots 10, 12 and 15.
+- SQL: TablePlus lists Structure / Drop / Data checkboxes per table (screenshot 06). Closed: the table tree
+  of Export Tables now has the same three columns for a ticked table (the options on the right set every
+  table). `ExportTablesRequest.tableScripts` carries one `TableScriptFlags` per table; `script_layout`
+  (`export/structure.rs`) drops, creates and loads rows per table. Covered by
+  `sql_script_follows_per_table_choices` and `options.test.ts`; checked in the mock UI, not against a
+  real server.
+- Not compared: the query-result dialog in a SQL tab (only the single-table dialog was opened), the import
+  wizards beyond the Import ▸ submenu, and the native file pickers.
+
+### Import flows verified at runtime (Windows, 2026-12-04)
+
+Used a disposable local SQLite file and fixtures under `src-tauri/target`; no saved production connection
+was opened or changed.
+
+- CSV (54 B): preview recognized the header and matched all three columns by name and order. Two rows
+  imported with a comma inside the Unicode name, a doubled quote in the text field, and an unquoted empty
+  field represented as `NULL`.
+- JSON (48 B): preview read an array of two objects, mapped both keys to the matching table columns, and
+  imported both rows. The wizard showed UTF-8 and documented that null or missing keys become `NULL`.
+- SQL dump (139 B): Auto Detect selected UTF-8 and previewed both statements. Import created `sql_probe` and
+  inserted two rows, including the apostrophe value `it's fine`; the table readback showed both rows.
+- TablePlus's stored transfer evidence covers its import submenu and a JSON file picker, but not the
+  post-file import wizards. Wizard parity therefore still needs a paired TablePlus runtime session.
+
+### Export flows verified at runtime (Windows, 2026-12-04)
+
+Using the same disposable SQLite connection, each output was saved under `src-tauri/target` and the
+completion dialog reported the exported row count.
+
+- JSON: exported `csv_probe` as a 139 B array with two rows; readback preserved Unicode, commas,
+  escaped quotes, and `null`.
+- SQL: exported the two `sql_probe` rows as an 85 B script; readback showed correctly quoted identifiers
+  and escaped the apostrophe in `it's fine`.
+- Excel: exported `sql_probe` to XLSX; the completion dialog reported two rows and 2.3 KB. Readback
+  confirmed the `id` / `note` headers and both source rows in the worksheet.
+- CSV page export of the 61-row, 16-field fixture is recorded in the Windows pass above. TablePlus's
+  corresponding export dialogs have not been compared in a paired runtime pass.
+
+### Gzip SQL export verified at runtime (Windows, 2026-12-05)
+
+Using the disposable `TABLER SAMPLE` SQLite fixture, exported the `users` table with table content
+included to `src-tauri/target/tabler-users-gzip-20261205.sql.gz`. The completion dialog reported 61 rows,
+3.3 KB, and 9 ms. The saved file has the Gzip `1F-8B` signature; decompression produced a SQL INSERT
+with 61 rows, from ID 1 through ID 61. No database data was changed.
+
+### Query-result export verified at runtime (Windows, 2026-12-05)
+
+Ran the read-only query `SELECT id, email, role FROM users ORDER BY id LIMIT 5;` on the disposable
+`TABLER SAMPLE` SQLite fixture, then used the result grid's Export result action to save
+`src-tauri/target/tabler-query-result-20261205.csv`. The completion dialog reported five rows,
+143 B, and 7 ms. CSV readback confirmed the `id`, `email`, and `role` columns and IDs 1 through 5.
+No database data was changed.
+
+### Multi-table CSV export verified at runtime (Windows, 2026-12-05)
+
+Selected `posts`, `tags`, and `users` in the multi-table export dialog and saved the three CSV files
+to `src-tauri/target` using the default `{table}` name pattern. The completion dialog reported three
+tables, 276 rows, 74.1 KB, and 21 ms. Readback confirmed `posts.csv` (200 rows), `tags.csv` (15),
+and `users.csv` (61), with headers preserved. No database data was changed.
+
+### Multi-table JSON, SQL and Excel export verified at runtime (Windows, 2026-12-10)
+
+Two selected SQLite tables were exported as separate JSON and SQL files. Parsing JSON and replaying
+the scripts into separate SQLite databases reproduced the source rows. Excel produced one workbook
+with two worksheets and, in per-table mode, two workbooks with one worksheet each. Independent
+OOXML inspection verified typed values. An unselected table stayed out of every export.
+
+With two isolated PostgreSQL 18.4 databases selected, the Excel option changed to **One file per
+database** and preserved the selected grouping. The controls remained usable at 768 px and at a
+simulated 644 px viewport. Export produced two workbooks with the correct source values. The native
+renderer and export backend handled the work. Destination dialogs used controlled replies for
+Cancel and retry while the Windows desktop session was disconnected. See the [Windows export QA](research/windows-dialog-real-qa-matrix.md#ekspor-banyak-tabel-dan-database-2026-12-10).
+
+## Decisions settled by the recorded evidence (2026-12-02)
+
+- F2 / Rename in the sidebar: gone on purpose. The spec records that rename is not a sidebar shortcut or
+  menu action in TablePlus (functional-spec line 309): a table is renamed through Structure's Name field.
+- Copy as…: Tabler lists the eight formats of screenshot 16 (no HTML or Raw).
+- Import: TablePlus evidence covers the Import ▸ submenu (From CSV…, From JSON…, From SQL dump…) and the
+  JSON Open dialog filtered to `*.json` (flow-log §6, screenshots 17-18). Tabler's three import flows now
+  have Windows runtime evidence above, including preview, mapping, options and results. TablePlus's
+  post-file wizard behavior remains undocumented, so a paired runtime session is still needed to compare
+  those details.
+
+Per-table SQL script choices also run against the real SQLite driver in
+`src-tauri/tests/export_per_table_sqlite.rs` (a scratch file; the script is loaded back into SQLite and
+the row counts checked). PostgreSQL and MySQL were not exercised: their servers are not on this machine.
+
+## Checks against a real PostgreSQL (2026-12-03)
+
+Run against a scratch PostgreSQL 17.6 (official binaries, port 54399, removed afterwards) with
+`TABLER_TEST_PG_URL=postgres://user:pass@host:port/db cargo test --test <name>`; each test skips with a notice
+when the variable is unset.
+
+- `search_path_pg.rs`: a selected schema applied as `SET search_path` resolves an unqualified name, the
+  profile's own path still resolves behind it, and the restore puts the session's path back. Passed.
+- `cancel_pg.rs`: Stop on a running `pg_sleep(60)` (editor run and cancellable execute) ends with `Cancelled`
+  and the same session answers the next statement. Passed.
+- `export_per_table_pg.rs`: per-table Structure / Drop / Data choices on a real catalog with a foreign key.
+  Passed. The existing PostgreSQL tests (`fix_export_ddl`, `ddl_postgres`, `struct2`) also pass.
+
+## Checks against a real MySQL (2026-12-03)
+
+Run against a scratch MySQL 8.4.6 (official zip, port 33399, seeded from `dev/seed/mysql`, removed afterwards)
+with `TABLER_TEST_MYSQL_URL=mysql://user:pass@host:port/db cargo test --test <name>`.
+
+- `cancel_mysql.rs`: Stop on a long read (KILL QUERY) ends with `Cancelled` and the session answers the next
+  statement. Note: MySQL answers a killed `SLEEP()` with a plain 1, not an error, so the test uses a heavy read.
+- `export_per_table_mysql.rs`: per-table Structure / Drop / Data choices on a real catalog with a foreign key.
+- `switch_failure_mysql.rs`: a session on a database that cannot be opened is refused and the session in use
+  stays on its own database (the backend opens the new session before replacing the old one).
+- The existing MySQL tests also pass: `ddl_mysql` (11), `fix_export_ddl`, `export` (22, incl. 100 000 rows and
+  cancel), `commit3`, `admin`, `diagram`, `backup`.
+
+Still not exercised: other servers (Greenplum, Redshift, CockroachDB, SQL Server and the rest), the frontend half
+of a failed switch on a real server (only the mock), and cancel on drivers other than SQLite, PostgreSQL and
+MySQL (best effort).

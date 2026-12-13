@@ -15,6 +15,8 @@ export interface LargeFileRequest {
   /** Size on disk. */
   bytes: number;
   compressed: boolean;
+  /** When a bounded read found more text than the editor normally opens at once. */
+  expandedBeyond?: number;
   /** "Import as SQL Dump…" needs a connection to import into. */
   canImport: boolean;
   resolve: (choice: LargeFileChoice) => void;
@@ -36,9 +38,9 @@ export function askLargeFile(info: Omit<LargeFileRequest, "resolve">): Promise<L
 }
 
 /** Answers the open question (no-op without one). */
-export function answerLargeFile(choice: LargeFileChoice): void {
+export function answerLargeFile(choice: LargeFileChoice, expected?: LargeFileRequest): void {
   const request = useLargeFileStore.getState().request;
-  if (!request) return;
+  if (!request || (expected !== undefined && request !== expected)) return;
   useLargeFileStore.setState({ request: null });
   request.resolve(choice);
 }

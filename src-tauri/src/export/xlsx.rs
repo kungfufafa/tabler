@@ -2,13 +2,14 @@
 //! deflated and followed by a data descriptor, so nothing seeks), with one worksheet per table.
 //!
 //! Text cells are inline strings (`t="inlineStr"`), so nothing is kept per value: a shared string
-//! table would have to hold every distinct string until the end. Numbers that a spreadsheet can
-//! hold exactly (integers, finite floats, decimals of at most 15 significant digits) are number
-//! cells; big integers and longer decimals stay text so no digit is lost. Booleans are boolean
-//! cells; dates and times are their database text. The header row is bold and frozen.
+//! table would have to hold every distinct string until the end. Floats within the worksheet's
+//! range and exact numbers within its range and 15-digit precision are number cells. Other
+//! numbers use text to preserve their value. Booleans are boolean cells; dates and times are
+//! their database text. The header row is bold and frozen.
 //!
 //! Limits (Excel's): 1,048,576 rows and 16,384 columns per sheet, 32,767 characters per cell
-//! (longer text is cut), 31 characters per sheet name. No Zip64: a workbook over 4 GB fails.
+//! (longer text is cut, and an exact number that exceeds the limit causes an error), 31 characters
+//! per sheet name. No Zip64: a workbook over 4 GB fails.
 
 use std::io::{self, Write};
 use std::sync::LazyLock;
@@ -28,6 +29,7 @@ pub const MAX_COLUMNS: usize = 16_384;
 /// Characters per cell; longer text is cut to this.
 pub const MAX_CELL_CHARS: usize = 32_767;
 const MAX_SHEET_NAME: usize = 31;
+const EXCEL_SIGNIFICANT_DIGITS: u32 = 15;
 /// Compressed bytes buffered before they go to the output.
 const DRAIN_AT: usize = 64 * 1024;
 
@@ -279,15 +281,32 @@ static NUMERIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$").expect("valid numeric regex")
 });
 
-/// Whether a decimal's text is a number a spreadsheet (a double) holds without losing a digit.
-fn exact_in_double(s: &str) -> bool {
+fn excel_number_in_range(number: f64) -> bool {
+    // Excel worksheets support normal doubles and zero. Subnormal doubles can become zero.
+    number.is_normal() || number == 0.0
+}
+
+fn integer_fits_excel(number: i64) -> bool {
+    const LIMIT: u64 = 10_u64.pow(EXCEL_SIGNIFICANT_DIGITS);
+    let mut magnitude = number.unsigned_abs();
+    while magnitude >= LIMIT && magnitude.is_multiple_of(10) {
+        magnitude /= 10;
+    }
+    magnitude < LIMIT
+}
+
+/// Exact decimal text fits a numeric cell only when the value is within Excel's range and precision.
+fn decimal_fits_excel(s: &str) -> bool {
     if !NUMERIC.is_match(s) {
         return false;
     }
     let mantissa = s.split(['e', 'E']).next().unwrap_or(s);
     let digits = mantissa.trim_start_matches(['+', '-']).replace('.', "");
     let significant = digits.trim_start_matches('0').trim_end_matches('0').len();
-    significant <= 15
+    significant <= EXCEL_SIGNIFICANT_DIGITS as usize
+        && s.parse::<f64>().is_ok_and(|number| {
+            excel_number_in_range(number) && (number != 0.0 || significant == 0)
+        })
 }
 
 /// A sheet name Excel accepts, unique (case-insensitively) among `taken`.
@@ -456,23 +475,31 @@ impl<W: Write> XlsxWriter<W> {
                         u8::from(*b)
                     ));
                 }
-                Value::Int(n) => line.push_str(&format!("<c r=\"{at}\"{style}><v>{n}</v></c>")),
-                Value::Float(f) if f.is_finite() => line.push_str(&format!(
+                Value::Int(n) if integer_fits_excel(*n) => {
+                    line.push_str(&format!("<c r=\"{at}\"{style}><v>{n}</v></c>"));
+                }
+                Value::Float(f) if excel_number_in_range(*f) => line.push_str(&format!(
                     "<c r=\"{at}\"{style}><v>{}</v></c>",
                     float_text(*f)
                 )),
-                Value::Decimal(s) if exact_in_double(s) => {
+                Value::Decimal(s) if decimal_fits_excel(s) => {
                     line.push_str(&format!("<c r=\"{at}\"{style}><v>{s}</v></c>"));
                 }
                 other => {
                     let text = match other {
-                        Value::Float(f) => f.to_string(),
+                        Value::Float(f) => float_text(*f),
                         _ => other.as_text().unwrap_or_default(),
                     };
+                    let too_long = text.chars().count() > MAX_CELL_CHARS;
+                    if too_long && matches!(other, Value::Decimal(_) | Value::BigInt(_)) {
+                        return Err(AppError::Unsupported(
+                            "an exact number exceeds Excel's 32,767-character cell limit; export as CSV or JSON to preserve it".into(),
+                        ));
+                    }
                     line.push_str(&format!(
                         "<c r=\"{at}\"{style} t=\"inlineStr\"><is><t xml:space=\"preserve\">"
                     ));
-                    if text.chars().count() > MAX_CELL_CHARS {
+                    if too_long {
                         let cut: String = text.chars().take(MAX_CELL_CHARS).collect();
                         xml_text(&cut, line);
                     } else {
@@ -753,6 +780,83 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn preserves_out_of_range_decimal_text_without_turning_zeros_into_text() {
+        let outside = [
+            "1e400".to_string(),
+            format!("1{}", "0".repeat(400)),
+            "1e-400".to_string(),
+            format!("0.{}1", "0".repeat(399)),
+            "1e-310".to_string(),
+        ];
+        let numeric = ["12.50", "-1.25e307", "1.25e-307", "0.000", "-0.000e-400"];
+        let rows = outside
+            .iter()
+            .map(String::as_str)
+            .chain(numeric)
+            .map(|decimal| vec![Value::Decimal(decimal.to_string())])
+            .collect();
+        let files = unzip(&workbook(&[("decimals", &["value"], rows)], false));
+        let sheet = text(&files, "xl/worksheets/sheet1.xml");
+
+        for (i, decimal) in numeric.iter().enumerate() {
+            let row = outside.len() + i + 1;
+            let cell = format!("<c r=\"A{row}\"><v>{decimal}</v></c>");
+            assert!(sheet.contains(&cell), "missing numeric cell {cell}");
+        }
+        let without_exact_text: Vec<_> = outside
+            .iter()
+            .enumerate()
+            .filter_map(|(i, decimal)| {
+                let row = i + 1;
+                let cell = format!(
+                    "<c r=\"A{row}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{decimal}</t></is></c>"
+                );
+                (!sheet.contains(&cell)).then_some(row)
+            })
+            .collect();
+        assert!(
+            without_exact_text.is_empty(),
+            "decimal rows without their original text: {without_exact_text:?}"
+        );
+    }
+
+    #[test]
+    fn preserves_integer_precision_and_subnormal_floats_as_text() {
+        let numeric = [
+            (Value::Float(1.5), "1.5"),
+            (Value::Float(f64::MIN_POSITIVE), "2.2250738585072014e-308"),
+            (Value::Float(f64::MAX), "1.7976931348623157e308"),
+            (Value::Int(1_234_567_890_123_450), "1234567890123450"),
+        ];
+        let exact_text = [
+            (Value::Float(1e-310), "1e-310"),
+            (Value::Float(-1e-310), "-1e-310"),
+            (Value::Int(9_007_199_254_740_991), "9007199254740991"),
+            (Value::Int(-9_007_199_254_740_991), "-9007199254740991"),
+        ];
+        let rows = numeric
+            .iter()
+            .chain(&exact_text)
+            .map(|(value, _)| vec![value.clone()])
+            .collect();
+        let files = unzip(&workbook(&[("numbers", &["value"], rows)], false));
+        let sheet = text(&files, "xl/worksheets/sheet1.xml");
+
+        for (i, (_, expected)) in numeric.iter().enumerate() {
+            let row = i + 1;
+            let cell = format!("<c r=\"A{row}\"><v>{expected}</v></c>");
+            assert!(sheet.contains(&cell), "missing numeric cell {cell}");
+        }
+        for (i, (_, expected)) in exact_text.iter().enumerate() {
+            let row = numeric.len() + i + 1;
+            let cell = format!(
+                "<c r=\"A{row}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{expected}</t></is></c>"
+            );
+            assert!(sheet.contains(&cell), "missing exact text cell {cell}");
+        }
+    }
+
+    #[test]
     fn one_sheet_per_table_with_unique_names() {
         let row = || vec![vec![Value::Int(1)]];
         let bytes = workbook(
@@ -797,11 +901,11 @@ pub(crate) mod tests {
         assert_eq!(column_letters(701), "ZZ");
         assert_eq!(column_letters(702), "AAA");
         assert_eq!(column_letters(MAX_COLUMNS - 1), "XFD");
-        assert!(exact_in_double("123456789012345"));
-        assert!(exact_in_double("-0.000123"));
-        assert!(exact_in_double("1.5e10"));
-        assert!(!exact_in_double("1234567890123456"));
-        assert!(!exact_in_double("Infinity"));
+        assert!(decimal_fits_excel("123456789012345"));
+        assert!(decimal_fits_excel("-0.000123"));
+        assert!(decimal_fits_excel("1.5e10"));
+        assert!(!decimal_fits_excel("1234567890123456"));
+        assert!(!decimal_fits_excel("Infinity"));
         assert_eq!(sheet_name("History", &[]), "History_");
         assert_eq!(sheet_name("'quoted'", &[]), "quoted");
         assert_eq!(sheet_name("", &[]), "Sheet");
@@ -826,5 +930,20 @@ pub(crate) mod tests {
         let files = unzip(&bytes);
         let sheet = text(&files, "xl/worksheets/sheet1.xml");
         assert_eq!(sheet.matches('é').count(), MAX_CELL_CHARS);
+    }
+
+    #[test]
+    fn refuses_decimal_text_that_cannot_fit_without_truncation() {
+        let mut writer = XlsxWriter::new(Vec::new(), false);
+        writer.begin(&["value".into()]).unwrap();
+        let decimal = Value::Decimal(format!("1{}", "0".repeat(MAX_CELL_CHARS)));
+
+        let Err(AppError::Unsupported(message)) = writer.write_row(&[decimal]) else {
+            panic!("an oversized exact decimal must fail rather than lose digits");
+        };
+        assert!(
+            message.contains("CSV") && message.contains("JSON"),
+            "{message}"
+        );
     }
 }

@@ -560,22 +560,26 @@ pub fn read(bytes: &[u8], password: Option<&str>) -> Result<ReadOutcome, AppErro
     })
 }
 
-/// The import preview: every connection of the file, with a note when its name is taken.
+/// The import preview: connection details, with any Bootstrap shell script omitted.
 pub fn preview(payload: &Payload, existing: &[ConnectionProfile]) -> Vec<ImportPreviewItem> {
     let names: HashSet<String> = existing.iter().map(|p| name_key(&p.name)).collect();
     payload
         .connections
         .iter()
-        .map(|c| ImportPreviewItem {
-            profile: c.profile.clone(),
-            duplicate_name: names.contains(&name_key(&c.profile.name)),
-            has_password: c.secrets.password.is_some(),
-            has_ssh_secrets: c.secrets.has_ssh(),
-            notes: payload
-                .notes
-                .get(&c.profile.id)
-                .cloned()
-                .unwrap_or_default(),
+        .map(|c| {
+            let mut profile = c.profile.clone();
+            let mut notes = payload.notes.get(&profile.id).cloned().unwrap_or_default();
+            if profile.options.bootstrap_script().is_some() {
+                notes.push("Bootstrap shell script omitted from the imported profile.".into());
+            }
+            profile.options.bootstrap_script = None;
+            ImportPreviewItem {
+                profile,
+                duplicate_name: names.contains(&name_key(&c.profile.name)),
+                has_password: c.secrets.password.is_some(),
+                has_ssh_secrets: c.secrets.has_ssh(),
+                notes,
+            }
         })
         .collect()
 }
@@ -974,6 +978,35 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(items[0].duplicate_name && items[0].has_password && items[0].has_ssh_secrets);
         assert!(!items[1].duplicate_name && !items[1].has_password && !items[1].has_ssh_secrets);
+    }
+
+    #[test]
+    fn preview_omits_bootstrap_shell_script_without_changing_the_file() {
+        let mut p = payload();
+        let script = "echo local bootstrap";
+        p.connections[0].profile.options.bootstrap_script = Some(script.into());
+        let first_id = p.connections[0].profile.id;
+        p.notes.insert(first_id, vec!["Keep this note".into()]);
+
+        let items = preview(&p, &[]);
+        assert_eq!(items[0].profile.options.bootstrap_script, None);
+        assert_eq!(
+            items[0].profile.options.startup_sql.as_deref(),
+            Some("SET search_path = app")
+        );
+        assert_eq!(
+            items[0].notes,
+            [
+                "Keep this note",
+                "Bootstrap shell script omitted from the imported profile."
+            ]
+        );
+        assert!(items[1].notes.is_empty());
+        assert_eq!(
+            p.connections[0].profile.options.bootstrap_script.as_deref(),
+            Some(script)
+        );
+        assert_eq!(p.notes[&first_id], ["Keep this note"]);
     }
 
     #[test]

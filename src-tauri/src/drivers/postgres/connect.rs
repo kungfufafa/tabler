@@ -1,6 +1,7 @@
 //! Connection setup: `tokio_postgres::Config` from a profile, TLS (rustls), the deadpool worker
 //! pool, the dedicated editor client and per-connection session initialisation.
 
+use std::future::{pending, poll_fn};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,6 +15,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ConfigBuilder, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot};
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{Client, Config, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -573,13 +575,50 @@ async fn connect_once(
 /// `editor::NoticeHub`: the running statement forwards them as they arrive).
 pub type NoticeBuffer = Arc<super::editor::NoticeHub>;
 
+const STANDARD_STRINGS: &str = "standard_conforming_strings";
+
+/// Reads the exact editor connection's reported mode after preceding queries have made it
+/// through ReadyForQuery. PostgreSQL reports a changed mode before that message. The reply
+/// comes from the socket task so a client woken by ReadyForQuery never sees an older cache.
+pub(super) struct DumpStringMode(mpsc::Sender<oneshot::Sender<bool>>);
+
+impl DumpStringMode {
+    pub(super) async fn require_standard(&self) -> Result<(), AppError> {
+        let (reply, result) = oneshot::channel();
+        self.0
+            .send(reply)
+            .await
+            .map_err(|_| AppError::NotConnected)?;
+        if result.await.map_err(|_| AppError::NotConnected)? {
+            Ok(())
+        } else {
+            Err(AppError::SqlDumpSessionStringMode)
+        }
+    }
+}
+
+/// Structured extra settings run through set_config during bootstrap. Refuse an explicit
+/// nonstandard mode before any of the profile's startup commands can run.
+pub(super) fn check_dump_profile_mode(options: &ProfileOptions) -> Result<(), AppError> {
+    if extra_params(options)?.settings.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case(STANDARD_STRINGS)
+            && !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "on" | "true" | "yes" | "1"
+            )
+    }) {
+        return Err(AppError::SqlDumpSessionStringMode);
+    }
+    Ok(())
+}
+
 /// Spawns the connection task; `lost` flips to `true` once it ends (error or orderly close).
 /// Notices are collected into the returned buffer. The abort handle ends the task (and closes
 /// the socket) without waiting for the client.
 fn spawn_connection(
     mut connection: EditorConnection,
+    mut mode_requests: Option<mpsc::Receiver<oneshot::Sender<bool>>>,
 ) -> (Arc<AtomicBool>, tokio::task::AbortHandle, NoticeBuffer) {
-    use futures::StreamExt as _;
     let lost = Arc::new(AtomicBool::new(false));
     let notices = NoticeBuffer::default();
     let flag = lost.clone();
@@ -593,9 +632,20 @@ fn spawn_connection(
     }
     let task = tokio::spawn(async move {
         let _lost = LostOnDrop(flag);
-        let mut messages = futures::stream::poll_fn(move |cx| connection.poll_message(cx));
         loop {
-            match messages.next().await {
+            let message = tokio::select! {
+                message = poll_fn(|cx| connection.poll_message(cx)) => message,
+                Some(reply) = async {
+                    match mode_requests.as_mut() {
+                        Some(requests) => requests.recv().await,
+                        None => pending().await,
+                    }
+                } => {
+                    let _ = reply.send(connection.parameter(STANDARD_STRINGS) == Some("on"));
+                    continue;
+                }
+            };
+            match message {
                 Some(Ok(tokio_postgres::AsyncMessage::Notice(notice))) => buffer.push(&notice),
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
@@ -621,6 +671,7 @@ pub struct Editor {
     pub notices: NoticeBuffer,
     /// The `server_version` the server reported at startup.
     pub server_version: Option<String>,
+    pub(super) dump_string_mode: Option<DumpStringMode>,
 }
 
 /// Opens the dedicated editor client; the caller runs the session init on it. With `prefer`, a
@@ -630,6 +681,7 @@ pub async fn open_editor(
     tls: &PgTls,
     timeout: Duration,
     prefer: bool,
+    for_sql_dump: bool,
 ) -> Result<Editor, AppError> {
     let (client, connection) = match connect_once(&mut config, tls, timeout).await {
         Ok(pair) => pair,
@@ -643,7 +695,16 @@ pub async fn open_editor(
         Err(e) => return Err(e.into()),
     };
     let server_version = connection.parameter("server_version").map(str::to_string);
-    let (lost, task, notices) = spawn_connection(connection);
+    let (dump_string_mode, mode_requests) = if for_sql_dump {
+        if connection.parameter(STANDARD_STRINGS) != Some("on") {
+            return Err(AppError::SqlDumpSessionStringMode);
+        }
+        let (sender, requests) = mpsc::channel(1);
+        (Some(DumpStringMode(sender)), Some(requests))
+    } else {
+        (None, None)
+    };
+    let (lost, task, notices) = spawn_connection(connection, mode_requests);
     Ok(Editor {
         config,
         client,
@@ -651,6 +712,7 @@ pub async fn open_editor(
         task,
         notices,
         server_version,
+        dump_string_mode,
     })
 }
 

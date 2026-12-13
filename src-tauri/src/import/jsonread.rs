@@ -178,27 +178,37 @@ impl<R: BufRead> JsonObjects<R> {
     fn read_object(&mut self) -> Result<JsonObject, AppError> {
         let line = self.capture()?;
         self.count += 1;
-        if let Err(e) = serde_json::from_slice::<serde::de::IgnoredAny>(&self.buf) {
-            return Err(AppError::InvalidInput(format!(
+        let entries = object_entries(&self.buf).map_err(|e| {
+            AppError::InvalidInput(format!(
                 "item {} (line {line}) is not valid JSON: {e}",
                 self.count
-            )));
-        }
-        Ok(JsonObject {
-            line,
-            entries: object_entries(&self.buf),
-        })
+            ))
+        })?;
+        Ok(JsonObject { line, entries })
+    }
+
+    /// A bounded preview can check whether another object follows without parsing its values.
+    pub(super) fn has_more_after_sample(mut self) -> Result<bool, AppError> {
+        self.advance_to_object()
     }
 
     /// The next object; `None` at the end of the file.
     pub fn next_object(&mut self) -> Result<Option<JsonObject>, AppError> {
+        if self.advance_to_object()? {
+            self.read_object().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn advance_to_object(&mut self) -> Result<bool, AppError> {
         loop {
             match self.state {
-                State::Done => return Ok(None),
+                State::Done => return Ok(false),
                 State::Start => match self.skip_ws()? {
                     None => {
                         self.state = State::Done;
-                        return Ok(None);
+                        return Ok(false);
                     }
                     Some(b'[') => {
                         self.bump();
@@ -245,11 +255,11 @@ impl<R: BufRead> JsonObjects<R> {
                                     self.line
                                 )));
                             }
-                            return Ok(None);
+                            return Ok(false);
                         }
                         Some(b'{') => {
                             self.state = State::Array { first: false };
-                            return self.read_object().map(Some);
+                            return Ok(true);
                         }
                         Some(b) => return Err(self.not_an_object(b)),
                         None => {
@@ -262,9 +272,9 @@ impl<R: BufRead> JsonObjects<R> {
                 State::Lines => match self.skip_ws()? {
                     None => {
                         self.state = State::Done;
-                        return Ok(None);
+                        return Ok(false);
                     }
-                    Some(b'{') => return self.read_object().map(Some),
+                    Some(b'{') => return Ok(true),
                     Some(b) => return Err(self.not_an_object(b)),
                 },
             }
@@ -339,11 +349,11 @@ fn minified(raw: &[u8]) -> String {
 }
 
 /// The value starting at `i`: its end and its text (`None` for null).
-fn value_at(b: &[u8], i: usize) -> (usize, Option<String>) {
-    match b.get(i) {
+fn value_at(b: &[u8], i: usize) -> serde_json::Result<(usize, Option<String>)> {
+    let value = match b.get(i) {
         Some(b'"') => {
             let end = string_end(b, i);
-            let text = serde_json::from_slice::<String>(&b[i..end]).unwrap_or_default();
+            let text = serde_json::from_slice::<String>(&b[i..end])?;
             (end, Some(text))
         }
         Some(b'{' | b'[') => {
@@ -360,11 +370,13 @@ fn value_at(b: &[u8], i: usize) -> (usize, Option<String>) {
             }
         }
         None => (b.len(), None),
-    }
+    };
+    Ok(value)
 }
 
-/// The top-level keys and values of the object `b` (valid JSON starting with `{`).
-pub fn object_entries(b: &[u8]) -> Vec<(String, Option<String>)> {
+/// The top-level keys and values of a JSON object beginning with `{`.
+fn object_entries(b: &[u8]) -> serde_json::Result<Vec<(String, Option<String>)>> {
+    serde_json::from_slice::<serde::de::IgnoredAny>(b)?;
     let mut out: Vec<(String, Option<String>)> = Vec::new();
     let mut i = 1;
     while i < b.len() {
@@ -379,20 +391,20 @@ pub fn object_entries(b: &[u8]) -> Vec<(String, Option<String>)> {
             Some(_) => break,
         }
         let key_end = string_end(b, i);
-        let key = serde_json::from_slice::<String>(&b[i..key_end]).unwrap_or_default();
+        let key = serde_json::from_slice::<String>(&b[i..key_end])?;
         i = skip_ws(b, key_end);
         if b.get(i) != Some(&b':') {
             break;
         }
         i = skip_ws(b, i + 1);
-        let (end, value) = value_at(b, i);
+        let (end, value) = value_at(b, i)?;
         match out.iter_mut().find(|(k, _)| *k == key) {
             Some(entry) => entry.1 = value,
             None => out.push((key, value)),
         }
         i = end;
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -551,6 +563,24 @@ mod tests {
         assert_eq!(
             all[0].entries,
             vec![entry("a", Some("2")), entry("aé", Some("é\n"))]
+        );
+    }
+
+    #[test]
+    fn reports_undecodable_keys_and_values_without_losing_text() {
+        for invalid in [r#"{"name":"\uD800"}"#, r#"{"":"keep","\uDFFF":"replace"}"#] {
+            let text = format!("{{\"name\":\"valid\"}}\n{invalid}\n");
+            let error = objects(&text).unwrap_err().to_string();
+            assert!(
+                error.contains("item 2 (line 2) is not valid JSON"),
+                "{error}"
+            );
+        }
+
+        let all = objects(r#"[{"":"","\uD83D\uDE00":"\uD83D\uDE80"}]"#).unwrap();
+        assert_eq!(
+            all[0].entries,
+            vec![entry("", Some("")), entry("😀", Some("🚀"))]
         );
     }
 

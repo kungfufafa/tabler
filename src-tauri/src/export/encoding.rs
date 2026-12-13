@@ -1,7 +1,8 @@
 //! The character encoding of a text export: the format writers produce UTF-8, which
 //! [`Encoded`] passes through (UTF-8), prefixes with a byte order mark (UTF-8 with BOM) or
 //! transcodes (UTF-16 LE with its BOM, Windows-1252, Latin-1) on the way to the file. Characters
-//! the encoding cannot represent are written as `?` and counted.
+//! the encoding cannot represent are escaped in JSON, or written as `?` and counted in other
+//! formats.
 
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -56,6 +57,7 @@ pub struct Encoded<W: Write> {
     /// Transcoded bytes of the current write (reused).
     buf: Vec<u8>,
     replaced: Arc<AtomicU64>,
+    escape_json: bool,
 }
 
 impl<W: Write> Encoded<W> {
@@ -68,7 +70,21 @@ impl<W: Write> Encoded<W> {
             carry: Vec::new(),
             buf: Vec::new(),
             replaced,
+            escape_json: false,
         }
+    }
+
+    /// Keep JSON strings lossless in single-byte encodings by escaping unsupported characters.
+    pub fn for_export(
+        inner: W,
+        format: &ExportFormat,
+        encoding: ExportEncoding,
+        replaced: Arc<AtomicU64>,
+    ) -> Self {
+        let mut writer = Self::new(inner, encoding, replaced);
+        // Non-ASCII characters in valid JSON appear only inside strings.
+        writer.escape_json = matches!(format, ExportFormat::Json { .. });
+        writer
     }
 
     fn write_bom(&mut self) -> io::Result<()> {
@@ -98,6 +114,13 @@ impl<W: Write> Encoded<W> {
             ExportEncoding::Windows1252 | ExportEncoding::Latin1 => {
                 match single_byte(self.encoding, c) {
                     Some(b) => self.buf.push(b),
+                    None if self.escape_json => {
+                        let mut units = [0u16; 2];
+                        for unit in c.encode_utf16(&mut units) {
+                            write!(&mut self.buf, "\\u{unit:04x}")
+                                .expect("writing to a Vec cannot fail");
+                        }
+                    }
                     None => {
                         self.buf.push(b'?');
                         self.replaced.fetch_add(1, Ordering::Relaxed);
@@ -242,6 +265,73 @@ mod tests {
         let (latin, n) = encode(ExportEncoding::Latin1, &[text]);
         assert_eq!(latin, b"Zo\xEB ? ?q? ?".to_vec());
         assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn legacy_json_round_trips_unrepresentable_keys_and_values() {
+        let row = r#"{"名":"Zoë 😀 €","姓":{"世界":"値","escaped":"\\u540d"},"?":"literal"}"#;
+        let expected: serde_json::Value = serde_json::from_str(row).unwrap();
+        for (encoding, decoding) in [
+            (ExportEncoding::Windows1252, TextEncoding::Windows1252),
+            (ExportEncoding::Latin1, TextEncoding::Latin1),
+        ] {
+            for ndjson in [false, true] {
+                let format = ExportFormat::Json {
+                    ndjson,
+                    pretty: false,
+                };
+                let replaced = Arc::new(AtomicU64::new(0));
+                let mut writer =
+                    Encoded::for_export(Vec::new(), &format, encoding, replaced.clone());
+                let input = if ndjson {
+                    format!("{row}\n")
+                } else {
+                    format!("[{row}]\n")
+                };
+                // Exercise the same encoder even when a write splits a Unicode character.
+                for part in input.as_bytes().chunks(1) {
+                    writer.write_all(part).unwrap();
+                }
+                let bytes = writer.finish().unwrap();
+                let decoded: String = bytes
+                    .iter()
+                    .map(|&b| single_byte_char(decoding, b))
+                    .collect();
+                let actual: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+                assert_eq!(
+                    if ndjson { &actual } else { &actual[0] },
+                    &expected,
+                    "encoding={encoding:?}, ndjson={ndjson}"
+                );
+                assert!(decoded.contains(r"\ud83d\ude00"));
+                assert!(bytes.contains(&0xEB)); // Latin-1 and Windows-1252 both hold ë.
+                if ndjson {
+                    assert_eq!(decoded.lines().count(), 1);
+                }
+                assert_eq!(replaced.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_csv_still_replaces_and_counts_unrepresentable_characters() {
+        let format: ExportFormat = serde_json::from_value(serde_json::json!({
+            "format": "csv",
+            "delimiter": ",",
+            "header": true,
+            "nullAs": "",
+        }))
+        .unwrap();
+        let replaced = Arc::new(AtomicU64::new(0));
+        let mut w = Encoded::for_export(
+            Vec::new(),
+            &format,
+            ExportEncoding::Windows1252,
+            replaced.clone(),
+        );
+        w.write_all("名,Zoë\n1,😀\n".as_bytes()).unwrap();
+        assert_eq!(w.finish().unwrap(), b"?,Zo\xEB\n1,?\n");
+        assert_eq!(replaced.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -39,6 +39,7 @@ export interface OverviewRequest {
 
 interface ObjectsState {
   dialog: ObjectDialogRequest | null;
+  /** Retained for the workspace tree's close/reset path; Item Overview itself opens a tab. */
   overview: OverviewRequest | null;
 }
 
@@ -50,6 +51,10 @@ export function openObjectDialog(request: ObjectDialogRequest): void {
 
 export function closeObjectDialog(): void {
   useObjectsStore.setState({ dialog: null });
+}
+
+export function closeItemOverview(): void {
+  useObjectsStore.setState({ overview: null });
 }
 
 /** The Item Overview's tool tab (`registerToolTab`, ItemOverview.tsx). */
@@ -75,10 +80,6 @@ export function overviewParams(raw: unknown): OverviewParams | null {
 export function openItemOverview(request: OverviewRequest): void {
   const params: OverviewParams = { schema: request.schema };
   openToolTab(request.connectionId, OVERVIEW_TOOL, params, { title: overviewTitle(params) });
-}
-
-export function closeItemOverview(): void {
-  useObjectsStore.setState({ overview: null });
 }
 
 export function routineRef(r: RoutineSummary): RoutineRef {

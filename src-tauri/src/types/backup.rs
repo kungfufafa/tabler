@@ -98,6 +98,16 @@ pub struct BackupTarget {
     pub live: bool,
 }
 
+/// The reviewed source of a Sync operation reserving its destination for Restore.
+#[derive(Debug, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SyncRestoreSource {
+    pub profile_id: Uuid,
+    pub database: String,
+    pub approved_connection_stamp: String,
+}
+
 /// What a restore file holds, from its first bytes (not its extension).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +133,10 @@ pub struct RestoreFileInfo {
     pub kind: RestoreFileKind,
     /// The file is gzip-compressed (it is decompressed into the binary's stdin).
     pub gzip: bool,
+    /// Full revision of the raw bytes read for an external Restore selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

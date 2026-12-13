@@ -67,6 +67,7 @@ pub async fn run_console_inner(
             index,
             sql: command.sql.clone(),
             span,
+            postgres_replay_path: None,
         });
         let started_at = now_rfc3339();
         let started = Instant::now();

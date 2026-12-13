@@ -339,7 +339,9 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
         ],
         returning: false,
     };
-    let result = apply_changes_on(&state, conn.id, failing).await.unwrap();
+    let result = apply_changes_on(&state, conn.id, failing, None)
+        .await
+        .unwrap();
     assert!(!result.success);
     assert!(result.results.iter().any(|r| r.error.is_some()));
     assert_eq!(count(&fake, "t WHERE v = 'z'"), 0);
@@ -357,7 +359,9 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
         }],
         returning: true,
     };
-    let result = apply_changes_on(&state, conn.id, insert).await.unwrap();
+    let result = apply_changes_on(&state, conn.id, insert, None)
+        .await
+        .unwrap();
     assert!(result.success, "{:?}", result.error);
     let returned = result.results[0].returned.as_ref().expect("the row back");
     assert_eq!(returned["id"], Value::Int(6));
@@ -375,7 +379,7 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
         returning: false,
     };
     assert!(
-        apply_changes_on(&state, conn.id, by_rowid)
+        apply_changes_on(&state, conn.id, by_rowid, None)
             .await
             .unwrap()
             .success
@@ -390,7 +394,9 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
         }],
         returning: false,
     };
-    let result = apply_changes_on(&state, conn.id, duplicate).await.unwrap();
+    let result = apply_changes_on(&state, conn.id, duplicate, None)
+        .await
+        .unwrap();
     assert!(result.success, "{:?}", result.error);
     assert_eq!(count(&fake, "nokey WHERE x = 'p'"), 1);
     // A row someone else deleted fails the guard, and the batch with it.
@@ -410,7 +416,7 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
         ],
         returning: false,
     };
-    let result = apply_changes_on(&state, conn.id, gone).await.unwrap();
+    let result = apply_changes_on(&state, conn.id, gone, None).await.unwrap();
     assert!(!result.success);
     let error = result.error.unwrap();
     assert!(
@@ -1064,6 +1070,7 @@ async fn hostile_names_and_values_are_quoted_or_bound() {
             ],
             returning: true,
         },
+        None,
     )
     .await
     .unwrap();

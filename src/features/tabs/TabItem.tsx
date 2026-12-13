@@ -10,20 +10,24 @@ import {
   ContextMenuShortcut,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
+import { hasCellDraft } from "@/features/datagrid/useDraftWork";
 import { pendingCount } from "@/features/staging/model";
+import { openNewQueryTab } from "@/features/editor/newTab";
+import { useSplitDraft } from "@/features/editor/split";
 import { useStructureStore } from "@/features/structure/store";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { useUiText } from "@/lib/i18n/messages";
 import type { ActionId } from "@/features/palette/actions";
 import { windowsChrome } from "@/lib/platform";
 import { accentColor } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useConnectionsStore } from "@/stores/connections";
-import { groupOf, isTableTab, useTabsStore, type Tab } from "@/stores/tabs";
+import { isTableTab, scopeTabs, useTabsStore, type Tab } from "@/stores/tabs";
 import { useTableTabsStore } from "@/stores/tableTabs";
-import { moveTabToNewWindow } from "./windowHandoff";
 import { startTabRename, stopTabRename, useTabRenameStore } from "./renameStore";
 import { tabIcon } from "./tabIcon";
+import { moveTabToNewWindow } from "./windowHandoff";
 
 function Shortcut({ id }: { id: ActionId }) {
   const keys = shortcutFor(id);
@@ -32,7 +36,7 @@ function Shortcut({ id }: { id: ActionId }) {
 
 /**
  * Staged row edits plus staged DDL ops of a table's tab (both views keep their work while the other
- * one shows), or 1 for a dirty query tab. Same rule as `unsavedCount`, from subscribed state.
+ * one shows), or the unsaved editor buffers of a query tab.
  */
 function useUnsaved(tab: Tab): number {
   const rows = useTableTabsStore((s) => {
@@ -41,85 +45,102 @@ function useUnsaved(tab: Tab): number {
     return slice ? pendingCount(slice.staging) : 0;
   });
   const ddl = useStructureStore((s) => (isTableTab(tab) ? (s.byTab[tab.id]?.ops.length ?? 0) : 0));
-  if (tab.kind === "query") return tab.dirty ? 1 : 0;
+  const splitDraft = useSplitDraft(tab.id);
+  if (tab.kind === "query") return Number(!!tab.dirty) + Number(splitDraft);
   return rows + ddl;
 }
 
-function TabMenu({ tab }: { tab: Tab }) {
-  // Close Others / to the Right act within the tab's workspace (its connection).
-  const count = useTabsStore(
-    (s) => s.tabs.filter((t) => t.connectionId === tab.connectionId).length,
+/**
+ * Whether a table tab's label carries its schema: another tab of the workspace shows a table of the
+ * same name from another schema, or the table is not in the schema the workspace is on. A renamed
+ * tab keeps the name it was given.
+ */
+function useShowSchema(tab: Tab): boolean {
+  const currentSchema = useConnectionsStore((s) => s.byId[tab.connectionId]?.currentSchema ?? null);
+  const clash = useTabsStore((s) =>
+    isTableTab(tab)
+      ? s.tabs.some(
+          (o) =>
+            o.id !== tab.id &&
+            o.connectionId === tab.connectionId &&
+            isTableTab(o) &&
+            o.table.name === tab.table.name &&
+            o.table.schema !== tab.table.schema,
+        )
+      : false,
   );
+  if (!isTableTab(tab) || !tab.table.schema || tab.title !== tab.table.name) return false;
+  return clash || (currentSchema !== null && tab.table.schema !== currentSchema);
+}
+
+function TabMenu({ tab }: { tab: Tab }) {
+  const t = useUiText();
+  // The context menu acts within the tab's workspace (its connection).
+  const switchingDatabase = useConnectionsStore((s) => s.byId[tab.connectionId]?.switchingDatabase);
+  const canReopen = useConnectionsStore(
+    (s) =>
+      s.byId[tab.connectionId]?.status === "connected" &&
+      !s.byId[tab.connectionId]?.switchingDatabase &&
+      !s.disconnecting.includes(tab.connectionId),
+  );
+  const hasClosed = useTabsStore((s) =>
+    s.closed.some((entry) => entry.connectionId === tab.connectionId),
+  );
+  // In a split workspace Close Others / to the Right act within the tab's own group.
+  const count = useTabsStore((s) => scopeTabs(s, tab.connectionId, tab).length);
   const isLast = useTabsStore((s) => {
-    const own = s.tabs.filter((t) => t.connectionId === tab.connectionId);
+    const own = scopeTabs(s, tab.connectionId, tab);
     return own[own.length - 1]?.id === tab.id;
   });
-  const canReopen = useTabsStore((s) => s.closed.length > 0);
-  // Split workspace: the tab's group, and whether the other group exists.
-  const group = useTabsStore((s) => groupOf(s.splits, tab));
-  const split = useTabsStore((s) => !!s.splits[tab.connectionId]);
   const store = useTabsStore.getState;
   return (
     <ContextMenuContent
       className="min-w-48"
-      // Rename Tab… edits the title in the tab: focus goes there, not back to the tab.
+      // Rename Tab changes focus to the text field, not back to the tab.
       onCloseAutoFocus={(e) => {
         if (useTabRenameStore.getState().renamingId === tab.id) e.preventDefault();
       }}
     >
-      {tab.kind !== "query" && tab.preview && (
-        <>
-          <ContextMenuItem onSelect={() => store().pin(tab.id)}>Keep Open</ContextMenuItem>
-          <ContextMenuSeparator />
-        </>
-      )}
-      <ContextMenuItem onSelect={() => startTabRename(tab.id)}>Rename Tab…</ContextMenuItem>
+      <ContextMenuItem
+        disabled={switchingDatabase}
+        onSelect={() => openNewQueryTab(tab.connectionId)}
+      >
+        New Tab
+        <Shortcut id="tab.new-query" />
+      </ContextMenuItem>
+      <ContextMenuItem onSelect={() => void moveTabToNewWindow(tab.id)}>
+        Move Tab to New Window
+      </ContextMenuItem>
       <ContextMenuSeparator />
       <ContextMenuItem onSelect={() => store().close(tab.id)}>
-        Close
+        Close Tab
         <Shortcut id="tab.close" />
       </ContextMenuItem>
       <ContextMenuItem disabled={count < 2} onSelect={() => store().closeOthers(tab.id)}>
-        Close Others
+        Close other Tabs
       </ContextMenuItem>
       <ContextMenuItem disabled={isLast} onSelect={() => store().closeToRight(tab.id)}>
         Close Tabs to the Right
       </ContextMenuItem>
-      <ContextMenuItem onSelect={() => store().closeAll()}>
-        Close All Tabs
-        <Shortcut id="tab.close-all" />
+      <ContextMenuItem onSelect={() => store().closeAll(tab.connectionId)}>
+        Close all Tabs
       </ContextMenuItem>
-      <ContextMenuSeparator />
-      {/* A table tab's copy starts with its filters, sort and column layout (not its staged edits). */}
-      {(tab.kind === "query" || isTableTab(tab)) && (
-        <ContextMenuItem onSelect={() => store().duplicate(tab.id)}>Duplicate Tab</ContextMenuItem>
-      )}
-      <ContextMenuItem disabled={!canReopen} onSelect={() => store().reopenClosed()}>
-        Reopen Closed Tab
-        <Shortcut id="tab.reopen" />
-      </ContextMenuItem>
-      <ContextMenuSeparator />
-      <ContextMenuItem onSelect={() => store().splitRight(tab.id)}>
-        Split Right
-        <Shortcut id="workspace.split-right" />
-      </ContextMenuItem>
-      {split ? (
-        <ContextMenuItem onSelect={() => store().moveToGroup(tab.id, group === 0 ? 1 : 0)}>
-          {group === 0 ? "Move to Right Group" : "Move to Left Group"}
-        </ContextMenuItem>
-      ) : (
-        <ContextMenuItem disabled={count < 2} onSelect={() => store().moveToGroup(tab.id, 1)}>
-          Move to Right Group
+      {hasClosed && (
+        <ContextMenuItem
+          disabled={!canReopen}
+          onSelect={() => store().reopenClosed(tab.connectionId)}
+        >
+          {t("Reopen Closed Tab")}
+          <Shortcut id="tab.reopen-closed" />
         </ContextMenuItem>
       )}
-      <ContextMenuItem onSelect={() => void moveTabToNewWindow(tab.id)}>
-        Move Tab to New Window
-      </ContextMenuItem>
+      <ContextMenuSeparator />
+      <ContextMenuItem onSelect={() => startTabRename(tab.id)}>Rename Tab</ContextMenuItem>
     </ContextMenuContent>
   );
 }
 
-/** The tab's title as a text field (Rename Tab…): ↩ or leaving it renames, ⎋ keeps the name. */
+/** The tab's title as a text field (Rename Tab): ↩ or leaving it renames, ⎋ keeps the name. */
 function TitleInput({ tab }: { tab: Tab }) {
   const [value, setValue] = useState(tab.title);
   const ref = useRef<HTMLInputElement>(null);
@@ -135,8 +156,8 @@ function TitleInput({ tab }: { tab: Tab }) {
   const finish = (rename: boolean, refocus = false) => {
     if (done.current) return;
     done.current = true;
-    // Finished from the keyboard (F2, then Enter or Esc): keep the keyboard on the tab instead of
-    // dropping focus to the page when the field goes away.
+    // Finished with Enter or Esc: keep the keyboard on the tab instead of dropping focus to the
+    // page when the field goes away.
     if (refocus) ref.current?.closest<HTMLElement>("[role=tab]")?.focus();
     if (rename) useTabsStore.getState().rename(tab.id, value);
     stopTabRename();
@@ -180,7 +201,7 @@ export function TabItem({
   active: boolean;
   /** False in the group of a split workspace that does not have the focus. */
   groupFocused?: boolean;
-  onActivate: () => void;
+  onActivate: () => boolean;
   onClose: () => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
@@ -190,6 +211,7 @@ export function TabItem({
   const pin = useTabsStore((s) => s.pin);
   const renaming = useTabRenameStore((s) => s.renamingId === tab.id);
   const unsaved = useUnsaved(tab);
+  const showSchema = useShowSchema(tab);
   const Icon = tabIcon(tab);
   const subtitle = isTableTab(tab) ? (tab.table.schema ?? undefined) : undefined;
   const name = subtitle ? `${subtitle}.${tab.title}` : tab.title;
@@ -211,6 +233,9 @@ export function TabItem({
         if (e.button === 1) {
           e.preventDefault();
           onClose();
+        } else if (e.button === 0 && hasCellDraft(tab.id)) {
+          // Leave the editor focused until the click can open the close confirmation.
+          e.preventDefault();
         }
       }}
       onClick={(e) => {
@@ -274,7 +299,10 @@ export function TabItem({
               return;
             }
             if (e.button !== 0) return;
-            onActivate();
+            if (!onActivate()) {
+              e.preventDefault();
+              return;
+            }
             listeners?.onPointerDown?.(e);
           }}
           onMouseDown={(e) => {
@@ -284,6 +312,7 @@ export function TabItem({
           // turns into a text field to rename it.
           onDoubleClick={(e) => {
             if (e.target instanceof Element && e.target.closest("button")) return;
+            if (!active && !onActivate()) return;
             if (preview) pin(tab.id);
             else if (tab.kind === "query") startTabRename(tab.id);
           }}
@@ -331,7 +360,12 @@ export function TabItem({
             {renaming ? (
               <TitleInput tab={tab} />
             ) : (
-              <span className={cn("truncate", preview && "italic")}>{tab.title}</span>
+              <span className={cn("truncate", preview && "italic")}>
+                {showSchema && isTableTab(tab) && (
+                  <span className="opacity-60">{tab.table.schema}.</span>
+                )}
+                {tab.title}
+              </span>
             )}
           </span>
           {windowsChrome && closeButton}

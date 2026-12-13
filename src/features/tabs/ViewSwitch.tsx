@@ -1,3 +1,4 @@
+import { keepCellEditorFocused } from "@/features/datagrid/useDraftWork";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
@@ -61,6 +62,7 @@ export function ViewSwitch({
             aria-checked={checked}
             data-state={checked ? "on" : "off"}
             title={keys ? `${v.label} (${formatCombo(keys)})` : v.label}
+            onMouseDown={keepCellEditorFocused}
             onClick={() => setView(tabId, v.kind, v.section)}
             className={cn(
               // Inset focus ring: the group clips anything drawn outside a segment.

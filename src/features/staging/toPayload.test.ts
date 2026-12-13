@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { BrowsePage } from "@/lib/ipc";
 import { tableMetaFor } from "@/lib/ipc/mock/fixtures";
 import { deleteRows, emptyStaging, insertRow, setCell } from "./model";
-import { rowKeyFor, toStagedChanges } from "./toPayload";
+import {
+  rowKeyFor,
+  rowKeyHasTruncatedBytes,
+  toStagedChanges,
+  valueHasTruncatedBytes,
+} from "./toPayload";
 
 const meta = tableMetaFor("postgres", "public", "tags")!;
 const page: BrowsePage = {
@@ -62,7 +67,44 @@ describe("toStagedChanges", () => {
     });
   });
 
-  it("keyless rows skip blobs without shifting the other columns", () => {
+  it("keeps adjacent SQLite rowids outside the JavaScript safe range distinct through staging", () => {
+    const first = "9007199254740992";
+    const second = "9007199254740993";
+    const rowidPage: BrowsePage = {
+      ...page,
+      identity: "rowid",
+      pkColumns: [],
+      rowIds: [first, second],
+    };
+    const keys = new Map([
+      [`rid:${first}`, rowKeyFor(rowidPage, 0)],
+      [`rid:${second}`, rowKeyFor(rowidPage, 1)],
+    ]);
+    const stagedDelete = deleteRows(emptyStaging(), [
+      { rowKey: `rid:${first}`, original: rowidPage.rows[0] },
+    ]);
+    const staging = setCell(
+      stagedDelete,
+      `rid:${second}`,
+      1,
+      { t: "text", v: "updated" },
+      rowidPage.rows[1],
+    );
+
+    expect(toStagedChanges(staging, rowidPage.columns, (rowId) => keys.get(rowId) ?? null)).toEqual(
+      [
+        { op: "delete", rowId: `rid:${first}`, key: { kind: "rowid", value: first } },
+        {
+          op: "update",
+          rowId: `rid:${second}`,
+          key: { kind: "rowid", value: second },
+          changes: { name: { t: "text", v: "updated" } },
+        },
+      ],
+    );
+  });
+
+  it("distinguishes keyless rows by their original binary values", () => {
     const col = (name: string, kind: "int" | "bytes" | "text", ordinal: number) => ({
       ...meta.columns[0]!,
       name,
@@ -84,13 +126,40 @@ describe("toStagedChanges", () => {
           { t: "text", v: "three" },
           { t: "int", v: 4 },
         ],
+        [
+          { t: "int", v: 1 },
+          { t: "bytes", v: { base64: "AAI=", len: 2, truncated: false } },
+          { t: "text", v: "three" },
+          { t: "int", v: 4 },
+        ],
+        [{ t: "int", v: 1 }, { t: "null" }, { t: "text", v: "three" }, { t: "int", v: 4 }],
       ],
       pkColumns: [],
       identity: "none",
     };
     expect(rowKeyFor(keyless, 0)).toEqual({
       kind: "allColumns",
-      value: { a: { t: "int", v: 1 }, c: { t: "text", v: "three" }, d: { t: "int", v: 4 } },
+      value: {
+        a: { t: "int", v: 1 },
+        b: { t: "bytes", v: { base64: "AAE=", len: 2, truncated: false } },
+        c: { t: "text", v: "three" },
+        d: { t: "int", v: 4 },
+      },
     });
+    expect(rowKeyFor(keyless, 1)).toMatchObject({
+      value: { b: { t: "bytes", v: { base64: "AAI=", len: 2, truncated: false } } },
+    });
+    expect(rowKeyFor(keyless, 2)).toMatchObject({
+      value: { b: { t: "null" } },
+    });
+  });
+
+  it("recognizes truncated bytes in rows and nested values", () => {
+    const preview = { t: "bytes", v: { base64: "AA==", len: 70_000, truncated: true } } as const;
+    expect(valueHasTruncatedBytes({ t: "array", v: [{ t: "array", v: [preview] }] })).toBe(true);
+    expect(rowKeyHasTruncatedBytes({ kind: "pk", value: { id: preview } })).toBe(true);
+    expect(rowKeyHasTruncatedBytes({ kind: "allColumns", value: { data: preview } })).toBe(true);
+    expect(rowKeyHasTruncatedBytes({ kind: "rowid", value: 7 })).toBe(false);
+    expect(rowKeyHasTruncatedBytes(rowKeyFor(page, 0))).toBe(false);
   });
 });

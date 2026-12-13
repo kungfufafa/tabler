@@ -87,6 +87,50 @@ describe("the inspector", () => {
     render(<ElasticInspector connectionId="c" table={table} columns={[]} row={null} />);
     expect(screen.getByTestId("es-no-document")).toBeInTheDocument();
   });
+
+  it("keeps a draft with an unsampled field and explains why Stage is blocked", () => {
+    const onStage = vi.fn();
+    render(
+      <ElasticInspector connectionId="c" table={table} columns={[]} row={row} onStage={onStage} />,
+    );
+    const area = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Document" });
+    const edited = JSON.stringify({ ...JSON.parse(area.value), unsampled: "draft" });
+    fireEvent.change(area, { target: { value: edited } });
+    expect(screen.getByRole("alert")).toHaveTextContent('Field "unsampled"');
+    expect(screen.getByRole("button", { name: /^Stage/ })).toBeDisabled();
+    expect(area).toHaveValue(edited);
+    expect(onStage).not.toHaveBeenCalled();
+  });
+
+  it("edits the full array and refuses changes to a projected field", () => {
+    const onStage = vi.fn();
+    const hit: Record<string, Value> = {
+      ...row,
+      user: { t: "json", v: '[{"name":"Ada","role":"admin"},{"role":"worker"}]' },
+      "user.name": { t: "other", v: { ty: "esArrayProjection", text: '["Ada"]' } },
+    };
+    render(
+      <ElasticInspector connectionId="c" table={table} columns={[]} row={hit} onStage={onStage} />,
+    );
+    const area = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Document" });
+    const original = area.value;
+    expect(original).toContain('"user": [');
+    expect(original).not.toContain('"user.name"');
+
+    const projected = JSON.stringify({ ...JSON.parse(original), "user.name": "Bea" });
+    fireEvent.change(area, { target: { value: projected } });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      'Edit the complete array for field "user.name".',
+    );
+    expect(screen.getByRole("button", { name: /^Stage/ })).toBeDisabled();
+    expect(area).toHaveValue(projected);
+
+    fireEvent.change(area, { target: { value: original.replace('"Ada"', '"Bea"') } });
+    fireEvent.click(screen.getByRole("button", { name: /^Stage/ }));
+    expect(onStage).toHaveBeenCalledWith({
+      user: { t: "json", v: '[{"name":"Bea","role":"admin"},{"role":"worker"}]' },
+    });
+  });
 });
 
 describe("an index's menu", () => {

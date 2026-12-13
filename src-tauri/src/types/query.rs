@@ -148,6 +148,10 @@ pub struct RunOptions {
     /// Who started the run: a plugin's `context.execute` is `Plugin`, which a session may
     /// refuse more of (`DbSession::admit_plugin_run`).
     pub origin: RunOrigin,
+    /// The schema selected in the workspace. A PostgreSQL run resolves unqualified names against
+    /// it first (its `search_path` is set for the run and put back after); other dialects ignore
+    /// it. `None`: the session's own path.
+    pub schema: Option<String>,
 }
 
 /// Who started a `run_sql` call.
@@ -172,6 +176,7 @@ impl Default for RunOptions {
             explain: None,
             timeout_secs: 0,
             origin: RunOrigin::User,
+            schema: None,
         }
     }
 }
@@ -232,6 +237,15 @@ impl ServerNotice {
     }
 }
 
+/// Resolved namespace for replaying a statement from a script that controls its own search path.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(tag = "kind", content = "schemas", rename_all = "camelCase")]
+#[ts(export)]
+pub enum PostgresReplayPath {
+    Resolved(Vec<String>),
+    Unavailable,
+}
+
 /// Streamed to the renderer while `run_sql` executes, in this order per statement:
 /// `started`, then (`columns`, `rows`*)* per result set, then `finished` or `failed`; `done`
 /// closes the run. `notice` events arrive between `started` and `finished` / `failed`, as the
@@ -249,6 +263,9 @@ pub enum QueryEvent {
         index: usize,
         sql: String,
         span: StatementSpan,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        postgres_replay_path: Option<PostgresReplayPath>,
     },
     Columns {
         index: usize,
@@ -404,6 +421,7 @@ mod tests {
                 end: 8,
                 line: 1,
             },
+            postgres_replay_path: None,
         };
         assert_eq!(
             serde_json::to_value(&ev).unwrap(),

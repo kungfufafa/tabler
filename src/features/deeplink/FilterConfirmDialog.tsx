@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import {
   AlertDialog,
@@ -10,6 +11,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { answerFilterRequest, useDeepLinkStore } from "./store";
+import { openNativePrompt, supportsNativePromptWindows } from "@/features/dialogs/nativePrompt";
 
 /**
  * A link that opens a table with a raw SQL condition (`condition` / `raw` / `query`, TablePlus
@@ -20,6 +22,41 @@ import { answerFilterRequest, useDeepLinkStore } from "./store";
  */
 export function FilterConfirmDialog() {
   const request = useDeepLinkStore((s) => s.filterRequests[0]);
+  const [failedId, setFailedId] = useState<number | null>(null);
+  const native = supportsNativePromptWindows() && failedId !== request?.id;
+
+  useEffect(() => {
+    if (!request || !native) return;
+    let active = true;
+    const controller = new AbortController();
+    void openNativePrompt(
+      {
+        title: "Apply the link’s filter?",
+        message: `A link opened ${request.table} on ${request.connection} with this SQL condition. It runs on the connection as part of the table’s query.\n\n${request.sql}\n\n“Not Now” keeps it in the filter bar, unchecked.`,
+        width: 680,
+        height: 420,
+        defaultButtonId: "not-now",
+        buttons: [
+          { id: "not-now", label: "Not Now", variant: "outline" },
+          { id: "apply", label: "Apply Filter" },
+        ],
+      },
+      controller.signal,
+    )
+      .then((result) => {
+        if (active) answerFilterRequest(request.id, result?.buttonId === "apply");
+      })
+      .catch((error: unknown) => {
+        console.warn("[filter-confirm] native window unavailable", error);
+        if (active) setFailedId(request.id);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [request, native]);
+
+  if (native) return null;
   if (!request) return null;
   return (
     <AlertDialog

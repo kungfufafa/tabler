@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import {
   Select,
   SelectContent,
@@ -8,6 +7,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Segmented, SettingGroup, SettingRow } from "@/features/settings/controls";
+import { useUiText } from "@/lib/i18n/messages";
 import { formatCombo, isMac } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import {
@@ -31,6 +31,17 @@ type BoolPref = {
   [K in keyof Prefs]: Prefs[K] extends boolean ? K : never;
 }[keyof Prefs];
 
+function uiTemplate(
+  t: (message: string) => string,
+  message: string,
+  values: Record<string, string>,
+): string {
+  return Object.entries(values).reduce(
+    (text, [key, value]) => text.replace("{" + key + "}", value),
+    t(message),
+  );
+}
+
 function SwitchRow({
   pref,
   label,
@@ -39,14 +50,15 @@ function SwitchRow({
 }: {
   pref: BoolPref;
   label: string;
-  description?: ReactNode;
+  description?: string;
   /** The switch shows the opposite of the preference ("Disable…" preferences). */
   invert?: boolean;
 }) {
+  const t = useUiText();
   const value = usePrefs((p) => p[pref]);
   const id = `pref-${pref}`;
   return (
-    <SettingRow id={id} label={label} description={description}>
+    <SettingRow id={id} label={t(label)} description={description}>
       <Switch
         id={id}
         checked={invert ? !value : value}
@@ -58,13 +70,14 @@ function SwitchRow({
 }
 
 function ParamSyntaxRow() {
+  const t = useUiText();
   const syntax = usePrefs((p) => p.editorQueryParamsRegex);
   const enabled = usePrefs((p) => p.editorQueryParams);
   return (
     <SettingRow
       id="pref-editorQueryParamsRegex"
-      label="Query params regex"
-      description="What a variable looks like."
+      label={t("Query params regex")}
+      description={t("What a variable looks like.")}
     >
       <Select
         value={syntax}
@@ -103,15 +116,16 @@ function SelectRow<K extends keyof Prefs>({
 }: {
   pref: K;
   label: string;
-  description?: ReactNode;
+  description?: string;
   values: readonly Extract<Prefs[K], string>[];
   labels: Record<Extract<Prefs[K], string>, string>;
   width?: string;
 }) {
+  const t = useUiText();
   const value = usePrefs((p) => p[pref]);
   const id = `pref-${pref}`;
   return (
-    <SettingRow id={id} label={label} description={description}>
+    <SettingRow id={id} label={t(label)} description={description ? t(description) : undefined}>
       <Select value={String(value)} onValueChange={(v) => setPref(pref, v as Prefs[K])}>
         <SelectTrigger
           id={id}
@@ -124,7 +138,7 @@ function SelectRow<K extends keyof Prefs>({
         <SelectContent data-scope="dialog">
           {values.map((v) => (
             <SelectItem key={v} value={v} className="text-xs">
-              {labels[v]}
+              {t(labels[v])}
             </SelectItem>
           ))}
         </SelectContent>
@@ -140,18 +154,21 @@ const INDENT_OPTIONS = [
 
 /** "Indent with: Spaces / Tabs" (the width is the tab size above). */
 function IndentRow() {
+  const t = useUiText();
   const tabs = usePrefs((p) => p.editorIndentWithTabs);
   const size = usePrefs((p) => p.editorTabSize);
+  const options = INDENT_OPTIONS.map((option) => ({ ...option, label: t(option.label) }));
+  const description = tabs
+    ? t("A tab per indent level (Tab key, Beautify).")
+    : uiTemplate(t, "{size} spaces per indent level (Tab key, Beautify).", {
+        size: String(size),
+      });
   return (
-    <SettingRow
-      id="pref-editorIndentWithTabs"
-      label="Indent with"
-      description={`${tabs ? "A tab" : `${size} spaces`} per indent level (Tab key, Beautify).`}
-    >
+    <SettingRow id="pref-editorIndentWithTabs" label={t("Indent with")} description={description}>
       <Segmented
         id="pref-editorIndentWithTabs"
         value={tabs ? "tabs" : "spaces"}
-        options={INDENT_OPTIONS}
+        options={options}
         onChange={(v) => setPref("editorIndentWithTabs", v === "tabs")}
       />
     </SettingRow>
@@ -160,11 +177,14 @@ function IndentRow() {
 
 /** General ▸ Application: "Command + T should open" (TablePlus). */
 export function NewTabOpensRow() {
+  const description =
+    "A SQL Query Editor tab brings back the connection's most recent script " +
+    "when none of its query tabs is open; an empty tab never does.";
   return (
     <SelectRow
       pref="newTabOpens"
       label={`${isMac ? "Command" : "Ctrl"} + T should open`}
-      description="A SQL Query Editor tab brings back the connection's most recent script when none of its query tabs is open; an empty tab never does."
+      description={description}
       values={NEW_TAB_OPENS}
       labels={NEW_TAB_LABELS}
       width="w-44"
@@ -178,77 +198,96 @@ export function NewTabOpensRow() {
  * (the same preferences).
  */
 export function EditorWorkflowSettings() {
+  const t = useUiText();
   const runKeys = formatCombo(shortcutFor("query.run-current") ?? "Mod+Enter");
   const saveKeys = formatCombo(shortcutFor("query.save") ?? "Mod+S");
   return (
     <>
-      <SettingGroup title="Editing">
+      <SettingGroup title={t("Editing")}>
         <SwitchRow
           pref="editorHighlightCurrentQuery"
-          label="Highlight current query"
-          description={`Tints the statement under the cursor (what ${runKeys} runs).`}
+          label="Highlight Current Query"
+          description={uiTemplate(
+            t,
+            "Tints the statement under the cursor (what {shortcut} runs).",
+            {
+              shortcut: runKeys,
+            },
+          )}
         />
-        <SwitchRow pref="editorShowInvisibles" label="Show invisible characters" />
-        <SwitchRow pref="editorShowScrollers" label="Show scrollers" />
+        <SwitchRow pref="editorShowInvisibles" label="Show Invisible Characters" />
+        <SwitchRow pref="editorShowScrollers" label="Show Scrollers" />
         <IndentRow />
-        <SwitchRow pref="editorCloseBrackets" label="Insert closing braces and quotes" />
+        <SwitchRow
+          pref="editorCloseBrackets"
+          label="Automatically Insert Closing Braces and Quotes"
+        />
         <SwitchRow
           pref="editorAutoSaveFiles"
           label="Automatically save queries while editing"
-          description={`A query tab opened from (or saved to) a .sql file saves to it as you type. Off: ${saveKeys} saves.`}
+          description={uiTemplate(
+            t,
+            "A query tab opened from (or saved to) a .sql file saves to it as you type. Off: {shortcut} saves.",
+            { shortcut: saveKeys },
+          )}
         />
       </SettingGroup>
-      <SettingGroup title="Autocomplete">
+      <SettingGroup title={t("Autocomplete Options")}>
         <SwitchRow
           pref="editorDisableSuggestions"
           invert
           label="Suggest while typing"
-          description={`Off: completions only open with ${isMac ? "⌃Space" : "Ctrl+Space"}.`}
+          description={uiTemplate(t, "Off: completions only open with {shortcut}.", {
+            shortcut: isMac ? "⌃Space" : "Ctrl+Space",
+          })}
         />
-        <SwitchRow pref="editorCompleteTables" label="Suggest tables and columns" />
-        <SwitchRow pref="editorCompleteKeywords" label="Suggest keywords" />
+        <SwitchRow pref="editorCompleteTables" label="Suggest Tables and Columns" />
+        <SwitchRow pref="editorCompleteKeywords" label="Suggest Keywords" />
         <SwitchRow
           pref="editorPrefixSchemas"
-          label="Automatically prefix schemas"
-          description="Tables complete as schema.table, those of every schema included."
+          label="Automatically Prefix Schemas"
+          description={t("Tables complete as schema.table, those of every schema included.")}
         />
         <SwitchRow
           pref="editorAddWhitespace"
-          label="Automatically add a whitespace"
-          description="A space follows an accepted suggestion."
+          label="Automatically Add a Whitespace"
+          description={t("A space follows an accepted suggestion.")}
         />
         <SelectRow
           pref="editorAcceptKey"
-          label="Auto-complete key"
+          label="Auto-complete Key"
           values={EDITOR_ACCEPT_KEYS}
           labels={ACCEPT_KEY_LABELS}
         />
       </SettingGroup>
-      <SettingGroup title="Query parameters">
+      <SettingGroup title={t("Query parameters")}>
         <SwitchRow
           pref="editorQueryParams"
-          label="Enable query params"
-          description="Running SQL with variables (e.g. :id) asks for their values first."
+          label="Enable Query Params"
+          description={t("Running SQL with variables (e.g. :id) asks for their values first.")}
         />
         <ParamSyntaxRow />
         <SwitchRow
           pref="editorQueryParamsInQuotes"
-          label="Search for variables in quoted strings"
+          label="Allow Searching for Variables in Quoted String"
         />
       </SettingGroup>
-      <SettingGroup title="Running">
+      <SettingGroup title={t("Running")}>
         <SwitchRow
           pref="editorStopOnError"
-          label="Return on error"
-          description="A run of several statements stops at the first error."
+          label="Return on Error"
+          description={t("A run of several statements stops at the first error.")}
         />
         <SwitchRow
           pref="editorRaiseNotices"
-          label="Raise notice notifications"
-          description="PostgreSQL: RAISE NOTICE / WARNING of a running query show as notifications (Messages lists them either way)."
+          label="Enable Raise Notice Notifications"
+          description={t(
+            "PostgreSQL: RAISE NOTICE / WARNING of a running query show as notifications " +
+              "(Messages lists them either way).",
+          )}
         />
       </SettingGroup>
-      <SettingGroup title="History and queries">
+      <SettingGroup title={t("History and queries")}>
         <SelectRow
           pref="historyRetention"
           label="Keep history for"
@@ -260,12 +299,16 @@ export function EditorWorkflowSettings() {
         <SwitchRow
           pref="queriesDoubleClickInsert"
           label="Double click to insert a saved query"
-          description="Off: a double-click runs it in a new tab."
+          description={t("Off: a double-click runs it in a new tab.")}
         />
         <SwitchRow
           pref="queriesAutoSave"
           label="Auto save favorite"
-          description={`The saved query editor saves while you type (no ${formatCombo("Mod+S")}).`}
+          description={uiTemplate(
+            t,
+            "The saved query editor saves while you type (no {shortcut}).",
+            { shortcut: formatCombo("Mod+S") },
+          )}
         />
       </SettingGroup>
     </>

@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { QuietStatus } from "@/components/QuietLoading";
 import { Button } from "@/components/ui/button";
 import { formatCount, formatDuration } from "@/lib/format/time";
+import { useUiText } from "@/lib/i18n/messages";
 import type { ColumnMeta, RowCount } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { BAR_HOVER, BarIconButton, BarSeparator, BarTooltip, BottomBarFrame } from "./BarParts";
@@ -22,6 +23,7 @@ function RowSummary({
   shownRows,
   count,
   countPending,
+  exactCounting,
   loading,
   durationMs,
   sql,
@@ -33,11 +35,13 @@ function RowSummary({
   shownRows: number;
   count: RowCount | null;
   countPending: boolean;
+  exactCounting?: boolean;
   loading: boolean;
   durationMs: number | null;
   sql: string | null;
   onCountExact: () => void;
 }) {
+  const t = useUiText();
   const total = count?.count ?? null;
   // The rows the selection is out of: the table's count plus the staged new rows (the grid shows
   // them too), never fewer than the rows shown (a stale estimate).
@@ -48,6 +52,14 @@ function RowSummary({
     pageRows === 0
       ? "0"
       : `${(offset + 1).toLocaleString()}–${(offset + pageRows).toLocaleString()}`;
+  const hasTotal = total !== null && total > 0;
+  const estimated = hasTotal && !count?.exact;
+  const rangeLabel = (
+    hasTotal || countPending
+      ? t(total === 1 ? "{range} of {total} row" : "{range} of {total} rows")
+      : t("{range} rows")
+  ).replace("{range}", range);
+  const [beforeTotal, afterTotal] = estimated ? rangeLabel.split("{total}") : [];
   return (
     <span
       data-testid="row-summary"
@@ -56,37 +68,41 @@ function RowSummary({
     >
       {selectedRows > 0 ? (
         <span className="text-foreground min-w-0 truncate font-medium">
-          {`${formatCount(selectedRows)} of ${formatCount(outOf, outOfEstimated)} ${outOf === 1 ? "row" : "rows"} selected`}
+          {t(
+            outOf === 1
+              ? "{selected} of {total} row selected"
+              : "{selected} of {total} rows selected",
+          )
+            .replace("{selected}", formatCount(selectedRows))
+            .replace("{total}", formatCount(outOf, outOfEstimated))}
         </span>
       ) : (
         <span className="text-muted-foreground min-w-0 truncate">
-          {range}
-          {total !== null && total > 0 ? (
+          {estimated ? (
             <>
-              {" of "}
-              {count?.exact ? (
-                formatCount(total)
-              ) : (
-                <button
-                  type="button"
-                  className="hover:text-foreground focus-visible:ring-ring/50 rounded-sm underline decoration-dotted underline-offset-2 transition-colors outline-none focus-visible:ring-2"
-                  title="Estimated — click for an exact count"
-                  onClick={onCountExact}
-                >
-                  {formatCount(total, true)}
-                </button>
-              )}
+              {beforeTotal}
+              <button
+                type="button"
+                className="hover:text-foreground focus-visible:ring-ring/50 rounded-sm underline decoration-dotted underline-offset-2 transition-colors outline-none focus-visible:ring-2"
+                title={t("Estimated — click for an exact count")}
+                disabled={exactCounting}
+                onClick={onCountExact}
+              >
+                {formatCount(total, true)}
+              </button>
+              {afterTotal}
             </>
-          ) : countPending ? (
-            " of …"
-          ) : null}
-          {total === 1 ? " row" : " rows"}
+          ) : (
+            rangeLabel.replace("{total}", hasTotal ? formatCount(total) : "…")
+          )}
         </span>
       )}
       {loading ? (
         // Nothing to look at while a page loads quickly: the rows and the time appear when it is
         // in. A slow one says "Loading…" in the time's place, so a click on › does not look dead.
-        <QuietStatus delay={400} className="shrink-0 p-0" />
+        <QuietStatus delay={400} className="shrink-0 p-0">
+          {t("Loading")}
+        </QuietStatus>
       ) : (
         durationMs !== null && (
           <span className="text-muted-foreground shrink-0 @max-xl:hidden">
@@ -104,6 +120,7 @@ export interface TableBottomBarProps {
   /** `[+ Row]` inserts a row (disabled on read-only tables). */
   canAddRow: boolean;
   onAddRow: () => void;
+  committing?: boolean;
   /**
    * Why the rows cannot be edited: a quiet "Read-only" label after `[+ Row]` with this as its
    * tooltip, so the state shows before the user tries to edit.
@@ -111,6 +128,8 @@ export interface TableBottomBarProps {
   readOnlyReason?: string;
   // ---- the row summary and paging
   offset: number;
+  /** Position of the previous rows while the requested page is loading. */
+  visibleOffset?: number;
   limit: number;
   pageRows: number;
   /**
@@ -122,6 +141,7 @@ export interface TableBottomBarProps {
   shownRows?: number;
   count: RowCount | null;
   countPending: boolean;
+  exactCounting?: boolean;
   /** The page's query time; null before the first page loaded. */
   durationMs: number | null;
   /** The page's SELECT (the row summary's tooltip). */
@@ -139,9 +159,10 @@ export interface TableBottomBarProps {
   hidden: string[];
   columnsOpen: boolean;
   onColumnsOpenChange: (open: boolean) => void;
-  onToggleColumn: (name: string, visible: boolean) => void;
-  onShowAllColumns: () => void;
-  onExport: () => void;
+  onApplyColumns: (visible: string[]) => void;
+  onJumpToColumn: () => void;
+  onSearchReplace: () => void;
+  onExport?: () => void;
   /** ⚙ ▸ Default order (the table's Default content order). */
   defaultOrder?: DefaultOrder;
   onDefaultOrderChange?: (order: DefaultOrder) => void;
@@ -179,7 +200,11 @@ export function TableBottomBar(p: TableBottomBarProps) {
           <span className="@max-md:hidden">Add Row</span>
         </Button>
       </BarTooltip>
-      {p.readOnlyReason && (
+      {p.committing ? (
+        <QuietStatus delay={400} className="shrink-0 px-1 py-0">
+          Committing
+        </QuietStatus>
+      ) : p.readOnlyReason ? (
         <BarTooltip label={p.readOnlyReason}>
           {/* Focusable, so the reason is reachable from the keyboard too. */}
           <span
@@ -193,15 +218,16 @@ export function TableBottomBar(p: TableBottomBarProps) {
             <span className="@max-lg:hidden">Read-only</span>
           </span>
         </BarTooltip>
-      )}
+      ) : null}
       <div className="flex min-w-0 flex-1 justify-center px-1">
         <RowSummary
-          offset={p.offset}
+          offset={p.visibleOffset ?? p.offset}
           pageRows={p.pageRows}
           selectedRows={p.selectedRows ?? 0}
           shownRows={p.shownRows ?? p.pageRows}
           count={p.count}
           countPending={p.countPending}
+          exactCounting={p.exactCounting}
           loading={p.loading}
           durationMs={p.durationMs}
           sql={p.sql}
@@ -237,25 +263,29 @@ export function TableBottomBar(p: TableBottomBarProps) {
         hidden={p.hidden}
         open={p.columnsOpen}
         onOpenChange={p.onColumnsOpenChange}
-        onToggleColumn={p.onToggleColumn}
-        onShowAll={p.onShowAllColumns}
+        onApplyColumns={p.onApplyColumns}
+        onJumpToColumn={p.onJumpToColumn}
+        onSearchReplace={p.onSearchReplace}
       />
       {/* ⇧⌘E is the multi-table export; this one exports this table's filtered rows. */}
-      <BarIconButton
-        label="Export…"
-        tooltip="Export the table's rows (the filtered ones)"
-        onClick={p.onExport}
-      >
-        <FileDown />
-      </BarIconButton>
+      {p.onExport && (
+        <BarIconButton
+          label="Export…"
+          tooltip="Export the table's rows (the filtered ones)"
+          onClick={p.onExport}
+        >
+          <FileDown />
+        </BarIconButton>
+      )}
       <BarSeparator />
       <Pagination
         offset={p.offset}
         limit={p.limit}
-        pageRows={p.pageRows}
+        pageRows={p.visibleOffset === undefined ? p.pageRows : 0}
         count={p.count}
         onChange={p.onPageChange}
         onCountExact={p.onCountExact}
+        exactCounting={p.exactCounting}
         defaultOrder={p.defaultOrder}
         onDefaultOrderChange={p.onDefaultOrderChange}
         hasPrimaryKey={p.hasPrimaryKey}

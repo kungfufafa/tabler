@@ -118,6 +118,20 @@ pub fn from_driver(e: &Error) -> AppError {
     }
 }
 
+/// A certificate rejection observed while monitoring the only server in a direct connection.
+pub(super) fn certificate_failure(e: &Error) -> Option<AppError> {
+    let ErrorKind::Io(cause) = e.kind.as_ref() else {
+        return None;
+    };
+    let error = cause.get_ref()?.downcast_ref::<rustls::Error>()?;
+    match error {
+        rustls::Error::InvalidCertificate(_) => Some(AppError::Connect(format!(
+            "MongoDB TLS certificate verification failed: {error}"
+        ))),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ::mongodb::bson::doc;
@@ -130,6 +144,23 @@ mod tests {
             ::mongodb::bson::from_document(doc! { "code": code, "codeName": name, "errmsg": msg })
                 .unwrap();
         Error::from(ErrorKind::Command(c))
+    }
+
+    #[test]
+    fn only_certificate_rejections_are_fatal_during_direct_startup() {
+        let invalid = Error::from(ErrorKind::Io(std::sync::Arc::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        ))));
+        assert!(matches!(
+            certificate_failure(&invalid),
+            Some(AppError::Connect(message)) if message.contains("UnknownIssuer")
+        ));
+
+        let disconnected = Error::from(ErrorKind::Io(std::sync::Arc::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        ))));
+        assert!(certificate_failure(&disconnected).is_none());
     }
 
     #[test]

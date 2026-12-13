@@ -583,14 +583,19 @@ impl Conn {
             self.write_struct(&ssl_request).await?;
             let conn = self;
             let ssl_opts = conn.opts().ssl_opts_and_connector().expect("unreachable");
-            let domain = ssl_opts
+            let domain: String = ssl_opts
                 .ssl_opts()
                 .tls_hostname_override()
                 .unwrap_or_else(|| conn.opts().ip_or_hostname())
                 .into();
+            let servername = ssl_opts
+                .ssl_opts()
+                .tls_sni_servername()
+                .unwrap_or(&domain)
+                .to_owned();
             let tls_connector = ssl_opts.build_tls_connector().await?;
             conn.stream_mut()?
-                .make_secure(domain, &tls_connector)
+                .make_secure(servername, &tls_connector)
                 .await?;
             Ok(())
         } else {

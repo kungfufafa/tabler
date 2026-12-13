@@ -1,10 +1,25 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as clipboard from "@/features/datagrid/clipboard";
+import { DataGrid } from "@/features/datagrid/DataGrid";
 import type { GridColumn } from "@/features/datagrid/types";
+import * as nativePrompt from "@/features/dialogs/nativePrompt";
+import { awaitDriverUi } from "@/features/drivers/registry";
 import { actions } from "@/features/palette/actions";
+import { useDefaultActions } from "@/features/palette/defaultActions";
 import { ipc, type Value } from "@/lib/ipc";
+import { enableMockDrivers, resetMockBuild } from "@/lib/ipc/mock/drivers";
 import { KeyboardProvider } from "@/lib/keys/useShortcuts";
+import { loadAppInfo, useAppInfoStore } from "@/stores/appInfo";
+import { useConnectionsStore } from "@/stores/connections";
 import { useInspectorStore, type InspectedCell, type InspectedRow } from "@/stores/inspector";
+import {
+  registerWindowWork,
+  useTabsStore,
+  windowTableDraftTargets,
+  windowWork,
+} from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { cmDoc, cmType, cmView, polyfillLayout } from "./cmTestUtils";
 import { InspectorPanel } from "./InspectorPanel";
@@ -38,6 +53,10 @@ const col = (
 });
 const columns = [col("id", "int"), col("bio", "text"), col("avatar", "bytes"), col("note", "text")];
 const preview: Value = { t: "bytes", v: { base64: btoa("Hel"), len: 70_000, truncated: true } };
+const binaryText = (text: string) => ({
+  t: "bytes" as const,
+  v: { base64: btoa(text), len: text.length, truncated: false },
+});
 const cells: Value[] = [
   { t: "int", v: 1 },
   { t: "text", v: "line 1\nline 2" },
@@ -81,9 +100,103 @@ afterEach(() => {
 });
 
 describe("InspectorPanel", () => {
-  it("says so when nothing is selected", () => {
+  it("associates a MongoDB document draft with its tab and protects it when hiding Details", async () => {
+    const previousTabs = useTabsStore.getState();
+    const previousConnections = useConnectionsStore.getState();
+    const previousUi = useUiStore.getState();
+    const previousAppInfo = useAppInfoStore.getState();
+    await enableMockDrivers(["mongodb"]);
+    await loadAppInfo();
+    await awaitDriverUi("mongodb");
+    const info = await ipc.connections.connect("p-mock-mongodb");
+    const connectionId = info.connectionId;
+    const table = { schema: "shop", name: "orders" };
+    const stage = vi.fn();
+    try {
+      act(() => useConnectionsStore.getState().add(info));
+      const tabId = useTabsStore.getState().openTable(connectionId, table);
+      const owner = { kind: "table" as const, tabId, connectionId, database: info.currentDatabase };
+      const slot = {
+        connectionId,
+        table,
+        identity: "mongo-id-1",
+        columns: [],
+        cells: { n: { t: "int" as const, v: 1 } },
+        stage,
+      };
+      useUiStore.setState({ inspectorOpen: true });
+      render(
+        <KeyboardProvider>
+          <InspectorPanel />
+        </KeyboardProvider>,
+      );
+      show({ focused: 0, owner, slot });
+      const editor = await screen.findByRole("textbox", { name: "Document" });
+      fireEvent.change(editor, { target: { value: '{"n": ' } });
+      expect(windowWork()).toContainEqual(
+        expect.objectContaining({ tabId, title: "Edit of document" }),
+      );
+      expect(windowTableDraftTargets()).toContainEqual({
+        connectionId,
+        table,
+        database: info.currentDatabase,
+      });
+      act(() => expect(useUiStore.getState().toggleInspector()).toBe(false));
+      expect(editor).toHaveValue('{"n": ');
+      expect(editor).toHaveFocus();
+      expect(useUiStore.getState().inspectorOpen).toBe(true);
+
+      fireEvent.change(editor, { target: { value: '{"n": 2}' } });
+      act(() => expect(useUiStore.getState().toggleInspector()).toBe(true));
+      expect(stage).toHaveBeenCalledExactlyOnceWith({ n: { t: "int", v: 2 } });
+      expect(useUiStore.getState().inspectorOpen).toBe(false);
+    } finally {
+      act(() => {
+        useTabsStore.setState(previousTabs);
+        useConnectionsStore.setState(previousConnections);
+        useUiStore.setState(previousUi);
+        useAppInfoStore.setState(previousAppInfo);
+      });
+      resetMockBuild();
+      await ipc.connections.disconnect(connectionId);
+    }
+  });
+
+  it("shows how to inspect a row before a cell has focus", () => {
     render(<InspectorPanel />);
-    expect(screen.getByText("No row selected")).toBeInTheDocument();
+    expect(screen.getByText("Select a cell to inspect its row.")).toBeInTheDocument();
+  });
+
+  it("releases the old row when its tab closes and accepts selections from a new tab", async () => {
+    const previousTabs = useTabsStore.getState();
+    const previousConnections = useConnectionsStore.getState();
+    const info = await ipc.connections.connect("p-local-pg");
+    const connectionId = info.connectionId;
+    const table = { schema: "public", name: "users" };
+    const owner = (tabId: string) => ({
+      owner: { tabId, kind: "table" as const, connectionId, database: info.currentDatabase },
+    });
+    try {
+      act(() => useConnectionsStore.getState().add(info));
+      const tabId = useTabsStore.getState().openTable(connectionId, table);
+      render(<InspectorPanel />);
+      show({ focused: 1, ...owner(tabId) });
+      expect(screen.getByRole("list", { name: "Row fields" })).toBeInTheDocument();
+
+      act(() => useTabsStore.getState().close(tabId));
+      expect(screen.getByText("Select a cell to inspect its row.")).toBeInTheDocument();
+      expect(useInspectorStore.getState().mode).toBe("row");
+
+      const nextTab = useTabsStore.getState().openTable(connectionId, table);
+      show({ focused: 0, ...owner(nextTab) });
+      expect(screen.getByRole("list", { name: "Row fields" })).toBeInTheDocument();
+    } finally {
+      act(() => {
+        useTabsStore.setState(previousTabs);
+        useConnectionsStore.setState(previousConnections);
+      });
+      await ipc.connections.disconnect(connectionId);
+    }
   });
 
   it("shows the field search with no row selected, and keeps its query when a row arrives", () => {
@@ -127,6 +240,73 @@ describe("InspectorPanel", () => {
     expect(useUiStore.getState().inspectorOpen).toBe(false);
   });
 
+  it.each(["shortcut from the search field", "shortcut from a field menu", "options menu"])(
+    "returns focus to the selected grid and resumes row navigation after closing through the %s",
+    async (route) => {
+      const user = userEvent.setup();
+      const previousUi = useUiStore.getState();
+      const focusCell = vi.fn();
+      const rows = [
+        { key: "details-101", cells },
+        { key: "details-202", cells },
+      ];
+      const props = { columns, rowCount: rows.length, getRow: (index: number) => rows[index] };
+      function WorkspaceInspector() {
+        useDefaultActions();
+        const open = useUiStore((s) => s.inspectorOpen);
+        return (
+          <>
+            <div data-slot="tab-group" data-focused="true">
+              <DataGrid {...props} />
+              <div data-testid="selected-grid">
+                <DataGrid {...props} active onFocusCell={focusCell} />
+              </div>
+            </div>
+            {open && <InspectorPanel />}
+          </>
+        );
+      }
+
+      useUiStore.setState({ view: "workspace", inspectorOpen: true });
+      try {
+        render(
+          <KeyboardProvider>
+            <WorkspaceInspector />
+          </KeyboardProvider>,
+        );
+        const grid = screen
+          .getByTestId("selected-grid")
+          .querySelector<HTMLElement>('[data-scope="grid"]')!;
+        act(() => grid.focus());
+        await user.keyboard("{ArrowUp}");
+        expect(focusCell).toHaveBeenLastCalledWith(expect.objectContaining({ row: rows[0] }));
+        show({ focused: 1, row: { columns, cells, focused: 1, edit: vi.fn() } });
+
+        if (route === "options menu") {
+          await user.click(screen.getByRole("button", { name: "Details options" }));
+          await user.click(await screen.findByRole("menuitem", { name: /Close Row Details/ }));
+        } else {
+          if (route === "shortcut from a field menu") {
+            await user.click(screen.getByRole("button", { name: "bio options" }));
+            const menu = await screen.findByRole("menu");
+            await user.keyboard("{ArrowDown}");
+            expect(menu).toContainElement(document.activeElement as HTMLElement);
+          } else {
+            await user.click(screen.getByRole("searchbox", { name: "Search for field" }));
+          }
+          await user.keyboard("{Control>}{Shift>}I{/Shift}{/Control}");
+        }
+
+        expect(screen.queryByRole("complementary", { name: "Row details" })).toBeNull();
+        await waitFor(() => expect(grid).toHaveFocus());
+        await user.keyboard("{ArrowDown}");
+        expect(focusCell).toHaveBeenLastCalledWith(expect.objectContaining({ row: rows[1] }));
+      } finally {
+        act(() => useUiStore.setState(previousUi));
+      }
+    },
+  );
+
   it("shows text stats in the Cell view", () => {
     cellMode();
     render(<InspectorPanel />);
@@ -155,10 +335,127 @@ describe("InspectorPanel", () => {
         value: { id: { t: "int", v: 1 } },
       },
       "avatar",
+      { signal: expect.any(AbortSignal) },
     );
     expect(screen.queryByRole("button", { name: /Load Full Value/ })).not.toBeInTheDocument();
     expect(screen.queryByText(/\(preview\)/)).not.toBeInTheDocument();
     expect(screen.getByText(/Showing the first 4\.0 KB of 68\.4 KB/)).toBeInTheDocument();
+  });
+
+  it("shows and copies the updated bytes after the inspected cell changes", async () => {
+    const initial = binaryText("Hello from the full load");
+    const updated = binaryText("New staged value");
+    vi.spyOn(ipc.browse, "cell").mockResolvedValue(initial);
+    const copy = vi.spyOn(clipboard, "writeClipboard").mockResolvedValue();
+    cellMode();
+    render(<InspectorPanel />);
+    show({ focused: 2 });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ })));
+    expect(screen.getByTestId("cell-view-text")).toHaveTextContent("Hello from the full load");
+
+    show({ focused: 2, value: updated });
+    fireEvent.click(screen.getByRole("button", { name: "Copy value" }));
+    expect(copy).toHaveBeenCalledExactlyOnceWith(updated.v.base64);
+    expect(screen.getByTestId("cell-view-text")).toHaveTextContent("New staged value");
+  });
+
+  it("does not reuse a pending full blob read for the same row key in another database", async () => {
+    let finish!: (value: Value) => void;
+    const read = vi
+      .spyOn(ipc.browse, "cell")
+      .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
+      .mockResolvedValueOnce(binaryText("The new database value"));
+    const fetch = {
+      connectionId: "c1",
+      table: { schema: "public", name: "users" },
+      key: { kind: "rowid", value: 1 } as const,
+      column: "avatar",
+    };
+    const from = (database: string) => ({ ...fetch, databaseTarget: { database } });
+    cellMode();
+    render(<InspectorPanel />);
+    show({ focused: 2, fetch: from("original") });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Load Full Value" }));
+      const options = read.mock.lastCall?.[4];
+      show({ focused: 2, fetch: from("replacement") });
+      expect(options?.signal?.aborted).toBe(true);
+      expect(options?.databaseTarget).toEqual({ database: "original" });
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Load Full Value" })),
+      );
+      expect(read.mock.lastCall?.[4]?.databaseTarget).toEqual({ database: "replacement" });
+      await act(async () => finish(binaryText("The old database value")));
+      expect(screen.getByTestId("cell-view-text")).toHaveTextContent("The new database value");
+    } finally {
+      await act(async () => finish?.(binaryText("The old database value")));
+    }
+  });
+
+  it("lets Cancel retry a full load immediately and ignores the old response", async () => {
+    let finish!: () => void;
+    const read = vi
+      .spyOn(ipc.browse, "cell")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve(binaryText("Hello from the canceled read"));
+          }),
+      )
+      .mockResolvedValueOnce(binaryText("Hello from the second read"));
+    cellMode();
+    render(<InspectorPanel />);
+    show({ focused: 2 });
+    try {
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ })),
+      );
+      const signal = read.mock.calls[0]?.[4]?.signal;
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(signal?.aborted).toBe(true);
+      const retry = screen.getByRole("button", { name: /Load Full Value/ });
+      expect(retry).toBeEnabled();
+      await act(async () => fireEvent.click(retry));
+      expect(screen.getByTestId("cell-view-text")).toHaveTextContent("Hello from the second read");
+
+      await act(async () => finish());
+      expect(screen.getByTestId("cell-view-text")).toHaveTextContent("Hello from the second read");
+    } finally {
+      await act(async () => finish?.());
+    }
+  });
+
+  it("cancels a full-value load that is abandoned, and shows no error for it", async () => {
+    const signals: AbortSignal[] = [];
+    vi.spyOn(ipc.browse, "cell").mockImplementation(
+      (_c, _t, _k, _col, opts) =>
+        new Promise<Value>((_, reject) => {
+          signals.push(opts!.signal!);
+          opts!.signal!.addEventListener("abort", () =>
+            reject(Object.assign(new Error("Load cancelled"), { code: "CANCELLED" })),
+          );
+        }),
+    );
+    cellMode();
+    const { unmount } = render(<InspectorPanel />);
+    show({ focused: 2 });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ })));
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+    // Another cell selected: the load is stopped, nothing is reported, the button is back.
+    await act(async () => show({ focused: 1 }));
+    expect(signals[0]!.aborted).toBe(true);
+    await act(async () => show({ focused: 2 }));
+    expect(screen.queryByText(/Load cancelled/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Load Full Value/ })).toBeEnabled();
+    // The Cancel button stops it too; the inspector closing stops the next one.
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Cancel" })));
+    expect(signals[1]!.aborted).toBe(true);
+    expect(screen.queryByText(/Load cancelled/)).not.toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /Load Full Value/ })));
+    unmount();
+    expect(signals[2]!.aborted).toBe(true);
   });
 
   it("never presents a still-truncated result as the full value", async () => {
@@ -269,6 +566,7 @@ describe("InspectorPanel", () => {
       expect.anything(),
       expect.anything(),
       "avatar",
+      { signal: expect.any(AbortSignal) },
     );
     // Back on Details, the grid's focused field is still the highlighted one.
     fireEvent.click(screen.getByRole("radio", { name: "Details" }));
@@ -300,8 +598,10 @@ describe("InspectorPanel editing (Details)", () => {
   ];
   const idx = (name: string) => ecols.findIndex((c) => c.name === name);
 
-  function showRow(opts: Partial<InspectedRow> & { rowIndex?: number } = {}) {
-    const { rowIndex = 0, ...row } = opts;
+  function showRow(
+    opts: Partial<InspectedRow> & { rowIndex?: number; owner?: InspectedCell["owner"] } = {},
+  ) {
+    const { rowIndex = 0, owner, ...row } = opts;
     const focused = row.focused ?? 1;
     const rowCells = row.cells ?? ecells;
     act(() =>
@@ -311,6 +611,7 @@ describe("InspectorPanel editing (Details)", () => {
           value: rowCells[focused]!,
           rowIndex,
           source: "users",
+          owner,
           row: { columns: ecols, cells: rowCells, focused, ...row },
           fetch: null,
         },
@@ -457,6 +758,26 @@ describe("InspectorPanel editing (Details)", () => {
     expect(edit).toHaveBeenLastCalledWith(idx("doc"), { t: "json", v: '{"a": 2}' });
   });
 
+  it("stages a long text draft when focus leaves its Find controls", async () => {
+    const user = userEvent.setup();
+    const edit = vi.fn();
+    render(<InspectorPanel />);
+    showRow({ edit });
+    const field = box("bio");
+    const draft = "An edited first line\n" + "A wrapped last line ".repeat(24);
+    act(() => field.focus());
+    cmType("bio", draft);
+
+    fireEvent.keyDown(field, { key: "f", code: "KeyF", ctrlKey: true });
+    const find = screen.getByRole("textbox", { name: "Find" });
+    act(() => find.focus());
+    expect(edit).not.toHaveBeenCalled();
+
+    await user.tab({ shift: true });
+    expect(screen.getByRole("button", { name: "bio options" })).toHaveFocus();
+    expect(edit).toHaveBeenCalledExactlyOnceWith(idx("bio"), { t: "text", v: draft });
+  });
+
   it("⌥↩ adds a line break to a one-line text field, which then needs ⌘↩", () => {
     const edit = vi.fn();
     render(<InspectorPanel />);
@@ -583,6 +904,28 @@ describe("InspectorPanel editing (Details)", () => {
     expect(wrapper("bio")).not.toHaveClass("bg-changed");
   });
 
+  it("keeps an explicitly viewed field when the same selected row is republished", () => {
+    const edit = vi.fn();
+    const identity = '["table-tab","pk:1"]';
+    render(<InspectorPanel />);
+    showRow({ edit, identity });
+    fireEvent.click(screen.getByRole("button", { name: "Show avatar in the Cell view" }));
+    expect(screen.getByText("bytea")).toBeInTheDocument();
+
+    const updated = [...ecells];
+    updated[idx("avatar")] = binaryText("Updated avatar");
+    showRow({ edit, identity, cells: updated });
+    expect(screen.getByTestId("cell-view-text")).toHaveTextContent("Updated avatar");
+
+    // Another row can replace the one at the same visible position after filtering or paging.
+    showRow({ edit, identity: '["table-tab","pk:2"]' });
+    expect(screen.queryByTestId("cell-view-text")).not.toBeInTheDocument();
+    expect(screen.getByText("Eko")).toBeInTheDocument();
+
+    showRow({ edit, identity, cells: updated });
+    expect(screen.queryByTestId("cell-view-text")).not.toBeInTheDocument();
+  });
+
   it("stages a draft before a click elsewhere selects another row", () => {
     const edit = vi.fn();
     render(
@@ -628,9 +971,235 @@ describe("InspectorPanel editing (Details)", () => {
     expect(edit).not.toHaveBeenCalled();
   });
 
+  it("preserves a focused Details draft when the same field is refreshed", () => {
+    const edit = vi.fn();
+    const identity = '["table-tab","pk:1"]';
+    const original = [...ecells];
+    original[idx("age")] = { t: "int", v: 30 };
+    render(<InspectorPanel />);
+    showRow({ edit, identity, cells: original });
+    const field = box("age");
+    field.focus();
+    fireEvent.change(field, { target: { value: "42" } });
+
+    const refreshed = [...original];
+    refreshed[idx("age")] = { t: "int", v: 35 };
+    showRow({ edit, identity, cells: refreshed });
+
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue("42");
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter" });
+    expect(edit).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "This value changed while you were editing",
+    );
+
+    fireEvent.keyDown(field, { key: "Escape", code: "Escape" });
+    expect(field).toHaveValue("35");
+    expect(field).toHaveFocus();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.change(field, { target: { value: "43" } });
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter" });
+    expect(edit).toHaveBeenCalledExactlyOnceWith(idx("age"), { t: "int", v: 43 });
+  });
+
+  it("keeps an invalid Details draft in its workspace and stages a corrected draft before keyboard navigation", async () => {
+    const previousTabs = useTabsStore.getState();
+    const previousConnections = useConnectionsStore.getState();
+    const previousUi = useUiStore.getState();
+    const source = await ipc.connections.connect("p-local-pg");
+    const other = await ipc.connections.connect("p-shop-mysql");
+    const table = { schema: "public", name: "users" };
+    const edit = vi.fn();
+    const WorkspaceInspector = () => {
+      useDefaultActions();
+      return <InspectorPanel />;
+    };
+
+    try {
+      useConnectionsStore.getState().add(source);
+      useConnectionsStore.getState().add(other);
+      useTabsStore.getState().openTable(other.connectionId, table);
+      const sourceTab = useTabsStore.getState().openTable(source.connectionId, table);
+      useConnectionsStore.getState().setActive(source.connectionId);
+      useTabsStore.getState().activate(sourceTab);
+      useUiStore.setState({ view: "workspace" });
+      render(
+        <KeyboardProvider>
+          <WorkspaceInspector />
+        </KeyboardProvider>,
+      );
+      const owner = {
+        tabId: sourceTab,
+        kind: "table" as const,
+        connectionId: source.connectionId,
+        database: source.currentDatabase,
+      };
+      showRow({ edit, owner });
+      const age = box("age");
+      age.focus();
+      const nextWorkspace = (target: HTMLElement) =>
+        fireEvent.keyDown(target, {
+          key: "}",
+          code: "BracketRight",
+          ctrlKey: true,
+          shiftKey: true,
+        });
+
+      fireEvent.change(age, { target: { value: "invalid age" } });
+      expect(nextWorkspace(age)).toBe(false);
+      expect(useConnectionsStore.getState().activeId).toBe(source.connectionId);
+      expect(age).toHaveValue("invalid age");
+      expect(age).toHaveFocus();
+      expect(age).toHaveAttribute("aria-invalid", "true");
+      expect(edit).not.toHaveBeenCalled();
+
+      fireEvent.change(age, { target: { value: "42" } });
+      act(() => {
+        expect(nextWorkspace(age)).toBe(false);
+        fireEvent.blur(age);
+      });
+      expect(useConnectionsStore.getState().activeId).toBe(other.connectionId);
+      expect(edit).toHaveBeenCalledExactlyOnceWith(idx("age"), { t: "int", v: 42 });
+      expect(screen.getByText("Select a cell to inspect its row.")).toBeInTheDocument();
+
+      expect(nextWorkspace(document.body)).toBe(false);
+      expect(useConnectionsStore.getState().activeId).toBe(source.connectionId);
+      const staged = [...ecells];
+      staged[idx("age")] = { t: "int", v: 42 };
+      showRow({ edit, owner, cells: staged, changed: new Set([idx("age")]) });
+      expect(box("age")).toHaveValue("42");
+      expect(edit).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => {
+        useTabsStore.setState(previousTabs);
+        useConnectionsStore.setState(previousConnections);
+        useUiStore.setState(previousUi);
+      });
+      await ipc.connections.disconnect(source.connectionId);
+      await ipc.connections.disconnect(other.connectionId);
+    }
+  });
+
+  it("validates a Details draft before hiding and reopening the panel without staging an unrelated grid draft", async () => {
+    const user = userEvent.setup();
+    const previousTabs = useTabsStore.getState();
+    const previousConnections = useConnectionsStore.getState();
+    const previousUi = useUiStore.getState();
+    const source = await ipc.connections.connect("p-local-pg");
+    const edit = vi.fn();
+    const gridStage = vi.fn(() => false);
+    let unregisterGridDraft: (() => void) | undefined;
+    const WorkspaceInspector = () => {
+      useDefaultActions();
+      const open = useUiStore((s) => s.inspectorOpen);
+      return open ? <InspectorPanel /> : null;
+    };
+
+    try {
+      useConnectionsStore.getState().add(source);
+      const tabId = useTabsStore
+        .getState()
+        .openTable(source.connectionId, { schema: "public", name: "users" });
+      unregisterGridDraft = registerWindowWork(() => [
+        { id: "grid-draft", title: "Grid edit", count: 1, tabId, stage: gridStage },
+      ]);
+      useUiStore.setState({ view: "workspace", inspectorOpen: true });
+      render(
+        <KeyboardProvider>
+          <WorkspaceInspector />
+        </KeyboardProvider>,
+      );
+      const owner = {
+        tabId,
+        kind: "table" as const,
+        connectionId: source.connectionId,
+        database: source.currentDatabase,
+      };
+      showRow({ edit, owner });
+      const age = box("age");
+      age.focus();
+      fireEvent.change(age, { target: { value: "invalid age" } });
+      const toggle = (target: HTMLElement) =>
+        fireEvent.keyDown(target, { key: "I", code: "KeyI", ctrlKey: true, shiftKey: true });
+
+      expect(toggle(age)).toBe(false);
+      expect(useUiStore.getState().inspectorOpen).toBe(true);
+      expect(age).toHaveValue("invalid age");
+      expect(age).toHaveFocus();
+      expect(age).toHaveAttribute("aria-invalid", "true");
+      expect(edit).not.toHaveBeenCalled();
+      expect(gridStage).not.toHaveBeenCalled();
+
+      for (const [role, name] of [
+        ["menuitem", /Close Row Details/],
+        ["menuitemradio", "Cell View"],
+      ] as const) {
+        const options = screen.getByRole("button", { name: "Details options" });
+        await user.click(options);
+        await user.click(await screen.findByRole(role, { name }));
+        await waitFor(() => expect(options).toHaveAttribute("aria-expanded", "false"));
+        expect(useUiStore.getState().inspectorOpen).toBe(true);
+        expect(age).toHaveValue("invalid age");
+        await waitFor(() => expect(age).toHaveFocus());
+      }
+
+      fireEvent.change(age, { target: { value: "42" } });
+      expect(toggle(age)).toBe(false);
+      expect(useUiStore.getState().inspectorOpen).toBe(false);
+      expect(screen.queryByRole("textbox", { name: "age" })).not.toBeInTheDocument();
+      expect(edit).toHaveBeenCalledExactlyOnceWith(idx("age"), { t: "int", v: 42 });
+      expect(gridStage).not.toHaveBeenCalled();
+
+      expect(toggle(document.body)).toBe(false);
+      expect(useUiStore.getState().inspectorOpen).toBe(true);
+      const staged = [...ecells];
+      staged[idx("age")] = { t: "int", v: 42 };
+      showRow({ edit, owner, cells: staged });
+      expect(box("age")).toHaveValue("42");
+    } finally {
+      unregisterGridDraft?.();
+      act(() => {
+        useTabsStore.setState(previousTabs);
+        useConnectionsStore.setState(previousConnections);
+        useUiStore.setState(previousUi);
+      });
+      await ipc.connections.disconnect(source.connectionId);
+    }
+  });
+
+  it("aborts a JSON editor when a different editable row replaces the same visible position", async () => {
+    const firstEdit = vi.fn();
+    const replacementEdit = vi.fn();
+    let finish!: (result: nativePrompt.NativePromptResult | null) => void;
+    let closeSignal: AbortSignal | undefined;
+    vi.spyOn(nativePrompt, "supportsNativePromptWindows").mockReturnValue(true);
+    const open = vi.spyOn(nativePrompt, "openNativePrompt").mockImplementation((_spec, signal) => {
+      closeSignal = signal;
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    });
+    render(<InspectorPanel />);
+    showRow({ edit: firstEdit, identity: '["tab-1","pk:1"]' });
+    fireEvent.pointerDown(screen.getByRole("button", { name: "doc options" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit JSON…" }));
+    await waitFor(() => expect(open).toHaveBeenCalledOnce());
+
+    // The row index, source, and JSON cell value are identical after a page or tab change.
+    showRow({ edit: replacementEdit, identity: '["tab-1","pk:2"]' });
+    await act(async () => finish({ buttonId: "save", values: { json: '{"onlyForRowOne":true}' } }));
+
+    expect(firstEdit).not.toHaveBeenCalled();
+    expect(replacementEdit).not.toHaveBeenCalled();
+    expect(closeSignal?.aborted).toBe(true);
+  });
+
   it("⌘S in a field stages it first, then commits the tab once", async () => {
     const order: string[] = [];
-    const edit = vi.fn(() => order.push("edit"));
+    const edit = vi.fn(() => {
+      order.push("edit");
+    });
     const commit = vi.fn(() => {
       order.push("commit");
     });
@@ -663,9 +1232,101 @@ describe("InspectorPanel editing (Details)", () => {
     }
   });
 
+  it.each([
+    { name: "name", draft: "Budi", value: { t: "text", v: "Budi" }, change: "workspace" },
+    { name: "age", draft: "42", value: { t: "int", v: 42 }, change: "workspace" },
+    { name: "age", draft: "42", value: { t: "int", v: 42 }, change: "database" },
+    { name: "name", draft: "Budi", value: { t: "text", v: "Budi" }, change: "tab view" },
+    { name: "name", draft: "Budi", value: { t: "text", v: "Budi" }, change: "focus round trip" },
+  ] as const)(
+    "⌘S in $name stages the origin edit and skips the commit after a $change transition",
+    async ({ name, draft, value, change }) => {
+      const previousTabs = useTabsStore.getState();
+      const previousConnections = useConnectionsStore.getState();
+      const source = await ipc.connections.connect("p-local-pg");
+      const other = await ipc.connections.connect("p-shop-mysql");
+      const table = { schema: "public", name: "users" };
+      const edit = vi.fn();
+      const committedConnections: Array<string | null> = [];
+      const commit = vi.fn(() => {
+        committedConnections.push(useConnectionsStore.getState().activeId);
+      });
+      const unregisterCommit = actions.register("grid.commit", commit);
+      const connect = (id: string, connectionId: string) => {
+        useTabsStore.getState().activate(id);
+        useConnectionsStore.getState().setActive(connectionId);
+      };
+      const pressSave = () =>
+        fireEvent.keyDown(box(name), { key: "s", code: "KeyS", ctrlKey: true });
+      const typeDraft = () =>
+        name === "name"
+          ? cmType(name, draft)
+          : fireEvent.change(box(name), { target: { value: draft } });
+      const flushCommit = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+
+      try {
+        useConnectionsStore.getState().add(source);
+        useConnectionsStore.getState().add(other);
+        const otherTab = useTabsStore.getState().openTable(other.connectionId, table);
+        const sourceTab = useTabsStore.getState().openTable(source.connectionId, table);
+        connect(sourceTab, source.connectionId);
+        render(
+          <KeyboardProvider>
+            <InspectorPanel />
+          </KeyboardProvider>,
+        );
+        showRow({
+          edit,
+          owner: {
+            tabId: sourceTab,
+            kind: "table",
+            connectionId: source.connectionId,
+            database: source.currentDatabase,
+          },
+        });
+
+        typeDraft();
+        expect(pressSave()).toBe(false);
+        expect(edit).toHaveBeenCalledExactlyOnceWith(idx(name), value);
+        await flushCommit();
+        expect(commit).toHaveBeenCalledTimes(1);
+        expect(committedConnections).toEqual([source.connectionId]);
+
+        edit.mockClear();
+        commit.mockClear();
+        typeDraft();
+        expect(pressSave()).toBe(false);
+        expect(edit).toHaveBeenCalledExactlyOnceWith(idx(name), value);
+        act(() => {
+          if (change === "database")
+            useConnectionsStore.getState().setInfo({ ...source, currentDatabase: "replacement" });
+          else if (change === "tab view") useTabsStore.getState().setView(sourceTab, "structure");
+          else connect(otherTab, other.connectionId);
+        });
+        expect(screen.getByText("Select a cell to inspect its row.")).toBeInTheDocument();
+        if (change === "focus round trip") {
+          act(() => connect(sourceTab, source.connectionId));
+          expect(box(name)).toBeInTheDocument();
+        }
+        await flushCommit();
+        expect(commit).not.toHaveBeenCalled();
+      } finally {
+        unregisterCommit();
+        act(() => {
+          useTabsStore.setState(previousTabs);
+          useConnectionsStore.setState(previousConnections);
+        });
+        await ipc.connections.disconnect(source.connectionId);
+        await ipc.connections.disconnect(other.connectionId);
+      }
+    },
+  );
+
   it("⌘S in a JSON (CodeMirror) field stages it first, then commits the tab once", async () => {
     const order: string[] = [];
-    const edit = vi.fn(() => order.push("edit"));
+    const edit = vi.fn(() => {
+      order.push("edit");
+    });
     const commit = vi.fn(() => {
       order.push("commit");
     });
@@ -733,4 +1394,45 @@ describe("InspectorPanel editing (Details)", () => {
     fireEvent.keyDown(box("name"), { key: "Escape", code: "Escape" });
     expect(screen.getByTestId("grid")).toHaveFocus();
   });
+
+  it.each(["a split workspace", "appended results"])(
+    "Escape returns to the active grid in %s",
+    (layout) => {
+      const props = { columns: ecols, rowCount: 0, getRow: () => undefined };
+      const firstGrid = (
+        <div data-testid="first-grid">
+          <DataGrid {...props} />
+        </div>
+      );
+      const activeGrid = (
+        <div data-testid="active-grid">
+          <DataGrid {...props} active />
+        </div>
+      );
+      render(
+        <>
+          {layout === "a split workspace" ? (
+            <>
+              <div data-slot="tab-group">{firstGrid}</div>
+              <div data-slot="tab-group" data-focused="true">
+                {activeGrid}
+              </div>
+            </>
+          ) : (
+            <div data-slot="appended-results">
+              {firstGrid}
+              {activeGrid}
+            </div>
+          )}
+          <InspectorPanel />
+        </>,
+      );
+      showRow({ edit: vi.fn() });
+      const field = box("name");
+      field.focus();
+      fireEvent.keyDown(field, { key: "Escape", code: "Escape" });
+
+      expect(screen.getByTestId("active-grid").querySelector('[data-scope="grid"]')).toHaveFocus();
+    },
+  );
 });

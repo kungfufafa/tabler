@@ -1,5 +1,7 @@
+import { toast } from "sonner";
 import { create } from "zustand";
-import { isMock } from "@/lib/ipc";
+import { isMock, toIpcError } from "@/lib/ipc";
+import { capturePickerFocus } from "@/lib/pickerFocus";
 
 /** "Export Connections ▸ …": what is exported. */
 export interface ExportScope {
@@ -83,8 +85,21 @@ export async function pickImportPath(): Promise<string | null> {
   return typeof picked === "string" ? picked : null;
 }
 
+let choosingImportFile = false;
+
 /** "Import Connections…": picks the file, then opens the import dialog on it. */
 export async function startImportConnections(): Promise<void> {
-  const path = (await pickImportPath())?.trim();
-  if (path) useConnectionsIo.setState({ importPath: path });
+  if (choosingImportFile) return;
+  const restoreFocus = capturePickerFocus(null);
+  choosingImportFile = true;
+  try {
+    const path = (await pickImportPath())?.trim();
+    if (path) useConnectionsIo.setState({ importPath: path });
+    else restoreFocus();
+  } catch (error) {
+    restoreFocus();
+    toast.error("Could not choose a connections file", { description: toIpcError(error).message });
+  } finally {
+    choosingImportFile = false;
+  }
 }

@@ -1,7 +1,8 @@
 import type { LucideIcon } from "lucide-react";
 import type { ComponentType } from "react";
+import { useConnectionsStore } from "@/stores/connections";
+import { prepareNewQueryTab, useTabsStore, type ToolTab } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
-import { useTabsStore, type ToolTab } from "@/stores/tabs";
 
 /**
  * Tool tabs: a feature's own tab kind (Item Overview, metrics boards, plugins…) without a new
@@ -110,29 +111,30 @@ export function findToolTab(
 }
 
 /**
- * Opens (or shows) a tool tab on `connectionId` and brings the workspace to the front. Returns the
- * tab's id.
+ * Opens (or shows) a tool tab on `connectionId` and brings the workspace to the front. Returns
+ * null when navigation is refused.
  */
 export function openToolTab<P>(
   connectionId: string,
   tool: string,
   params: P,
   options: OpenToolTabOptions = {},
-): string {
+): string | null {
+  const { byId, disconnecting } = useConnectionsStore.getState();
+  if (disconnecting.includes(connectionId) || byId[connectionId]?.switchingDatabase) return null;
   const store = useTabsStore.getState();
+  const existing = findToolTab(store.tabs, connectionId, tool, params, options.reuse);
+  const canOpen = existing ? store.navigate(existing.id) : prepareNewQueryTab(connectionId);
+  if (!canOpen) return null;
   const def = getToolTab(tool);
   const title = options.title ?? def?.title(params as never) ?? tool;
-  const existing = findToolTab(store.tabs, connectionId, tool, params, options.reuse);
-  useUiStore.getState().setView("workspace");
+  const id = existing?.id ?? crypto.randomUUID();
   if (existing) {
     if (!sameParams(existing.params, params) || existing.title !== title)
       useTabsStore.setState((s) => ({
-        tabs: s.tabs.map((t) => (t.id === existing.id ? { ...existing, params, title } : t)),
+        tabs: s.tabs.map((t) => (t.id === id && t.kind === "tool" ? { ...t, params, title } : t)),
       }));
-    store.activate(existing.id);
-    return existing.id;
-  }
-  const id = crypto.randomUUID();
-  store.open({ id, kind: "tool", connectionId, tool, title, params });
+  } else store.open({ id, kind: "tool", connectionId, tool, title, params });
+  useUiStore.getState().setView("workspace");
   return id;
 }

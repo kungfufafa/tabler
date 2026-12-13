@@ -1,8 +1,8 @@
 import { act, render, screen } from "@testing-library/react";
 import { Gauge } from "lucide-react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { actions, useAction } from "@/features/palette/actions";
-import { useTabsStore, type ToolTab } from "@/stores/tabs";
+import { registerWindowWork, useTabsStore, type ToolTab } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { TabBody } from "./TabContent";
 import {
@@ -122,6 +122,62 @@ describe("tool tabs", () => {
     expect(state().activeId).not.toBe(b);
     expect(findToolTab(state().tabs, "c1", "metrics", { board: "server" })?.id).toBe(b);
   });
+
+  it.each(["reuse", "create"] as const)(
+    "keeps the current view and tool params when an inspector draft blocks %s",
+    (mode) => {
+      const existing = openToolTab("c1", "metrics", { board: "original" });
+      const current = state().openTable("c1", { schema: null, name: "documents" });
+      useUiStore.setState({ view: "launcher" });
+      const stage = vi.fn(() => false);
+      const stop = registerWindowWork(() => [
+        {
+          id: "draft",
+          title: "Edit of document",
+          tabId: current,
+          count: 1,
+          surface: "inspector",
+          stage,
+        },
+      ]);
+      const open = () =>
+        openToolTab(
+          "c1",
+          "metrics",
+          { board: "replacement" },
+          {
+            title: "Replacement",
+            reuse: mode === "reuse" ? "tool" : false,
+          },
+        );
+      try {
+        expect(open()).toBeNull();
+        expect(state().activeId).toBe(current);
+        expect(useUiStore.getState().view).toBe("launcher");
+        expect(state().tabs).toHaveLength(2);
+        expect(state().tabs.find((tab) => tab.id === existing)).toMatchObject({
+          params: { board: "original" },
+          title: "Metrics: original",
+        });
+        expect(stage).toHaveBeenCalledOnce();
+
+        stage.mockReturnValue(true);
+        const id = open();
+        expect(id).not.toBeNull();
+        if (mode === "reuse") expect(id).toBe(existing);
+        else expect(id).not.toBe(existing);
+        expect(state().activeId).toBe(id);
+        expect(useUiStore.getState().view).toBe("workspace");
+        expect(state().tabs.find((tab) => tab.id === id)).toMatchObject({
+          params: { board: "replacement" },
+          title: "Replacement",
+        });
+        expect(stage).toHaveBeenCalledTimes(2);
+      } finally {
+        stop();
+      }
+    },
+  );
 
   it("renders the registered component; its actions only while focused", () => {
     const tab = state().tabs.find(() => false) ?? null;

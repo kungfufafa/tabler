@@ -2,7 +2,7 @@ import { useConnectionsStore } from "./connections";
 import { useTabsStore, type Tab } from "./tabs";
 
 /** The installed sync's memory of the tab each connection showed last. */
-let installed: ReadonlyMap<string, string> | null = null;
+let installed: Map<string, string> | null = null;
 
 /**
  * Keeps the visible tab and the active connection describing the same connection, so the
@@ -86,6 +86,11 @@ export function installActiveSync(): () => void {
     unsubscribeTabs();
     unsubscribeConnections();
   };
+}
+
+/** Saves a background workspace's restored selection unless the user already showed a tab. */
+export function rememberRestoredTab(connectionId: string, tabId: string): void {
+  if (installed && !installed.has(connectionId)) installed.set(connectionId, tabId);
 }
 
 /**

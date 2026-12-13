@@ -1,7 +1,8 @@
 import { QuietStatus } from "@/components/QuietLoading";
 import { SectionLabel } from "@/components/SectionLabel";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import { FolderOpen, Puzzle, RotateCw, Trash2, Upload } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -24,6 +25,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { capturePickerFocus } from "@/lib/pickerFocus";
 import { cn } from "@/lib/utils";
 import { usePrefs } from "@/stores/prefs";
 import { BUILTIN_FEATURES, BUILTIN_PLUGINS } from "./builtin";
@@ -130,7 +132,7 @@ function PluginRow({
   );
 }
 
-/** Plugins ▸ Manage Plugins… (⌘L): the built-in and installed plugins, install / remove / reload. */
+/** Tools ▸ Manage Plugins… (⌘L): the built-in and installed plugins, install / remove / reload. */
 export function PluginManager() {
   const open = usePluginsStore((s) => s.managerOpen);
   const list = usePluginsStore((s) => s.list);
@@ -140,9 +142,16 @@ export function PluginManager() {
   const plugins = useMemo(() => pluginEntries(list), [list]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [removing, setRemoving] = useState<PluginEntry | null>(null);
+  const removeFocus = useRef<(() => void) | null>(null);
   const selected = plugins.find((p) => p.identifier === selectedId) ?? null;
   const builtin = plugins.filter((p) => p.builtin);
   const installed = plugins.filter((p) => !p.builtin);
+
+  const restoreRemoveFocus = () => {
+    const restore = removeFocus.current;
+    removeFocus.current = null;
+    if (usePluginsStore.getState().managerOpen) restore?.();
+  };
 
   const row = (p: PluginEntry) => (
     <PluginRow
@@ -157,7 +166,12 @@ export function PluginManager() {
   return (
     <>
       <Dialog open={open} onOpenChange={(o) => !o && closePluginManager()}>
-        <DialogContent className="flex h-[min(34rem,calc(100dvh-4rem))] flex-col sm:max-w-[min(48rem,calc(100%-2rem))]">
+        <DialogContent
+          className="flex h-[min(34rem,calc(100dvh-4rem))] flex-col sm:max-w-[min(48rem,calc(100%-2rem))]"
+          onEscapeKeyDown={(event) => {
+            if (event.repeat || event.isComposing) event.preventDefault();
+          }}
+        >
           <DialogHeader>
             <DialogTitle className="text-sm">Plugins</DialogTitle>
             <DialogDescription className="text-xs">
@@ -214,7 +228,15 @@ export function PluginManager() {
                 size="sm"
                 variant="outline"
                 disabled={!selected || selected.builtin}
-                onClick={() => selected && setRemoving(selected)}
+                onClick={(event) => {
+                  if (!selected) return;
+                  const button = event.currentTarget;
+                  removeFocus.current = capturePickerFocus(
+                    button,
+                    button.closest('[role="dialog"]'),
+                  );
+                  setRemoving(selected);
+                }}
               >
                 <Trash2 /> Remove
               </Button>
@@ -231,31 +253,70 @@ export function PluginManager() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <AlertDialog open={removing !== null} onOpenChange={(o) => !o && setRemoving(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Remove “{removing?.name}”?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              Its folder is deleted from the Plugins folder and its commands leave the menus.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              size="sm"
-              variant="destructive"
-              onClick={() => {
-                const plugin = removing;
-                setRemoving(null);
-                setSelectedId(null);
-                if (plugin) void removePlugin(plugin);
-              }}
-            >
-              Remove
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={removing?.identifier ?? null}
+        spec={
+          removing
+            ? {
+                title: `Remove “${removing.name}”?`,
+                message:
+                  "Its folder is deleted from the Plugins folder and its commands leave the menus.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "remove", label: "Remove", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const plugin = removing;
+          setRemoving(null);
+          if (result?.buttonId !== "remove" || !plugin) {
+            restoreRemoveFocus();
+            return;
+          }
+          removeFocus.current = null;
+          setSelectedId(null);
+          void removePlugin(plugin);
+        }}
+      >
+        <AlertDialog open={removing !== null} onOpenChange={(o) => !o && setRemoving(null)}>
+          <AlertDialogContent
+            className="data-[size=default]:sm:max-w-md"
+            onEscapeKeyDown={(event) => {
+              if (event.repeat || event.isComposing) event.preventDefault();
+            }}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              restoreRemoveFocus();
+            }}
+          >
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">Remove “{removing?.name}”?</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                Its folder is deleted from the Plugins folder and its commands leave the menus.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                size="sm"
+                variant="destructive"
+                onClick={() => {
+                  const plugin = removing;
+                  setRemoving(null);
+                  removeFocus.current = null;
+                  setSelectedId(null);
+                  if (plugin) void removePlugin(plugin);
+                }}
+              >
+                Remove
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </>
   );
 }

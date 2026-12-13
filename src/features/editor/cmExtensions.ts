@@ -27,6 +27,7 @@ import {
 } from "@codemirror/language";
 import { lintGutter, lintKeymap } from "@codemirror/lint";
 import {
+  gotoLine,
   highlightSelectionMatches,
   search,
   searchKeymap,
@@ -552,6 +553,12 @@ export const multiCaretKeymap: readonly KeyBinding[] = [
   { key: "Ctrl-Alt-g", mac: "Ctrl-Mod-g", run: selectAllOccurrences, preventDefault: true },
 ];
 
+/** On Windows, Select All Occurrences uses Ctrl+Alt+G like the TablePlus reference. Keep
+ * CodeMirror's Go to Line binding on a distinct chord there; both use Mod+Alt+G on macOS. */
+const EDITOR_SEARCH_KEYMAP: readonly KeyBinding[] = searchKeymap.map((binding) =>
+  binding.run === gotoLine ? { ...binding, key: "Ctrl-Alt-Shift-g", mac: "Mod-Alt-g" } : binding,
+);
+
 export interface EditorSetup {
   language: LanguageConfig;
   prefs: EditorPrefs;
@@ -587,7 +594,7 @@ export function editorExtensions(setup: EditorSetup): Extension[] {
       ...multiCaretKeymap,
       // ⌘/ comes from KEYMAP (`actionKeymap`): a remapped Toggle Line Comment frees it.
       ...defaultKeymap.filter((b) => b.run !== toggleComment),
-      ...searchKeymap,
+      ...EDITOR_SEARCH_KEYMAP,
       ...historyKeymap,
       ...foldKeymap,
       ...lintKeymap,

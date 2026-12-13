@@ -1,4 +1,4 @@
-import { useMemo, type KeyboardEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, type KeyboardEvent } from "react";
 import { SectionLabel } from "@/components/SectionLabel";
 import { DriverBadge } from "@/features/connections/badges";
 import { groupProfiles } from "@/features/connections/list";
@@ -21,6 +21,11 @@ export function ConnectionList({
 }) {
   const groups = useMemo(() => groupProfiles(profiles, ""), [profiles]);
   const flat = useMemo(() => groups.flatMap(([, items]) => items), [groups]);
+  const selectedIndex = flat.findIndex((profile) => profile.id === selectedId);
+  const selectedRow = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    selectedRow.current?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedId, selectedIndex]);
   const openProfiles = useConnectionsStore((s) =>
     Object.values(s.byId)
       .map((c) => c.info.profileId)
@@ -32,9 +37,11 @@ export function ConnectionList({
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
-    const i = flat.findIndex((p) => p.id === selectedId);
-    const next =
-      flat[e.key === "ArrowDown" ? Math.min(flat.length - 1, i + 1) : Math.max(0, i - 1)];
+    const nextIndex =
+      e.key === "ArrowDown"
+        ? Math.min(flat.length - 1, selectedIndex + 1)
+        : Math.max(0, selectedIndex - 1);
+    const next = flat[nextIndex];
     if (next) onSelect(next.id);
   };
 
@@ -45,7 +52,7 @@ export function ConnectionList({
         role="listbox"
         aria-label="Connections"
         tabIndex={0}
-        aria-activedescendant={selectedId ? `backup-conn-${selectedId}` : undefined}
+        aria-activedescendant={selectedIndex >= 0 ? `backup-conn-${selectedId}` : undefined}
         onKeyDown={onKeyDown}
         className={cn(
           "focus-visible:ring-ring/50 min-h-0 flex-1 overflow-y-auto py-1 outline-none focus-visible:ring-2 focus-visible:ring-inset",
@@ -69,6 +76,7 @@ export function ConnectionList({
               return (
                 <div
                   key={p.id}
+                  ref={selected ? selectedRow : undefined}
                   id={`backup-conn-${p.id}`}
                   role="option"
                   aria-selected={selected}

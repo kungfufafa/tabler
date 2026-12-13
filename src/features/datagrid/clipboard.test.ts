@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Value } from "@/lib/ipc";
+import type { ResultColumn, Value } from "@/lib/ipc";
 import {
   copiedMarkers,
   formatCells,
   formatColumnValues,
   INSERT_CHUNK_BYTES,
+  INSERT_PLACEHOLDER_TABLE,
+  insertTarget,
   insertLiteral,
   mysqlLongLat,
   parseCsvPaste,
@@ -108,6 +110,14 @@ describe("formatCells", () => {
     expect(parsed[0]).toEqual({ id: 1, name: "a\tb", big: "9007199254740993", j: { x: 1 } });
     expect(parsed[1]?.big).toBe(5);
     expect(parsed[1]?.name).toBeNull();
+  });
+  it("copies Elasticsearch array projections as JSON arrays", () => {
+    const copied = formatCells(
+      "json",
+      [col("user.name", "text")],
+      [[{ t: "other", v: { ty: "esArrayProjection", text: '["Ada","Bea"]' } }]],
+    );
+    expect(JSON.parse(copied)).toEqual([{ "user.name": ["Ada", "Bea"] }]);
   });
   it("insert quotes per dialect, in one multi-row statement", () => {
     const pg = formatCells("insert", columns, rows, {
@@ -231,7 +241,7 @@ describe("Copy Rows As ▸ SQL Insert with spatial values (as the export writer)
 });
 
 describe("formatColumnValues", () => {
-  it("lists values comma-separated, strings single-quoted, numbers and NULL bare", () => {
+  it("lists values on separate lines, strings single-quoted, numbers and NULL bare", () => {
     expect(
       formatColumnValues([
         { t: "int", v: 1 },
@@ -243,7 +253,7 @@ describe("formatColumnValues", () => {
         { t: "date", v: "2024-01-02" },
         { t: "default" },
       ]),
-    ).toBe("1, 'it''s', NULL, 1.50, true, 'a-b', '2024-01-02', DEFAULT");
+    ).toBe("1\n'it''s'\nNULL\n1.50\ntrue\n'a-b'\n'2024-01-02'\nDEFAULT");
     expect(formatColumnValues([])).toBe("");
   });
 });
@@ -580,5 +590,29 @@ describe("pasting a copied column that ends in NULL or empty cells", () => {
     expect(other.parseTsvPaste(copied)).toEqual([["x"], [""]]);
     expect(other.copiedMarkers(copied)).toEqual(new Map([["1:0", "null"]]));
     resetCopyMarkersForTests();
+  });
+});
+
+describe("insertTarget", () => {
+  const rc = (name: string, table?: { schema: string | null; name: string }): ResultColumn => ({
+    name,
+    dataType: "text",
+    kind: "text",
+    nullable: true,
+    table: table?.name ?? null,
+    origin: table ? { table, column: name, instance: null } : null,
+  });
+  const users = { schema: "app", name: "users" };
+
+  it("names the one base table, schema included", () => {
+    expect(insertTarget([rc("id", users), rc("name", users)])).toEqual(users);
+  });
+
+  it("falls back to a placeholder for joins and computed columns", () => {
+    const orders = { schema: "app", name: "orders" };
+    const placeholder = { schema: null, name: INSERT_PLACEHOLDER_TABLE };
+    expect(insertTarget([rc("id", users), rc("total", orders)])).toEqual(placeholder);
+    expect(insertTarget([rc("id", users), rc("n")])).toEqual(placeholder);
+    expect(insertTarget([])).toEqual(placeholder);
   });
 });

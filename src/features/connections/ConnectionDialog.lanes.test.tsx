@@ -75,8 +75,11 @@ beforeEach(() => {
   registerLaneOverride("dynamodb", fakeLane("dynamodb", "dynamodb"));
 });
 afterEach(() => {
-  registerLaneOverride("mongodb", null);
-  registerLaneOverride("dynamodb", null);
+  // Unmount before restoring the real driver loaders, so the forms cannot start a new import.
+  cleanup();
+  for (const lane of ["mongodb", "dynamodb", "redis", "elasticsearch", "duckdb"] as const) {
+    registerLaneOverride(lane, null);
+  }
   useAppInfoStore.setState({ info: null });
   vi.restoreAllMocks();
 });
@@ -84,24 +87,24 @@ afterEach(() => {
 const tiles = async () =>
   within(await screen.findByRole("radiogroup", { name: "Database" }))
     .getAllByRole("radio")
-    .map((t) => t.textContent);
+    .map((t) => t.lastElementChild?.textContent);
 
 describe("the picker", () => {
   it("shows a lane's tile only when this build has its database", async () => {
     renderDialog();
-    expect(await tiles()).toEqual(["MsMySQL", "MaMariaDB", "SlSQLite", "PgPostgreSQL"]);
+    expect(await tiles()).toEqual(["MySQL", "MariaDB", "SQLite", "PostgreSQL"]);
   });
 
   it("lists every database of a fuller build, in the picker's order", async () => {
     built("mongodb", "cockroachdb");
     renderDialog();
     expect(await tiles()).toEqual([
-      "MsMySQL",
-      "MaMariaDB",
-      "SlSQLite",
-      "CrCockroach",
-      "PgPostgreSQL",
-      "MgMongoDB",
+      "MySQL",
+      "MariaDB",
+      "SQLite",
+      "Cockroach",
+      "PostgreSQL",
+      "MongoDB",
     ]);
   });
 
@@ -110,8 +113,15 @@ describe("the picker", () => {
     const user = userEvent.setup();
     renderDialog();
     const search = await screen.findByRole("textbox", { name: "Search databases" });
+    await user.type(search, "no such database");
+    expect(screen.getByText("No matches")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("heading", { name: "New Connection" })).toBeInTheDocument();
+
+    await user.clear(search);
     await user.type(search, "mongo");
-    expect(await tiles()).toEqual(["MgMongoDB"]);
+    expect(await tiles()).toEqual(["MongoDB"]);
     // The selection followed the search: the only match is the picked tile, and ↩ opens its form.
     expect(screen.getByRole("radio", { name: "MongoDB" })).toHaveAttribute("aria-checked", "true");
     await user.keyboard("{Enter}");
@@ -138,6 +148,27 @@ describe("a lane's form", () => {
     expect(within(form).getByLabelText("Port")).toHaveValue("27017");
     expect(within(form).getByLabelText("Auth source")).toBeInTheDocument();
     expect(within(form).getByLabelText("Driver")).toHaveTextContent("MongoDB");
+  });
+
+  it("keeps the newer provider and its draft when an older provider finishes loading", async () => {
+    built("mongodb");
+    const lane = deferredLane(fakeLane("mongodb", "mongodb"));
+    registerLaneOverride("mongodb", lane.load);
+    const user = userEvent.setup();
+    renderDialog();
+
+    await user.dblClick(await screen.findByRole("radio", { name: "MongoDB" }));
+    await user.dblClick(screen.getByRole("radio", { name: "SQLite" }));
+    const sqlite = await screen.findByRole("dialog", { name: "New SQLite Connection" });
+    await user.type(within(sqlite).getByLabelText("Name"), "SQLite draft");
+    await act(async () => lane.resolve());
+
+    expect(screen.getByRole("dialog", { name: "New SQLite Connection" })).toBeVisible();
+    expect(within(sqlite).getByLabelText("Name")).toHaveValue("SQLite draft");
+    await user.keyboard("{Escape}");
+    expect(
+      await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }),
+    ).toBeVisible();
   });
 
   it("saves the driver params and drops the host and user fields it does not use", async () => {
@@ -191,6 +222,54 @@ describe("a lane's form", () => {
     expect(within(form).getByLabelText("Port")).toHaveValue("27018");
   });
 
+  it("keeps dormant startup text when updating a shell-only profile", async () => {
+    built("mongodb");
+    const startupSql = "SELECT 1;";
+    const profile = {
+      ...mongo,
+      options: { ...mongo.options, startupSql, bootstrapScript: "echo existing" },
+    };
+    const save = vi.spyOn(ipc.profiles, "save");
+    const connect = vi.spyOn(ipc.connections, "connect");
+    const user = userEvent.setup();
+    renderDialog(profile);
+
+    const form = await screen.findByRole("dialog", { name: "Edit Docs" });
+    const open = await within(form).findByRole("button", { name: /Bootstrap commands/ });
+    expect(within(form).queryByTestId("bootstrap-summary")).toBeNull();
+    expect(within(form).getByTestId("bootstrap-script-summary")).toHaveAttribute(
+      "title",
+      "echo existing",
+    );
+    await user.click(open);
+    const editor = await screen.findByRole("dialog", { name: "Bootstrap commands" });
+    expect(within(editor).queryByText("SQL commands")).toBeNull();
+    const shell = within(editor).getByRole("textbox", { name: /Shell script/ });
+    expect(shell).toHaveValue("echo existing");
+    await user.clear(shell);
+    await user.type(shell, "echo updated draft");
+    await user.click(within(editor).getByRole("button", { name: /^Save/ }));
+    expect(within(form).getByTestId("bootstrap-script-summary")).toHaveAttribute(
+      "title",
+      "echo updated draft",
+    );
+    expect(within(form).queryByTestId("bootstrap-summary")).toBeNull();
+
+    await user.click(open);
+    const reopened = await screen.findByRole("dialog", { name: "Bootstrap commands" });
+    expect(within(reopened).getByRole("textbox", { name: /Shell script/ })).toHaveValue(
+      "echo updated draft",
+    );
+    await user.click(within(reopened).getByRole("button", { name: "Cancel" }));
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
+    expect(save.mock.calls[0]![0].profile.options).toMatchObject({
+      startupSql,
+      bootstrapScript: "echo updated draft",
+    });
+    expect(connect).not.toHaveBeenCalled();
+  });
+
   it("offers SSH as the descriptor says, and Driver ▸ the same family only", async () => {
     built("mongodb", "dynamodb", "redis");
     const user = userEvent.setup();
@@ -223,7 +302,6 @@ describe("a lane's form", () => {
     expect(within(form).getByLabelText("Port")).toHaveAttribute("placeholder", "6379");
     // Redis's TLS is on or off.
     expect(within(form).getByLabelText("SSL mode")).toBeInTheDocument();
-    registerLaneOverride("redis", null);
   });
 
   it("shows the driver's second secrets, and the lane's New… beside Choose…", async () => {
@@ -244,8 +322,6 @@ describe("a lane's form", () => {
     await user.click(within(duck).getByRole("button", { name: /New…/ }));
     expect(newFile).toHaveBeenCalledOnce();
     expect(within(duck).getByLabelText("Database file")).toHaveValue("/data/new.duckdb");
-    registerLaneOverride("elasticsearch", null);
-    registerLaneOverride("duckdb", null);
   });
 
   it("starts an HTTP API on HTTPS, and an on/off switch on Off", async () => {
@@ -264,8 +340,6 @@ describe("a lane's form", () => {
     // The new form's "prefer" is on neither menu.
     expect(await sslOf("Elasticsearch")).toBe("HTTPS");
     expect(await sslOf("Redis", "Redis (Beta)")).toBe("Off");
-    registerLaneOverride("elasticsearch", null);
-    registerLaneOverride("redis", null);
   });
 });
 

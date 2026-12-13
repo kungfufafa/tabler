@@ -88,6 +88,14 @@ pub fn select(d: impl Into<SqlDialect>, q: &SelectQuery<'_>) -> Result<BuiltSql,
     }
 }
 
+/// A plain first-page SELECT for the sidebar's "Select Top 100" copy action.
+pub fn select_top_100(dialect: Dialect, table: &TableRef) -> String {
+    format!(
+        "SELECT *\nFROM {}\nLIMIT 100",
+        dialect.qualify(table.schema.as_deref(), &table.name)
+    )
+}
+
 /// `select` within what the session's server narrows.
 pub fn select_on(
     n: &Narrowing,
@@ -107,9 +115,8 @@ pub fn select_on(
 
 /// The SELECT of a table export, whose rows carry each column as `column_form` says: `q` without
 /// paging when `q.limit` is `u32::MAX` and `q.offset` 0 (the export stops at its row limit
-/// itself), and a page of a table without a key in a set order (its `rowid` on a SQLite table of
-/// `kind` Table, otherwise every selected column). An extension dialect reads each column through
-/// its own text projection and refuses one it reads cut.
+/// itself). A core dialect uses the same source ordering as browse for paged exports. An
+/// extension dialect reads each column through its own text projection and refuses one it reads cut.
 pub fn export_select(
     d: impl Into<SqlDialect>,
     q: &SelectQuery<'_>,

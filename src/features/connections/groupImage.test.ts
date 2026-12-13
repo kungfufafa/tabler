@@ -5,6 +5,7 @@ import {
   GROUP_IMAGE_SIZE,
   GroupImageError,
   loadGroupImage,
+  loadGroupImageDataUri,
   MAX_GROUP_IMAGE_SOURCE_BYTES,
   readAsDataUri,
   resizeToDataUri,
@@ -149,6 +150,26 @@ describe("loadGroupImage", () => {
       loadGroupImage(file("image/svg+xml"), { decode: d.decode, canvas: tainted }),
     ).rejects.toThrow("That image could not be drawn");
   });
+});
+
+it("validates a native picker data URI before decoding it", async () => {
+  const decode = vi.spyOn(globalThis, "atob");
+  try {
+    await expect(loadGroupImageDataUri("data:image/png,abc")).rejects.toThrow(/could not be read/);
+    await expect(loadGroupImageDataUri("data:image/bmp;base64,eA==")).rejects.toThrow(
+      /Choose a PNG/,
+    );
+    const encoded = "A".repeat(Math.ceil((MAX_GROUP_IMAGE_SOURCE_BYTES + 1) / 3) * 4);
+    await expect(loadGroupImageDataUri(`data:image/png;base64,${encoded}`)).rejects.toThrow(
+      /smaller than 2 MB/,
+    );
+    expect(decode).not.toHaveBeenCalled();
+    await expect(loadGroupImageDataUri("data:image/png;base64,%")).rejects.toThrow(
+      /could not be read/,
+    );
+  } finally {
+    decode.mockRestore();
+  }
 });
 
 /** An `Image` that records what it is given as `src` and loads it (jsdom decodes nothing). */

@@ -226,6 +226,8 @@ pub async fn app_connection(
     let conn = Arc::new(AppConnection {
         id,
         profile: profile.clone(),
+        source_profile: None,
+        session_change: Default::default(),
         info: RwLock::new(ConnectionInfo {
             connection_id: id,
             profile_id: profile.id,

@@ -1,5 +1,5 @@
-//! The database tools of one chat request served to an agent CLI (Claude Code, Codex) as an MCP
-//! server over Streamable HTTP, the way TablePlus does: `http://127.0.0.1:<port>/mcp`, bound to
+//! The database tools of one chat request served to an agent CLI (Claude Code, Codex, Copilot) as
+//! an MCP server over Streamable HTTP: `http://127.0.0.1:<port>/mcp`, bound to
 //! the loopback interface only, with a random bearer token that lives as long as the request.
 //!
 //! Only what MCP clients need for tools: `initialize`, `ping`, `tools/list`, `tools/call` and

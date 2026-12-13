@@ -232,7 +232,10 @@ pub async fn assistant_set_key(
 ) -> Result<(), AppError> {
     if matches!(
         provider,
-        AssistantProvider::Ollama | AssistantProvider::ClaudeCode | AssistantProvider::Codex
+        AssistantProvider::Ollama
+            | AssistantProvider::ClaudeCode
+            | AssistantProvider::Codex
+            | AssistantProvider::Copilot
     ) {
         return Err(AppError::InvalidInput(
             "This provider does not use an API key".into(),
@@ -259,7 +262,7 @@ fn require_cli(provider: AssistantProvider) -> Result<(), AppError> {
     }
 }
 
-/// Claude Code / Codex: installed, version, signed in, models.
+/// Installed, version, sign-in state and models for a local CLI provider.
 #[tauri::command]
 pub async fn assistant_agent_status(
     provider: AssistantProvider,
@@ -269,7 +272,7 @@ pub async fn assistant_agent_status(
     Ok(agents::status(provider, cli_path.as_deref()).await)
 }
 
-/// Claude Code / Codex: starts the CLI's own sign-in (it opens the browser).
+/// Starts the CLI's own sign-in flow (a browser or terminal, depending on the provider).
 #[tauri::command]
 pub async fn assistant_agent_login(
     provider: AssistantProvider,

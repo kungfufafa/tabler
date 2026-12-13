@@ -225,6 +225,44 @@ async fn lists_keyspaces_tables_and_their_structure() {
 }
 
 #[tokio::test]
+async fn detached_browse_keeps_the_verified_keyspace_after_editor_use() {
+    let o = open(KvNode::new(3)).await;
+    let s = &o.session;
+    let verified = s.server_info().await.unwrap().current_database;
+    s.use_keyspace("\"Other\"").await.unwrap();
+    assert_eq!(
+        s.server_info().await.unwrap().current_database.as_deref(),
+        Some("Other")
+    );
+
+    for schema in [None, Some("")] {
+        let table = TableRef::new(schema, "kv");
+        let meta = s
+            .table_meta_at_verified_database(&table, verified.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(meta.table.schema.as_deref(), Some("shop"));
+        let page = s
+            .browse(&meta, &page_request(2, None), CancelSlot::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            page.sql,
+            "SELECT \"id\", \"seq\", \"val\" FROM \"shop\".\"kv\""
+        );
+    }
+    let qualified = s
+        .table_meta_at_verified_database(&kv(), None)
+        .await
+        .unwrap();
+    assert_eq!(qualified.table.schema.as_deref(), Some("shop"));
+    assert!(matches!(
+        s.table_meta_at_verified_database(&TableRef::new(None, "kv"), None).await,
+        Err(AppError::InvalidInput(message)) if message == "Cassandra: choose a keyspace first"
+    ));
+}
+
+#[tokio::test]
 async fn browses_page_after_page_with_the_paging_state() {
     let o = open(KvNode::new(5)).await;
     let s = &o.session;

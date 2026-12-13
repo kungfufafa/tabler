@@ -1,6 +1,8 @@
+import { kindOf } from "@/features/drivers/catalog";
 import type { OpenRequest } from "../bindings/OpenRequest";
+import type { ConnectionProfile } from "../bindings/ConnectionProfile";
 import type { SqliteSshSync } from "../bindings/SqliteSshSync";
-import { mockEmit, registerMock } from "./transport";
+import { mockEmit, mockError, mockInvoke, registerMock } from "./transport";
 
 /**
  * Mock of opening Tabler from outside. In `pnpm dev:mock` there is no Finder or `open -a`, so a
@@ -11,7 +13,6 @@ import { mockEmit, registerMock } from "./transport";
  */
 
 const queue: OpenRequest[] = [];
-const temporary = new Set<string>();
 
 function toRequest(text: string): OpenRequest {
   return /^[a-z][a-z0-9+.-]*:/i.test(text) && !text.startsWith("file:")
@@ -26,11 +27,29 @@ export function mockOpen(text: string): void {
 }
 
 registerMock("take_pending_opens", () => queue.splice(0, queue.length));
-registerMock("mark_temporary_profile", ({ profileId, temporary: on }) => {
-  if (on) temporary.add(String(profileId));
-  else temporary.delete(String(profileId));
+registerMock("match_sqlite_file_profile", async ({ path }) => {
+  // The browser mock has no filesystem aliases.
+  const profiles = await mockInvoke<ConnectionProfile[]>("list_profiles", {});
+  const temporary = await mockInvoke<string[]>("list_temporary_profiles", {});
+  const matches = profiles.filter(
+    (profile) =>
+      kindOf(profile) === "sqlite" &&
+      profile.ssh === null &&
+      profile.sqlitePath?.trim() === String(path).trim(),
+  );
+  return matches.find((profile) => !temporary.includes(profile.id)) ?? matches[0] ?? null;
 });
-registerMock("list_temporary_profiles", () => [...temporary]);
+registerMock("open_sqlite_backup", ({ path }) => {
+  if (
+    typeof path !== "string" ||
+    !/^(?:[a-z]:[\\/]|\\\\|\/)/i.test(path) ||
+    !/\.(?:sqlite3?|db)$/i.test(path)
+  ) {
+    mockError("INVALID_INPUT", "Choose a SQLite database file (.sqlite, .sqlite3, or .db).");
+  }
+  queue.push({ kind: "file", path });
+  mockEmit("deeplink:open", null);
+});
 registerMock("sqlite_ssh_upload", (): SqliteSshSync => ({
   uploaded: true,
   conflict: false,

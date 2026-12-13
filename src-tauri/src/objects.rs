@@ -7,13 +7,14 @@ use std::time::Instant;
 
 use base64::Engine;
 
-use crate::drivers::{DbSession, TxStatement};
+use crate::drivers::{DbSession, MysqlDdlWorker, TxStatement};
 use crate::error::AppError;
 use crate::sqlgen::Dialect;
 use crate::sqlgen::objects::{
     self, AggregateInfo, CloneSource, SequenceInfo, SerialSource, mysql_routine_script,
     mysql_show_create, pg_routine_script,
 };
+use crate::sqlgen::quote::MysqlLiteralMode;
 use crate::types::caps::Feature;
 use crate::types::ddl::{DdlPlan, DdlResult};
 use crate::types::objects::{
@@ -985,6 +986,15 @@ async fn sqlite_indexes(
 /// them; a clone reads the source table's columns, serial sequences (PG), indexes and stored
 /// `CREATE TABLE` (SQLite); a MySQL comment reads the session's `sql_mode`.
 pub async fn plan_op(session: &dyn DbSession, op: &ObjectOp) -> Result<DdlPlan, AppError> {
+    plan_op_with_mode(session, op, None).await
+}
+
+/// Plans with the literal mode of a retained MySQL worker when the caller has one.
+pub(crate) async fn plan_op_with_mode(
+    session: &dyn DbSession,
+    op: &ObjectOp,
+    mysql_mode: Option<MysqlLiteralMode>,
+) -> Result<DdlPlan, AppError> {
     let d = session.core_dialect(op_feature(op))?;
     match op {
         ObjectOp::DropTables {
@@ -1088,7 +1098,10 @@ pub async fn plan_op(session: &dyn DbSession, op: &ObjectOp) -> Result<DdlPlan, 
             objects::drop_sequences(d, sequences, *cascade)
         }
         ObjectOp::SetComment { target, comment } => {
-            let mode = crate::admin::mysql_literal_mode(session).await?;
+            let mode = match mysql_mode {
+                Some(mode) => mode,
+                None => crate::admin::mysql_literal_mode(session).await?,
+            };
             objects::set_comment(d, target, comment.as_deref(), mode)
         }
     }
@@ -1110,6 +1123,14 @@ pub fn op_feature(op: &ObjectOp) -> Feature {
 /// statements after it (the pool resets session variables when the connection goes back). DDL
 /// commits implicitly: on failure the statements before the failing one stay done.
 pub async fn run_mysql_plan(session: &dyn DbSession, plan: &DdlPlan) -> DdlResult {
+    run_mysql_plan_with_worker(session, plan, None).await
+}
+
+pub(crate) async fn run_mysql_plan_with_worker(
+    session: &dyn DbSession,
+    plan: &DdlPlan,
+    worker: Option<&dyn MysqlDdlWorker>,
+) -> DdlResult {
     let started = Instant::now();
     let mut batch = vec![TxStatement::new(
         format!("SET SESSION lock_wait_timeout = {MYSQL_LOCK_WAIT_SECS}"),
@@ -1120,7 +1141,10 @@ pub async fn run_mysql_plan(session: &dyn DbSession, plan: &DdlPlan) -> DdlResul
             .iter()
             .map(|s| TxStatement::new(s.clone(), Vec::new())),
     );
-    let outcome = session.transaction(batch).await;
+    let outcome = match worker {
+        Some(worker) => worker.transaction(batch).await,
+        None => session.transaction(batch).await,
+    };
     let duration_ms = started.elapsed().as_millis() as u64;
     match outcome {
         Ok(_) => DdlResult {

@@ -1,9 +1,17 @@
 import { Copy, EllipsisVertical, Minus, Square, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
 import { Button } from "@/components/ui/button";
+import { getExportAvailable } from "@/features/export/availability";
+import { getImportFeatures } from "@/features/import/store";
 import { useAction } from "@/features/palette/actions";
+import { requestWindowClose } from "@/hooks/useUnsavedGuard";
 import { ipc, isTauri } from "@/lib/ipc";
+import { resolveUiLocale } from "@/lib/i18n/languages";
+import { appMenuLabels, useUiText } from "@/lib/i18n/messages";
 import { cn } from "@/lib/utils";
+import { useConnectionsStore } from "@/stores/connections";
+import { getPrefs } from "@/stores/prefs";
+import { useUiStore } from "@/stores/ui";
 import { ToolbarTip } from "./ToolbarButton";
 import { TOOLBAR_BUTTON, TOOLBAR_ICON } from "./toolbarStyles";
 
@@ -15,7 +23,16 @@ async function currentWindow() {
 /** Pops the app menu up under `el`. */
 function popupUnder(el: HTMLElement) {
   const r = el.getBoundingClientRect();
-  void ipc.menu.popup(r.left, r.bottom + 2);
+  const labels = appMenuLabels(resolveUiLocale(getPrefs().uiLanguage));
+  const connectionId =
+    useUiStore.getState().view === "workspace" ? useConnectionsStore.getState().activeId : null;
+  void ipc.menu.popup(
+    r.left,
+    r.bottom + 2,
+    labels,
+    getImportFeatures(connectionId),
+    getExportAvailable(connectionId),
+  );
 }
 
 /**
@@ -24,18 +41,22 @@ function popupUnder(el: HTMLElement) {
  * menu is reachable from the keyboard as in any Windows app.
  */
 export function AppMenuButton() {
+  const t = useUiText();
   const ref = useRef<HTMLButtonElement>(null);
   const popup = useCallback(() => {
-    if (ref.current) popupUnder(ref.current);
+    const button = ref.current;
+    if (!button) return;
+    button.scrollIntoView?.({ block: "nearest", inline: "nearest", behavior: "instant" });
+    popupUnder(button);
   }, []);
   useAction("ui.app-menu", popup);
   return (
-    <ToolbarTip label="Menu" action="ui.app-menu">
+    <ToolbarTip label={t("Menu")} action="ui.app-menu">
       <Button
         ref={ref}
         variant="ghost"
         size="icon-sm"
-        aria-label="Menu"
+        aria-label={t("Menu")}
         data-slot="app-menu"
         onClick={(e) => popupUnder(e.currentTarget)}
         className={TOOLBAR_BUTTON}
@@ -53,17 +74,32 @@ function useMaximized(): boolean {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
     let cancelled = false;
+    let latestRead = 0;
     void (async () => {
       const win = await currentWindow();
-      const update = async () => {
-        const m = await win.isMaximized();
-        if (!cancelled) setMaximized(m);
+      if (cancelled) return;
+      const update = () => {
+        if (cancelled) return;
+        const read = ++latestRead;
+        void win
+          .isMaximized()
+          .then((m) => {
+            if (!cancelled && read === latestRead) setMaximized(m);
+          })
+          .catch(() => undefined);
       };
-      await update();
-      const off = await win.onResized(() => void update());
-      if (cancelled) off();
-      else unlisten = off;
-    })();
+      const off = await win.onResized(update).catch((error: unknown) => {
+        if (!cancelled) console.warn("[window] could not follow caption maximize", error);
+      });
+      if (cancelled) off?.();
+      else {
+        unlisten = off ?? undefined;
+        // Sample after registration to include a maximize or restore that already happened.
+        update();
+      }
+    })().catch((error: unknown) => {
+      if (!cancelled) console.warn("[window] could not read caption maximize", error);
+    });
     return () => {
       cancelled = true;
       unlisten?.();
@@ -74,6 +110,15 @@ function useMaximized(): boolean {
 
 const CAPTION =
   "text-foreground hover:bg-foreground/10 focus-visible:ring-ring/50 flex h-8 w-[46px] items-center justify-center transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset";
+
+function keepCellEditorFocused(event: PointerEvent<HTMLButtonElement>) {
+  // A caption click should leave the grid editor where the user was typing.
+  if (
+    event.button === 0 &&
+    event.currentTarget.ownerDocument.activeElement?.closest('[data-scope="grid-edit"]')
+  )
+    event.preventDefault();
+}
 
 /**
  * Minimize, maximize / restore and close at the right end of the toolbar (Windows, no native
@@ -89,22 +134,24 @@ export function WindowControls({
   className?: string;
   maximizable?: boolean;
 }) {
+  const t = useUiText();
   const maximized = useMaximized();
   const run = (f: (w: Awaited<ReturnType<typeof currentWindow>>) => Promise<void>) => {
     if (isTauri()) void currentWindow().then(f);
   };
   // Named like the system's own caption buttons, in their tooltips too ("Restore Down").
-  const resize = maximized ? "Restore Down" : "Maximize";
+  const resize = t(maximized ? "Restore Down" : "Maximize");
   return (
     <div
       data-slot="window-controls"
       className={cn("flex h-full shrink-0 items-start self-stretch", className)}
     >
-      <ToolbarTip label="Minimize">
+      <ToolbarTip label={t("Minimize")}>
         <button
           type="button"
-          aria-label="Minimize"
+          aria-label={t("Minimize")}
           className={CAPTION}
+          onPointerDown={keepCellEditorFocused}
           onClick={() => run((w) => w.minimize())}
         >
           <Minus className="size-3.5" strokeWidth={1} absoluteStrokeWidth />
@@ -120,6 +167,7 @@ export function WindowControls({
             CAPTION,
             "disabled:pointer-events-none disabled:opacity-50 disabled:hover:bg-transparent",
           )}
+          onPointerDown={keepCellEditorFocused}
           onClick={() => run((w) => w.toggleMaximize())}
         >
           {maximized ? (
@@ -129,12 +177,13 @@ export function WindowControls({
           )}
         </button>
       </ToolbarTip>
-      <ToolbarTip label="Close">
+      <ToolbarTip label={t("Close")}>
         <button
           type="button"
-          aria-label="Close"
+          aria-label={t("Close")}
           className={cn(CAPTION, "hover:bg-[#c42b1c] hover:text-white")}
-          onClick={() => run((w) => w.close())}
+          onPointerDown={keepCellEditorFocused}
+          onClick={() => void requestWindowClose()}
         >
           <X className="size-3.5" strokeWidth={1} absoluteStrokeWidth />
         </button>

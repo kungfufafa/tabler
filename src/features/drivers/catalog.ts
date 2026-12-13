@@ -1,5 +1,6 @@
 import type {
   AppInfo,
+  BrowsePage,
   ConnectionInfo,
   ConnectionProfile,
   DatabaseKind,
@@ -13,6 +14,7 @@ import type {
   SecretLabel,
 } from "@/lib/ipc";
 import { DRIVER_CATALOG } from "@/lib/ipc/bindings/driverCatalog";
+import { databaseIndex as redisDatabaseIndex } from "./redis/params";
 
 /** The facts of each driver (ports, labels, fields, TLS, read-only mode…), from the backend. */
 export const DESCRIPTORS: Readonly<Record<Driver, DriverDescriptor>> = DRIVER_CATALOG.drivers;
@@ -44,6 +46,25 @@ export function isCoreKind(kind: DatabaseKind): boolean {
 /** The driver's name ("PostgreSQL", "Redis"). */
 export function driverLabel(driver: Driver): string {
   return DESCRIPTORS[driver].label;
+}
+
+const BOOTSTRAP_COMMAND_EXAMPLES: Partial<Record<Driver, string>> = {
+  postgres: "SET search_path TO app, public;",
+  mysql: "SET SESSION sql_safe_updates = 1;",
+  sqlite: "PRAGMA foreign_keys = ON;",
+  redis: "CLIENT SETNAME tabler-app",
+  cassandra: "SELECT cluster_name FROM system.local;",
+};
+
+/** An example for the post-login commands field, when one is available. */
+export function bootstrapCommandExample(driver: Driver): string {
+  return BOOTSTRAP_COMMAND_EXAMPLES[driver] ?? "";
+}
+
+/** The saved database name as the session reports it. */
+export function profileDatabaseName(profile: Pick<ConnectionProfile, "driver" | "database">) {
+  const redisIndex = profile.driver === "redis" ? redisDatabaseIndex(profile.database) : null;
+  return redisIndex === null ? (profile.database?.trim() ?? null) : `db${redisIndex}`;
 }
 
 /** What a driver's secret is called in the form (`SecretLabel::text` in the backend). */
@@ -175,6 +196,24 @@ export function coreDriver(driver: Driver): CoreDriver {
  */
 export function coreDialect(driver: Driver): Dialect | null {
   return isCoreDriver(driver) ? driver : null;
+}
+
+/** Remote SQLite sessions whose cell reads can address the full row identity. */
+export function usesSqliteCellReads(driver: Driver, dialect: Dialect | null): boolean {
+  return driver === "libsql" && dialect === "sqlite";
+}
+
+/** MongoDB can stage fields by name as the sampled columns change around a stable _id. */
+export function usesNamedDocumentKeys(
+  driver: Driver,
+  page: Pick<BrowsePage, "identity" | "pkColumns"> | undefined,
+): boolean {
+  return (
+    driver === "mongodb" &&
+    page?.identity === "pk" &&
+    page.pkColumns.length === 1 &&
+    page.pkColumns[0] === "_id"
+  );
 }
 
 /**

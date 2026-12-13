@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { shownResultSource } from "@/features/editor/controller";
+import { prepareQueryTabForReconnect } from "@/features/editor/lifecycle";
 import type { ResultSetInfo, RunState } from "@/features/editor/runModel";
 import { emptyStaging, insertRow, setCell, undo } from "@/features/staging/model";
 import {
@@ -12,7 +14,7 @@ import {
 } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
 import { resetPrefsForTests } from "@/stores/prefs";
-import { updateQueryTab, useQueryTabsStore } from "@/stores/queryTabs";
+import { getQueryTab, updateQueryTab, useQueryTabsStore } from "@/stores/queryTabs";
 import { dropResults, resultData } from "@/stores/resultData";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore } from "@/stores/tabs";
@@ -29,6 +31,7 @@ import {
 import type { ResultEditTarget } from "./editability";
 import {
   canStageAgainst,
+  discardResultEdits,
   installResultsLifecycle,
   pendingForTab,
   pinResult,
@@ -124,23 +127,39 @@ beforeEach(() => {
   installResultsLifecycle();
   resetPrefsForTests();
   useResultsStore.setState({ edits: {}, editability: {}, pins: {} });
-  useConnectionsStore.setState({
-    byId: { [CONN]: { info: { connectionId: CONN, driver: "postgres" } as ConnectionInfo } },
-  } as never);
+  useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+  const connections = useConnectionsStore.getState();
+  connections.add({
+    connectionId: CONN,
+    profileId: "profile-1",
+    driver: "postgres",
+    currentDatabase: "app",
+  } as ConnectionInfo);
+  connections.setCurrentSchema(CONN, "public");
   useTabsStore.setState({
     tabs: [{ id: TAB, kind: "query", connectionId: CONN, title: "Query 1" }],
     activeId: TAB,
   });
   useQueryTabsStore.setState({ slices: {} });
   useTableTabsStore.setState({ slices: {} });
-  updateQueryTab(TAB, { run: runState(), pane: RESULT });
+  updateQueryTab(TAB, {
+    run: {
+      ...runState(),
+      scope: {
+        connection: useConnectionsStore.getState().byId[CONN]!,
+        schema: "public",
+        databaseTarget: { database: "app" },
+      },
+    },
+    pane: RESULT,
+  });
   dropResults(() => true);
   resultData.setColumns(RESULT, columns);
   resultData.append(RESULT, [
     [int(1), text("ana@x")],
     [int(2), text("bo@x")],
   ]);
-  setResultEditability(RESULT, { kind: "editable", target });
+  setResultEditability(TAB, RESULT, CONN, { kind: "editable", target });
   setResultStaging(
     TAB,
     RESULT,
@@ -182,6 +201,75 @@ describe("planning and settling a result commit (part of the workspace commit)",
     expect(planResultCommit(TAB)).toBeNull();
   });
 
+  it("keeps verified metadata when discarding and editing the same result again", () => {
+    discardResultEdits(RESULT);
+    expect(planResultCommit(TAB)).toBeNull();
+
+    setResultStaging(
+      TAB,
+      RESULT,
+      (s) => setCell(s, bufferKey(1), 1, text("bo@fresh"), resultData.get(RESULT)!.rows[1]),
+      target,
+    );
+    expect(planResultCommit(TAB)).toMatchObject({
+      ok: true,
+      planned: { connectionId: CONN, req: { changes: [{ changes: { email: text("bo@fresh") } }] } },
+    });
+  });
+
+  it.each(["query result", "pinned result"] as const)(
+    "preserves staged edits on the background %s while waiting for metadata from the reconnected session",
+    (source) => {
+      const resultId =
+        source === "pinned result"
+          ? pinResult(TAB, info, "Pinned users", "select id, email from users")!
+          : RESULT;
+      if (resultId !== RESULT)
+        setResultEditability(TAB, resultId, CONN, { kind: "editable", target });
+      expect(planResultCommit(TAB)).toMatchObject({ ok: true });
+      const staged = stagingOf(useResultsStore.getState(), resultId);
+      const rows = resultData.get(resultId)?.rows;
+      const tabs = useTabsStore.getState();
+      tabs.open({
+        id: "other-table",
+        kind: "table",
+        connectionId: CONN,
+        table: { schema: "public", name: "posts" },
+        title: "posts",
+      });
+      const replacement = "c2";
+      const old = useConnectionsStore.getState().byId[CONN]!;
+      tabs.retargetConnection(CONN, replacement);
+      useConnectionsStore.setState({
+        byId: { [replacement]: { ...old, info: { ...old.info, connectionId: replacement } } },
+        order: [replacement],
+        activeId: replacement,
+      });
+
+      expect(useTabsStore.getState().activeId).toBe("other-table");
+      expect(planResultCommit(TAB)).toMatchObject({
+        ok: false,
+        problem: "The result's source table has not been verified on this session",
+      });
+      expect(stagingOf(useResultsStore.getState(), resultId)).toBe(staged);
+      expect(resultData.get(resultId)?.rows).toBe(rows);
+
+      setResultEditability(TAB, resultId, replacement, { kind: "pending" });
+      expect(planResultCommit(TAB)).toMatchObject({
+        ok: false,
+        problem: "The result's source table is still loading",
+      });
+      setResultEditability(TAB, resultId, replacement, { kind: "editable", target: { ...target } });
+      const verified = useResultsStore.getState().editability[resultId];
+      setResultEditability(TAB, resultId, CONN, { kind: "readOnly", reason: "Old request" });
+      expect(useResultsStore.getState().editability[resultId]).toBe(verified);
+      expect(planResultCommit(TAB)).toMatchObject({
+        ok: true,
+        planned: { connectionId: replacement, resultId, staging: staged },
+      });
+    },
+  );
+
   it("updates the rows in place once committed, clears the edits, and offers a re-run", () => {
     const rerun = vi.fn();
     setResultRerun(rerun);
@@ -195,7 +283,127 @@ describe("planning and settling a result commit (part of the workspace commit)",
     expect(message).toBe("The result's rows were updated in place");
     // The statement is a plain read: re-running it is offered.
     opts.action.onClick();
-    expect(rerun).toHaveBeenCalledWith(TAB, { sql: "select id, email from users", baseOffset: 3 });
+    expect(rerun).toHaveBeenCalledWith(TAB, {
+      sql: "select id, email from users",
+      baseOffset: 3,
+      databaseTarget: { database: "app" },
+    });
+  });
+
+  it.each(["resolved", "unavailable", "unknown"] as const)(
+    "withholds one-click Re-run when a PostgreSQL script sets the search path (%s)",
+    (path) => {
+      const rerun = vi.fn();
+      setResultRerun(rerun);
+      const schemas = ["reporting", "public"];
+      const prefix = "set search_path to reporting, public; ";
+      const run = getQueryTab(TAB).run!;
+      const [select] = run.statements;
+      // The script read public.users. A replay can resolve staging.users first.
+      const connections = useConnectionsStore.getState();
+      connections.setCurrentSchema(CONN, "staging");
+      updateQueryTab(TAB, {
+        run: {
+          ...run,
+          sql: prefix + run.sql,
+          scope: {
+            ...run.scope!,
+            connection: useConnectionsStore.getState().byId[CONN]!,
+            schema: "staging",
+          },
+          statements: [
+            {
+              ...select!,
+              index: 1,
+              span: { start: prefix.length, end: prefix.length + run.sql.length, line: 1 },
+              ...(path === "resolved" && {
+                postgresReplayPath: { kind: "resolved", schemas },
+              }),
+              ...(path === "unavailable" && { postgresReplayPath: { kind: "unavailable" } }),
+            },
+          ],
+          results: [{ ...info, statementIndex: 1 }],
+        },
+      });
+
+      const plan = planResultCommit(TAB);
+      if (!plan?.ok) throw new Error("Result commit did not plan");
+      finishResultCommit(plan.planned, stored);
+
+      const [message, options] = toast.message.mock.calls[0]!;
+      expect(message).toBe("The result's rows were updated in place");
+      expect(options?.action).toBeUndefined();
+      expect(options?.description).toContain("original script");
+      expect(resultData.get(RESULT)!.rows[1]).toEqual([int(2), text("BO@Y")]);
+      expect(hasPendingResultEdits(TAB)).toBe(false);
+    },
+  );
+
+  it.each(["schema", "database", "result", "connection"] as const)(
+    "refuses to re-run a committed result after its %s changes",
+    (changed) => {
+      const rerun = vi.fn();
+      setResultRerun(rerun);
+      const connections = useConnectionsStore.getState();
+      const plan = planResultCommit(TAB);
+      if (!plan?.ok) throw new Error("Result commit did not plan");
+      finishResultCommit(plan.planned, stored);
+      const action = toast.message.mock.calls[0]![1].action;
+
+      if (changed === "schema") connections.setCurrentSchema(CONN, "sales");
+      if (changed === "database") {
+        const { info } = useConnectionsStore.getState().byId[CONN]!;
+        connections.setInfo({ ...info, currentDatabase: "reports" });
+      }
+      if (changed === "result") updateQueryTab(TAB, { run: { ...runState(), id: "new-run" } });
+      if (changed === "connection") {
+        const [tab] = useTabsStore.getState().tabs;
+        useTabsStore.setState({ tabs: [{ ...tab!, connectionId: "replacement" }] });
+      }
+
+      action.onClick();
+      expect(rerun).not.toHaveBeenCalled();
+      expect(toast.message).toHaveBeenLastCalledWith(
+        "This result can no longer be re-run",
+        expect.objectContaining({ description: expect.stringContaining("Run the query again") }),
+      );
+    },
+  );
+
+  it("keeps the query's original schema when the current schema already changed before commit", () => {
+    const rerun = vi.fn();
+    setResultRerun(rerun);
+    const { setCurrentSchema } = useConnectionsStore.getState();
+    setCurrentSchema(CONN, "sales");
+    const plan = planResultCommit(TAB);
+    if (!plan?.ok) throw new Error("Result commit did not plan");
+    finishResultCommit(plan.planned, stored);
+    const action = toast.message.mock.calls[0]![1].action;
+
+    action.onClick();
+    expect(rerun).not.toHaveBeenCalled();
+    setCurrentSchema(CONN, "public");
+    action.onClick();
+    expect(rerun).toHaveBeenCalledOnce();
+  });
+
+  it("offers a fresh Re-run after committing on a verified replacement session", () => {
+    const rerun = vi.fn();
+    setResultRerun(rerun);
+    const connections = useConnectionsStore.getState();
+    const previous = connections.byId[CONN]!;
+    const replacement = { ...previous, info: { ...previous.info, connectionId: "replacement" } };
+    prepareQueryTabForReconnect(TAB, { previous, replacement });
+    useTabsStore.getState().retargetConnection(CONN, replacement.info.connectionId);
+    useConnectionsStore.setState({ byId: { [replacement.info.connectionId]: replacement } });
+    setResultEditability(TAB, RESULT, replacement.info.connectionId, { kind: "editable", target });
+    const plan = planResultCommit(TAB);
+    if (!plan?.ok) throw new Error("Result commit did not plan");
+    finishResultCommit(plan.planned, stored);
+
+    toast.message.mock.calls[0]![1].action.onClick();
+    expect(rerun).toHaveBeenCalledOnce();
+    expect(rerun.mock.calls[0]![1]).toMatchObject({ databaseTarget: { database: "app" } });
   });
 
   it("reloads the open table tabs of the written table, and only those", () => {
@@ -250,9 +458,18 @@ describe("planning and settling a result commit (part of the workspace commit)",
   });
 
   it("refuses edits whose source table is no longer known", () => {
-    setResultEditability(RESULT, { kind: "readOnly", reason: "gone" });
+    setResultEditability(TAB, RESULT, CONN, {
+      kind: "readOnly",
+      reason: "The structure of public.users could not be loaded.",
+    });
     const plan = planResultCommit(TAB);
-    expect(plan).toMatchObject({ ok: false, problem: "These changes cannot be committed" });
+    expect(plan).toMatchObject({
+      ok: false,
+      problem: "These changes cannot be committed",
+      detail: "The structure of public.users could not be loaded.",
+      recovery: "Open the result with staged edits to check its source table.",
+    });
+    expect(hasPendingResultEdits(TAB)).toBe(true);
   });
 
   it("refuses edits staged against another target than the result has now", () => {
@@ -263,7 +480,7 @@ describe("planning and settling a result commit (part of the workspace commit)",
       table: { schema: "public", name: "posts" },
       meta: { ...target.meta, table: { schema: "public", name: "posts" } },
     };
-    setResultEditability(RESULT, { kind: "editable", target: posts });
+    setResultEditability(TAB, RESULT, CONN, { kind: "editable", target: posts });
     expect(planResultCommit(TAB)).toMatchObject({
       ok: false,
       problem: "The result's source table changed; discard the edits and re-run",
@@ -272,7 +489,7 @@ describe("planning and settling a result commit (part of the workspace commit)",
     // Back to the target the edits were made against: they plan again.
     expect(stagedTargetOf(useResultsStore.getState(), RESULT)).toBe(target);
     expect(canStageAgainst(useResultsStore.getState(), RESULT, posts)).toBe(false);
-    setResultEditability(RESULT, { kind: "editable", target: { ...target } });
+    setResultEditability(TAB, RESULT, CONN, { kind: "editable", target: { ...target } });
     const plan = planResultCommit(TAB);
     if (!plan?.ok) throw new Error("not planned");
     // Committed: the next edit may record another target.
@@ -314,6 +531,25 @@ describe("result lifecycle", () => {
     );
   });
 
+  it("keeps a streaming result live until its complete rows can be pinned", () => {
+    const run = runState();
+    const streaming = { ...info, done: false, durationMs: null };
+    updateQueryTab(TAB, { run: { ...run, status: "running", results: [streaming] } });
+
+    expect(pinResult(TAB, streaming, "Result 1", run.sql)).toBeNull();
+    expect(pinsOf(useResultsStore.getState(), TAB)).toEqual([]);
+    expect(resultData.ids()).toEqual([RESULT]);
+    expect(stagedTargetOf(useResultsStore.getState(), RESULT)).toBe(target);
+
+    const lastRow = [int(3), text("cie@x")];
+    resultData.append(RESULT, [lastRow]);
+    updateQueryTab(TAB, { run });
+    const pin = pinResult(TAB, info, "Result 1", run.sql)!;
+    expect(resultData.get(pin)?.rows).toEqual(resultData.get(RESULT)?.rows);
+    expect(resultData.get(pin)?.rows).toHaveLength(3);
+    expect(resultData.get(pin)?.rows.at(-1)).toEqual(lastRow);
+  });
+
   it("pins a result: its rows and edits survive the run being replaced", () => {
     const pin = pinResult(TAB, info, "Result 1", "select id, email from users")!;
     expect(pinsOf(useResultsStore.getState(), TAB).map((p) => p.sourceId)).toEqual([RESULT]);
@@ -326,6 +562,32 @@ describe("result lifecycle", () => {
     expect(resultData.get(pin)).toBeUndefined();
     expect(hasPendingResultEdits(TAB)).toBe(false);
   });
+
+  it.each(["cancelled", "error"] as const)(
+    "keeps the %s status with already received rows after pinning",
+    (stopped) => {
+      const run = runState();
+      updateQueryTab(TAB, {
+        run: {
+          ...run,
+          status: stopped === "cancelled" ? "running" : "error",
+          statements: stopped === "cancelled" ? [{ ...run.statements[0]!, status: stopped }] : [],
+        },
+      });
+      const pin = pinResult(TAB, info, "Result 1", run.sql)!;
+      updateQueryTab(TAB, { run: { ...run, id: "run2", results: [] }, pane: pin });
+      dropResults((id) => id === RESULT);
+
+      expect(pinsOf(useResultsStore.getState(), TAB)).toEqual([
+        expect.objectContaining({ id: pin, stopped }),
+      ]);
+      expect(resultData.rowCount(pin)).toBe(2);
+      expect(shownResultSource(TAB)).toMatchObject({
+        stopped,
+        rows: resultData.get(pin)?.rows,
+      });
+    },
+  );
 
   it("forgets the pins of a closed tab", () => {
     const pin = pinResult(TAB, info, "Result 1", null)!;

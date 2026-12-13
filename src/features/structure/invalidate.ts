@@ -1,12 +1,13 @@
 import type { Query, QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { hasCellDraft } from "@/features/datagrid/useDraftWork";
 import { schemaKeys } from "@/features/sidebar/useSchemaTree";
 import { pendingCount } from "@/features/staging/model";
 import { tableKey, type TableRef } from "@/lib/ipc";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { useTableTabsStore } from "@/stores/tableTabs";
-import { isTableTab, useTabsStore } from "@/stores/tabs";
+import { isTableTab, sameTable, useTabsStore } from "@/stores/tabs";
 
 export const ddlKey = (connectionId: string, table: TableRef) =>
   ["tableDdl", connectionId, table.schema ?? "", table.name] as const;
@@ -26,20 +27,29 @@ export function invalidateSchema(qc: QueryClient, connectionId: string, table?: 
   void qc.invalidateQueries({ queryKey: ["tables", connectionId] });
   void qc.invalidateQueries({ queryKey: schemaKeys.completion(connectionId) });
   void qc.invalidateQueries({ queryKey: ["tableDdl", connectionId] });
+  void qc.invalidateQueries({ queryKey: ["objectPreview", connectionId] });
   void qc.invalidateQueries({ queryKey: structureChoicesKey(connectionId) });
-  if (!table) return;
+  if (
+    !table ||
+    useTabsStore
+      .getState()
+      .tabs.some(
+        (tab) =>
+          isTableTab(tab) &&
+          tab.connectionId === connectionId &&
+          sameTable(tab.table, table) &&
+          hasCellDraft(tab.id),
+      )
+  )
+    return;
   void qc.invalidateQueries({ queryKey: schemaKeys.table(connectionId, table.schema, table.name) });
   void qc.invalidateQueries({ queryKey: ["rows", connectionId, tableKey(table)] });
   void qc.invalidateQueries({ queryKey: ["count", connectionId, tableKey(table)] });
 }
 
 /**
- * Tables of the connection whose tab holds staged (uncommitted) row edits, whichever view (data or
- * structure) the tab shows: the row staging stays while the structure view is up. Staged DDL does
- * not count here. Staged edits name their columns by position in the page they were made on:
- * reloading that page after a schema change (a dropped or added column) would move them onto
- * other columns, so these pages are left as they are until the user commits or discards the edits
- * (then reloads with ⌘R).
+ * Tables whose tabs hold staged rows or unsubmitted cell drafts. Keep their pages while schema
+ * changes refresh the workspace, so the user can finish editing on the page they started with.
  */
 export function tablesWithPendingEdits(connectionId: string): TableRef[] {
   const out: TableRef[] = [];
@@ -47,14 +57,14 @@ export function tablesWithPendingEdits(connectionId: string): TableRef[] {
   for (const t of useTabsStore.getState().tabs) {
     if (!isTableTab(t) || t.connectionId !== connectionId) continue;
     const slice = slices[t.id];
-    if (!slice || pendingCount(slice.staging) === 0) continue;
+    if (!hasCellDraft(t.id) && (!slice || pendingCount(slice.staging) === 0)) continue;
     if (!out.some((r) => tableKey(r) === tableKey(t.table))) out.push(t.table);
   }
   return out;
 }
 
 /**
- * Tells the user that tables with staged row edits were not reloaded after a schema change (see
+ * Tells the user that tables with row edits or drafts were held after a schema change (see
  * `tablesWithPendingEdits`).
  */
 export function reportHeldTables(held: readonly TableRef[]): void {
@@ -77,8 +87,8 @@ function queryTable(query: Query): string | null {
 /**
  * After DDL of unknown reach (run in the SQL editor): refetches every schema-derived query of the
  * connection — schemas, databases, table lists, completion, DDL text, the structure editor's
- * type choices, and every table's metadata, rows and counts. Queries nobody shows are only marked stale. Tables whose tab holds staged row
- * edits keep their page (see `tablesWithPendingEdits`); they are returned so the caller can say so.
+ * type choices, and every table's metadata, rows and counts. Queries nobody shows are only marked
+ * stale. Tables with row edits or drafts keep their page and are returned for the caller to report.
  */
 export function invalidateConnectionSchema(qc: QueryClient, connectionId: string): TableRef[] {
   for (const queryKey of [
@@ -87,6 +97,7 @@ export function invalidateConnectionSchema(qc: QueryClient, connectionId: string
     schemaKeys.databases(connectionId),
     schemaKeys.completion(connectionId),
     ["tableDdl", connectionId],
+    ["objectPreview", connectionId],
     structureChoicesKey(connectionId),
   ])
     void qc.invalidateQueries({ queryKey });
@@ -118,6 +129,7 @@ export function resetDatabaseCaches(qc: QueryClient, connectionId: string): void
     ["rows", connectionId],
     ["count", connectionId],
     ["tableDdl", connectionId],
+    ["objectPreview", connectionId],
     schemaKeys.completion(connectionId),
   ])
     qc.removeQueries({ queryKey });

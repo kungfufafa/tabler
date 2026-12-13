@@ -1,12 +1,14 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GridColumn } from "@/features/datagrid/types";
 import { sortKeysStorageKey } from "@/features/datagrid/quicklook/jsonPrefs";
-import type { Value } from "@/lib/ipc";
+import { ipc, type Value } from "@/lib/ipc";
 import type { InspectedCell } from "@/stores/inspector";
 import { CellView } from "./CellView";
+import { copy } from "./copy";
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), message: vi.fn() } }));
+vi.mock("./copy", () => ({ copy: vi.fn() }));
 
 const col = (kind: GridColumn["kind"], name = "c"): GridColumn => ({
   id: name,
@@ -33,6 +35,7 @@ function cell(column: GridColumn, value: Value): InspectedCell {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  vi.mocked(copy).mockClear();
   vi.restoreAllMocks();
 });
 
@@ -53,9 +56,12 @@ describe("CellView: a blob that is text", () => {
   });
 
   it("offers no Text for binary data: a hex dump only", () => {
-    render(<CellView cell={cell(col("bytes"), bytes([0x1f, 0x8b, 0x08, 0x00, 0xfe, 0x80]))} />);
+    const data = [0x1f, 0x8b, 0x08, 0x00, 0xfe, 0x80];
+    render(<CellView cell={cell(col("bytes"), bytes(data))} />);
     expect(screen.queryByRole("radio")).not.toBeInTheDocument();
     expect(screen.getByTestId("cell-view-hex")).toHaveTextContent("1f 8b 08 00 fe 80");
+    fireEvent.click(screen.getByRole("button", { name: "Copy value" }));
+    expect(copy).toHaveBeenCalledExactlyOnceWith(btoa(String.fromCharCode(...data)));
   });
 
   it("reads a preview as text only while the preview itself is valid text", () => {
@@ -67,6 +73,70 @@ describe("CellView: a blob that is text", () => {
     cleanup();
     render(<CellView cell={cell(col("bytes"), bytes([0x61, 0xff, 0x62], true, 70_000))} />);
     expect(screen.queryByRole("radio", { name: "Text" })).not.toBeInTheDocument();
+  });
+
+  it("prevents copying a truncated blob through the toolbar or the preview", () => {
+    render(<CellView cell={cell(col("bytes"), bytes(utf8("preview only"), true, 70_000))} />);
+    const button = screen.getByRole("button", { name: "Copy value" });
+    const preview = screen.getByTestId("cell-view-text");
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("title", "Only a preview is loaded");
+    fireEvent.click(button);
+    expect(fireEvent.copy(preview)).toBe(false);
+    expect(fireEvent.contextMenu(preview)).toBe(false);
+    const selection = document.getSelection()!;
+    const range = document.createRange();
+    range.selectNodeContents(preview);
+    selection.addRange(range);
+    try {
+      expect(fireEvent.copy(document.body)).toBe(false);
+    } finally {
+      selection.removeAllRanges();
+    }
+    expect(fireEvent.copy(document.body)).toBe(true);
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it("keeps Copy unavailable after an incomplete load and copies all bytes after a retry", async () => {
+    const text = "expanded value";
+    const data = utf8(text);
+    const preview = bytes(data.slice(0, 5), true, data.length);
+    let finish!: (value: Value) => void;
+    const reading = new Promise<Value>((resolve) => (finish = resolve));
+    const fetch = vi
+      .spyOn(ipc.browse, "cell")
+      .mockResolvedValueOnce(preview)
+      .mockReturnValueOnce(reading);
+    render(
+      <CellView
+        cell={{
+          ...cell(col("bytes"), preview),
+          fetch: {
+            connectionId: "scratch",
+            table: { schema: "main", name: "files" },
+            key: { kind: "rowid", value: 1 },
+            column: "c",
+          },
+        }}
+      />,
+    );
+    const copyButton = () => screen.getByRole("button", { name: "Copy value" });
+    const loadButton = () => screen.getByRole("button", { name: "Load Full Value" });
+    fireEvent.click(loadButton());
+    expect(await screen.findByText(/Only a preview of this value could be loaded/)).toBeVisible();
+    expect(copyButton()).toBeDisabled();
+    fireEvent.click(loadButton());
+    expect(copyButton()).toBeDisabled();
+    expect(loadButton()).toBeDisabled();
+    await act(async () => finish(bytes(data)));
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(copyButton()).toBeEnabled();
+    expect(copyButton()).toHaveAttribute("title", "Copy as base64");
+    const value = screen.getByTestId("cell-view-text");
+    expect(fireEvent.copy(value)).toBe(true);
+    expect(fireEvent.contextMenu(value)).toBe(true);
+    fireEvent.click(copyButton());
+    expect(copy).toHaveBeenCalledExactlyOnceWith(btoa(text));
   });
 });
 

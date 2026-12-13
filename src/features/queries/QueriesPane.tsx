@@ -20,10 +20,20 @@ import {
   TextCursorInput,
   Trash2,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type KeyboardEvent,
+} from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { QuietStatus } from "@/components/QuietLoading";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -112,12 +122,11 @@ function writeCollapsed(ids: ReadonlySet<string>): void {
 }
 
 type Renaming = { kind: "query" | "folder"; id: string } | null;
-type PendingDelete =
-  | { kind: "query"; query: SavedQuery }
-  | { kind: "folder"; folder: QueryFolder; count: number }
-  | null;
+type DeleteOrigin = { element: HTMLElement; index: number };
 
 const rowKey = (r: QueryRow) => (r.kind === "folder" ? `f:${r.folder.id}` : `q:${r.query.id}`);
+const rowElements = (list: HTMLElement | null) =>
+  Array.from(list?.querySelectorAll<HTMLElement>("[data-query-row]") ?? []);
 const INDENT = 12;
 /** The options menu item that opens the library folder, worded for this system's file manager. */
 const REVEAL_LIBRARY_LABEL =
@@ -157,8 +166,14 @@ function RenameInput({
       onBlur={() => finish(value)}
       onKeyDown={(e) => {
         e.stopPropagation();
-        if (e.key === "Enter") finish(value);
-        else if (e.key === "Escape") finish(null);
+        if (e.defaultPrevented || e.nativeEvent.isComposing) return;
+        if (e.key === "Enter" || e.key === "Escape") {
+          e.preventDefault();
+          if (e.repeat) return;
+          const row = e.currentTarget.closest<HTMLElement>("[data-query-row]");
+          finish(e.key === "Enter" ? value : null);
+          row?.focus();
+        }
       }}
       onClick={(e) => e.stopPropagation()}
       className="bg-background border-ring h-5 min-w-0 flex-1 rounded-sm border px-1 text-xs outline-none"
@@ -185,7 +200,9 @@ export function QueriesPane({ connection }: { connection: OpenConnection }) {
   const [search, setSearch] = useState("");
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [renaming, setRenaming] = useState<Renaming>(null);
-  const [pendingDelete, setPendingDelete] = useState<PendingDelete>(null);
+  const [pendingDelete, setPendingDelete] = useState<QueryRow | null>(null);
+  const deleteOrigin = useRef<DeleteOrigin | null>(null);
+  const [deletedOrigin, setDeletedOrigin] = useState<DeleteOrigin | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   /** The row a click or the arrow keys last landed on: what Delete, ⌘C and F2 act on. */
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -216,6 +233,20 @@ export function QueriesPane({ connection }: { connection: OpenConnection }) {
     [folders, queries, collapsed, search],
   );
   const moveTargets = useMemo(() => folderOptions(folders), [folders]);
+
+  const restoreDeleteFocus = useCallback((origin: DeleteOrigin | null) => {
+    if (!origin || !listRef.current) return;
+    const elements = rowElements(listRef.current);
+    const nearest = elements[Math.min(origin.index, elements.length - 1)];
+    const target = origin.element.isConnected ? origin.element : (nearest ?? searchRef.current);
+    target?.focus();
+  }, []);
+  useLayoutEffect(() => {
+    if (!deletedOrigin || deletedOrigin.element.isConnected) return;
+    const doc = deletedOrigin.element.ownerDocument;
+    if (doc.activeElement === doc.body) restoreDeleteFocus(deletedOrigin);
+    setDeletedOrigin(null);
+  }, [deletedOrigin, restoreDeleteFocus, rows]);
 
   const fail = (what: string) => (e: unknown) =>
     toast.error(what, { description: toIpcError(e).message });
@@ -314,26 +345,38 @@ export function QueriesPane({ connection }: { connection: OpenConnection }) {
   const reveal = (target: { kind: "query" | "folder"; id: string } | null) =>
     void revealSavedQuery(target).catch(fail(`Could not show it in ${FILE_MANAGER}`));
 
+  const askDelete = (row: QueryRow) => {
+    const index = rows.indexOf(row);
+    const element = rowElements(listRef.current)[index];
+    deleteOrigin.current = element ? { element, index } : null;
+    setPendingDelete(row);
+  };
+  const focusAfterPrompt = () => {
+    restoreDeleteFocus(deleteOrigin.current);
+    deleteOrigin.current = null;
+  };
   const confirmDelete = () => {
     const target = pendingDelete;
+    const origin = deleteOrigin.current;
     setPendingDelete(null);
     if (!target) return;
-    if (target.kind === "query")
-      void deleteSavedQuery(target.query.id).catch(fail("Could not delete the query"));
-    else void deleteQueryFolder(target.folder.id).catch(fail("Could not delete the folder"));
+    const remove =
+      target.kind === "query"
+        ? deleteSavedQuery(target.query.id)
+        : deleteQueryFolder(target.folder.id);
+    void remove.then(() => setDeletedOrigin(origin), fail(`Could not delete the ${target.kind}`));
   };
 
   // --- keyboard ---------------------------------------------------------------------------
 
-  const rowEls = () =>
-    Array.from(listRef.current?.querySelectorAll<HTMLElement>("[data-query-row]") ?? []);
+  const rowEls = () => rowElements(listRef.current);
   const focusRow = (index: number) => {
     const els = rowEls();
     els[Math.max(0, Math.min(els.length - 1, index))]?.focus();
   };
 
   const onRowKeyDown = (ev: KeyboardEvent<HTMLDivElement>, row: QueryRow) => {
-    if (renaming) return;
+    if (renaming || ev.defaultPrevented || ev.nativeEvent.isComposing) return;
     const mod = ev.metaKey || ev.ctrlKey;
     const els = rowEls();
     const i = els.indexOf(ev.currentTarget);
@@ -344,7 +387,7 @@ export function QueriesPane({ connection }: { connection: OpenConnection }) {
     } else if (ev.key === "ArrowRight" && row.kind === "folder") {
       ev.preventDefault();
       if (!row.open) setFolderOpen(row.folder.id, true);
-      else focusRow(i + 1);
+      else if (rows[i + 1]?.depth === row.depth + 1) focusRow(i + 1);
     } else if (ev.key === "ArrowLeft") {
       ev.preventDefault();
       if (row.kind === "folder" && row.open) setFolderOpen(row.folder.id, false);
@@ -355,13 +398,12 @@ export function QueriesPane({ connection }: { connection: OpenConnection }) {
           if (r.kind === "folder" && r.depth < row.depth) return focusRow(j);
         }
       }
-    } else if (ev.key === "Enter" && !mod) {
+    } else if (ev.key === "Enter" && (!mod || row.kind === "query")) {
       ev.preventDefault();
+      if (ev.repeat) return;
       if (row.kind === "folder") setFolderOpen(row.folder.id, !row.open);
+      else if (mod) runSavedQuery(qc, connection, row.query);
       else activate(row.query);
-    } else if (ev.key === "Enter" && mod && row.kind === "query") {
-      ev.preventDefault();
-      runSavedQuery(qc, connection, row.query);
     } else if (mod && ev.key.toLowerCase() === "c" && row.kind === "query") {
       ev.preventDefault();
       copySavedQuery(row.query);
@@ -374,11 +416,7 @@ export function QueriesPane({ connection }: { connection: OpenConnection }) {
       );
     } else if (ev.key === "Delete" || (mod && ev.key === "Backspace")) {
       ev.preventDefault();
-      setPendingDelete(
-        row.kind === "query"
-          ? { kind: "query", query: row.query }
-          : { kind: "folder", folder: row.folder, count: row.count },
-      );
+      if (!ev.repeat) askDelete(row);
     }
   };
 
@@ -503,10 +541,7 @@ export function QueriesPane({ connection }: { connection: OpenConnection }) {
             onMove={(target) => moveFolder(f, target)}
           />
           <ContextMenuSeparator />
-          <ContextMenuItem
-            variant="destructive"
-            onSelect={() => setPendingDelete({ kind: "folder", folder: f, count: row.count })}
-          >
+          <ContextMenuItem variant="destructive" onSelect={() => askDelete(row)}>
             <Trash2 /> Delete Folder
           </ContextMenuItem>
         </ContextMenuContent>
@@ -598,10 +633,7 @@ export function QueriesPane({ connection }: { connection: OpenConnection }) {
             <FolderSearch /> {REVEAL_LABEL}
           </ContextMenuItem>
           <ContextMenuSeparator />
-          <ContextMenuItem
-            variant="destructive"
-            onSelect={() => setPendingDelete({ kind: "query", query: q })}
-          >
+          <ContextMenuItem variant="destructive" onSelect={() => askDelete(row)}>
             <Trash2 /> Delete
             <ContextMenuShortcut>{formatCombo("Mod+Backspace")}</ContextMenuShortcut>
           </ContextMenuItem>
@@ -748,28 +780,71 @@ export function QueriesPane({ connection }: { connection: OpenConnection }) {
           </ContextMenuItem>
         </ContextMenuContent>
       </ContextMenu>
-      <AlertDialog open={pendingDelete !== null} onOpenChange={(o) => !o && setPendingDelete(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">
-              {pendingDelete?.kind === "folder"
-                ? `Delete the folder “${pendingDelete.folder.name}”?`
-                : `Delete “${pendingDelete?.query.name ?? ""}”?`}
-            </AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {pendingDelete?.kind === "folder" && pendingDelete.count > 0
-                ? `The ${pendingDelete.count === 1 ? "query" : `${pendingDelete.count} queries`} inside it will be deleted too. This cannot be undone.`
-                : "This cannot be undone."}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction size="sm" variant="destructive" onClick={confirmDelete}>
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={
+          pendingDelete
+            ? pendingDelete.kind === "folder"
+              ? `folder:${pendingDelete.folder.id}`
+              : `query:${pendingDelete.query.id}`
+            : null
+        }
+        spec={
+          pendingDelete
+            ? {
+                title:
+                  pendingDelete.kind === "folder"
+                    ? `Delete the folder “${pendingDelete.folder.name}”?`
+                    : `Delete “${pendingDelete.query.name}”?`,
+                message:
+                  pendingDelete.kind === "folder" && pendingDelete.count > 0
+                    ? `The ${pendingDelete.count === 1 ? "query" : `${pendingDelete.count} queries`} inside it will be deleted too. This cannot be undone.`
+                    : "This cannot be undone.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "delete", label: "Delete", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          if (result?.buttonId === "delete") confirmDelete();
+          else setPendingDelete(null);
+          focusAfterPrompt();
+        }}
+      >
+        <AlertDialog
+          open={pendingDelete !== null}
+          onOpenChange={(o) => !o && setPendingDelete(null)}
+        >
+          <AlertDialogContent
+            className="data-[size=default]:sm:max-w-md"
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              focusAfterPrompt();
+            }}
+          >
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">
+                {pendingDelete?.kind === "folder"
+                  ? `Delete the folder “${pendingDelete.folder.name}”?`
+                  : `Delete “${pendingDelete?.query.name ?? ""}”?`}
+              </AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                {pendingDelete?.kind === "folder" && pendingDelete.count > 0
+                  ? `The ${pendingDelete.count === 1 ? "query" : `${pendingDelete.count} queries`} inside it will be deleted too. This cannot be undone.`
+                  : "This cannot be undone."}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction size="sm" variant="destructive" onClick={confirmDelete}>
+                Delete
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </div>
   );
 }

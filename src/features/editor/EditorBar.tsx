@@ -38,6 +38,8 @@ import {
 } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { ActionId } from "@/features/palette/actions";
+import { pinsOf, useResultsStore } from "@/features/results/store";
+import { useUiText } from "@/lib/i18n/messages";
 import { formatCount, formatDuration } from "@/lib/format/time";
 import { formatCombo, isMac } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
@@ -51,10 +53,11 @@ import { useCursorLabel } from "./cursor";
 import { EditorSettingsMenu } from "./EditorSettingsMenu";
 import { ElapsedTimer } from "./ElapsedTimer";
 import { runSummaryText } from "./labels";
-import { resolvePane } from "./panes";
+import { useRunSchema } from "./runSchema";
+import { resolveResultPanes } from "./panes";
 import { RUN_BUTTON_ACTION, useRunButtonStore, type RunButtonMode } from "./runButton";
 import { activeEditorKey, useActiveEditorKey } from "./split";
-import { focusEditor } from "./editorStates";
+import { getEditorView } from "./editorStates";
 import { summarize, type RunSummary as RunSummaryInfo } from "./runModel";
 
 export interface EditorBarHandlers {
@@ -167,15 +170,26 @@ const nextFrame: (fn: () => void) => void =
 /**
  * After a Run, Cancel or Explain click, keyboard focus goes back to the editor, as in TablePlus:
  * the clicked button unmounts (Run turns into Cancel and back), which would leave focus on the
- * page body, where typing and ⌘↩ do nothing. It is checked a frame later and only moves focus
- * from the body, the bar or its menus, so a dialog the run opened first (safe mode, parameters)
- * keeps it; such a dialog hands focus back to the editor when it closes.
+ * page body, where typing and ⌘↩ do nothing. The next frame restores focus for the original
+ * editor and control, leaving newer focus alone (including safe mode or parameter prompts).
  */
 function focusEditorAfterClick(tabId: string): void {
+  const key = activeEditorKey(tabId);
+  const view = getEditorView(key);
+  if (!view) return;
+  const origin = document.activeElement;
   nextFrame(() => {
-    const el = document.activeElement;
-    if (el && el !== document.body && !el.closest('[role="toolbar"], [role="menu"]')) return;
-    focusEditor(activeEditorKey(tabId));
+    if (
+      useTabsStore.getState().activeId !== tabId ||
+      activeEditorKey(tabId) !== key ||
+      getEditorView(key) !== view
+    )
+      return;
+    const focused = document.activeElement;
+    if (focused && focused !== document.body) {
+      if (focused !== origin || !focused.closest('[role="toolbar"], [role="menu"]')) return;
+    }
+    view.focus();
   });
 }
 
@@ -261,32 +275,53 @@ function quietSummary(s: RunSummaryInfo, resultSets: number): boolean {
  * the row count and time, and TablePlus shows each of them once.
  */
 function RunSummary({ tabId }: { tabId: string }) {
+  const t = useUiText();
   const run = useQueryTabField(tabId, "run");
   const plan = useQueryTabField(tabId, "plan");
   const pane = useQueryTabField(tabId, "pane");
   const resultsCollapsed = useQueryTabField(tabId, "resultsCollapsed");
-  const results = run?.results;
-  const active = resolvePane(pane, results ?? [], plan);
-  const shown = results?.find((r) => r.id === active) ?? null;
-  const rows = useResultRowCount(shown?.id ?? null);
+  const pins = useResultsStore((s) => pinsOf(s, tabId));
+  const { active, results, pin } = resolveResultPanes(pane, run, plan, pins);
+  // A pin from an older run has its own footer and says nothing about this run's rows.
+  const shown = pin
+    ? run?.results.find((result) => result.id === pin.sourceId)
+    : results.find((result) => result.id === active);
+  const rows = useResultRowCount(shown ? (pin?.id ?? shown.id) : null);
   const box = "flex min-w-0 items-center gap-1 truncate text-[12px] whitespace-nowrap";
 
   if (run?.status === "running") {
     const n = run.statements.length;
     return (
       <BusyLabel
-        label={run.cancelling ? "Stopping…" : n > 1 ? `Running statement ${n}…` : "Running…"}
+        label={
+          run.cancelling
+            ? t("Stopping…")
+            : n > 1
+              ? `${t("Running statement")} ${n}…`
+              : t("Running…")
+        }
         since={run.startedAt}
       />
     );
   }
-  if (plan?.status === "running") return <BusyLabel label="Explaining…" since={plan.startedAt} />;
+  if (plan?.status === "running")
+    return (
+      <BusyLabel label={t(plan.cancelling ? "Stopping…" : "Explaining…")} since={plan.startedAt} />
+    );
   if (active === "plan" && plan) {
-    const title = plan.mode === "analyze" ? "Explain analyze" : "Explain";
+    const title = t(plan.mode === "analyze" ? "Explain Analyze" : "Explain");
     if (plan.status === "error")
-      return <span className={cn(box, "text-error")}>{title} failed</span>;
+      return (
+        <span className={cn(box, "text-error")}>
+          {t(plan.mode === "analyze" ? "Explain Analyze failed" : "Explain failed")}
+        </span>
+      );
     if (plan.status === "cancelled")
-      return <span className={cn(box, "text-warning")}>{title} canceled</span>;
+      return (
+        <span className={cn(box, "text-warning")}>
+          {t(plan.mode === "analyze" ? "Explain Analyze canceled" : "Explain canceled")}
+        </span>
+      );
     return (
       <span className={cn(box, "text-muted-foreground tabular-nums")}>
         {title}
@@ -306,20 +341,36 @@ function RunSummary({ tabId }: { tabId: string }) {
           s.errors > 0 ? "text-error" : s.cancelled ? "text-warning" : "text-muted-foreground",
         )}
       >
-        {runSummaryText(s, shown ? rows : null)}
+        {runSummaryText(s, shown ? rows : null, t)}
       </span>
+    </span>
+  );
+}
+
+/** The schema the next run resolves unqualified names against, when one is selected. */
+export function RunSchemaLabel({ connectionId }: { connectionId: string | undefined }) {
+  const t = useUiText();
+  const schema = useRunSchema(connectionId);
+  if (schema === null) return null;
+  return (
+    <span
+      className="text-muted-foreground max-w-40 min-w-0 truncate text-[12px] whitespace-nowrap @max-[560px]:hidden"
+      title={`${t("Unqualified table names run against the selected schema")}: ${schema}`}
+    >
+      {t("Schema")}: {schema}
     </span>
   );
 }
 
 const LIMIT_VALUES = ROW_LIMITS.map((l) => (l === null ? "none" : String(l)));
 
-function limitLabel(limit: number | null): string {
-  return limit === null ? "No limit" : formatCount(limit);
+function limitLabel(limit: number | null, t: (message: string) => string): string {
+  return limit === null ? t("No limit") : formatCount(limit);
 }
 
 /** Rows read per statement: "No limit" (the default), 100, 300, 500, 1,000 or 10,000 (per tab). */
 function RowLimitSelect({ tabId }: { tabId: string }) {
+  const t = useUiText();
   const limit = useQueryTabField(tabId, "rowLimit");
   const value = limit === null ? "none" : String(limit);
   return (
@@ -327,22 +378,24 @@ function RowLimitSelect({ tabId }: { tabId: string }) {
       value={value}
       onValueChange={(v) => updateQueryTab(tabId, { rowLimit: v === "none" ? null : Number(v) })}
     >
-      <Tip label="Rows read per statement">
+      <Tip label={t("Rows read per statement")}>
         <SelectTrigger
           size="sm"
-          aria-label="Row limit"
+          aria-label={t("Row limit")}
           className={cn(
             "text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent gap-1 border-transparent bg-transparent px-2 text-[12px] tabular-nums shadow-none dark:bg-transparent [&_svg]:size-3.5",
             "data-[state=open]:bg-accent data-[state=open]:text-foreground",
           )}
         >
-          <SelectValue>{limit === null ? "No limit" : `Limit ${limitLabel(limit)}`}</SelectValue>
+          <SelectValue>
+            {limit === null ? t("No limit") : `${t("Limit")} ${formatCount(limit)}`}
+          </SelectValue>
         </SelectTrigger>
       </Tip>
       <SelectContent align="end" className="min-w-28">
         {ROW_LIMITS.map((l, i) => (
           <SelectItem key={LIMIT_VALUES[i]} value={LIMIT_VALUES[i]!} className="text-xs">
-            {limitLabel(l)}
+            {limitLabel(l, t)}
           </SelectItem>
         ))}
       </SelectContent>
@@ -369,40 +422,42 @@ function RunButton({
   busy: boolean;
   cancelling: boolean;
 }) {
+  const t = useUiText();
   const mode = useRunButtonStore((s) => s.mode);
   const setMode = useRunButtonStore((s) => s.setMode);
   const menu = usePickedFromMenu();
   if (busy) {
     return (
-      <Tip label={cancelling ? "Stopping…" : "Cancel the running query"} action="query.cancel">
+      <Tip label={t(cancelling ? "Stopping…" : "Cancel the running query")} action="query.cancel">
         <Button
           size="xs"
           variant="destructive"
-          aria-label={cancelling ? "Stopping…" : "Cancel"}
+          aria-label={t(cancelling ? "Stopping…" : "Cancel")}
           // As wide as Run, so the buttons beside it stay put when a run starts.
           className="h-7 min-w-[7.5rem] gap-2 rounded-md px-2 text-[12px] @max-[760px]:min-w-0"
           onClick={handlers.cancel}
           disabled={cancelling}
         >
           <Square className="size-3 fill-current" />
-          <span className="@max-[440px]:hidden">{cancelling ? "Stopping…" : "Cancel"}</span>
+          <span className="@max-[440px]:hidden">{t(cancelling ? "Stopping…" : "Cancel")}</span>
           <ButtonKbd action="query.cancel" className="@max-[760px]:hidden" />
         </Button>
       </Tip>
     );
   }
   const label = RUN_LABELS[mode];
+  const caption = t(label.caption);
   return (
     <div className="flex shrink-0 items-center">
-      <Tip label={label.tip} action={RUN_BUTTON_ACTION[mode]}>
+      <Tip label={t(label.tip)} action={RUN_BUTTON_ACTION[mode]}>
         <Button
           size="xs"
-          aria-label={label.caption}
+          aria-label={caption}
           className={cn(splitMain, "gap-2 px-2")}
           onClick={mode === "all" ? handlers.run : handlers.runCurrent}
         >
           <Play className="size-3.5 fill-current" />
-          <span className="@max-[440px]:hidden">{label.caption}</span>
+          <span className="@max-[440px]:hidden">{caption}</span>
           <ButtonKbd action={RUN_BUTTON_ACTION[mode]} className="@max-[760px]:hidden" />
         </Button>
       </Tip>
@@ -410,7 +465,7 @@ function RunButton({
         <DropdownMenuTrigger asChild>
           <Button
             size="xs"
-            aria-label="Run options"
+            aria-label={t("Run options")}
             className={cn(splitMenu, "border-l-primary-foreground/20")}
           >
             <ChevronDown className="size-3.5" />
@@ -418,31 +473,33 @@ function RunButton({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-60" onCloseAutoFocus={menu.onCloseAutoFocus}>
           <DropdownMenuItem onSelect={menu.pick(handlers.runCurrent)}>
-            Run Current
+            {t("Run Current")}
             <MenuShortcut action="query.run-current" />
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={menu.pick(handlers.run)}>
-            Run All
+            {t("Run All")}
             <MenuShortcut action="query.run" />
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={handlers.addToQueries}>
-            Add to Queries…
+            {t("Add to Queries…")}
             <MenuShortcut action="query.add-to-queries" />
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={handlers.saveAs}>Save SQL As…</DropdownMenuItem>
+          <DropdownMenuItem onSelect={handlers.saveAs}>{t("Save SQL As…")}</DropdownMenuItem>
           <DropdownMenuItem onSelect={handlers.saveSelection}>
-            Save Selected SQL Statements As…
+            {t("Save Selected SQL Statements As…")}
             <MenuShortcut action="query.save-selection" />
           </DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuLabel>The Run button runs</DropdownMenuLabel>
+          <DropdownMenuLabel>{t("The Run button runs")}</DropdownMenuLabel>
           <DropdownMenuRadioGroup
             value={mode}
             onValueChange={(v) => setMode(v === "all" ? "all" : "current")}
           >
-            <DropdownMenuRadioItem value="current">The current statement</DropdownMenuRadioItem>
-            <DropdownMenuRadioItem value="all">All statements</DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="current">
+              {t("The current statement")}
+            </DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="all">{t("All statements")}</DropdownMenuRadioItem>
           </DropdownMenuRadioGroup>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -451,18 +508,22 @@ function RunButton({
 }
 
 function BeautifyButton({ handlers }: { handlers: EditorBarHandlers }) {
+  const t = useUiText();
   return (
     <div className="flex shrink-0 items-center">
-      <Tip label="Beautify the selection, or the statement under the cursor" action="query.format">
+      <Tip
+        label={t("Beautify the selection, or the statement under the cursor")}
+        action="query.format"
+      >
         <Button
           variant="ghost"
           size="xs"
-          aria-label="Beautify"
+          aria-label={t("Beautify")}
           className={cn(splitMain, ghostTone)}
           onClick={handlers.format}
         >
           <TextAlignStart className="size-3.5" />
-          <span className="@max-[760px]:hidden">Beautify</span>
+          <span className="@max-[760px]:hidden">{t("Beautify")}</span>
         </Button>
       </Tip>
       <DropdownMenu>
@@ -470,7 +531,7 @@ function BeautifyButton({ handlers }: { handlers: EditorBarHandlers }) {
           <Button
             variant="ghost"
             size="xs"
-            aria-label="Format options"
+            aria-label={t("Format options")}
             className={cn(splitMenu, ghostTone)}
           >
             <ChevronDown className="size-3.5" />
@@ -479,18 +540,18 @@ function BeautifyButton({ handlers }: { handlers: EditorBarHandlers }) {
         <DropdownMenuContent align="end" className="w-64">
           <DropdownMenuItem onSelect={handlers.format} className="items-start">
             <span className="flex min-w-0 flex-col">
-              Beautify SQL
+              {t("Beautify SQL")}
               <span className="text-muted-foreground text-xs leading-4">
-                The selection, or the statement under the cursor
+                {t("The selection, or the statement under the cursor")}
               </span>
             </span>
             <MenuShortcut action="query.format" />
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={handlers.minify} className="items-start">
             <span className="flex min-w-0 flex-col">
-              Uglify SQL
+              {t("Uglify SQL")}
               <span className="text-muted-foreground text-xs leading-4">
-                On one line, without comments
+                {t("On one line, without comments")}
               </span>
             </span>
             <MenuShortcut action="query.minify" />
@@ -514,30 +575,29 @@ function ExplainButton({
   /** An analyzed statement runs in a transaction that is rolled back. */
   rollsBack?: boolean;
 }) {
-  const analyzeNote = rollsBack ? "Runs in a rolled-back transaction" : "Runs the statement";
+  const t = useUiText();
+  const analyzeNote = t(rollsBack ? "Runs in a rolled-back transaction" : "Runs the statement");
   const menu = usePickedFromMenu();
   return (
     <div className="flex shrink-0 items-center">
       <Tip
         label={
           analyze
-            ? `Explain (${SHIFT_CLICK}: Explain Analyze, which ${
-                rollsBack ? "runs in a rolled-back transaction" : "runs the statement"
-              })`
-            : "Explain"
+            ? `${t("Explain")} (${SHIFT_CLICK}: ${t("Explain Analyze")} — ${analyzeNote})`
+            : t("Explain")
         }
         action="query.explain"
       >
         <Button
           variant="ghost"
           size="xs"
-          aria-label="Explain"
+          aria-label={t("Explain")}
           className={cn(splitMain, ghostTone)}
           onClick={(e) => (e.shiftKey && analyze ? handlers.analyze() : handlers.explain())}
           disabled={busy}
         >
           <ListTree className="size-3.5" />
-          <span className="@max-[760px]:hidden">Explain</span>
+          <span className="@max-[760px]:hidden">{t("Explain")}</span>
         </Button>
       </Tip>
       <DropdownMenu>
@@ -545,7 +605,7 @@ function ExplainButton({
           <Button
             variant="ghost"
             size="xs"
-            aria-label="Explain options"
+            aria-label={t("Explain options")}
             className={cn(splitMenu, ghostTone)}
             disabled={busy}
           >
@@ -554,13 +614,13 @@ function ExplainButton({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-64" onCloseAutoFocus={menu.onCloseAutoFocus}>
           <DropdownMenuItem onSelect={menu.pick(handlers.explain)}>
-            Explain
+            {t("Explain")}
             <MenuShortcut action="query.explain" />
           </DropdownMenuItem>
           {analyze && (
             <DropdownMenuItem onSelect={menu.pick(handlers.analyze)} className="items-start">
               <span className="flex min-w-0 flex-col">
-                Explain Analyze
+                {t("Explain Analyze")}
                 <span className="text-muted-foreground text-xs leading-4">{analyzeNote}</span>
               </span>
               <DropdownMenuShortcut>{SHIFT_CLICK}</DropdownMenuShortcut>
@@ -576,24 +636,25 @@ function ExplainButton({
  * History (inline when the bar is wide) and one "⋯" menu with every file action: open, save, save
  * as, add to queries, export. TablePlus keeps its bar this sparse (cursor, limit, Beautify, Run).
  */
-function FileActions({ handlers }: { handlers: EditorBarHandlers }) {
+function FileActions({ handlers, canExport }: { handlers: EditorBarHandlers; canExport: boolean }) {
+  const t = useUiText();
   return (
     <>
       <div className="hidden shrink-0 items-center @min-[840px]:flex">
         <IconButton
           icon={History}
-          label="History"
+          label={t("History")}
           action="query.history"
           onClick={handlers.history}
         />
       </div>
       <DropdownMenu>
-        <Tip label="More query actions">
+        <Tip label={t("More query actions")}>
           <DropdownMenuTrigger asChild>
             <Button
               variant="ghost"
               size="icon-sm"
-              aria-label="More query actions"
+              aria-label={t("More query actions")}
               className={cn("text-muted-foreground hover:text-foreground", ghostTone)}
             >
               <Ellipsis />
@@ -603,35 +664,39 @@ function FileActions({ handlers }: { handlers: EditorBarHandlers }) {
         <DropdownMenuContent align="start" className="w-52">
           <DropdownMenuItem onSelect={handlers.history}>
             <History />
-            History
+            {t("History")}
             <MenuShortcut action="query.history" />
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={handlers.open}>
             <FolderOpen />
-            Open .sql File…
+            {t("Open .sql File…")}
             <MenuShortcut action="query.open" />
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={handlers.save}>
             <Save />
-            Save
+            {t("Save")}
             <MenuShortcut action="query.save" />
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={handlers.saveAs}>
             <span className="size-4" aria-hidden />
-            Save As…
+            {t("Save As…")}
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={handlers.addToQueries}>
             <BookmarkPlus />
-            Add to Queries…
+            {t("Add to Queries…")}
             <MenuShortcut action="query.add-to-queries" />
           </DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onSelect={handlers.exportResults}>
-            <FileDown />
-            Export Results…
-            <MenuShortcut action="export.open" />
-          </DropdownMenuItem>
+          {canExport && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={handlers.exportResults}>
+                <FileDown />
+                {t("Export Results…")}
+                <MenuShortcut action="export.open" />
+              </DropdownMenuItem>
+            </>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     </>
@@ -645,12 +710,23 @@ function FileActions({ handlers }: { handlers: EditorBarHandlers }) {
  * narrow. File actions fold into an overflow menu, status and secondary controls get less space,
  * and the groups wrap on the narrowest split workspaces.
  */
-export function EditorBar({ tabId, handlers }: { tabId: string; handlers: EditorBarHandlers }) {
+export function EditorBar({
+  tabId,
+  handlers,
+  canExport,
+}: {
+  tabId: string;
+  handlers: EditorBarHandlers;
+  canExport: boolean;
+}) {
+  const t = useUiText();
   const run = useQueryTabField(tabId, "run");
   const plan = useQueryTabField(tabId, "plan");
   const resultsCollapsed = useQueryTabField(tabId, "resultsCollapsed");
   const busy = run?.status === "running" || plan?.status === "running";
-  const cancelling = run?.status === "running" && run.cancelling;
+  const cancelling =
+    (run?.status === "running" && run.cancelling) ||
+    (plan?.status === "running" && plan.cancelling);
   // What the session offers (unknown: everything, as for the core sessions).
   const connectionId = useTabsStore((s) => s.tabs.find((t) => t.id === tabId)?.connectionId);
   const caps = useCaps(connectionId ?? null);
@@ -659,8 +735,8 @@ export function EditorBar({ tabId, handlers }: { tabId: string; handlers: Editor
   // `handlers` directly and keep focus where it was).
   const runHandlers = useMemo(() => {
     const back = (fn: () => void) => () => {
-      fn();
       focusEditorAfterClick(tabId);
+      fn();
     };
     return {
       ...handlers,
@@ -675,7 +751,7 @@ export function EditorBar({ tabId, handlers }: { tabId: string; handlers: Editor
   return (
     <div
       role="toolbar"
-      aria-label="Query"
+      aria-label={t("Query")}
       className="border-border bg-surface-2 @container shrink-0 border-t"
     >
       <div className="flex min-h-10 flex-wrap items-center gap-x-2 gap-y-1 px-2 py-1 @max-[440px]:gap-x-1">
@@ -683,16 +759,17 @@ export function EditorBar({ tabId, handlers }: { tabId: string; handlers: Editor
           <EditorSettingsMenu />
           <IconButton
             icon={resultsCollapsed ? PanelBottomOpen : PanelBottomClose}
-            label={resultsCollapsed ? "Show results" : "Hide results"}
+            label={t(resultsCollapsed ? "Show results" : "Hide results")}
             action="query.toggle-results"
             onClick={handlers.toggleResults}
           />
           <CursorPosition tabId={tabId} />
           <Divider className="@max-[560px]:hidden" />
-          <FileActions handlers={handlers} />
+          <FileActions handlers={handlers} canExport={canExport} />
         </div>
         <Divider className="@max-[440px]:hidden" />
         {/* On the narrowest panes the outcome of the run takes a row of its own. */}
+        <RunSchemaLabel connectionId={connectionId} />
         <div className="flex min-w-0 flex-1 items-center empty:hidden @max-[440px]:order-last @max-[440px]:basis-full">
           <RunSummary tabId={tabId} />
         </div>

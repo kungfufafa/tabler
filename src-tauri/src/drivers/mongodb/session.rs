@@ -20,12 +20,13 @@ use std::time::{Duration, Instant};
 
 use ::mongodb::bson::{Bson, Document};
 use ::mongodb::error::{TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT};
-use ::mongodb::options::SelectionCriteria;
+use ::mongodb::event::{EventHandler, sdam::SdamEvent};
+use ::mongodb::options::{ClientOptions, SelectionCriteria, Tls};
 use ::mongodb::{Client, ClientSession, Cursor, SessionCursor};
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::catalog::{self, CollectionInfo, Topology};
 use super::classify;
@@ -293,9 +294,21 @@ impl MongoSession {
         let mut options = connect::client_options(&target, &params, command.clone()).await?;
         let reads = connect::read_preference(&params, options.selection_criteria.take());
         let database = non_blank(&profile.database).or_else(|| options.default_database.clone());
-        let client = Client::with_options(options.clone()).map_err(|e| errors::from_driver(&e))?;
+        let mut initial_options = options.clone();
+        let certificate_failure = watch_startup_certificate(&mut initial_options);
+        let client = Client::with_options(initial_options).map_err(|e| errors::from_driver(&e))?;
         let trace = SqlTrace::default();
-        let hello = match server_facts(&client, &trace).await {
+        let facts = server_facts(&client, &trace);
+        let initial = if let Some(certificate_failure) = certificate_failure {
+            tokio::select! {
+                biased;
+                result = facts => result,
+                Ok(failure) = certificate_failure => Err(failure),
+            }
+        } else {
+            facts.await
+        };
+        let hello = match initial {
             Ok(facts) => facts,
             Err(e) => {
                 shut_down(client).await;
@@ -703,6 +716,29 @@ impl MongoSession {
     }
 }
 
+/// Exposes a verified certificate rejection before the app's connect deadline expires. For
+/// discovery clients, another replica might still be usable, so the driver's selection still runs.
+fn watch_startup_certificate(options: &mut ClientOptions) -> Option<oneshot::Receiver<AppError>> {
+    if options.direct_connection != Some(true)
+        || options.hosts.len() != 1
+        || !matches!(&options.tls, Some(Tls::Enabled(tls)) if tls.allow_invalid_certificates != Some(true))
+    {
+        return None;
+    }
+
+    let (sender, receiver) = oneshot::channel();
+    let sender = Mutex::new(Some(sender));
+    options.sdam_event_handler = Some(EventHandler::callback(move |event| {
+        if let SdamEvent::ServerHeartbeatFailed(event) = event
+            && let Some(failure) = errors::certificate_failure(&event.failure)
+            && let Some(sender) = sender.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let _ = sender.send(failure);
+        }
+    }));
+    Some(receiver)
+}
+
 /// `hello`, `buildInfo` and `connectionStatus` on a new client: the topology, whether the server
 /// has sessions, and what the status pill shows. The first command is where the client finds a
 /// server and signs in.
@@ -834,15 +870,6 @@ impl TableSource for MongoSession {
     ) -> Result<BrowsePage, AppError> {
         let db = self.database_of(&meta.table)?;
         let coll = meta.table.name.as_str();
-        let columns: Vec<_> = match &req.columns {
-            Some(names) => meta
-                .columns
-                .iter()
-                .filter(|c| c.name == ID || names.contains(&c.name))
-                .cloned()
-                .collect(),
-            None => meta.columns.clone(),
-        };
         let spec = FindSpec {
             filter: mongo::filter_document(req.filter.as_ref(), &meta.columns)?,
             sort: mongo::sort_document(&req.sort),
@@ -887,6 +914,15 @@ impl TableSource for MongoSession {
         );
         let docs = result?;
         self.record_loaded(&db, coll, &docs);
+        let columns = match &req.columns {
+            Some(names) => meta
+                .columns
+                .iter()
+                .filter(|c| c.name == ID || names.contains(&c.name))
+                .cloned()
+                .collect(),
+            None => schema::page_columns(&meta.columns, &docs),
+        };
         let rows = docs
             .iter()
             .map(|d| {

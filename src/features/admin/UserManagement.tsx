@@ -1,5 +1,10 @@
 import { QuietStatus } from "@/components/QuietLoading";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useQuery,
+  useQueryClient,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 import {
   Check,
   ChevronRight,
@@ -12,13 +17,24 @@ import {
   UserRound,
   Users,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { FormField } from "@/components/FormField";
 import { Kbd } from "@/components/Kbd";
 import { KbdHint } from "@/components/KbdHint";
 import { SectionLabel } from "@/components/SectionLabel";
+import { TypedConfirmField } from "@/components/TypedConfirmField";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -48,6 +64,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { coreDialect } from "@/features/drivers/catalog";
+import { useDatabaseSwitchStore } from "@/features/sidebar/switchDatabase";
 import { useDatabases } from "@/features/sidebar/useSchemaTree";
 import { SqlBlock } from "@/features/structure/SqlBlock";
 import {
@@ -55,14 +72,17 @@ import {
   type Driver,
   type ResourceLimits,
   type RoleAttributes,
+  type UserChange,
+  type UserRef,
   type UserState,
   type UserSummary,
 } from "@/lib/ipc";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
+import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
 import { adminKeys } from "./keys";
 import { ErrorLine, NativeSelect } from "./parts";
-import { errorInfo, guarded, type AdminErrorInfo } from "./run";
+import { errorInfo, guarded, schemaDatabaseProblem, type AdminErrorInfo } from "./run";
 import {
   draftOf,
   draftProblems,
@@ -97,15 +117,111 @@ function isAccount(u: { name: string; host: string | null }, currentUser: string
 const NEW_KEY = "\u0000new";
 
 /** What waits for the "Discard changes?" answer. */
-type Pending = { kind: "select"; key: string } | { kind: "new" } | { kind: "close" };
+type Pending =
+  | { kind: "select"; key: string; fromKeyboard?: boolean }
+  | { kind: "hideSelectedRole" }
+  | { kind: "reloadRole" }
+  | { kind: "new" }
+  | { kind: "close" };
 
-/** Connection ▸ User Management…: accounts on the left, the selected one's editor on the right. */
+type UserDatabaseOpening = { database: string | null; profileId: string | undefined };
+
+interface PartialUserApply {
+  account: UserRef;
+  passwordApplied: boolean;
+  reloadError: AdminErrorInfo | null;
+}
+
+/** Reapply the intended changes to the actual state, keeping unrelated server changes. */
+function rebaseMysqlDraft(
+  draft: UserDraft,
+  actual: UserState,
+  passwordApplied: boolean,
+): UserDraft {
+  const before = draft.original ?? newDraft("mysql").state;
+  const desired = draft.state;
+  const globalPrivileges = new Set(actual.globalPrivileges);
+  for (const privilege of MYSQL_GLOBAL_PRIVILEGES) {
+    const wasGranted = before.globalPrivileges.includes(privilege);
+    const shouldGrant = desired.globalPrivileges.includes(privilege);
+    if (wasGranted === shouldGrant) continue;
+    if (shouldGrant) globalPrivileges.add(privilege);
+    else globalPrivileges.delete(privilege);
+  }
+  const databases = new Set(
+    [...before.databasePrivileges, ...desired.databasePrivileges].map(({ object }) => object),
+  );
+  let databasePrivileges = actual.databasePrivileges;
+  for (const database of databases) {
+    const old = privilegesOn(before.databasePrivileges, database);
+    const next = privilegesOn(desired.databasePrivileges, database);
+    for (const privilege of MYSQL_DB_PRIVILEGES) {
+      const shouldGrant = next.includes(privilege);
+      if (old.includes(privilege) !== shouldGrant)
+        databasePrivileges = setPrivilege(
+          databasePrivileges,
+          database,
+          privilege,
+          shouldGrant,
+          MYSQL_DB_PRIVILEGES,
+        );
+    }
+  }
+  const limits = actual.limits && { ...actual.limits };
+  if (limits && before.limits && desired.limits) {
+    for (const limit of Object.keys(limits) as (keyof ResourceLimits)[]) {
+      if (before.limits[limit] !== desired.limits[limit]) limits[limit] = desired.limits[limit];
+    }
+  }
+  return {
+    original: actual,
+    state: { ...actual, limits, globalPrivileges: [...globalPrivileges], databasePrivileges },
+    password: passwordApplied ? null : draft.password,
+  };
+}
+
+function userDatabaseProblem(
+  opening: UserDatabaseOpening | null,
+  connection: OpenConnection | undefined,
+  pending: boolean,
+): string | null {
+  if (connection?.status !== "connected") {
+    return connection?.status === "reconnecting"
+      ? "Wait for the connection to be restored before managing accounts."
+      : "Reconnect to continue managing accounts.";
+  }
+  if (!opening) return null;
+  const switching = pending || connection.switchingDatabase === true;
+  const database =
+    connection.info.profileId === opening.profileId &&
+    coreDialect(connection.info.driver) === "postgres"
+      ? connection.info.currentDatabase
+      : undefined;
+  if (opening.database === null && database === null && !switching) return null;
+  return schemaDatabaseProblem(opening.database, database, switching);
+}
+
+function liveUserDatabaseProblem(connectionId: string, opening: UserDatabaseOpening | null) {
+  return userDatabaseProblem(
+    opening,
+    useConnectionsStore.getState().byId[connectionId],
+    useDatabaseSwitchStore.getState().pending[connectionId] !== undefined,
+  );
+}
+
+function checkUserDatabase(connectionId: string, opening: UserDatabaseOpening | null) {
+  const problem = liveUserDatabaseProblem(connectionId, opening);
+  if (problem) throw new Error(problem);
+}
+
+/** Tools ▸ User Management…: accounts on the left, the selected one's editor on the right. */
 export function UserManagementDialog({
   connectionId,
   driver,
   connectionName,
   currentDatabase,
   currentUser,
+  getSignal,
   onClose,
 }: {
   connectionId: string;
@@ -113,15 +229,28 @@ export function UserManagementDialog({
   connectionName: string;
   currentDatabase: string | null;
   currentUser: string | null;
+  getSignal?: () => AbortSignal | undefined;
   onClose: () => void;
 }) {
   const [requestClose, setRequestClose] = useState(0);
+  const [opening] = useState<UserDatabaseOpening | null>(() =>
+    coreDialect(driver) === "postgres"
+      ? {
+          database: currentDatabase,
+          profileId: useConnectionsStore.getState().byId[connectionId]?.info.profileId,
+        }
+      : null,
+  );
   return (
     <Dialog open onOpenChange={(open) => !open && setRequestClose((n) => n + 1)}>
       <DialogContent className="flex h-[min(720px,calc(100dvh-4rem))] flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(980px,calc(100%-2rem))]">
         <DialogHeader className="shrink-0 gap-1 border-b px-4 py-3 pr-12">
           <DialogTitle className="text-sm">User Management</DialogTitle>
-          <DialogDescription className="truncate text-xs">{connectionName}</DialogDescription>
+          <DialogDescription className="truncate text-xs">
+            {opening?.database == null
+              ? connectionName
+              : `${connectionName} · Database ${opening.database}`}
+          </DialogDescription>
         </DialogHeader>
         {driver === "sqlite" ? (
           <EmptyCloser requestClose={requestClose} onClose={onClose}>
@@ -135,9 +264,11 @@ export function UserManagementDialog({
           <UserManagementBody
             connectionId={connectionId}
             driver={driver}
-            currentDatabase={currentDatabase}
+            opening={opening}
+            currentDatabase={opening ? opening.database : currentDatabase}
             currentUser={currentUser}
             requestClose={requestClose}
+            getSignal={getSignal}
             onClose={onClose}
           />
         )}
@@ -165,44 +296,124 @@ function EmptyCloser({
 function UserManagementBody({
   connectionId,
   driver,
+  opening,
   currentDatabase,
   currentUser,
   requestClose,
+  getSignal,
   onClose,
 }: {
   connectionId: string;
   driver: Driver;
+  opening: UserDatabaseOpening | null;
   currentDatabase: string | null;
   currentUser: string | null;
   requestClose: number;
+  getSignal?: () => AbortSignal | undefined;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
   const listId = useId();
+  const listRef = useRef<HTMLUListElement>(null);
+  const roleFilterRef = useRef<HTMLButtonElement>(null);
+  const reloadRoleRef = useRef<HTMLButtonElement>(null);
   const [includeNologin, setIncludeNologin] = useState(false);
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const supportsRoleFilter = driver === "postgres";
+  const showAllRoles = supportsRoleFilter && includeNologin;
+  const [retryingUserList, setRetryingUserList] = useState(false);
+  const [selection, setSelection] = useState<{ key: string | null; revision: number }>({
+    key: null,
+    revision: 0,
+  });
+  const selectedKey = selection.key;
+  const setSelectedKey = (key: string | null) =>
+    setSelection((previous) => ({ key, revision: previous.revision + 1 }));
   const [draft, setDraft] = useState<{ key: string; value: UserDraft } | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
   const [confirmDrop, setConfirmDrop] = useState<UserState | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ info: AdminErrorInfo; executed: string[] } | null>(null);
+  const [roleConflict, setRoleConflict] = useState<AdminErrorInfo | null>(null);
+  const [roleReloadError, setRoleReloadError] = useState<AdminErrorInfo | null>(null);
+  const [partialApply, setPartialApply] = useState<PartialUserApply | null>(null);
   const [showSql, setShowSql] = useState(false);
 
+  const connection = useConnectionsStore((state) => state.byId[connectionId]);
+  const switching = useDatabaseSwitchStore((state) => state.pending[connectionId] !== undefined);
+  const mysqlAccount = coreDialect(driver) === "mysql";
+  const targetProblem = userDatabaseProblem(opening, connection, switching);
+  // A PostgreSQL workspace without a selected database still has a maintenance session.
+  const maintenanceDatabase = useQuery({
+    queryKey: adminKeys.userMaintenanceDatabase(connectionId, listId),
+    queryFn: async () => {
+      checkUserDatabase(connectionId, opening);
+      const connections = await ipc.connections.list();
+      checkUserDatabase(connectionId, opening);
+      const live = connections.find(
+        (info) =>
+          info.connectionId === connectionId &&
+          info.profileId === opening?.profileId &&
+          coreDialect(info.driver) === "postgres",
+      );
+      if (live?.currentDatabase == null) {
+        throw new Error(
+          "Could not identify the database in use. Retry or choose a database and reopen User Management.",
+        );
+      }
+      return live.currentDatabase;
+    },
+    enabled: opening?.database === null && !targetProblem,
+    staleTime: Infinity,
+    gcTime: 0,
+    retry: false,
+  });
+  const database = opening?.database ?? maintenanceDatabase.data;
+  const databaseTarget = database === undefined ? undefined : { database };
+  const targetBlocked =
+    targetProblem !== null || (opening !== null && databaseTarget === undefined);
+
   const users = useQuery({
-    queryKey: adminKeys.userList(connectionId, driver === "postgres" && includeNologin),
-    queryFn: () => ipc.admin.users(connectionId, driver === "postgres" && includeNologin),
+    queryKey: adminKeys.userList(connectionId, showAllRoles),
+    queryFn: () => {
+      checkUserDatabase(connectionId, opening);
+      return ipc.admin.users(connectionId, showAllRoles);
+    },
+    enabled: !targetProblem,
     placeholderData: keepPreviousData,
     retry: false,
   });
-  const list = useMemo(() => users.data ?? [], [users.data]);
+  const list = useMemo(() => {
+    const accounts = users.data ?? [];
+    // The previous list may include NOLOGIN roles while the filtered list is loading.
+    return supportsRoleFilter && !showAllRoles
+      ? accounts.filter((user) => user.canLogin)
+      : accounts;
+  }, [users.data, supportsRoleFilter, showAllRoles]);
   const selectedSummary =
     selectedKey && selectedKey !== NEW_KEY
       ? (list.find((u) => userKey(u) === selectedKey) ?? null)
       : null;
+  const loadUser = (user: UserRef) => {
+    checkUserDatabase(connectionId, opening);
+    return databaseTarget
+      ? ipc.admin.user(connectionId, user, databaseTarget)
+      : ipc.admin.user(connectionId, user);
+  };
+  const detailKey = adminKeys.userDetail(
+    connectionId,
+    listId,
+    selection.revision,
+    selectedKey,
+    database,
+  );
   const detail = useQuery({
-    queryKey: adminKeys.userDetail(connectionId, selectedKey ?? ""),
-    queryFn: () => ipc.admin.user(connectionId, userRef(selectedSummary!)),
-    enabled: selectedSummary !== null,
+    queryKey: detailKey,
+    queryFn: () => loadUser(userRef(selectedSummary!)),
+    // MySQL holds one loaded baseline per account selection. Partial Apply installs its fresh
+    // baseline itself, so selecting that account must not start another detail read.
+    enabled:
+      selectedSummary !== null && !targetBlocked && (!mysqlAccount || draft?.key !== selectedKey),
+    gcTime: 0,
     retry: false,
   });
 
@@ -215,9 +426,57 @@ function UserManagementBody({
 
   const current = draft && draft.key === selectedKey ? draft.value : null;
   const dirty = current !== null && isDirty(current);
+  const problems = current ? draftProblems(current, driver) : [];
+  const confirmationOpen = pending !== null || confirmDrop !== null;
+  const discardLabel = pending?.kind === "reloadRole" ? "Discard and Reload" : "Discard";
+
+  const previewChange = useMemo(() => {
+    if (current === null) return null;
+    const change = toChange(current);
+    // The preview needs only the fact that a password changed.
+    return { ...change, password: change.password === null ? null : "********" };
+  }, [current]);
+  const verifyPreviewRole = previewChange?.original?.roleOid != null;
+  const preview = useQuery({
+    queryKey: [
+      "adminPreviewUser",
+      connectionId,
+      databaseTarget?.database,
+      previewChange,
+      ...(verifyPreviewRole ? [listId, selection.revision] : []),
+    ],
+    queryFn: () => {
+      checkUserDatabase(connectionId, opening);
+      return databaseTarget
+        ? ipc.admin.previewUser(connectionId, previewChange!, databaseTarget)
+        : ipc.admin.previewUser(connectionId, previewChange!);
+    },
+    enabled:
+      showSql &&
+      dirty &&
+      problems.length === 0 &&
+      !targetBlocked &&
+      partialApply === null &&
+      roleConflict === null,
+    staleTime: verifyPreviewRole ? 0 : Infinity,
+    ...(verifyPreviewRole && { refetchOnWindowFocus: false }),
+    retry: false,
+  });
+  useEffect(() => {
+    if (!showSql || targetBlocked || preview.isFetching || !preview.error) return;
+    const info = errorInfo(preview.error);
+    if (info.code === "ROLE_REPLACED") setRoleConflict(info);
+  }, [showSql, targetBlocked, preview.isFetching, preview.error]);
 
   const proceed = (next: Pending) => {
+    if (next.kind === "reloadRole") {
+      void reloadRole();
+      return;
+    }
     setError(null);
+    setRoleConflict(null);
+    setRoleReloadError(null);
+    setPartialApply(null);
     setShowSql(false);
     if (next.kind === "close") return onClose();
     if (next.kind === "new") {
@@ -225,13 +484,37 @@ function UserManagementBody({
       setDraft({ key: NEW_KEY, value: newDraft(driver) });
       return;
     }
-    setSelectedKey(next.key);
+    if (next.kind === "hideSelectedRole") setIncludeNologin(false);
+    setSelectedKey(next.kind === "select" ? next.key : null);
     setDraft(null);
   };
   const request = (next: Pending) => {
-    if (busy) return;
+    if (busy || (next.kind === "select" && next.key === selectedKey)) return;
     if (dirty) setPending(next);
     else proceed(next);
+  };
+  const changeRoleFilter = (show: boolean) => {
+    if (busy || confirmationOpen) return;
+    if (!show && selectedSummary?.canLogin === false) request({ kind: "hideSelectedRole" });
+    else setIncludeNologin(show);
+  };
+
+  const retryUserList = async (button: HTMLButtonElement) => {
+    if (retryingUserList || users.isFetching || liveUserDatabaseProblem(connectionId, opening))
+      return;
+    setRetryingUserList(true);
+    try {
+      const result = await users.refetch({ cancelRefetch: false });
+      if (
+        result.isSuccess &&
+        document.activeElement === button &&
+        !liveUserDatabaseProblem(connectionId, opening)
+      ) {
+        listRef.current?.focus({ preventScroll: true });
+      }
+    } finally {
+      setRetryingUserList(false);
+    }
   };
 
   // The dialog's close button / Esc / overlay ask before unsaved edits go.
@@ -245,66 +528,210 @@ function UserManagementBody({
   const setPassword = (password: string | null) =>
     setDraft((d) => (d ? { ...d, value: { ...d.value, password } } : d));
 
-  const refresh = async (key: string | null) => {
+  const refresh = async (account: UserState | null) => {
     await qc.invalidateQueries({ queryKey: adminKeys.users(connectionId) });
-    qc.removeQueries({ queryKey: adminKeys.userDetails(connectionId) });
+    if (supportsRoleFilter && account?.attributes?.login === false) setIncludeNologin(true);
     setDraft(null);
-    setSelectedKey(key);
+    setSelectedKey(account ? userKey(account) : null);
+  };
+
+  const reloadRole = async () => {
+    const signal = getSignal?.();
+    const original = current?.original;
+    if (
+      selectedKey === null ||
+      !original ||
+      busy ||
+      targetBlocked ||
+      (getSignal && !signal) ||
+      signal?.aborted ||
+      liveUserDatabaseProblem(connectionId, opening)
+    )
+      return;
+    setBusy(true);
+    setRoleReloadError(null);
+    try {
+      const accounts = await users.refetch({ throwOnError: true });
+      if (!accounts.data || signal?.aborted || liveUserDatabaseProblem(connectionId, opening))
+        return;
+      if (accounts.data.some((account) => userKey(account) === selectedKey)) {
+        await qc.cancelQueries({ queryKey: detailKey, exact: true });
+        if (signal?.aborted) return;
+        const fresh = await loadUser(userRef(original));
+        if (signal?.aborted || liveUserDatabaseProblem(connectionId, opening)) return;
+        if (userKey(fresh.state) !== selectedKey) {
+          throw new Error("The server returned a different role. Try reloading the role again.");
+        }
+        qc.setQueryData(detailKey, fresh);
+        setDraft({ key: selectedKey, value: draftOf(fresh.state) });
+      } else {
+        setSelectedKey(null);
+        setDraft(null);
+        toast.message("The role is no longer listed.");
+      }
+      setRoleConflict(null);
+      setError(null);
+      setShowSql(false);
+    } catch (cause) {
+      if (!signal?.aborted) setRoleReloadError(errorInfo(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const applyChange = (change: UserChange) => {
+    checkUserDatabase(connectionId, opening);
+    return databaseTarget
+      ? ipc.admin.applyUser(connectionId, change, databaseTarget)
+      : ipc.admin.applyUser(connectionId, change);
+  };
+  const databaseLabel = database === undefined ? "" : ` in database ${database}`;
+
+  const reloadPartialAccount = async (partial: PartialUserApply) => {
+    setPartialApply({ ...partial, reloadError: null });
+    const key = userKey(partial.account);
+    try {
+      // Read the applied prefix from the server before rebasing this draft.
+      checkUserDatabase(connectionId, opening);
+      const fresh = await ipc.admin.user(connectionId, partial.account);
+      checkUserDatabase(connectionId, opening);
+      if (fresh.state.name !== partial.account.name || fresh.state.host !== partial.account.host) {
+        throw new Error("The account returned by the server does not match the applied change.");
+      }
+      await qc.invalidateQueries({ queryKey: adminKeys.users(connectionId) });
+      setDraft((draft) =>
+        draft
+          ? { key, value: rebaseMysqlDraft(draft.value, fresh.state, partial.passwordApplied) }
+          : draft,
+      );
+      setSelectedKey(key);
+      setPartialApply(null);
+    } catch (cause) {
+      setPartialApply({ ...partial, reloadError: errorInfo(cause) });
+    }
+  };
+
+  const retryAccountDetails = async () => {
+    if (busy || partialApply === null || liveUserDatabaseProblem(connectionId, opening)) return;
+    setBusy(true);
+    try {
+      await reloadPartialAccount(partialApply);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const apply = async () => {
-    if (!current || busy || !dirty || draftProblems(current, driver).length > 0) return;
+    const signal = getSignal?.();
+    if (
+      (getSignal && !signal) ||
+      signal?.aborted ||
+      !current ||
+      busy ||
+      confirmationOpen ||
+      partialApply !== null ||
+      roleConflict !== null ||
+      targetBlocked ||
+      liveUserDatabaseProblem(connectionId, opening) ||
+      !dirty ||
+      draftProblems(current, driver).length > 0
+    )
+      return;
     const change = toChange(current);
     const target = change.edited ?? current.state;
     setBusy(true);
     setError(null);
-    const outcome = await guarded(
-      connectionId,
-      `${current.original ? "Apply changes to" : "Create"} ${driver === "postgres" ? "role" : "user"} ${userLabel(target)}`,
-      () => ipc.admin.applyUser(connectionId, change),
-    );
-    setBusy(false);
-    if (outcome.status === "cancelled") return;
-    if (outcome.status === "failed") {
-      setError({ info: outcome.error, executed: outcome.result?.executed ?? [] });
-      // Whatever ran before the error (MySQL) is on the server now.
-      if ((outcome.result?.executed.length ?? 0) > 0)
-        void qc.invalidateQueries({ queryKey: adminKeys.users(connectionId) });
-      return;
+    try {
+      const outcome = await guarded(
+        connectionId,
+        `${current.original ? "Apply changes to" : "Create"} ${driver === "postgres" ? "role" : "user"} ${userLabel(target)}${databaseLabel}`,
+        () => applyChange(change),
+        signal,
+      );
+      if (outcome.status === "cancelled") return;
+      if (outcome.status === "failed") {
+        const executed = outcome.result?.executed ?? [];
+        if (outcome.error.code === "ROLE_REPLACED") {
+          setRoleConflict(outcome.error);
+          return;
+        }
+        setError({ info: outcome.error, executed });
+        if (mysqlAccount && executed.length > 0) {
+          // CREATE or RENAME comes before the later edits. A successful prefix has already
+          // established the account named by the edited state.
+          const passwordApplied =
+            change.password !== null &&
+            (change.original === null ||
+              executed.some(
+                (sql) => sql.startsWith("ALTER USER ") && sql.endsWith(" IDENTIFIED BY '********'"),
+              ));
+          await reloadPartialAccount({
+            account: userRef(target),
+            passwordApplied,
+            reloadError: null,
+          });
+        }
+        return;
+      }
+      toast.success(`${current.original ? "Saved" : "Created"} ${userLabel(target)}`);
+      await refresh(target);
+    } finally {
+      setBusy(false);
     }
-    toast.success(`${current.original ? "Saved" : "Created"} ${userLabel(target)}`);
-    await refresh(userKey(target));
   };
 
   const drop = async (state: UserState) => {
+    const signal = getSignal?.();
     setConfirmDrop(null);
+    if ((getSignal && !signal) || signal?.aborted) return;
+    if (
+      busy ||
+      partialApply ||
+      roleConflict ||
+      targetBlocked ||
+      liveUserDatabaseProblem(connectionId, opening)
+    )
+      return;
     setBusy(true);
     setError(null);
-    const outcome = await guarded(
-      connectionId,
-      `Drop ${driver === "postgres" ? "role" : "user"} ${userLabel(state)}`,
-      () => ipc.admin.applyUser(connectionId, dropChange(state)),
-    );
-    setBusy(false);
-    if (outcome.status === "cancelled") return;
-    if (outcome.status === "failed") {
-      toast.error(`Could not drop ${userLabel(state)}`, { description: outcome.error.message });
+    try {
+      const outcome = await guarded(
+        connectionId,
+        `Drop ${driver === "postgres" ? "role" : "user"} ${userLabel(state)}${databaseLabel}`,
+        () => applyChange(dropChange(state)),
+        signal,
+      );
+      if (outcome.status === "cancelled") return;
+      if (outcome.status === "failed") {
+        if (outcome.error.code === "ROLE_REPLACED") {
+          setRoleConflict(outcome.error);
+          return;
+        }
+        toast.error(`Could not drop ${userLabel(state)}`, { description: outcome.error.message });
+        return;
+      }
+      toast.success(`Dropped ${userLabel(state)}`);
+      await refresh(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (
+      confirmationOpen ||
+      e.defaultPrevented ||
+      e.nativeEvent.isComposing ||
+      // React events from an in-window confirmation also bubble through this component.
+      !(e.target instanceof Node && e.currentTarget.contains(e.target))
+    )
       return;
-    }
-    toast.success(`Dropped ${userLabel(state)}`);
-    await refresh(null);
+    if (!(e.metaKey || e.ctrlKey) || (e.key !== "s" && e.key !== "Enter")) return;
+    e.preventDefault();
+    void apply();
   };
 
-  const onKeyDown = (e: KeyboardEvent) => {
-    const mod = e.metaKey || e.ctrlKey;
-    if (mod && (e.key === "s" || e.key === "Enter")) {
-      e.preventDefault();
-      void apply();
-    }
-  };
-
-  const problems = current ? draftProblems(current, driver) : [];
-  const dropTarget = current?.original ?? null;
+  const dropTarget = partialApply || roleConflict ? null : (current?.original ?? null);
   const selectedIndex = list.findIndex((u) => userKey(u) === selectedKey);
   const activeOption =
     selectedKey === NEW_KEY
@@ -312,6 +739,72 @@ function UserManagementBody({
       : selectedIndex >= 0
         ? `${listId}-${selectedIndex}`
         : undefined;
+  useLayoutEffect(() => {
+    if (activeOption) document.getElementById(activeOption)?.scrollIntoView?.({ block: "nearest" });
+  }, [activeOption, selectedKey]);
+
+  const onListKeyDown = (e: KeyboardEvent<HTMLUListElement>) => {
+    if (
+      e.target !== e.currentTarget ||
+      e.defaultPrevented ||
+      e.nativeEvent.isComposing ||
+      e.altKey ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.shiftKey
+    ) {
+      return;
+    }
+    const last = list.length - 1;
+    let index: number;
+    switch (e.key) {
+      case "ArrowDown":
+        index = Math.min(selectedIndex + 1, last);
+        break;
+      case "ArrowUp":
+        index = Math.max(selectedIndex - 1, 0);
+        break;
+      case "Home":
+        index = 0;
+        break;
+      case "End":
+        index = last;
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    const user = list[index];
+    if (pending || targetProblem || !user) return;
+    const key = userKey(user);
+    if (key !== selectedKey) request({ kind: "select", key, fromKeyboard: true });
+  };
+  const restoreDiscardFocus = (next: Pending | null) => {
+    const target =
+      next?.kind === "hideSelectedRole"
+        ? roleFilterRef.current
+        : next?.kind === "reloadRole"
+          ? reloadRoleRef.current
+          : next?.kind === "select" && next.fromKeyboard
+            ? listRef.current
+            : null;
+    const signal = getSignal?.();
+    const active = document.activeElement;
+    if (
+      !target?.isConnected ||
+      (getSignal && !signal) ||
+      signal?.aborted ||
+      liveUserDatabaseProblem(connectionId, opening) ||
+      (active !== target &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        active !== target.closest('[role="dialog"]'))
+    ) {
+      return false;
+    }
+    target.focus({ preventScroll: true });
+    return true;
+  };
 
   return (
     <div className="flex min-h-0 flex-1" onKeyDown={onKeyDown}>
@@ -322,19 +815,38 @@ function UserManagementBody({
             {list.length}
           </span>
         </div>
+        {(users.isError || retryingUserList) && (
+          <div className="border-border flex shrink-0 flex-col items-start gap-1.5 border-b px-3 py-2">
+            {retryingUserList ? (
+              <p role="status" className="text-muted-foreground text-xs">
+                Retrying account list
+              </p>
+            ) : (
+              <ErrorLine error={errorInfo(users.error)} />
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              aria-disabled={retryingUserList || users.isFetching || targetProblem !== null}
+              className="aria-disabled:opacity-50"
+              onClick={(e) => void retryUserList(e.currentTarget)}
+            >
+              Retry account list
+            </Button>
+          </div>
+        )}
         <ul
+          ref={listRef}
           role="listbox"
           aria-label="Users"
           tabIndex={0}
           aria-activedescendant={activeOption}
+          aria-busy={users.isFetching}
+          onKeyDown={onListKeyDown}
           className="focus-visible:ring-ring min-h-0 flex-1 overflow-y-auto py-1 outline-none focus-visible:ring-1 focus-visible:ring-inset"
         >
-          {users.isError && (
-            <li className="px-3 py-2">
-              <ErrorLine error={errorInfo(users.error)} />
-            </li>
-          )}
-          {users.isPending && (
+          {users.isPending && !retryingUserList && (
             <li className="px-1">
               <QuietStatus delay={400}>Loading users</QuietStatus>
             </li>
@@ -359,17 +871,20 @@ function UserManagementBody({
               selected={userKey(u) === selectedKey}
               onSelect={() => request({ kind: "select", key: userKey(u) })}
               onDrop={() => {
+                if (busy || partialApply || targetBlocked) return;
                 if (userKey(u) !== selectedKey) request({ kind: "select", key: userKey(u) });
-                else if (current?.original) setConfirmDrop(current.original);
+                else if (dropTarget) setConfirmDrop(dropTarget);
               }}
             />
           ))}
         </ul>
-        {driver === "postgres" && (
+        {supportsRoleFilter && (
           <label className="border-border flex h-8 shrink-0 items-center gap-2 border-t px-3 text-xs">
             <Checkbox
+              ref={roleFilterRef}
               checked={includeNologin}
-              onCheckedChange={(v) => setIncludeNologin(v === true)}
+              disabled={busy}
+              onCheckedChange={(v) => changeRoleFilter(v === true)}
             />
             Show roles that cannot log in
           </label>
@@ -380,7 +895,7 @@ function UserManagementBody({
             size="icon-xs"
             aria-label={driver === "postgres" ? "New role" : "New user"}
             title={driver === "postgres" ? "New role" : "New user"}
-            disabled={busy}
+            disabled={busy || targetBlocked}
             onClick={() => request({ kind: "new" })}
           >
             <Plus />
@@ -390,7 +905,7 @@ function UserManagementBody({
             size="icon-xs"
             aria-label={driver === "postgres" ? "Drop role" : "Drop user"}
             title={driver === "postgres" ? "Drop role…" : "Drop user…"}
-            disabled={busy || dropTarget === null}
+            disabled={busy || targetBlocked || dropTarget === null}
             onClick={() => dropTarget && setConfirmDrop(dropTarget)}
           >
             <Minus />
@@ -399,6 +914,65 @@ function UserManagementBody({
       </aside>
 
       <section className="flex min-w-0 flex-1 flex-col">
+        {roleConflict && !targetBlocked && (
+          <div className="border-border flex shrink-0 flex-col items-start gap-1.5 border-b px-4 py-2">
+            <ErrorLine error={roleConflict} />
+            {roleReloadError && <ErrorLine error={roleReloadError} />}
+            <Button
+              ref={reloadRoleRef}
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={busy || confirmationOpen}
+              onClick={() => request({ kind: "reloadRole" })}
+            >
+              Reload role
+            </Button>
+          </div>
+        )}
+        {partialApply && (
+          <div className="border-border border-b px-4 py-2">
+            {partialApply.reloadError ? (
+              <div className="flex items-center gap-2">
+                <ErrorLine error={partialApply.reloadError} />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={busy || targetBlocked}
+                  onClick={() => void retryAccountDetails()}
+                >
+                  Retry account details
+                </Button>
+              </div>
+            ) : (
+              <QuietStatus delay={400}>Reloading account details</QuietStatus>
+            )}
+          </div>
+        )}
+        {targetProblem ? (
+          <div className="border-border border-b px-4 py-2">
+            <ErrorLine error={targetProblem} />
+          </div>
+        ) : targetBlocked ? (
+          <div className="border-border border-b px-4 py-2">
+            {maintenanceDatabase.isError ? (
+              <div className="flex items-center gap-2">
+                <ErrorLine error={errorInfo(maintenanceDatabase.error)} />
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={maintenanceDatabase.isFetching}
+                  onClick={() => void maintenanceDatabase.refetch()}
+                >
+                  Retry
+                </Button>
+              </div>
+            ) : (
+              <QuietStatus delay={400}>Identifying the database</QuietStatus>
+            )}
+          </div>
+        ) : null}
         {selectedKey === null ? (
           <EmptyState
             icon={UserRound}
@@ -406,39 +980,55 @@ function UserManagementBody({
             description="Choose an account on the left, or create one with +."
           />
         ) : !current ? (
-          detail.isError ? (
+          targetBlocked ? null : detail.isError ? (
             <EmptyState
               icon={TriangleAlert}
               title="Could not load the account"
               description={errorInfo(detail.error).message}
-            />
+            >
+              {selectedSummary && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={detail.isFetching}
+                  onClick={() => void detail.refetch({ cancelRefetch: false })}
+                >
+                  Retry account details
+                </Button>
+              )}
+            </EmptyState>
           ) : (
             <div className="flex-1">
               <QuietStatus delay={400}>Loading the account</QuietStatus>
             </div>
           )
         ) : (
-          <UserEditor
-            key={draft?.key}
-            connectionId={connectionId}
-            driver={driver}
-            draft={current}
-            schemas={detail.data?.schemas ?? []}
-            currentDatabase={currentDatabase}
-            isMe={current.original !== null && isAccount(current.original, currentUser)}
-            onChange={update}
-            onPassword={setPassword}
-          />
+          <fieldset disabled={busy || partialApply !== null || targetBlocked} className="contents">
+            <UserEditor
+              key={draft?.key}
+              connectionId={connectionId}
+              driver={driver}
+              draft={current}
+              schemas={detail.data?.schemas ?? []}
+              currentDatabase={currentDatabase}
+              isMe={current.original !== null && isAccount(current.original, currentUser)}
+              onChange={update}
+              onPassword={setPassword}
+            />
+          </fieldset>
         )}
         {current && (
           <UserFooter
-            connectionId={connectionId}
             driver={driver}
+            targetBlocked={targetBlocked || partialApply !== null || roleConflict !== null}
             draft={current}
             dirty={dirty}
             problems={problems}
-            busy={busy}
-            error={error}
+            preview={preview}
+            validatingPreview={verifyPreviewRole && preview.isFetching}
+            busy={busy || confirmationOpen || partialApply !== null}
+            error={targetProblem ? null : error}
             showSql={showSql}
             onToggleSql={() => setShowSql((v) => !v)}
             onDiscard={() => {
@@ -454,58 +1044,175 @@ function UserManagementBody({
         )}
       </section>
 
-      {pending && (
-        <AlertDialog open onOpenChange={(open) => !open && setPending(null)}>
-          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-            <AlertDialogHeader>
-              <AlertDialogTitle className="text-sm">Discard changes?</AlertDialogTitle>
-              <AlertDialogDescription className="text-xs">
-                The changes to {current ? userLabel(current.state) || "the new account" : "it"} have
-                not been applied.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel size="sm">Keep Editing</AlertDialogCancel>
-              <AlertDialogAction
-                size="sm"
-                variant="destructive"
-                onClick={() => {
-                  const next = pending;
-                  setPending(null);
-                  proceed(next);
-                }}
-              >
-                Discard
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
-      )}
+      <NativePromptGate
+        requestId={pending ? JSON.stringify(pending) : null}
+        spec={
+          pending
+            ? {
+                title: "Discard changes?",
+                message: `The changes to ${current ? userLabel(current.state) || "the new account" : "it"} have not been applied.`,
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Keep Editing", variant: "outline" },
+                  { id: "discard", label: discardLabel, variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const next = pending;
+          setPending(null);
+          if (result?.buttonId === "discard" && next) proceed(next);
+          restoreDiscardFocus(next);
+        }}
+      >
+        {pending && (
+          <AlertDialog open onOpenChange={(open) => !open && setPending(null)}>
+            <AlertDialogContent
+              className="data-[size=default]:sm:max-w-md"
+              onCloseAutoFocus={(event) => {
+                if (restoreDiscardFocus(pending)) event.preventDefault();
+              }}
+            >
+              <AlertDialogHeader>
+                <AlertDialogTitle className="text-sm">Discard changes?</AlertDialogTitle>
+                <AlertDialogDescription className="text-xs">
+                  The changes to {current ? userLabel(current.state) || "the new account" : "it"}{" "}
+                  have not been applied.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel size="sm">Keep Editing</AlertDialogCancel>
+                <AlertDialogAction
+                  size="sm"
+                  variant="destructive"
+                  onClick={() => {
+                    const next = pending;
+                    setPending(null);
+                    proceed(next);
+                  }}
+                >
+                  {discardLabel}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        )}
+      </NativePromptGate>
 
       {confirmDrop && (
-        <AlertDialog open onOpenChange={(open) => !open && setConfirmDrop(null)}>
-          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+        <DropUserDialog
+          postgres={driver === "postgres"}
+          state={confirmDrop}
+          database={database}
+          targetProblem={targetProblem}
+          onCancel={() => setConfirmDrop(null)}
+          onConfirm={() => void drop(confirmDrop)}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Drop user/role confirmation: the account name has to be typed. */
+function DropUserDialog({
+  postgres,
+  state,
+  database,
+  targetProblem,
+  onCancel,
+  onConfirm,
+}: {
+  postgres: boolean;
+  state: UserState;
+  database: string | undefined;
+  targetProblem: string | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const id = useId();
+  const [typed, setTyped] = useState("");
+  const confirmRef = useRef<HTMLInputElement>(null);
+  // The anonymous MySQL account has an empty name: it is confirmed by typing '' (never by nothing).
+  const expected = state.name === "" ? "''" : state.name;
+  const confirmed = typed === expected;
+  const title = `Drop ${postgres ? "role" : "user"} ${userLabel(state)}?`;
+  const message = [
+    database === undefined ? null : `Database ${database}.`,
+    postgres
+      ? "A role that owns objects or still holds privileges cannot be dropped until they are reassigned or revoked. This cannot be undone."
+      : "The account and all of its privileges are removed; its open sessions keep running until they disconnect. This cannot be undone.",
+    targetProblem,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  return (
+    <NativePromptGate
+      requestId={`${postgres ? "role" : "user"}:${state.name}`}
+      spec={{
+        title,
+        message,
+        fields: [
+          {
+            id: "confirm",
+            label: `Type ${expected} to confirm`,
+            type: "text",
+            placeholder: expected,
+            required: true,
+            confirmValue: expected,
+          },
+        ],
+        defaultButtonId: "cancel",
+        buttons: [
+          { id: "cancel", label: "Cancel", variant: "outline" },
+          { id: "drop", label: "Drop", variant: "destructive", disabled: targetProblem !== null },
+        ],
+      }}
+      onResult={(result) => (result?.buttonId === "drop" ? onConfirm() : onCancel())}
+    >
+      <AlertDialog open onOpenChange={(open) => !open && onCancel()}>
+        <AlertDialogContent
+          className="data-[size=default]:sm:max-w-md"
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            confirmRef.current?.focus();
+          }}
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (confirmed && !targetProblem) onConfirm();
+            }}
+            className="grid gap-4"
+          >
             <AlertDialogHeader>
-              <AlertDialogTitle className="text-sm">
-                Drop {driver === "postgres" ? "role" : "user"} {userLabel(confirmDrop)}?
-              </AlertDialogTitle>
-              <AlertDialogDescription className="text-xs">
-                {driver === "postgres"
-                  ? "A role that owns objects or still holds privileges cannot be dropped until they are reassigned or revoked."
-                  : "The account and all of its privileges are removed; its open sessions keep running until they disconnect."}{" "}
-                This cannot be undone.
-              </AlertDialogDescription>
+              <AlertDialogTitle className="text-sm">{title}</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">{message}</AlertDialogDescription>
             </AlertDialogHeader>
+            <TypedConfirmField
+              id={`${id}-confirm`}
+              ref={confirmRef}
+              expected={expected}
+              value={typed}
+              onChange={setTyped}
+            />
             <AlertDialogFooter>
-              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-              <Button variant="destructive" size="sm" onClick={() => void drop(confirmDrop)}>
+              <AlertDialogCancel type="button" size="sm">
+                Cancel
+              </AlertDialogCancel>
+              <Button
+                type="submit"
+                variant="destructive"
+                size="sm"
+                disabled={!confirmed || targetProblem !== null}
+              >
                 Drop
               </Button>
             </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
-      )}
-    </div>
+          </form>
+        </AlertDialogContent>
+      </AlertDialog>
+    </NativePromptGate>
   );
 }
 
@@ -700,7 +1407,7 @@ function UserEditor({
           <DatabasePrivileges
             connectionId={connectionId}
             driver={driver}
-            state={s}
+            draft={draft}
             schemas={schemas}
             currentDatabase={currentDatabase}
             onChange={onChange}
@@ -903,31 +1610,35 @@ function TriCheckbox({
 function DatabasePrivileges({
   connectionId,
   driver,
-  state,
+  draft,
   schemas,
   currentDatabase,
   onChange,
 }: {
   connectionId: string;
   driver: Driver;
-  state: UserState;
+  draft: UserDraft;
   schemas: string[];
   currentDatabase: string | null;
   onChange: (state: UserState) => void;
 }) {
   const id = useId();
   const databases = useDatabases(connectionId);
+  const { state, original } = draft;
   const choices = useMemo(
     () =>
       privilegeDatabases(
         (databases.data ?? []).map((d) => d.name),
         state,
+        original,
       ),
-    [databases.data, state],
+    [databases.data, state, original],
   );
   const [picked, setPicked] = useState<string | null>(null);
   const database =
-    picked ?? (choices.includes(currentDatabase ?? "") ? currentDatabase : (choices[0] ?? null));
+    [picked, currentDatabase].find((name) => name !== null && choices.includes(name)) ??
+    choices[0] ??
+    null;
   const mysql = driver === "mysql";
   const order: readonly string[] = mysql ? MYSQL_DB_PRIVILEGES : PG_DATABASE_PRIVILEGES;
   const granted = state.databasePrivileges.filter((p) => p.privileges.length > 0);
@@ -989,7 +1700,13 @@ function DatabasePrivileges({
             ))}
           </div>
         ))}
+      {!mysql && currentDatabase === null && (
+        <p className="text-muted-foreground text-xs">
+          Choose a database to edit its schema and table privileges.
+        </p>
+      )}
       {!mysql &&
+        currentDatabase !== null &&
         database !== null &&
         (database === currentDatabase ? (
           <SchemaPrivileges state={state} schemas={schemas} onChange={onChange} />
@@ -1114,11 +1831,13 @@ function SchemaPrivileges({
 }
 
 function UserFooter({
-  connectionId,
   driver,
+  targetBlocked,
   draft,
   dirty,
   problems,
+  preview,
+  validatingPreview,
   busy,
   error,
   showSql,
@@ -1126,11 +1845,13 @@ function UserFooter({
   onDiscard,
   onApply,
 }: {
-  connectionId: string;
   driver: Driver;
+  targetBlocked: boolean;
   draft: UserDraft;
   dirty: boolean;
   problems: string[];
+  preview: UseQueryResult<string[]>;
+  validatingPreview: boolean;
   busy: boolean;
   error: { info: AdminErrorInfo; executed: string[] } | null;
   showSql: boolean;
@@ -1138,28 +1859,16 @@ function UserFooter({
   onDiscard: () => void;
   onApply: () => void;
 }) {
-  // The preview never needs the password itself: the backend masks it anyway, so a stand-in
-  // keeps it out of the query cache.
-  const change = useMemo(() => {
-    const c = toChange(draft);
-    return { ...c, password: c.password === null ? null : "********" };
-  }, [draft]);
-  const preview = useQuery({
-    queryKey: ["adminPreviewUser", connectionId, change],
-    queryFn: () => ipc.admin.previewUser(connectionId, change),
-    enabled: showSql && dirty && problems.length === 0,
-    placeholderData: keepPreviousData,
-    staleTime: Infinity,
-    retry: false,
-  });
   return (
     <div className="shrink-0">
-      {showSql && (
+      {showSql && !targetBlocked && (
         <div className="border-border bg-surface-2 max-h-44 min-h-10 overflow-auto border-t px-4 py-2">
           {!dirty ? (
             <p className="text-muted-foreground text-xs">No changes</p>
           ) : problems.length > 0 ? (
             <p className="text-error text-xs">{problems[0]}</p>
+          ) : validatingPreview ? (
+            <QuietStatus delay={400}>Preparing SQL preview</QuietStatus>
           ) : preview.isError ? (
             <ErrorLine error={errorInfo(preview.error)} />
           ) : preview.data ? (
@@ -1168,7 +1877,7 @@ function UserFooter({
               dialect={coreDialect(driver)}
             />
           ) : (
-            <QuietStatus delay={400} />
+            <QuietStatus delay={400}>Preparing SQL preview</QuietStatus>
           )}
         </div>
       )}
@@ -1185,12 +1894,18 @@ function UserFooter({
       )}
       <DialogFooter className="m-0 items-center rounded-none rounded-br-xl">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <Button variant="ghost" size="xs" aria-expanded={showSql} onClick={onToggleSql}>
+          <Button
+            variant="ghost"
+            size="xs"
+            aria-expanded={showSql && !targetBlocked}
+            onClick={onToggleSql}
+            disabled={targetBlocked}
+          >
             <ChevronRight
               aria-hidden
               className={cn(
                 "transition-transform duration-150 motion-reduce:transition-none",
-                showSql && "rotate-90",
+                showSql && !targetBlocked && "rotate-90",
               )}
             />
             Preview SQL
@@ -1202,7 +1917,11 @@ function UserFooter({
         <Button variant="outline" size="sm" disabled={busy || !dirty} onClick={onDiscard}>
           {draft.original ? "Discard" : "Cancel"}
         </Button>
-        <Button size="sm" disabled={busy || !dirty || problems.length > 0} onClick={onApply}>
+        <Button
+          size="sm"
+          disabled={busy || targetBlocked || !dirty || problems.length > 0}
+          onClick={onApply}
+        >
           {draft.original ? "Apply" : "Create"}
           <KbdHint combo="Mod+S" />
         </Button>

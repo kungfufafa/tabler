@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { UserState } from "@/lib/ipc";
+import { ipc, type UserChange, type UserState } from "@/lib/ipc";
 import {
   draftOf,
   draftProblems,
@@ -25,6 +25,42 @@ const role: UserState = {
   tablePrivileges: [{ object: "public", privileges: ["SELECT"] }],
   partialTablePrivileges: [{ object: "public", privileges: ["INSERT"] }],
 };
+
+it("rejects user detail, preview and apply for the previous database", async () => {
+  const opening = await ipc.connections.connect("p-local-pg");
+  const id = opening.connectionId;
+  const account = { name: "app_ro", host: null };
+  const target = { database: opening.currentDatabase };
+  try {
+    const { state } = await ipc.admin.user(id, account, target);
+    const change: UserChange = {
+      original: state,
+      edited: { ...state, schemaPrivileges: [{ object: "public", privileges: ["CREATE"] }] },
+      password: null,
+    };
+    await expect(ipc.admin.previewUser(id, change, target)).resolves.toContain(
+      'GRANT CREATE ON SCHEMA "public" TO "app_ro"',
+    );
+    const switched = await ipc.connections.switchDatabase(id, "qa_other_grants");
+    const current = { database: switched.currentDatabase };
+    expect(current.database).not.toBe(target.database);
+    const before = await ipc.admin.user(id, account, current);
+
+    for (const run of [
+      () => ipc.admin.user(id, account, target),
+      () => ipc.admin.previewUser(id, change, target),
+      () => ipc.admin.applyUser(id, change, target),
+    ]) {
+      await expect(run()).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+        message: expect.stringContaining("The database changed"),
+      });
+    }
+    await expect(ipc.admin.user(id, account, current)).resolves.toEqual(before);
+  } finally {
+    await ipc.connections.disconnect(id);
+  }
+});
 
 describe("user drafts", () => {
   it("names accounts", () => {

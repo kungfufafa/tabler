@@ -1,18 +1,20 @@
 import type { QueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { blockWhileCommitting } from "@/features/commit/store";
 import { schemaKeys } from "@/features/sidebar/useSchemaTree";
-import { ipc, tableKey, type DdlOp, type TableRef } from "@/lib/ipc";
+import { ipc, tableKey, toIpcError, type DdlOp, type TableMeta, type TableRef } from "@/lib/ipc";
 import { sameTable } from "@/stores/tabs";
 import { ddlKey, invalidateSchema, reportHeldTables, tablesWithPendingEdits } from "./invalidate";
 import { stagedRename } from "./objects";
 import { changesSchema } from "./previewState";
-import { followRename } from "./rename";
-import { useStructureStore } from "./store";
+import { followColumnChanges, followRename } from "./rename";
+import { beginDiscardRefresh, useStructureStore } from "./store";
 
 /**
  * Reloads the metadata of `target` (the structure view shows the table as it is now); with
  * `clear`, drops the tab's staged ops in the same render. Every list of tables, the DDL text and
  * the table's data tab reload too, unless that tab holds staged row edits: they point at columns
- * by position, which the new structure may have moved.
+ * by position, which the new structure may have moved. Returns the number of ops actually dropped.
  */
 export async function reloadStructure(
   qc: QueryClient,
@@ -20,25 +22,49 @@ export async function reloadStructure(
   tabId: string,
   target: TableRef,
   clear: boolean,
-): Promise<void> {
-  const discard = () => useStructureStore.getState().discard(tabId);
+  applied?: { table: TableRef; ops: readonly DdlOp[] },
+): Promise<number> {
+  const finish = clear && !applied ? beginDiscardRefresh(tabId) : undefined;
+  if (finish === null) return 0;
+  const discard = () => {
+    if (!clear || (!applied && blockWhileCommitting(connectionId))) return 0;
+    const structure = useStructureStore.getState();
+    const count = structure.byTab[tabId]?.ops.length ?? 0;
+    structure.discard(tabId);
+    return count;
+  };
   const key = schemaKeys.table(connectionId, target.schema, target.name);
   try {
-    await ipc.schema.invalidate(connectionId, target);
-    const fresh = await ipc.schema.table(connectionId, target, true);
-    qc.setQueryData(key, fresh);
-    if (clear) discard();
-  } catch {
-    if (clear) discard();
-    void qc.invalidateQueries({ queryKey: key });
-  }
-  invalidateSchema(qc, connectionId);
-  void qc.invalidateQueries({ queryKey: ddlKey(connectionId, target) });
-  if (tablesWithPendingEdits(connectionId).some((t) => sameTable(t, target))) {
-    reportHeldTables([target]);
-  } else {
-    void qc.invalidateQueries({ queryKey: ["rows", connectionId, tableKey(target)] });
-    void qc.invalidateQueries({ queryKey: ["count", connectionId, tableKey(target)] });
+    let fresh: TableMeta | undefined;
+    try {
+      await ipc.schema.invalidate(connectionId, target);
+      const metadata = await ipc.schema.table(connectionId, target, true);
+      // A previously started metadata refetch must not overwrite the fresh structure.
+      await qc.cancelQueries({ queryKey: key, exact: true });
+      fresh = metadata;
+    } catch (error) {
+      if (finish) {
+        toast.error("Could not refresh the table structure", {
+          description: toIpcError(error).message,
+        });
+        return 0;
+      }
+    }
+    if (applied) followColumnChanges(connectionId, applied.table, target, applied.ops);
+    if (fresh) qc.setQueryData(key, fresh);
+    const discarded = discard();
+    if (!fresh) void qc.invalidateQueries({ queryKey: key });
+    invalidateSchema(qc, connectionId);
+    void qc.invalidateQueries({ queryKey: ddlKey(connectionId, target) });
+    if (tablesWithPendingEdits(connectionId).some((t) => sameTable(t, target))) {
+      reportHeldTables([target]);
+    } else {
+      void qc.invalidateQueries({ queryKey: ["rows", connectionId, tableKey(target)] });
+      void qc.invalidateQueries({ queryKey: ["count", connectionId, tableKey(target)] });
+    }
+    return discarded;
+  } finally {
+    finish?.();
   }
 }
 
@@ -56,7 +82,7 @@ export async function finishStructureCommit(
 ): Promise<void> {
   const renamed = stagedRename(ops, table);
   const target = renamed ? followRename(qc, connectionId, table, renamed) : table;
-  await reloadStructure(qc, connectionId, tabId, target, true);
+  await reloadStructure(qc, connectionId, tabId, target, true, { table, ops });
 }
 
 /**

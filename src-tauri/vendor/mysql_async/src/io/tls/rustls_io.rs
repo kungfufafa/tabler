@@ -50,7 +50,26 @@ impl SslOpts {
         use tokio_native_tls::native_tls::{self, Certificate, Protocol};
 
         let mut builder = native_tls::TlsConnector::builder();
-        builder.min_protocol_version(Some(Protocol::Tlsv10));
+        if let Some(versions) = self.tls_protocol_versions() {
+            let protocol = |version| -> crate::Result<Protocol> {
+                match version {
+                    10 => Ok(Protocol::Tlsv10),
+                    11 => Ok(Protocol::Tlsv11),
+                    12 => Ok(Protocol::Tlsv12),
+                    13 => Ok(Protocol::Tlsv13),
+                    _ => Err(crate::Error::Other(
+                        format!("unsupported TLS protocol version: {version}").into(),
+                    )),
+                }
+            };
+            builder.min_protocol_version(Some(protocol(*versions.first().ok_or_else(|| {
+                crate::Error::Other("TLS protocol range cannot be empty".into())
+            })?)?));
+            builder.max_protocol_version(Some(protocol(*versions.last().expect("non-empty"))?));
+        } else {
+            // Existing Old MySQL profiles used TLS 1.0 as their minimum without an explicit max.
+            builder.min_protocol_version(Some(Protocol::Tlsv10));
+        }
         for cert in self.load_root_certs().await? {
             let cert = Certificate::from_der(cert.as_ref()).map_err(|e| {
                 crate::error::Error::Other(
@@ -82,7 +101,23 @@ impl SslOpts {
             root_store.add(cert)?;
         }
 
-        let config_builder = ClientConfig::builder().with_root_certificates(root_store.clone());
+        let config_builder = match self.tls_protocol_versions() {
+            Some(versions) => {
+                let supported = versions
+                    .iter()
+                    .map(|version| match version {
+                        12 => Ok(&rustls::version::TLS12),
+                        13 => Ok(&rustls::version::TLS13),
+                        _ => Err(crate::Error::Other(
+                            format!("TLS {version:?} requires the platform TLS connector").into(),
+                        )),
+                    })
+                    .collect::<crate::Result<Vec<_>>>()?;
+                ClientConfig::builder_with_protocol_versions(&supported)
+            }
+            None => ClientConfig::builder(),
+        }
+        .with_root_certificates(root_store.clone());
 
         let mut config = if let Some(identity) = self.client_identity() {
             let (cert_chain, priv_key) = identity.load().await?;
@@ -92,6 +127,10 @@ impl SslOpts {
         };
 
         let mut dangerous = config.dangerous();
+        let verification_name = self
+            .tls_hostname_override()
+            .map(|name| ServerName::try_from(name.to_owned()).map_err(TlsError::InvalidDnsName))
+            .transpose()?;
         let web_pki_verifier = WebPkiServerVerifier::builder(Arc::new(root_store))
             .build()
             .map_err(TlsError::from)?;
@@ -99,6 +138,7 @@ impl SslOpts {
             self.accept_invalid_certs(),
             self.skip_domain_validation(),
             web_pki_verifier,
+            verification_name,
         );
         dangerous.set_certificate_verifier(Arc::new(dangerous_verifier));
         let client_config = Arc::new(config);
@@ -135,13 +175,12 @@ impl Endpoint {
                     }
                     #[cfg(feature = "legacy-tls")]
                     TlsConnector::Legacy(tls_connector) => {
-                        let connection = tls_connector.connect(&domain, stream).await.map_err(
-                            |e| {
+                        let connection =
+                            tls_connector.connect(&domain, stream).await.map_err(|e| {
                                 crate::error::Error::Other(
                                     format!("TLS 1.0 / 1.1 handshake: {e}").into(),
                                 )
-                            },
-                        )?;
+                            })?;
 
                         Endpoint::LegacySecure(connection)
                     }
@@ -163,6 +202,7 @@ struct DangerousVerifier {
     accept_invalid_certs: bool,
     skip_domain_validation: bool,
     verifier: Arc<WebPkiServerVerifier>,
+    verification_name: Option<ServerName<'static>>,
 }
 
 impl DangerousVerifier {
@@ -170,11 +210,13 @@ impl DangerousVerifier {
         accept_invalid_certs: bool,
         skip_domain_validation: bool,
         verifier: Arc<WebPkiServerVerifier>,
+        verification_name: Option<ServerName<'static>>,
     ) -> Self {
         Self {
             accept_invalid_certs,
             skip_domain_validation,
             verifier,
+            verification_name,
         }
     }
 }
@@ -221,10 +263,11 @@ impl ServerCertVerifier for DangerousVerifier {
         if self.accept_invalid_certs {
             Ok(ServerCertVerified::assertion())
         } else {
+            let verification_name = self.verification_name.as_ref().unwrap_or(server_name);
             match self.verifier.verify_server_cert(
                 end_entity,
                 intermediates,
-                server_name,
+                verification_name,
                 ocsp_response,
                 now,
             ) {

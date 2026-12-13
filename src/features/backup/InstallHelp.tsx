@@ -6,8 +6,8 @@ import { toIpcError } from "@/lib/ipc";
 import { installWithBrew, openDownloadPage, type InstallHelp } from "./install";
 
 /**
- * Under "Choose version" when no usable binary is installed: "Install with Homebrew…" (the
- * command runs in Terminal, where the user confirms it), the download page, and Rescan.
+ * Under "Choose version" when no usable binary is installed: download, rescan and platform-
+ * specific installation help. Homebrew commands run in Terminal, where the user confirms them.
  */
 export function InstallHelpNote({
   help,
@@ -43,6 +43,7 @@ export function InstallHelpNote({
         <TriangleAlert aria-hidden className="mt-px size-3.5 shrink-0" />
         <span>{help.reason}</span>
       </div>
+      {help.instructions && <div className="text-muted-foreground">{help.instructions}</div>}
       <div className="flex flex-wrap items-center gap-1.5">
         {main && (
           <Button

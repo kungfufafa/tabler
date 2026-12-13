@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { comboFromEvent, formatCombo } from "./combo";
+import { comboFromEvent, formatCombo, isMac } from "./combo";
 import { BUILTIN_KEYMAP, findShortcut, platformKeymap, WINDOWS_KEYMAP } from "./keymap";
 
 const MAC = platformKeymap(BUILTIN_KEYMAP, true);
@@ -35,6 +35,10 @@ describe("comboFromEvent", () => {
   it("maps Ctrl to Mod on other platforms", () => {
     expect(comboFromEvent(ev({ code: "KeyS", key: "s", ctrlKey: true }), false)).toBe("Mod+S");
   });
+
+  it("normalizes arrow keys when the webview supplies no physical code", () => {
+    expect(comboFromEvent(ev({ key: "ArrowRight", ctrlKey: true }), false)).toBe("Mod+Right");
+  });
 });
 
 describe("findShortcut", () => {
@@ -57,7 +61,9 @@ describe("findShortcut", () => {
     expect(findShortcut("Mod+Enter", "editor")?.id).toBe("query.run-current");
     expect(findShortcut("Mod+Shift+Enter", "editor")?.id).toBe("query.run");
     expect(findShortcut("Mod+Ctrl+]", "grid", MAC)?.id).toBe("view.structure");
-    expect(findShortcut("Mod+Alt+]", "grid", PC)?.id).toBe("view.structure");
+    expect(findShortcut("Mod+Alt+Shift+]", "grid", PC)?.id).toBe("view.structure");
+    expect(findShortcut("Mod+Alt+]", "grid", PC)?.id).toBe("ui.next-pane");
+    expect(findShortcut("Mod+Shift+]", "global", PC)?.id).toBe("workspace.next");
     expect(findShortcut("Mod+Shift+Z", "grid")?.id).toBe("grid.redo");
     expect(findShortcut("Mod+Shift+Backspace", "grid")?.id).toBe("grid.discard");
     expect(findShortcut("Space", "grid")?.id).toBe("grid.toggle-detail");
@@ -85,8 +91,8 @@ describe("findShortcut", () => {
     // Switching the view would unmount the editor before its value is staged.
     expect(findShortcut("Mod+Ctrl+]", "grid-edit", MAC)).toBeUndefined();
     expect(findShortcut("Mod+Ctrl+[", "grid-edit", MAC)).toBeUndefined();
-    expect(findShortcut("Mod+Alt+]", "grid-edit", PC)).toBeUndefined();
-    expect(findShortcut("Mod+Alt+[", "grid-edit", PC)).toBeUndefined();
+    expect(findShortcut("Mod+Alt+Shift+]", "grid-edit", PC)).toBeUndefined();
+    expect(findShortcut("Mod+Alt+Shift+[", "grid-edit", PC)).toBeUndefined();
   });
 
   it("answers ⇧⌘P and ⇧⌘⌫ from the SQL editor too (workspace-wide), but not from a cell editor", () => {
@@ -112,25 +118,29 @@ describe("findShortcut", () => {
     expect(findShortcut("Mod+Alt+D", "global")).toBeUndefined();
   });
 
-  it("copies the cell value with ⇧⌘C in a grid and toggles the console log elsewhere", () => {
-    expect(findShortcut("Mod+Shift+C", "grid")?.id).toBe("grid.copy-cell");
-    for (const scope of ["global", "sidebar", "filter", "editor"] as const)
-      expect(findShortcut("Mod+Shift+C", scope)?.id, scope).toBe("ui.toggle-console");
+  it("copies selected cells with ⇧⌘C and keeps the console on its platform binding", () => {
+    expect(findShortcut("Mod+Shift+C", "grid")?.id).toBe("grid.copy-selected-cells");
+    if (isMac) {
+      expect(findShortcut("Mod+Ctrl+C", "global")?.id).toBe("ui.toggle-console");
+      expect(findShortcut("Mod+Shift+C", "global")).toBeUndefined();
+    } else {
+      expect(findShortcut("Mod+Shift+C", "global")?.id).toBe("ui.toggle-console");
+    }
   });
 });
 
 describe("platformKeymap", () => {
-  // ⌃ keys off macOS: Ctrl is Mod there, so a combo holding Ctrl can never fire.
+  // Platform-specific bindings in the Windows/Linux keymap.
   const NON_MAC: Record<string, string> = {
     "tab.next": "Mod+Tab",
     "tab.prev": "Mod+Shift+Tab",
-    "view.data": "Mod+Alt+[",
-    "view.structure": "Mod+Alt+]",
+    "view.data": "Mod+Alt+Shift+[",
+    "view.structure": "Mod+Alt+Shift+]",
     "query.toggle-results": "Mod+`",
-    "workspace.next": "Mod+Alt+Right",
-    "workspace.prev": "Mod+Alt+Left",
+    "grid.delete-rows": "Delete",
     "app.lock": "Mod+Alt+L",
     "plugins.sql-format": "Mod+Alt+I",
+    "ui.toggle-console": "Mod+Shift+C",
     "tab.back": "Alt+Left",
     "tab.forward": "Alt+Right",
   };
@@ -140,23 +150,34 @@ describe("platformKeymap", () => {
     expect(MAC.some((d) => "nonMacKeys" in d)).toBe(false);
   });
 
-  it("gives every ⌃ binding a key that can fire off macOS", () => {
+  it("uses each Windows/Linux binding", () => {
     for (const [i, d] of PC.entries()) {
       const builtIn = BUILTIN_KEYMAP[i]!.keys;
-      const holdsCtrl = builtIn.split("+").includes("Ctrl");
-      expect(d.keys, d.id).toBe(holdsCtrl ? NON_MAC[d.id] : builtIn);
+      expect(d.keys, d.id).toBe(BUILTIN_KEYMAP[i]!.nonMacKeys ?? builtIn);
     }
-    // Ctrl+] (what "⌃⌘]" turned into) is Next tab, not Show structure.
+    // Ctrl+] is Next tab, Ctrl+Alt+] is Next pane, Ctrl+Alt+Shift+] is Show Structure.
     const ctrlBracket = comboFromEvent(
       ev({ code: "BracketRight", key: "]", ctrlKey: true }),
       false,
     );
     expect(findShortcut(ctrlBracket, "grid", PC)?.id).toBe("tab.next");
-    const ctrlAltBracket = comboFromEvent(
-      ev({ code: "BracketRight", key: "]", ctrlKey: true, altKey: true }),
+    const ctrlAltShiftBracket = comboFromEvent(
+      ev({ code: "BracketRight", key: "]", ctrlKey: true, altKey: true, shiftKey: true }),
       false,
     );
-    expect(findShortcut(ctrlAltBracket, "grid", PC)?.id).toBe("view.structure");
+    expect(findShortcut(ctrlAltShiftBracket, "grid", PC)?.id).toBe("view.structure");
+  });
+
+  it("keeps column navigation separate from page and filter shortcuts on Windows and Linux", () => {
+    expect(findShortcut("Mod+Left", "grid", PC)).toBeUndefined();
+    expect(findShortcut("Mod+Right", "grid", PC)).toBeUndefined();
+    expect(findShortcut("Mod+PageUp", "grid", PC)?.id).toBe("grid.prev-page");
+    expect(findShortcut("Mod+PageDown", "grid", PC)?.id).toBe("grid.next-page");
+    expect(findShortcut("Mod+PageDown", "grid-edit", PC)).toBeUndefined();
+    expect(findShortcut("Mod+Left", "filter", PC)?.id).toBe("filter.column");
+    expect(findShortcut("Mod+Right", "filter", PC)?.id).toBe("filter.operator");
+    expect(findShortcut("Mod+Left", "grid", MAC)?.id).toBe("grid.prev-page");
+    expect(findShortcut("Mod+Right", "grid", MAC)?.id).toBe("grid.next-page");
   });
 
   it("takes no combo another action has in the same scope", () => {

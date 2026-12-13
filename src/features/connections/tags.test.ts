@@ -1,9 +1,12 @@
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
+import * as events from "@/lib/ipc/events";
 import { resetMockSettings } from "@/lib/ipc/mock/settings";
+import { mockEmit } from "@/lib/ipc/mock/transport";
 import { sortProfiles } from "./list";
 import {
   compareTags,
+  installCustomTagsSync,
   isBuiltinTag,
   loadCustomTags,
   resetCustomTags,
@@ -22,6 +25,7 @@ beforeAll(async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   resetCustomTags();
   resetMockSettings();
 });
@@ -39,6 +43,51 @@ describe("tagShortLabel", () => {
 });
 
 describe("custom connection tags (b494)", () => {
+  it("keeps the current catalog when an earlier read finishes after another window saved", async () => {
+    const before = { [TAGS_SETTING]: [{ name: "Before", color: "teal" }] };
+    const current = { [TAGS_SETTING]: [{ name: "Current", color: "red" }] };
+    let finishInitial!: (settings: Record<string, unknown>) => void;
+    const initial = new Promise<Record<string, unknown>>((resolve) => {
+      finishInitial = resolve;
+    });
+    const read = vi
+      .spyOn(ipc.settings, "get")
+      .mockReturnValueOnce(initial)
+      .mockResolvedValue(current);
+    const listen = vi.spyOn(events, "listenEvent");
+    const uninstall = installCustomTagsSync();
+    let loading: ReturnType<typeof loadCustomTags> | undefined;
+    try {
+      await vi.waitFor(() =>
+        expect(listen).toHaveBeenCalledExactlyOnceWith(
+          "connection-tags:changed",
+          expect.any(Function),
+        ),
+      );
+      await listen.mock.results[0]!.value;
+      expect(read).toHaveBeenCalledOnce();
+      loading = loadCustomTags();
+
+      mockEmit("connection-tags:changed", null);
+      await vi.waitFor(() =>
+        expect(useCustomTagsStore.getState().tags).toEqual(current[TAGS_SETTING]),
+      );
+      expect(read).toHaveBeenCalledTimes(2);
+
+      finishInitial(before);
+      await loading;
+      expect(useCustomTagsStore.getState()).toMatchObject({
+        loaded: true,
+        tags: current[TAGS_SETTING],
+        snapshot: current[TAGS_SETTING],
+      });
+    } finally {
+      finishInitial(before);
+      await loading;
+      uninstall();
+    }
+  });
+
   it("keeps valid, unique tags that are not built-in names", () => {
     expect(
       sanitizeTags([

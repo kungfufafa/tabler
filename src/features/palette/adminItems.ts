@@ -20,15 +20,16 @@ function refuse(name: string, action: "rename" | "drop") {
 }
 
 /**
- * Right-click menu of a database in ⌘K (TablePlus): Open in Current Workspace, Copy Name, then
- * Rename… (PostgreSQL only: MySQL cannot rename a database) and Drop…. The database the
- * connection uses can be neither renamed nor dropped; trying says why.
+ * Right-click menu of a database in ⌘K: open its existing workspace or switch this one,
+ * then Copy Name, Rename… (PostgreSQL only) and Drop…. The current database cannot be
+ * renamed or dropped; trying says why.
  */
 export function databaseMenu(
   ctx: {
     connectionId: string;
     driver: Driver;
     open: (database: string) => unknown;
+    openExisting?: (database: string) => unknown;
     /** What the session offers (every feature when left out). */
     features?: readonly Feature[];
   },
@@ -37,7 +38,10 @@ export function databaseMenu(
 ): PaletteMenuEntry[] {
   const offers = (f: Feature) => !ctx.features || ctx.features.includes(f);
   const entries: PaletteMenuEntry[] = [
-    { label: "Open in Current Workspace", run: () => ctx.open(database) },
+    {
+      label: ctx.openExisting ? "Open Existing Workspace" : "Open in Current Workspace",
+      run: () => (ctx.openExisting ?? ctx.open)(database),
+    },
     { label: "Copy Name", run: () => copyName(database), keepOpen: true },
   ];
   if (ctx.driver === "postgres" && offers("renameDatabase"))

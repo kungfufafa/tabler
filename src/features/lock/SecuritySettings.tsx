@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { FormError } from "@/components/FormError";
 import { FormField } from "@/components/FormField";
@@ -22,6 +22,8 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { SettingGroup, SettingRow } from "@/features/settings/controls";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import type { NativePromptFieldValue } from "@/features/dialogs/nativePrompt";
 import { ipc, toIpcError } from "@/lib/ipc";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { AUTO_LOCK_MINUTES, setPref, usePrefs, type AutoLockMinutes } from "@/stores/prefs";
@@ -84,15 +86,140 @@ export function PasscodeDialog({
   mode: PasscodeDialogMode | null;
   onClose: () => void;
 }) {
+  return <PasscodeDialogInner key={mode ?? "closed"} mode={mode} onClose={onClose} />;
+}
+
+function PasscodeDialogInner({
+  mode,
+  onClose,
+}: {
+  mode: PasscodeDialogMode | null;
+  onClose: () => void;
+}) {
   // Keep the last mode while the dialog animates out.
   const [shown, setShown] = useState(mode);
   if (mode && mode !== shown) setShown(mode);
+  const [nativeMessage, setNativeMessage] = useState("");
+  const [nativeBusy, setNativeBusy] = useState(false);
+  const [nativeAttempt, setNativeAttempt] = useState(0);
+  const nativeSaving = useRef(false);
+  const nativeClosedDuringSave = useRef(false);
+  const text = mode ? DIALOG_TEXT[mode] : DIALOG_TEXT.set;
+  const asksCurrent = mode !== null && mode !== "set";
+  const asksNew = mode !== "disable" && mode !== null;
+  const nativeSpec = {
+    title: text.title,
+    message: [text.description, nativeMessage].filter(Boolean).join("\n\n"),
+    closeDisabled: nativeBusy,
+    fields: [
+      ...(asksCurrent
+        ? [
+            {
+              id: "current",
+              label: "Current passcode",
+              type: "password" as const,
+              required: true,
+            },
+          ]
+        : []),
+      ...(asksNew
+        ? [
+            {
+              id: "next",
+              label: mode === "set" ? "Passcode" : "New passcode",
+              type: "password" as const,
+              required: true,
+            },
+            {
+              id: "confirm",
+              label: "Confirm passcode",
+              type: "password" as const,
+              required: true,
+              confirmWithFieldId: "next",
+            },
+          ]
+        : []),
+    ],
+    defaultButtonId: "save",
+    buttons: [
+      { id: "cancel", label: "Cancel", variant: "outline" as const, disabled: nativeBusy },
+      {
+        id: "save",
+        label: nativeBusy ? "Saving…" : text.ok,
+        variant: mode === "disable" ? ("destructive" as const) : ("default" as const),
+        disabled: nativeBusy,
+        stayOpen: true,
+      },
+    ],
+    width: 460,
+    height: asksNew ? 420 : 280,
+  };
+  const submitNative = async (fields: Record<string, NativePromptFieldValue>) => {
+    if (!mode || nativeSaving.current) return;
+    const values = {
+      current: String(fields.current ?? ""),
+      next: String(fields.next ?? ""),
+      confirm: String(fields.confirm ?? ""),
+    };
+    if (asksCurrent && !values.current) {
+      setNativeMessage("Enter the current passcode.");
+      return;
+    }
+    if (asksNew) {
+      const problem = newPasscodeError(values.next, values.confirm);
+      if (problem) {
+        setNativeMessage(problem);
+        return;
+      }
+    }
+    nativeSaving.current = true;
+    nativeClosedDuringSave.current = false;
+    setNativeBusy(true);
+    setNativeMessage("");
+    try {
+      await ipc.security.setPasscode(
+        asksCurrent ? values.current : null,
+        asksNew ? values.next : null,
+      );
+      setPasscodeEnabled(mode !== "disable");
+      toast.success(
+        mode === "set"
+          ? "Passcode enabled"
+          : mode === "change"
+            ? "Passcode changed"
+            : "Passcode turned off",
+      );
+      onClose();
+    } catch (err) {
+      const error = toIpcError(err);
+      setNativeMessage(error.code === "AUTH_FAILED" ? "Wrong passcode." : error.message);
+      if (nativeClosedDuringSave.current) setNativeAttempt((attempt) => attempt + 1);
+    } finally {
+      nativeSaving.current = false;
+      setNativeBusy(false);
+    }
+  };
   return (
-    <Dialog open={mode !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-md" data-scope="dialog">
-        {shown && <PasscodeForm key={`${shown}:${mode !== null}`} mode={shown} onDone={onClose} />}
-      </DialogContent>
-    </Dialog>
+    <NativePromptGate
+      requestId={mode ? `passcode:${mode}:${nativeAttempt}` : null}
+      spec={nativeSpec}
+      onAction={(buttonId, values) => {
+        if (buttonId === "save") void submitNative(values);
+      }}
+      onResult={() => {
+        // A native close can beat the update that disables it after Save.
+        if (nativeSaving.current) nativeClosedDuringSave.current = true;
+        else onClose();
+      }}
+    >
+      <Dialog open={mode !== null} onOpenChange={(open) => !open && onClose()}>
+        <DialogContent className="sm:max-w-md" data-scope="dialog">
+          {shown && (
+            <PasscodeForm key={`${shown}:${mode !== null}`} mode={shown} onDone={onClose} />
+          )}
+        </DialogContent>
+      </Dialog>
+    </NativePromptGate>
   );
 }
 

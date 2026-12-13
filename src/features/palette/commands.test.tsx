@@ -1,15 +1,21 @@
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useConnectionDialog } from "@/features/connections/store";
+import {
+  claimPendingFileConnection,
+  enqueuePendingFile,
+  useDeepLinkStore,
+} from "@/features/deeplink/store";
 import { useSettingsDialog } from "@/features/settings/store";
 import { insertRow, emptyStaging } from "@/features/staging/model";
 import { ipc, type ConnectionInfo, type ConnectionProfile } from "@/lib/ipc";
 import { profile } from "@/lib/ipc/mock/fixtures";
+import { installActiveSync } from "@/stores/activeSync";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
-import { useTabsStore } from "@/stores/tabs";
+import { registerWindowWork, useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import {
   disconnectGuarded,
@@ -62,14 +68,29 @@ function info(connectionId: string, p: ConnectionProfile): ConnectionInfo {
 
 const p1 = profile({ id: "p1", name: "Local PG", driver: "postgres" });
 const p2 = profile({ id: "p2", name: "Shop MySQL", driver: "mysql" });
+const currentProfile = profile({ id: "p-current", name: "Current Workspace", driver: "postgres" });
 
-function renderCommands() {
+function ActiveTabDraft() {
+  const tabId = useTabsStore((state) => state.activeId);
+  return tabId ? <input key={tabId} aria-label="Tab draft" /> : null;
+}
+
+function renderCommands(surface?: ReactNode) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  qc.setQueryData(["profiles"], [p1, p2]);
+  const profiles = [p1, p2];
+  qc.setQueryData(["profiles"], profiles);
+  vi.spyOn(ipc.profiles, "get").mockImplementation(async (id) => {
+    const saved = profiles.find((profile) => profile.id === id);
+    if (!saved) throw new Error(`Unknown profile ${id}`);
+    return saved;
+  });
   const wrapper = ({ children }: { children: ReactNode }) => (
-    <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    <QueryClientProvider client={qc}>
+      {surface}
+      {children}
+    </QueryClientProvider>
   );
   const { result } = renderHook(() => usePaletteCommands(), { wrapper });
   return { qc, commands: () => result.current };
@@ -86,6 +107,14 @@ function holdConnects() {
   return calls;
 }
 
+function observeWorkspaceActivation() {
+  const changes: Array<string | null> = [];
+  const unsubscribe = useConnectionsStore.subscribe((next, previous) => {
+    if (next.activeId !== previous.activeId) changes.push(next.activeId);
+  });
+  return { changes, unsubscribe };
+}
+
 function stageEdits(tabId: string, n: number) {
   let staging = emptyStaging();
   for (let i = 0; i < n; i++) staging = insertRow(staging, `new:${i}`, []);
@@ -96,6 +125,7 @@ beforeEach(() => {
   let nextToast = 0;
   toast.loading.mockImplementation(() => ++nextToast);
   usePaletteStore.setState({ open: false, session: 0, connecting: [] });
+  useDeepLinkStore.setState({ pendingFiles: [], fileConnectionChoices: [] });
   useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
   useTabsStore.setState({ tabs: [], activeId: null, closed: [], closeRequest: null });
   useTableTabsStore.setState({ slices: {} });
@@ -137,6 +167,201 @@ describe("palette connect", () => {
     );
     expect(usePaletteStore.getState().connecting).toEqual([]);
     expect(useConnectionsStore.getState().order).toEqual(["c1"]);
+  });
+
+  it.each([
+    { order: "reverse", first: 1, second: 0 },
+    { order: "forward", first: 0, second: 1 },
+  ] as const)(
+    "keeps only the latest workspace in front when successful connects finish in $order order",
+    async ({ first, second }) => {
+      const calls = holdConnects();
+      const connections = useConnectionsStore.getState();
+      const tabs = useTabsStore.getState();
+      connections.add(info("current", currentProfile));
+      tabs.newQuery("current");
+      useUiStore.getState().setView("workspace");
+      const stopSync = installActiveSync();
+      const { changes, unsubscribe } = observeWorkspaceActivation();
+      try {
+        const { commands } = renderCommands(<ActiveTabDraft />);
+        const originalDraft = screen.getByRole("textbox", { name: "Tab draft" });
+        originalDraft.focus();
+
+        let older!: Promise<void>;
+        let newer!: Promise<void>;
+        act(() => {
+          older = commands().connect(p1);
+        });
+        await waitFor(() => expect(calls.map((call) => call.profileId)).toEqual([p1.id]));
+        act(() => {
+          newer = commands().connect(p2);
+        });
+        await waitFor(() => expect(calls.map((call) => call.profileId)).toEqual([p1.id, p2.id]));
+
+        const results = [info("c1", p1), info("c2", p2)] as const;
+        const requests = [older, newer] as const;
+        const finish = (index: 0 | 1) =>
+          act(async () => {
+            calls[index]!.resolve(results[index]);
+            await requests[index];
+          });
+        await finish(first);
+        const focusAfterFirst = document.activeElement;
+        let newerDraft: HTMLElement | null = null;
+        if (first === 1) {
+          act(() => void tabs.newQuery("c2"));
+          newerDraft = screen.getByRole("textbox", { name: "Tab draft" });
+          newerDraft.focus();
+        }
+        await finish(second);
+
+        const current = useConnectionsStore.getState();
+        expect(current.byId.c1?.info.profileId).toBe(p1.id);
+        expect(current.byId.c2?.info.profileId).toBe(p2.id);
+        expect(changes).toEqual(["c2"]);
+        expect(current.activeId).toBe("c2");
+        if (newerDraft) expect(newerDraft).toHaveFocus();
+        else expect(focusAfterFirst).toBe(originalDraft);
+        expect(toast.dismiss.mock.calls.map((call) => call[0]).sort()).toEqual([1, 2]);
+        expect(usePaletteStore.getState().connecting).toEqual([]);
+      } finally {
+        unsubscribe();
+        stopSync();
+      }
+    },
+  );
+
+  it("preserves focus on an existing workspace selected while a connection is pending", async () => {
+    const calls = holdConnects();
+    const connections = useConnectionsStore.getState();
+    const tabs = useTabsStore.getState();
+    connections.add(info("existing", p2));
+    const existingTab = tabs.newQuery("existing");
+    connections.add(info("current", currentProfile));
+    tabs.newQuery("current");
+    useUiStore.getState().setView("workspace");
+    const stopSync = installActiveSync();
+    const { changes, unsubscribe } = observeWorkspaceActivation();
+    try {
+      const { commands } = renderCommands(<ActiveTabDraft />);
+      let pending!: Promise<void>;
+      act(() => {
+        pending = commands().connect(p1);
+      });
+      await waitFor(() => expect(calls).toHaveLength(1));
+      act(() => commands().switchConnection("existing"));
+      expect(useTabsStore.getState().activeId).toBe(existingTab);
+      const existingDraft = screen.getByRole("textbox", { name: "Tab draft" });
+      existingDraft.focus();
+
+      await act(async () => {
+        calls[0]!.resolve(info("c1", p1));
+        await pending;
+      });
+
+      expect(useConnectionsStore.getState().byId.c1?.info.profileId).toBe(p1.id);
+      expect(changes).toEqual(["existing"]);
+      expect(useTabsStore.getState().activeId).toBe(existingTab);
+      expect(existingDraft).toHaveFocus();
+    } finally {
+      unsubscribe();
+      stopSync();
+    }
+  });
+
+  it("keeps waiting SQL files when a draft blocks the workspace switch", () => {
+    const connections = useConnectionsStore.getState();
+    connections.add(info("current", currentProfile));
+    connections.add(info("existing", p2), { activate: false });
+    useUiStore.setState({ view: "workspace" });
+    const tabId = useTabsStore.getState().newQuery("current");
+    const stage = vi.fn(() => false);
+    const unregister = registerWindowWork(() => [
+      { id: "draft", title: "Draft", count: 1, tabId, stage },
+    ]);
+    try {
+      const waiting = enqueuePendingFile("C:/fixtures/waiting.sql");
+      const { commands } = renderCommands(<ActiveTabDraft />);
+      const draft = screen.getByRole("textbox", { name: "Tab draft" });
+      draft.focus();
+
+      const switched = commands().switchConnection("existing");
+
+      expect(stage).toHaveBeenCalledOnce();
+      expect(useConnectionsStore.getState().activeId).toBe("current");
+      expect(useTabsStore.getState().activeId).toBe(tabId);
+      expect(draft).toHaveFocus();
+      expect(useDeepLinkStore.getState().pendingFiles).toEqual(waiting);
+      expect(useDeepLinkStore.getState().fileConnectionChoices).toEqual([]);
+      expect(switched).toBe(false);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("returns an earlier SQL choice to the queue if its selected workspace is still active but busy", () => {
+    const connections = useConnectionsStore.getState();
+    connections.add(info("current", currentProfile));
+    useUiStore.setState({ view: "workspace" });
+    const tabId = useTabsStore.getState().newQuery("current");
+    const waiting = enqueuePendingFile("C:/fixtures/earlier.sql");
+    const choice = claimPendingFileConnection();
+    expect(choice).not.toBeNull();
+    const later = enqueuePendingFile("C:/fixtures/later.sql");
+    connections.setSwitchingDatabase("current", true);
+    const { commands } = renderCommands();
+
+    const switched = commands().switchConnection("current", choice);
+
+    expect(useConnectionsStore.getState().activeId).toBe("current");
+    expect(useTabsStore.getState().activeId).toBe(tabId);
+    expect(useDeepLinkStore.getState().pendingFiles).toEqual([...waiting, ...later]);
+    expect(useDeepLinkStore.getState().fileConnectionChoices).toEqual([]);
+    expect(switched).toBe(false);
+  });
+
+  it("keeps an invalid cell draft focused when a current connection finishes", async () => {
+    const calls = holdConnects();
+    useConnectionsStore.getState().add(info("current", currentProfile));
+    useUiStore.getState().setView("workspace");
+    const tabId = useTabsStore.getState().openTable("current", { schema: "public", name: "users" });
+    const stopSync = installActiveSync();
+    const { changes, unsubscribe } = observeWorkspaceActivation();
+    try {
+      const { commands } = renderCommands(<ActiveTabDraft />);
+      let pending!: Promise<void>;
+      act(() => {
+        pending = commands().connect(p1);
+      });
+      await waitFor(() => expect(calls).toHaveLength(1));
+
+      const input = screen.getByRole("textbox", { name: "Tab draft" });
+      input.focus();
+      fireEvent.change(input, { target: { value: "invalid number" } });
+      const stage = vi.fn(() => false);
+      const unregisterDraft = registerWindowWork(() => [
+        { id: "cell-draft", title: "users", count: 1, tabId, stage },
+      ]);
+      try {
+        await act(async () => {
+          calls[0]!.resolve(info("c1", p1));
+          await pending;
+        });
+
+        expect(useConnectionsStore.getState().byId.c1?.info.profileId).toBe(p1.id);
+        expect(changes).toEqual([]);
+        expect(stage).toHaveBeenCalledTimes(1);
+        expect(useTabsStore.getState().activeId).toBe(tabId);
+        expect(input).toHaveFocus();
+        expect(input).toHaveValue("invalid number");
+      } finally {
+        unregisterDraft();
+      }
+    } finally {
+      unsubscribe();
+      stopSync();
+    }
   });
 
   it("ignores a repeat selection of a profile that is still connecting", async () => {
@@ -329,6 +554,25 @@ describe("palette navigation commands", () => {
     expect(toast.error).toHaveBeenCalledWith("Could not switch database", {
       description: "denied",
     });
+    expect(useUiStore.getState().view).toBe("launcher");
+  });
+
+  it("keeps Connection Manager open when an in-flight database switch finishes", async () => {
+    useConnectionsStore.getState().add(info("c1", p1));
+    useUiStore.getState().setView("workspace");
+    const response = deferred<ConnectionInfo>();
+    const switchDatabase = vi
+      .spyOn(ipc.connections, "switchDatabase")
+      .mockReturnValue(response.promise);
+    const { commands } = renderCommands();
+
+    const switching = commands().switchDatabase("c1", "shop");
+    await waitFor(() => expect(switchDatabase).toHaveBeenCalledWith("c1", "shop"));
+    act(() => useUiStore.getState().setView("launcher"));
+    response.resolve({ ...info("c1", p1), currentDatabase: "shop" });
+    await act(() => switching);
+
+    expect(useConnectionsStore.getState().byId.c1?.info.currentDatabase).toBe("shop");
     expect(useUiStore.getState().view).toBe("launcher");
   });
 

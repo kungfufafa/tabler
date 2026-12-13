@@ -89,6 +89,93 @@ describe("connection form schema", () => {
     });
   });
 
+  it.each(["p-local-pg", "p-shop-mysql", "p-sample-sqlite"])(
+    "keeps the implicit keychain mode when renaming legacy profile %s",
+    (id) => {
+      const profile = SEED_PROFILES.find((candidate) => candidate.id === id)!;
+      const options = { ...profile.options };
+      delete options.passwordMode;
+      const legacy = { ...profile, options };
+      const renamed = { ...profileToForm(legacy), name: "Renamed connection" };
+      expect(renamed.passwordMode).toBe("keychain");
+
+      const unchanged = formToProfileInput({ ...renamed, password: "stored-secret" }, legacy, id);
+      expect(unchanged.profile.options).not.toHaveProperty("passwordMode");
+      expect(unchanged.password).toBe("stored-secret");
+
+      const changed = formToProfileInput({ ...renamed, passwordMode: "ask" }, legacy, id);
+      expect(changed.profile.options.passwordMode).toBe("ask");
+      expect(formToProfileInput(renamed, null, "new-id").profile.options.passwordMode).toBe(
+        "keychain",
+      );
+    },
+  );
+
+  it("keeps the implicit SSH keychain mode until the password mode changes", () => {
+    const original = SEED_PROFILES[0]!;
+    const legacy = {
+      ...original,
+      ssh: {
+        host: "bastion",
+        port: 22,
+        user: "operator",
+        auth: "password" as const,
+        keyPath: null,
+        localPort: null,
+        keepaliveSecs: null,
+      },
+    };
+    const renamed = { ...profileToForm(legacy), name: "Renamed tunnel" };
+    expect(renamed.sshPasswordMode).toBe("keychain");
+
+    const unchanged = formToProfileInput(
+      { ...renamed, sshPassword: "stored-secret" },
+      legacy,
+      legacy.id,
+    );
+    expect(unchanged.profile.ssh).toEqual(legacy.ssh);
+    expect(unchanged.sshPassword).toBe("stored-secret");
+
+    const changed = formToProfileInput({ ...renamed, sshPasswordMode: "ask" }, legacy, legacy.id);
+    expect(changed.profile.ssh?.passwordMode).toBe("ask");
+  });
+
+  it.each([
+    [null, ["1.2", "1.3"]],
+    ["old", ["1.0", "1.1", "1.2", "1.3"]],
+  ] as const)(
+    "keeps the implicit MySQL TLS range for version %s on a rename",
+    (mysqlVersion, versions) => {
+      const original = SEED_PROFILES.find((candidate) => candidate.id === "p-shop-mysql")!;
+      const legacy = {
+        ...original,
+        options: {
+          ...original.options,
+          mysqlVersion,
+          driverParams: { mysqlSniRouting: "database" },
+        },
+      };
+      const renamed = { ...profileToForm(legacy), name: "Renamed MySQL" };
+      expect(renamed.mysqlTlsVersions).toEqual(versions);
+
+      const unchanged = formToProfileInput(renamed, legacy, legacy.id);
+      expect(unchanged.profile.options.driverParams).toEqual({ mysqlSniRouting: "database" });
+      const changed = formToProfileInput(
+        { ...renamed, mysqlTlsVersions: ["1.2"] },
+        legacy,
+        legacy.id,
+      );
+      expect(changed.profile.options.driverParams).toEqual({
+        mysqlSniRouting: "database",
+        mysqlTlsVersions: ["1.2"],
+      });
+      expect(formToProfileInput(renamed, null, "new-id").profile.options.driverParams).toEqual({
+        mysqlSniRouting: "database",
+        mysqlTlsVersions: versions,
+      });
+    },
+  );
+
   it("keeps the PostgreSQL flavor and driver params of an edited profile", () => {
     const pg = SEED_PROFILES[0]!;
     const cockroach = {
@@ -108,14 +195,14 @@ describe("connection form schema", () => {
     expect(edited.profile.port).toBeNull();
     expect(edited.profile.options.pgFlavor).toBe("cockroachdb");
     expect(edited.profile.options.driverParams).toEqual({ cluster: "blue-fox-42" });
-    // Another driver has neither.
+    // Switching to MySQL drops CockroachDB-only params and starts with MySQL's TLS defaults.
     const mysql = formToProfileInput(
       { ...profileToForm(cockroach), driver: "mysql" },
       cockroach,
       cockroach.id,
     );
     expect(mysql.profile.options.pgFlavor).toBeNull();
-    expect(mysql.profile.options.driverParams).toBeNull();
+    expect(mysql.profile.options.driverParams).toEqual({ mysqlTlsVersions: ["1.2", "1.3"] });
     // A new profile has neither.
     const fresh = formToProfileInput({ ...newProfileForm(15), name: "n", user: "u" }, null, "id-1");
     expect(fresh.profile.options.pgFlavor).toBeNull();

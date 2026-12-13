@@ -28,16 +28,18 @@ interface Tok {
 }
 
 const WORD = /[A-Za-z_\u0080-￿][\w$\u0080-￿]*/y;
+const MYSQL_WORD = /[\w$\u0080-￿]+/y;
 
-function tokenize(sql: string): Tok[] {
+function tokenize(sql: string, mysqlSyntax = false): Tok[] {
   const out: Tok[] = [];
   const n = sql.length;
+  const word = mysqlSyntax ? MYSQL_WORD : WORD;
   let i = 0;
   while (i < n) {
     const c = sql[i]!;
     if (/\s/.test(c)) {
       i++;
-    } else if (c === "-" && sql[i + 1] === "-") {
+    } else if ((c === "-" && sql[i + 1] === "-") || (mysqlSyntax && c === "#")) {
       const nl = sql.indexOf("\n", i);
       i = nl < 0 ? n : nl + 1;
     } else if (c === "/" && sql[i + 1] === "*") {
@@ -52,7 +54,7 @@ function tokenize(sql: string): Tok[] {
         else j++;
       }
       i = j + 1;
-    } else if (c === "$" && /^\$[A-Za-z_]*\$/.test(sql.slice(i, i + 64))) {
+    } else if (!mysqlSyntax && c === "$" && /^\$[A-Za-z_]*\$/.test(sql.slice(i, i + 64))) {
       const tag = /^\$[A-Za-z_]*\$/.exec(sql.slice(i, i + 64))![0];
       const end = sql.indexOf(tag, i + tag.length);
       i = end < 0 ? n : end + tag.length;
@@ -70,8 +72,8 @@ function tokenize(sql: string): Tok[] {
       out.push({ kind: "quoted", value, from: i, to: Math.min(n, j + 1) });
       i = j + 1;
     } else {
-      WORD.lastIndex = i;
-      const m = WORD.exec(sql);
+      word.lastIndex = i;
+      const m = word.exec(sql);
       if (m) {
         out.push({ kind: "word", value: m[0], from: i, to: i + m[0].length });
         i += m[0].length;
@@ -108,12 +110,18 @@ const isName = (t: Tok | undefined): t is Tok =>
   !!t && (t.kind === "quoted" || (t.kind === "word" && !STOP.has(t.value.toLowerCase())));
 
 /** The tables of `sql` in order of appearance. */
-export function tablesInStatement(sql: string): TableUse[] {
-  const toks = tokenize(sql);
+export function tablesInStatement(
+  sql: string,
+  {
+    starters = STARTERS,
+    mysqlSyntax = false,
+  }: { starters?: ReadonlySet<string>; mysqlSyntax?: boolean } = {},
+): TableUse[] {
+  const toks = tokenize(sql, mysqlSyntax);
   const out: TableUse[] = [];
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i]!;
-    if (t.kind !== "word" || !STARTERS.has(t.value.toLowerCase())) continue;
+    if (t.kind !== "word" || !starters.has(t.value.toLowerCase())) continue;
     const joined = t.value.toLowerCase() === "join";
     let j = i + 1;
     for (;;) {

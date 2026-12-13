@@ -1,4 +1,9 @@
-import type { CellPos, GridColumn, ViewRow } from "@/features/datagrid/types";
+import {
+  canEditViewRow,
+  type CellPos,
+  type GridColumn,
+  type ViewRow,
+} from "@/features/datagrid/types";
 import type { Value } from "@/lib/ipc";
 import { displayValue, parseEditText } from "@/lib/values";
 
@@ -166,14 +171,14 @@ export interface ReplaceEdit {
 
 export interface ReplacePlan {
   edits: ReplaceEdit[];
-  /** Matching cells left alone: read-only column, deleted row, or a value its type rejects. */
+  /** Matching cells left alone: read-only row or column, or a value its type rejects. */
   skipped: number;
 }
 
 /**
  * The cell edits that replace every match of `matcher` in `cells` with `replacement`. Values are
  * re-typed for their column (`parseEditText`): a cell whose new text its type rejects (letters in
- * an integer column) is skipped, as are read-only columns and deleted rows.
+ * an integer column) is skipped, as are read-only columns, boolean cells and deleted rows.
  */
 export function planReplace(
   cells: readonly CellPos[],
@@ -190,7 +195,7 @@ export function planReplace(
     const column = columns[c];
     const cell = row?.cells[c];
     const text = cell ? searchText(cell, lacksFields) : null;
-    if (!row || !column?.editable || row.status === "deleted" || !cell || text === null) {
+    if (!canEditViewRow(row) || !column?.editable || !cell || cell.t === "bool" || text === null) {
       skipped++;
       continue;
     }

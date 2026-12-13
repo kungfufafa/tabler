@@ -1,26 +1,22 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { Providers } from "@/app/providers";
 import { SettingsDialog } from "@/features/settings/SettingsDialog";
 import { closeSettings, SETTINGS_SECTIONS, useSettingsDialog } from "@/features/settings/store";
 import { TableDataSettings } from "@/features/table-tab/TableDataSettings";
 import { resetMockSettings } from "@/lib/ipc/mock/settings";
-import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { getPrefs, resetPrefsForTests, usePrefsStore } from "@/stores/prefs";
 import { useUiStore } from "@/stores/ui";
 import { AppearanceHost } from "./AppearanceHost";
 import { resetThemesForTests } from "./themesStore";
 
 function renderDialog() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <QueryClientProvider client={qc}>
-      <KeyboardProvider>
-        <SettingsDialog />
-        <AppearanceHost />
-      </KeyboardProvider>
-    </QueryClientProvider>,
+    <Providers aux>
+      <SettingsDialog />
+      <AppearanceHost />
+    </Providers>,
   );
 }
 

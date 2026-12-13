@@ -3,10 +3,11 @@
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, Statement};
 
+use crate::drivers::{CancelSlot, cancel_requested};
 use crate::error::AppError;
 use crate::types::query::{ColumnOrigin, ExecOutcome, ResultColumn, ResultSet};
 use crate::types::schema::ValueKind;
-use crate::types::value::Value;
+use crate::types::value::{OtherValue, Value};
 
 /// Maps a declared column type (`decltype`) to a `ValueKind`, following SQLite affinity rules
 /// plus a few conventions (DATE/DATETIME/BOOLEAN/JSON) used by ORMs.
@@ -49,16 +50,28 @@ pub fn kind_from_decltype(decl: Option<&str>) -> ValueKind {
     }
 }
 
+/// SQLite can store any integer in a BOOLEAN column. Keep values other than 0 and 1 exact.
+pub(crate) fn integer_value(n: i64, kind: ValueKind) -> Value {
+    match (kind, n) {
+        (ValueKind::Bool, 0 | 1) => Value::Bool(n == 1),
+        _ => Value::from_i64(n),
+    }
+}
+
 pub fn value_from_ref(v: ValueRef<'_>, kind: ValueKind) -> Value {
     match v {
         ValueRef::Null => Value::Null,
-        ValueRef::Integer(i) => match kind {
-            ValueKind::Bool => Value::Bool(i != 0),
-            _ => Value::from_i64(i),
-        },
+        ValueRef::Integer(i) => integer_value(i, kind),
         ValueRef::Real(f) => Value::from_f64("real", f),
         ValueRef::Text(bytes) => {
-            let s = String::from_utf8_lossy(bytes).into_owned();
+            let Ok(s) = std::str::from_utf8(bytes) else {
+                // A replacement character is suitable for display, but cannot identify a row.
+                return Value::Other(OtherValue {
+                    ty: "text".into(),
+                    text: String::from_utf8_lossy(bytes).into_owned(),
+                });
+            };
+            let s = s.to_owned();
             match kind {
                 ValueKind::Json => Value::Json(s),
                 ValueKind::Date => Value::Date(s),
@@ -250,18 +263,28 @@ fn code_words(sql: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// An interrupt delivered before stepping may have no effect on the prepared statement.
+pub(super) fn check_statement_cancel(cancel: Option<&CancelSlot>) -> Result<(), AppError> {
+    if cancel.is_some_and(cancel_requested) {
+        return Err(AppError::Cancelled);
+    }
+    Ok(())
+}
+
 /// Runs a row-returning statement. `max_rows` caps the result (sets `truncated`).
 pub fn run_query(
     conn: &Connection,
     sql: &str,
     params: &[Value],
     max_rows: Option<usize>,
+    cancel: Option<&CancelSlot>,
 ) -> Result<ResultSet, AppError> {
     let mut stmt = conn.prepare(sql)?;
     let columns = columns_of(conn, &stmt, sql);
     let kinds: Vec<ValueKind> = columns.iter().map(|c| c.kind).collect();
     let bound: Vec<ToSqlOutput<'static>> = params.iter().map(to_sql).collect::<Result<_, _>>()?;
     let mut rows = stmt.query(rusqlite::params_from_iter(bound.iter()))?;
+    check_statement_cancel(cancel)?;
     let mut out = Vec::new();
     let mut truncated = false;
     while let Some(row) = rows.next()? {
@@ -289,6 +312,7 @@ pub fn run_execute(
     conn: &Connection,
     sql: &str,
     params: &[Value],
+    cancel: Option<&CancelSlot>,
 ) -> Result<ExecOutcome, AppError> {
     let mut stmt = conn.prepare(sql)?;
     let bound: Vec<ToSqlOutput<'static>> = params.iter().map(to_sql).collect::<Result<_, _>>()?;
@@ -296,6 +320,7 @@ pub fn run_execute(
         let columns = columns_of(conn, &stmt, sql);
         let kinds: Vec<ValueKind> = columns.iter().map(|c| c.kind).collect();
         let mut rows = stmt.query(rusqlite::params_from_iter(bound.iter()))?;
+        check_statement_cancel(cancel)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let mut cells = Vec::with_capacity(kinds.len());
@@ -316,6 +341,7 @@ pub fn run_execute(
             affected_unknown: false,
         })
     } else {
+        check_statement_cancel(cancel)?;
         let affected = stmt.execute(rusqlite::params_from_iter(bound.iter()))? as u64;
         Ok(ExecOutcome {
             affected,
@@ -363,12 +389,13 @@ mod tests {
                 Value::BigInt("9007199254740993".into()),
                 Value::Json("{\"a\":1}".into()),
             ],
+            None,
         )
         .unwrap();
         assert_eq!(out.affected, 1);
         assert_eq!(out.rows.unwrap().rows[0][0], Value::Int(1));
 
-        let rs = run_query(&conn, "SELECT * FROM t", &[], None).unwrap();
+        let rs = run_query(&conn, "SELECT * FROM t", &[], None, None).unwrap();
         assert_eq!(
             rs.columns
                 .iter()
@@ -386,7 +413,7 @@ mod tests {
             _ => panic!("expected bytes"),
         }
 
-        let rs = run_query(&conn, "SELECT id FROM t", &[], Some(0)).unwrap();
+        let rs = run_query(&conn, "SELECT id FROM t", &[], Some(0), None).unwrap();
         assert!(rs.truncated);
         assert!(rs.rows.is_empty());
     }

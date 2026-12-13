@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { MISSING } from "@/features/documents/formats";
 import type { Value } from "@/lib/ipc";
 import {
   canRedo,
@@ -12,6 +13,7 @@ import {
   setCell,
   setCells,
   setRowError,
+  stagingUsesColumnPositions,
   redo,
   undo,
 } from "./model";
@@ -19,6 +21,36 @@ import {
 const orig: Value[] = [{ t: "int", v: 1 }, { t: "text", v: "a" }, { t: "null" }];
 
 describe("staging model", () => {
+  it("stages a missing field as null, then removes it without leaving a pending row", () => {
+    const setField = (state: ReturnType<typeof emptyStaging>, value: Value) =>
+      setCells(state, [{ rowKey: "pk:1", col: "newField", value, original: orig }]);
+    const staged = setField(emptyStaging(), { t: "null" });
+    expect(staged.changes.get("pk:1")?.documentPatch?.get("newField")).toEqual({ t: "null" });
+    expect(stagingUsesColumnPositions(staged)).toBe(false);
+    const removed = setField(staged, MISSING);
+    expect(pendingCount(removed)).toBe(0);
+    expect(undo(removed).changes).toEqual(staged.changes);
+    expect(redo(undo(removed)).changes.size).toBe(0);
+  });
+
+  it("replaces a named edit when its field becomes a sampled column", () => {
+    const staged = setCells(emptyStaging(), [
+      { rowKey: "pk:1", col: "newField", value: { t: "text", v: "draft" }, original: orig },
+      { rowKey: "pk:1", col: "unsampled", value: { t: "null" }, original: orig },
+    ]);
+    const current = [orig[0]!, MISSING, orig[1]!, orig[2]!];
+    const revised = setCell(staged, "pk:1", 1, { t: "text", v: "new" }, current, "newField");
+    const change = revised.changes.get("pk:1")!;
+    expect(stagingUsesColumnPositions(revised)).toBe(true);
+    expect(change.original).toBe(current);
+    expect(change.patch.get(1)).toEqual({ t: "text", v: "new" });
+    expect(change.documentPatch).toEqual(new Map([["unsampled", { t: "null" }]]));
+    expect(revertCell(revised, "pk:1", 1).changes.get("pk:1")?.documentPatch).toEqual(
+      change.documentPatch,
+    );
+    expect(undo(revised).changes).toEqual(staged.changes);
+  });
+
   it("stages, reverts to original, and undoes", () => {
     let s = emptyStaging();
     s = setCell(s, "pk:1", 1, { t: "text", v: "b" }, orig);

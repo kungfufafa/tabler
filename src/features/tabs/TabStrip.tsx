@@ -1,9 +1,11 @@
 import { closestCenter, DndContext, useDroppable } from "@dnd-kit/core";
 import { horizontalListSortingStrategy, SortableContext } from "@dnd-kit/sortable";
 import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, type PointerEventHandler, type ReactNode } from "react";
 import { KbdHint } from "@/components/KbdHint";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { keepCellEditorFocused } from "@/features/datagrid/useDraftWork";
+import { keepTabBarFocusOnEditorMount } from "@/features/editor/editorStates";
 import { actions } from "@/features/palette/actions";
 import { isTauri } from "@/lib/ipc";
 import { windowsChrome } from "@/lib/platform";
@@ -11,15 +13,14 @@ import { cn } from "@/lib/utils";
 import { shortcutFor, useKeymapVersion } from "@/lib/keys/keymap";
 import { useConnectionsStore } from "@/stores/connections";
 import {
-  canGoBack,
-  canGoForward,
   focusedGroup,
   groupTabs,
+  useTabHistoryAvailability,
   useTabsStore,
   type TabGroup,
 } from "@/stores/tabs";
 import { groupDropId, onTabDragEnd, useTabSensors } from "./tabDrag";
-import { startTabRename } from "./renameStore";
+import { tabCloseFocus } from "./tabCloseFocus";
 import { TabItem } from "./TabItem";
 import { wheelToScrollLeft } from "./wheel";
 
@@ -54,12 +55,14 @@ function BarButton({
   combo,
   disabled,
   onClick,
+  onPointerDown,
   children,
 }: {
   label: string;
   combo?: string;
   disabled?: boolean;
   onClick: () => void;
+  onPointerDown?: PointerEventHandler<HTMLButtonElement>;
   children: ReactNode;
 }) {
   const button = (
@@ -68,6 +71,7 @@ function BarButton({
       aria-label={label}
       disabled={disabled}
       onClick={onClick}
+      onPointerDown={onPointerDown}
       className="text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring flex size-6 shrink-0 items-center justify-center rounded-full transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset disabled:pointer-events-none disabled:opacity-50"
     >
       {children}
@@ -108,7 +112,7 @@ function TabList({ group, workspace }: { group: TabGroup; workspace: string | nu
   const focused = useTabsStore((s) =>
     workspace === null || !s.splits[workspace] ? true : focusedGroup(s, workspace) === group,
   );
-  const activate = useTabsStore((s) => s.activate);
+  const navigate = useTabsStore((s) => s.navigate);
   const close = useTabsStore((s) => s.close);
   const listRef = useRef<HTMLDivElement | null>(null);
   const { setNodeRef } = useDroppable({ id: groupDropId(group) });
@@ -120,19 +124,20 @@ function TabList({ group, workspace }: { group: TabGroup; workspace: string | nu
   }, [shownId, tabs.length]);
 
   // Set when Delete closed the focused tab: the tab that shows next takes the keyboard focus.
-  const refocus = useRef(false);
+  const refocus = useRef<string | null>(null);
   useEffect(() => {
-    if (!refocus.current) return;
-    refocus.current = false;
+    const target = refocus.current;
+    refocus.current = null;
+    if (target === null || shownId !== target || activeId !== target) return;
     // Only when the closed tab took the focus with it.
     const lost = !document.activeElement || document.activeElement === document.body;
-    if (lost && shownId) tabElement(listRef.current, shownId)?.focus();
-  }, [shownId, tabs]);
+    if (lost) tabElement(listRef.current, target)?.focus();
+  }, [activeId, shownId, tabs]);
 
   /**
    * WAI-ARIA tabs on the focused tab only (never while focus is in the grid or the editor):
-   * ← → Home End show and focus another tab, Delete closes it, F2 renames it. The context menu
-   * (Shift+F10, the Menu key) comes from the browser's own contextmenu event on the focused tab.
+   * ← → Home End show and focus another tab, Delete closes it. Rename stays in the context menu
+   * (Shift+F10, the Menu key) on the focused tab.
    */
   const onKeyDown = (e: React.KeyboardEvent) => {
     const el = e.target;
@@ -155,26 +160,51 @@ function TabList({ group, workspace }: { group: TabGroup; workspace: string | nu
       case "End":
         next = tabs.length - 1;
         break;
-      case "Delete":
+      case "Delete": {
         e.preventDefault();
+        // The next tab inherits focus while this same key may still be down.
+        if (e.repeat) return;
+        const restoreFocus = el.ownerDocument.activeElement === el;
+        const priorRequest = useTabsStore.getState().closeRequest;
         close(tab.id);
-        // Only a close that went through at once moves the focus (React renders after this
-        // handler). One waiting in the unsaved-work dialog leaves the focus to the dialog: an
-        // armed flag would otherwise pull the focus to the strip at some later, unrelated change.
-        refocus.current = !useTabsStore.getState().tabs.some((t) => t.id === tab.id);
+        if (!restoreFocus) return;
+        const remaining = useTabsStore.getState();
+        const request = remaining.closeRequest;
+        const nextId = remaining.activeId;
+        if (remaining.tabs.some((t) => t.id === tab.id)) {
+          const list = listRef.current;
+          if (request && request !== priorRequest && list && workspace !== null) {
+            tabCloseFocus.set(request, { tab: el, list, workspace });
+          }
+          return;
+        }
+        if (!nextId) return;
+        keepTabBarFocusOnEditorMount(nextId);
+        if (workspace !== null && split && !remaining.splits[workspace]) {
+          // Both split bars unmount. Wait for the replacement bar to render before focusing it.
+          requestAnimationFrame(() => {
+            if (document.activeElement && document.activeElement !== document.body) return;
+            if (useTabsStore.getState().activeId !== nextId) return;
+            const list = document.querySelector<HTMLElement>(
+              '[data-slot="tab-bar"]:not([data-tab-group]) [role="tablist"]',
+            );
+            tabElement(list, nextId)?.focus();
+          });
+        } else {
+          refocus.current = nextId;
+        }
         return;
-      case "F2":
-        e.preventDefault();
-        startTabRename(tab.id);
-        return;
+      }
       default:
         return;
     }
     const target = tabs[next];
     if (!target) return;
     e.preventDefault();
-    activate(target.id);
-    tabElement(listRef.current, target.id)?.focus();
+    if (navigate(target.id)) {
+      keepTabBarFocusOnEditorMount(target.id);
+      tabElement(listRef.current, target.id)?.focus();
+    }
   };
 
   const onWheel = (e: React.WheelEvent) => {
@@ -204,7 +234,7 @@ function TabList({ group, workspace }: { group: TabGroup; workspace: string | nu
               tab={t}
               active={t.id === shownId}
               groupFocused={focused}
-              onActivate={() => activate(t.id)}
+              onActivate={() => navigate(t.id)}
               onClose={() => close(t.id)}
             />
           ))}
@@ -228,8 +258,7 @@ export function TabStrip({ group = 0, shared = false }: { group?: TabGroup; shar
   const workspace = useConnectionsStore((s) => s.activeId);
   const back = useTabsStore((s) => s.back);
   const forward = useTabsStore((s) => s.forward);
-  const backEnabled = useTabsStore(canGoBack);
-  const forwardEnabled = useTabsStore(canGoForward);
+  const { back: backEnabled, forward: forwardEnabled } = useTabHistoryAvailability();
   const hasConnection = useConnectionsStore((s) => s.activeId !== null);
   const split = useTabsStore((s) => (workspace === null ? false : !!s.splits[workspace]));
   const sensors = useTabSensors();
@@ -240,7 +269,7 @@ export function TabStrip({ group = 0, shared = false }: { group?: TabGroup; shar
     // The right group's `+` opens the query there: focus that group first.
     const s = useTabsStore.getState();
     const shown = workspace === null ? null : (s.splits[workspace]?.shown[group] ?? null);
-    if (shown && s.activeId !== shown) s.activate(shown);
+    if (shown && s.activeId !== shown && !s.navigate(shown)) return;
     void actions.run("tab.new-query");
   };
 
@@ -254,6 +283,7 @@ export function TabStrip({ group = 0, shared = false }: { group?: TabGroup; shar
       {group === 0 && (
         // Windows (TablePlus) draws no dividers in the tab bar.
         <div
+          data-slot="tab-history"
           className={cn(
             "border-border flex shrink-0 items-center gap-1 px-1",
             !windowsChrome && "border-r",
@@ -295,6 +325,7 @@ export function TabStrip({ group = 0, shared = false }: { group?: TabGroup; shar
           combo={shortcutFor("tab.new-query")}
           disabled={!hasConnection}
           onClick={newQuery}
+          onPointerDown={keepCellEditorFocused}
         >
           <Plus aria-hidden className="size-3.5" />
         </BarButton>

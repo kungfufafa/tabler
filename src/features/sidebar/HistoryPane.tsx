@@ -17,6 +17,7 @@ import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { QuietStatus } from "@/components/QuietLoading";
 import { SectionLabel } from "@/components/SectionLabel";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -63,9 +64,9 @@ import { ipc, toIpcError, type HistoryEntry } from "@/lib/ipc";
 import { formatCombo } from "@/lib/keys/combo";
 import { REVEAL_LABEL } from "@/lib/platform";
 import { cn } from "@/lib/utils";
-import type { OpenConnection } from "@/stores/connections";
+import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
 import { HISTORY_RETENTIONS, setPref, usePrefs, type HistoryRetention } from "@/stores/prefs";
-import { useTabsStore } from "@/stores/tabs";
+import { prepareNewQueryTab, useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import {
   entriesSql,
@@ -73,10 +74,12 @@ import {
   entryTitle,
   HISTORY_SEARCH_OPTIONS_KEY,
   historyMatcher,
+  isForeignHistoryEntry,
+  isInvalidHistoryRegex,
   isMcpEntry,
-  readHistorySearchOptions,
-  writeHistorySearchOptions,
-  type HistorySearchOptions,
+  reportForeignHistoryEntry,
+  useHistorySearchOptions,
+  writeHistorySearchOptions as setOptions,
 } from "./historyEntry";
 import { McpBadge } from "./McpBadge";
 import { setSidebarOption, useSidebarPrefs } from "./sidebarPrefs";
@@ -115,12 +118,13 @@ function openEntry(qc: QueryClient, connection: OpenConnection, sql: string, run
   const editor = editorOf(connection.info);
   if (!editor) {
     toast.error(notAvailableFor(sessionKind(connection.info), "The SQL editor"));
-    return;
+    return null;
   }
+  if (!prepareNewQueryTab(connectionId)) return null;
   const tabId = openSqlInNewQueryTab(connectionId, sql, editor.dialect);
   useUiStore.getState().setView("workspace");
-  if (!run) return;
-  void runQuery(tabId, "auto", hooks(qc, connectionId));
+  if (run) void runQuery(tabId, "auto", hooks(qc, connectionId));
+  return tabId;
 }
 
 /**
@@ -153,6 +157,10 @@ function monthAgo(): string {
   return dayKey(d);
 }
 
+function historyRows(list: HTMLDivElement | null) {
+  return Array.from(list?.querySelectorAll<HTMLButtonElement>("[data-history-row]") ?? []);
+}
+
 /**
  * The sidebar's History pane: the statements the backend recorded, newest first, grouped by day.
  * Lists the active connection's history unless "All connections" is on. A click only selects the
@@ -166,42 +174,72 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
   const allConnections = useSidebarPrefs((s) => s.options.historyAllConnections);
   const retention = usePrefs((p) => p.historyRetention);
   const profileId = allConnections ? null : connection.info.profileId;
+  const scopeLabel = allConnections ? "every connection" : connection.info.name;
+  const clearScope = useMemo(
+    () => ({ connectionId: connection.info.connectionId, profileId, label: scopeLabel }),
+    [connection.info.connectionId, profileId, scopeLabel],
+  );
   const [search, setSearch] = useState("");
-  const [options, setOptionsState] = useState(readHistorySearchOptions);
-  const term = useDebounced(search.trim(), SEARCH_DEBOUNCE_MS);
-  const typedMatcher = historyMatcher(search.trim(), options);
-  const invalidRegex = typedMatcher === "invalid";
+  const options = useHistorySearchOptions();
+  const needle = search.trim();
+  const term = useDebounced(needle, SEARCH_DEBOUNCE_MS);
+  const typedMatcher = historyMatcher(needle, options);
   const history = useQuery({
     queryKey: [...HISTORY_KEY, "sidebar", profileId, term, options],
     queryFn: () => ipc.history.list({ profileId, search: term || null, limit: LIMIT, ...options }),
     placeholderData: (prev) => prev,
-    enabled: historyMatcher(term, options) !== "invalid",
   });
-  // The fetch is debounced: filter by what is typed right now so the list follows each keystroke.
+  const currentTerm = term === needle;
+  const historyError = currentTerm ? history.error : null;
+  const settled = currentTerm && !history.isPlaceholderData && !history.isPending;
+  const searchingRegex = typedMatcher === "backend" && !settled;
+  const invalidRegex = typedMatcher === "backend" && isInvalidHistoryRegex(historyError);
+  // Literal searches can narrow placeholder rows. Regex actions require the current Rust result.
   const entries = useMemo(
     () =>
-      typeof typedMatcher === "function"
-        ? (history.data ?? []).filter((e) => typedMatcher(e.sql))
-        : invalidRegex
-          ? []
-          : (history.data ?? []),
+      searchingRegex || historyError !== null
+        ? []
+        : (history.data ?? []).filter(
+            (e) =>
+              // Placeholder rows may belong to a different profile or to All connections.
+              (profileId === null || e.profileId === profileId) &&
+              (typeof typedMatcher !== "function" || typedMatcher(e.sql)),
+          ),
     // The matcher is rebuilt each render; what it depends on is listed instead.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [history.data, search, options],
+    [history.data, historyError, searchingRegex, needle, options, profileId],
   );
-  const settled = term === search.trim() && !history.isPlaceholderData;
   const groups = useMemo(() => groupByDay(entries), [entries]);
   const [selected, setSelected] = useState<ReadonlySet<number>>(() => new Set());
   const anchor = useRef<number | null>(null);
-  const [confirmClear, setConfirmClear] = useState(false);
-  /** Several selected entries waiting for "Delete N entries?" (and what to do once deleted). */
+  const [clearRequest, setClearRequest] = useState<
+    | { kind: "all"; scope: typeof clearScope }
+    | { kind: "older"; scope: typeof clearScope; day: string }
+    | null
+  >(null);
+  const activeClear = clearRequest?.scope === clearScope ? clearRequest : null;
+  // Close the old confirmation before it can accept a reply for a different scope.
+  if (clearRequest && !activeClear) setClearRequest(null);
+  const confirmClear = activeClear?.kind === "all";
+  const olderThan = activeClear?.kind === "older" ? activeClear.day : null;
+  const listRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const listScope = useMemo(
+    () => ({ connectionId: connection.info.connectionId, profileId, search, options }),
+    [connection.info.connectionId, profileId, search, options],
+  );
   const [pendingRemove, setPendingRemove] = useState<{
     ids: number[];
     after?: () => void;
+    scope: typeof listScope;
   } | null>(null);
-  const [olderThan, setOlderThan] = useState<string | null>(null);
-  const listRef = useRef<HTMLDivElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
+  const activeRemove = pendingRemove?.scope === listScope ? pendingRemove : null;
+  if (pendingRemove && !activeRemove) setPendingRemove(null);
+  const [deleteFocus, setDeleteFocus] = useState<{
+    row: HTMLButtonElement;
+    index: number;
+    scope: typeof listScope;
+  } | null>(null);
   // Relative times ("5 min ago") are recomputed every minute.
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
@@ -218,17 +256,28 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
     });
   }, [entries]);
 
-  const setOptions = (patch: Partial<HistorySearchOptions>) =>
-    setOptionsState((o) => {
-      const next = { ...o, ...patch };
-      writeHistorySearchOptions(next);
-      return next;
-    });
+  useEffect(() => {
+    if (!deleteFocus) return;
+    const { row, index, scope } = deleteFocus;
+    const { activeElement, body } = row.ownerDocument;
+    if (scope !== listScope || (activeElement !== row && activeElement !== body)) {
+      setDeleteFocus(null);
+      return;
+    }
+    // Invalidation starts a new read, so the deleted row can remain on screen for a while.
+    if (row.isConnected) return;
+    setDeleteFocus(null);
+    const rows = historyRows(listRef.current);
+    (rows[Math.min(index, rows.length - 1)] ?? searchRef.current)?.focus();
+  }, [deleteFocus, entries, history.isError, listScope]);
 
   const remove = useMutation({
-    mutationFn: (ids: number[]) => ipc.history.delete(ids),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: HISTORY_KEY }),
-    onError: (e, ids) =>
+    mutationFn: ({ ids }: { ids: number[]; after?: () => void }) => ipc.history.delete(ids),
+    onSuccess: (_result, { after }) => {
+      after?.();
+      void qc.invalidateQueries({ queryKey: HISTORY_KEY });
+    },
+    onError: (e, { ids }) =>
       toast.error(ids.length > 1 ? "Could not delete the entries" : "Could not delete the entry", {
         description: toIpcError(e).message,
       }),
@@ -239,27 +288,27 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
    * first and say how many went, so a stray key cannot silently empty the list.
    */
   const removeEntries = (ids: number[], after?: () => void) => {
-    if (ids.length > 1) setPendingRemove({ ids, after });
-    else remove.mutate(ids, { onSuccess: after });
+    if (ids.length > 1) setPendingRemove({ ids, after, scope: listScope });
+    else remove.mutate({ ids, after });
   };
   const confirmRemove = () => {
-    const target = pendingRemove;
     setPendingRemove(null);
-    if (!target) return;
-    remove.mutate(target.ids, {
-      onSuccess: () => {
-        toast.success(`Deleted ${target.ids.length.toLocaleString()} entries`);
-        target.after?.();
+    if (!activeRemove) return;
+    const { ids, after } = activeRemove;
+    remove.mutate(
+      { ids, after },
+      {
+        onSuccess: () => toast.success(`Deleted ${ids.length.toLocaleString()} entries`),
       },
-    });
+    );
   };
 
-  const scope = allConnections ? "every connection" : connection.info.name;
+  const cancelClear = () => setClearRequest(null);
   const clearAll = () => {
-    setConfirmClear(false);
-    void ipc.history.clear(profileId).then(
+    if (activeClear?.kind !== "all") return;
+    cancelClear();
+    void ipc.history.clear(activeClear.scope.profileId).then(
       () => {
-        setSelected(new Set());
         void qc.invalidateQueries({ queryKey: HISTORY_KEY });
         toast.success("History cleared");
       },
@@ -267,13 +316,13 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
         toast.error("Could not clear the history", { description: toIpcError(e).message }),
     );
   };
-  const clearOlder = () => {
-    const day = olderThan;
-    setOlderThan(null);
+  const clearOlder = (day = olderThan) => {
+    if (activeClear?.kind !== "older") return;
+    cancelClear();
     if (!day) return;
     const cutoff = new Date(`${day}T00:00:00`);
     if (Number.isNaN(cutoff.getTime())) return;
-    void ipc.history.clearBefore(cutoff.toISOString(), profileId).then(
+    void ipc.history.clearBefore(cutoff.toISOString(), activeClear.scope.profileId).then(
       (n) => {
         void qc.invalidateQueries({ queryKey: HISTORY_KEY });
         toast.success(
@@ -287,7 +336,17 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
     );
   };
 
-  const open = (e: HistoryEntry, run = false) => openEntry(qc, connection, e.sql, run);
+  const open = (e: HistoryEntry, run = false) => {
+    const current = useConnectionsStore.getState().byId[connection.info.connectionId] ?? connection;
+    const scope = {
+      profileId: current.info.profileId,
+      connectionName: current.info.name,
+      database: current.info.currentDatabase,
+    };
+    const review = run && isForeignHistoryEntry(e, scope);
+    if (openEntry(qc, current, e.sql, run && !review) && review)
+      reportForeignHistoryEntry(e, scope);
+  };
 
   /** The entries an action on `e` applies to: the selection when `e` is in it, else `e`. */
   const targets = (e: HistoryEntry): HistoryEntry[] =>
@@ -332,14 +391,21 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
     if (ev.detail === 0) open(e);
   };
 
-  const rowsOf = () =>
-    Array.from(listRef.current?.querySelectorAll<HTMLElement>("[data-history-row]") ?? []);
+  const rowsOf = () => historyRows(listRef.current);
   const focusRow = (index: number) => {
     const rows = rowsOf();
     rows[Math.max(0, Math.min(rows.length - 1, index))]?.focus();
   };
 
   const onRowKeyDown = (ev: KeyboardEvent<HTMLButtonElement>, e: HistoryEntry) => {
+    if (ev.defaultPrevented) return;
+    const composing = ev.nativeEvent.isComposing;
+    // Prevent the button's native Enter click from opening more tabs while the key is held.
+    if (ev.key === "Enter" && (ev.repeat || composing)) {
+      ev.preventDefault();
+      return;
+    }
+    if (composing) return;
     const mod = ev.metaKey || ev.ctrlKey;
     const key = ev.key.toLowerCase();
     if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
@@ -365,13 +431,16 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
       setSelected(new Set());
     } else if ((ev.key === "Backspace" && mod) || ev.key === "Delete") {
       ev.preventDefault();
-      const rows = rowsOf();
-      const i = rows.indexOf(ev.currentTarget);
-      removeEntries(
-        targets(e).map((x) => x.id),
-        // Keep the keyboard in the list: the entry that took the deleted one's place.
-        () => requestAnimationFrame(() => focusRow(i)),
-      );
+      if (ev.repeat) return;
+      const row = ev.currentTarget;
+      const index = rowsOf().indexOf(row);
+      const ids = targets(e).map((x) => x.id);
+      removeEntries(ids, () => {
+        const { activeElement, body } = row.ownerDocument;
+        // A bulk delete moves focus into a confirmation dialog, which has already closed.
+        if (activeElement === row || (ids.length > 1 && activeElement === body))
+          setDeleteFocus({ row, index, scope: listScope });
+      });
     }
   };
 
@@ -380,13 +449,13 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
     {
       label: "Clear History Older Than…",
       icon: <CalendarX />,
-      run: () => setOlderThan(monthAgo()),
+      run: () => setClearRequest({ kind: "older", scope: clearScope, day: monthAgo() }),
       variant: "default" as const,
     },
     {
       label: "Clear All History…",
       icon: <Trash2 />,
-      run: () => setConfirmClear(true),
+      run: () => setClearRequest({ kind: "all", scope: clearScope }),
       variant: "destructive" as const,
     },
     {
@@ -399,22 +468,19 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
 
   let body;
   if (invalidRegex) {
+    body = <EmptyState title="Invalid regular expression" description={historyError?.message} />;
+  } else if (historyError) {
     body = (
-      <EmptyState
-        title="Invalid regular expression"
-        description="Fix the pattern, or turn Regex off in the filter menu."
-      />
-    );
-  } else if (history.isError) {
-    body = (
-      <EmptyState title="Could not load the history" description={history.error.message}>
+      <EmptyState title="Could not load the history" description={historyError.message}>
         <Button size="sm" variant="outline" onClick={() => void history.refetch()}>
           Retry
         </Button>
       </EmptyState>
     );
-  } else if (history.isPending && entries.length === 0) {
-    // The first read: usually instant, so "Loading…" only shows when it is slow.
+  } else if (searchingRegex) {
+    body = <QuietStatus delay={400}>Searching history</QuietStatus>;
+  } else if ((history.isPending || history.isPlaceholderData) && entries.length === 0) {
+    // A read with no usable rows only shows "Loading…" when it is slow.
     body = <QuietStatus delay={400}>Loading history</QuietStatus>;
   } else if (entries.length === 0 && settled) {
     body = (
@@ -655,69 +721,145 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
       >
         {body}
       </div>
-      <AlertDialog open={pendingRemove !== null} onOpenChange={(o) => !o && setPendingRemove(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">
-              {`Delete ${pendingRemove?.ids.length.toLocaleString() ?? ""} history entries?`}
-            </AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              The selected statements are removed from the history. This cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction size="sm" variant="destructive" onClick={confirmRemove}>
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-      <AlertDialog open={confirmClear} onOpenChange={setConfirmClear}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Clear all history?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {`Every statement recorded for ${scope} is deleted. This cannot be undone.`}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction size="sm" variant="destructive" onClick={clearAll}>
-              Clear History
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-      <AlertDialog open={olderThan !== null} onOpenChange={(o) => !o && setOlderThan(null)}>
-        <AlertDialogContent className="data-[size=default]:sm:max-w-[34rem]">
-          <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Clear older history?</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {`Statements of ${scope} run before this day are deleted. This cannot be undone.`}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <input
-            type="date"
-            aria-label="Clear history before"
-            value={olderThan ?? ""}
-            max={dayKey(new Date())}
-            onChange={(ev) => setOlderThan(ev.target.value)}
-            className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-7 rounded-md border px-2 text-xs tabular-nums transition-colors outline-none focus-visible:ring-2"
-          />
-          <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              size="sm"
-              variant="destructive"
-              disabled={!olderThan}
-              onClick={clearOlder}
-            >
-              Clear
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <NativePromptGate
+        requestId={activeRemove ? `remove:${activeRemove.ids.join(":")}` : null}
+        spec={
+          activeRemove
+            ? {
+                title: `Delete ${activeRemove.ids.length.toLocaleString()} history entries?`,
+                message:
+                  "The selected statements are removed from the history. This cannot be undone.",
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "delete", label: "Delete", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) =>
+          result?.buttonId === "delete" ? confirmRemove() : setPendingRemove(null)
+        }
+      >
+        <AlertDialog
+          open={activeRemove !== null}
+          onOpenChange={(o) => !o && setPendingRemove(null)}
+        >
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">
+                {`Delete ${activeRemove?.ids.length.toLocaleString() ?? ""} history entries?`}
+              </AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                The selected statements are removed from the history. This cannot be undone.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction size="sm" variant="destructive" onClick={confirmRemove}>
+                Delete
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
+      <NativePromptGate
+        requestId={confirmClear ? "clear-all" : null}
+        spec={
+          confirmClear
+            ? {
+                title: "Clear all history?",
+                message: `Every statement recorded for ${clearScope.label} is deleted. This cannot be undone.`,
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "clear", label: "Clear History", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => (result?.buttonId === "clear" ? clearAll() : cancelClear())}
+      >
+        <AlertDialog open={confirmClear} onOpenChange={(o) => !o && cancelClear()}>
+          <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">Clear all history?</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                {`Every statement recorded for ${clearScope.label} is deleted. This cannot be undone.`}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction size="sm" variant="destructive" onClick={clearAll}>
+                Clear History
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
+      <NativePromptGate
+        requestId={olderThan !== null ? `clear-older:${olderThan}` : null}
+        spec={
+          olderThan !== null
+            ? {
+                title: "Clear older history?",
+                message: `Statements of ${clearScope.label} run before this day are deleted. This cannot be undone.`,
+                fields: [
+                  {
+                    id: "day",
+                    label: "Clear history before",
+                    type: "date",
+                    value: olderThan,
+                    max: dayKey(new Date()),
+                    required: true,
+                  },
+                ],
+                defaultButtonId: "cancel",
+                buttons: [
+                  { id: "cancel", label: "Cancel", variant: "outline" },
+                  { id: "clear", label: "Clear", variant: "destructive" },
+                ],
+              }
+            : null
+        }
+        onResult={(result) => {
+          const day = result?.values.day;
+          if (result?.buttonId === "clear" && typeof day === "string") clearOlder(day);
+          else cancelClear();
+        }}
+      >
+        <AlertDialog open={olderThan !== null} onOpenChange={(o) => !o && cancelClear()}>
+          <AlertDialogContent className="data-[size=default]:sm:max-w-[34rem]">
+            <AlertDialogHeader>
+              <AlertDialogTitle className="text-sm">Clear older history?</AlertDialogTitle>
+              <AlertDialogDescription className="text-xs">
+                {`Statements of ${clearScope.label} run before this day are deleted. This cannot be undone.`}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <input
+              type="date"
+              aria-label="Clear history before"
+              value={olderThan ?? ""}
+              max={dayKey(new Date())}
+              onChange={(ev) =>
+                setClearRequest({ kind: "older", scope: clearScope, day: ev.target.value })
+              }
+              className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-7 rounded-md border px-2 text-xs tabular-nums transition-colors outline-none focus-visible:ring-2"
+            />
+            <AlertDialogFooter>
+              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                size="sm"
+                variant="destructive"
+                disabled={!olderThan}
+                onClick={() => clearOlder()}
+              >
+                Clear
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      </NativePromptGate>
     </div>
   );
 }

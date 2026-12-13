@@ -220,10 +220,12 @@ values past 2^53, dates as text and arrays as JSON, a count and a cell, a commit
 that meets a version conflict, a console search and SQL where the cluster has it, a cancel and the
 query time out (a `_cluster/health` that waits for more nodes than the cluster has), Running
 Queries, an object operation refused on a pattern, and a read-only session's refusals (also of a
-path a decoding proxy would turn into a write). OpenSearch SQL cursors, Elasticsearch 6.x
-(`_xpack/sql`), Elasticsearch Serverless, Amazon OpenSearch Service (SigV4, its `_tasks`
-permissions) and TLS verify modes need environments of their own. Not run yet: no server was
-available when the lane landed (2026-11-01).
+path a decoding proxy would turn into a write). Separate Windows QA ran against Elasticsearch
+8.19.26 with Verify Full, a private CA and a read-only Basic account. Test Connection rejected an
+untrusted issuer and a wrong password. The read-only grid preserved three `long` values above
+2^53. The full integration suite, OpenSearch SQL cursors, Elasticsearch 6.x (`_xpack/sql`),
+Elasticsearch Serverless, and Amazon OpenSearch Service (SigV4 and its `_tasks` permissions)
+still need verification. [Windows QA](research/windows-dialog-real-qa-matrix.md#elasticsearch-dengan-https-terverifikasi-dan-akun-baca-saja-2026-12-11)
 
 ### MongoDB (`mongodb`)
 
@@ -242,9 +244,12 @@ browse with paging, an exact count, a cell and the collection's definition, a co
 failing change (rolled back on a replica set, the changes before it kept on a standalone server),
 a console run with a row cap, a cancel through `killOp` and the query time out on a slow `$where`,
 and a read-only session's refusals (a commit's plan, console writes, write calls) leaving the
-documents as they were. TLS with a CA file, a client certificate and an encrypted key, SRV, X.509,
-PLAIN and OIDC sign-in, mongos and the `$currentOp` privileges of Atlas need environments of their
-own. Not run yet: no server was available when the lane landed (2026-11-01).
+documents as they were. On Windows, the real-server suite passed against MongoDB 9.0.8 in standalone
+and replica-set configurations. Separate Windows QA exercised Verify Full with a private CA and
+SCRAM-SHA-256 on a read-only profile. Test Connection rejected an untrusted issuer and a wrong
+password, and Connect displayed a fixture document while preserving its BSON types. Client
+certificates and encrypted keys, SRV, X.509, PLAIN, OIDC, mongos and Atlas `$currentOp` privileges
+still need separate verification. [Windows QA](research/windows-dialog-real-qa-matrix.md#mongodb-dengan-ca-privat-dan-autentikasi-scram-2026-12-11)
 
 ### CockroachDB, Greenplum and Amazon Redshift (`pg-flavors`)
 
@@ -403,11 +408,12 @@ with a CA, the refusal without it), and a read-only profile's refusals on every 
 writes, the module writes Redis Stack flags `readonly`, a commit's plan and apply, the write calls,
 a kill, a writing bootstrap command), checking nothing was written. The cancel and the query time
 out need `DEBUG SLEEP`, so they run only where the server enables `DEBUG` (Redis 7+:
-`enable-debug-command`) and are skipped otherwise. ACL users without `@transaction` or `CONFIG`,
-Cluster refusals, managed services (ElastiCache, Upstash, Azure's TLS on 6380), Redis Stack's
-modules and other servers (KeyDB, Dragonfly, Garnet, Memurai) need environments of their own (the
-brief's "What only a real server can confirm"). Not run yet: no server was available when the lane
-landed (2026-11-02).
+`enable-debug-command`) and are skipped otherwise. The suite passed on a private RedisWin 8.8.0
+fixture. Windows QA also verified a read-only named ACL account with the default account disabled.
+Tabler rejected incorrect credentials, opened the specified database over RESP3, and preserved
+values and expiration times. Cluster refusals, managed services (ElastiCache, Upstash, Azure's TLS
+on 6380), Redis Stack modules, and other servers (KeyDB, Dragonfly, Garnet, Memurai) still need
+separate environments. [Windows QA](research/windows-dialog-real-qa-matrix.md#koneksi-redis-dengan-akun-acl-bernama-2026-12-11)
 
 ### Snowflake (`snowflake`)
 

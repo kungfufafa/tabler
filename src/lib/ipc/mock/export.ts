@@ -1,6 +1,8 @@
 // Mock handlers for export_data, export_tables, export_results, export_database_tables, cancel_export and
 // accept_host_key, plus the SSH host-key check the mock `connect` / `test_connection` run for
 // profiles with an SSH tunnel.
+import { coreDialect } from "@/features/drivers/catalog";
+import type { InvokeArgs } from "../transport";
 import type { ConnectionInfo } from "../bindings/ConnectionInfo";
 import type { Driver } from "../bindings/Driver";
 import type { ExportFormat } from "../bindings/ExportFormat";
@@ -19,6 +21,7 @@ import type { Value } from "../bindings/Value";
 import { tableMetaFor } from "./fixtures";
 import { matchesGroup, rowsFor } from "./rows";
 import { mockError, mockInvoke, mockLatency, registerMock } from "./transport";
+import { mockTransferJobs, type MockTransferJob } from "./transferJobs";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -125,8 +128,7 @@ export function mockKnownHosts(): ReadonlyMap<string, string> {
 
 // --- export ----------------------------------------------------------------------------------
 
-const running = new Set<string>();
-const cancelled = new Set<string>();
+const exports = mockTransferJobs("exportId");
 
 /** A binary value cut to its preview (also inside arrays). */
 const capped = (v: Value): boolean =>
@@ -253,17 +255,20 @@ function replacedFor(encoding: string | undefined, rows: number): { replaced?: n
     : {};
 }
 
-registerMock("export_data", async ({ connectionId, req, onProgress }) => {
+async function runExportData({ connectionId, req, onProgress }: InvokeArgs, job: MockTransferJob) {
   const r = req as ExportRequest;
   const channel = onProgress as { send?: (p: ExportProgress) => void } | undefined;
-  if (!r.exportId?.trim()) mockError("INVALID_INPUT", "exportId is required");
-  if (running.has(r.exportId))
-    mockError("INVALID_INPUT", `export "${r.exportId}" is already running`);
   if (!r.path.startsWith("/")) mockError("INVALID_INPUT", "the export path must be absolute");
   const conns = await mockInvoke<ConnectionInfo[]>("list_connections", {});
   const conn =
     conns.find((c) => c.connectionId === connectionId) ??
     mockError("NOT_CONNECTED", "not connected");
+  if (r.source.kind === "sql") {
+    if (r.source.databaseTarget && r.source.databaseTarget.database !== conn.currentDatabase)
+      mockError("INVALID_INPUT", "The result's database changed. Review the export and try again.");
+    if ((r.source.schema || r.source.searchPath) && coreDialect(conn.driver) !== "postgres")
+      mockError("UNSUPPORTED", "This connection cannot stream a query with a selected schema.");
+  }
   validateFormat(r.format);
   let total =
     r.source.kind === "table"
@@ -280,31 +285,24 @@ registerMock("export_data", async ({ connectionId, req, onProgress }) => {
   const chunks = big ? 20 : Math.max(1, Math.min(4, Math.ceil(total / 50)));
   const delay = mockLatency === 0 ? 5 : big ? 100 : 40;
   const started = performance.now();
-  running.add(r.exportId);
-  try {
-    for (let i = 1; i <= chunks; i++) {
-      await sleep(delay);
-      if (cancelled.has(r.exportId)) mockError("CANCELLED", "export cancelled");
-      const rows = Math.round((total * i) / chunks);
-      channel?.send?.({ rows, bytes: head + rows * perRow });
-    }
-    return {
-      path: r.path,
-      rows: total,
-      bytes: head + total * perRow,
-      durationMs: Math.max(1, Math.round(performance.now() - started)),
-      ...replacedFor(r.encoding, total),
-    } satisfies ExportResult;
-  } finally {
-    running.delete(r.exportId);
-    cancelled.delete(r.exportId);
+  for (let i = 1; i <= chunks; i++) {
+    await sleep(delay);
+    if (job.cancelled) mockError("CANCELLED", "export cancelled");
+    const rows = Math.round((total * i) / chunks);
+    channel?.send?.({ rows, bytes: head + rows * perRow });
   }
-});
+  return {
+    path: r.path,
+    rows: total,
+    bytes: head + total * perRow,
+    durationMs: Math.max(1, Math.round(performance.now() - started)),
+    ...replacedFor(r.encoding, total),
+  } satisfies ExportResult;
+}
 
-registerMock("cancel_export", ({ exportId }) => {
-  if (running.has(exportId as string)) cancelled.add(exportId as string);
-  return null;
-});
+registerMock("export_data", exports.track(runExportData));
+
+registerMock("cancel_export", ({ exportId, beforeStart }) => exports.cancel(exportId, beforeStart));
 
 // --- multi-table export ----------------------------------------------------------------------
 
@@ -323,12 +321,12 @@ function fileExt(format: ExportFormat): string {
   }
 }
 
-registerMock("export_tables", async ({ connectionId, req, onProgress }) => {
+async function runExportTables(
+  { connectionId, req, onProgress }: InvokeArgs,
+  job: MockTransferJob,
+) {
   const r = req as ExportTablesRequest;
   const channel = onProgress as { send?: (p: ExportTablesProgress) => void } | undefined;
-  if (!r.exportId?.trim()) mockError("INVALID_INPUT", "exportId is required");
-  if (running.has(r.exportId))
-    mockError("INVALID_INPUT", `export "${r.exportId}" is already running`);
   if (r.tables.length === 0) mockError("INVALID_INPUT", "no tables to export");
   if (!r.target.startsWith("/")) mockError("INVALID_INPUT", "the export target must be absolute");
   if (r.layout === "singleFile" && (r.format.format === "csv" || r.format.format === "json"))
@@ -347,51 +345,66 @@ registerMock("export_tables", async ({ connectionId, req, onProgress }) => {
   const delay = mockLatency === 0 ? 2 : 60;
   const started = performance.now();
   let rows = 0;
-  running.add(r.exportId);
-  try {
-    const tables = [];
-    for (const [i, table] of r.tables.entries()) {
-      const total = content ? (counts[i] ?? 0) : 0;
-      for (let step = 1; step <= 3; step++) {
-        await sleep(delay);
-        if (cancelled.has(r.exportId)) mockError("CANCELLED", "export cancelled");
-        const done = Math.round((total * step) / 3);
-        channel?.send?.({
-          tableIndex: i,
-          tableCount: r.tables.length,
-          table: table.name,
-          tableRows: done,
-          rows: rows + done,
-          bytes: (rows + done) * perRow,
-        });
-      }
-      rows += total;
-      const path =
-        r.layout === "singleFile" ? r.target : `${r.target}/${table.name}.${fileExt(r.format)}`;
-      tables.push({ table, path, rows: total });
+  const scripts = r.tableScripts ?? null;
+  if (scripts && scripts.length !== r.tables.length)
+    mockError("INVALID_INPUT", "script option count does not match the table count");
+  if (scripts && !scripts.some((f) => f.content || f.structure || f.dropTable))
+    mockError("INVALID_INPUT", "nothing to export: include the table structure or its content");
+  const names = r.fileNames ?? null;
+  if (names && names.length !== r.tables.length)
+    mockError("INVALID_INPUT", "file name count does not match the table count");
+  if (names && r.layout === "singleFile")
+    mockError("INVALID_INPUT", "file names only apply to file-per-table exports");
+  // Each path segment loses what a file name cannot hold (the writer sanitizes the same way).
+  const stemOf = (name: string) =>
+    name
+      .split(/[/\\]/)
+      .map((part) => part.replace(/[<>:"|?*]/g, "_").trim())
+      .filter((part) => part !== "" && part !== "." && part !== "..")
+      .join("/");
+  const tables = [];
+  for (const [i, table] of r.tables.entries()) {
+    const total = content ? (counts[i] ?? 0) : 0;
+    for (let step = 1; step <= 3; step++) {
+      await sleep(delay);
+      if (job.cancelled) mockError("CANCELLED", "export cancelled");
+      const done = Math.round((total * step) / 3);
+      channel?.send?.({
+        tableIndex: i,
+        tableCount: r.tables.length,
+        table: table.name,
+        tableRows: done,
+        rows: rows + done,
+        bytes: (rows + done) * perRow,
+      });
     }
-    return {
-      tables,
-      paths: r.layout === "singleFile" ? [r.target] : tables.map((t) => t.path),
-      rows,
-      bytes: rows * perRow,
-      durationMs: Math.max(1, Math.round(performance.now() - started)),
-      ...replacedFor(r.encoding, rows),
-    } satisfies ExportTablesResult;
-  } finally {
-    running.delete(r.exportId);
-    cancelled.delete(r.exportId);
+    rows += total;
+    const path =
+      r.layout === "singleFile"
+        ? r.target
+        : `${r.target}/${names ? stemOf(names[i] ?? table.name) || table.name : table.name}.${fileExt(r.format)}`;
+    tables.push({ table, path, rows: total });
   }
-});
+  return {
+    tables,
+    paths: r.layout === "singleFile" ? [r.target] : tables.map((t) => t.path),
+    rows,
+    bytes: rows * perRow,
+    durationMs: Math.max(1, Math.round(performance.now() - started)),
+    ...replacedFor(r.encoding, rows),
+  } satisfies ExportTablesResult;
+}
+
+registerMock("export_tables", exports.track(runExportTables));
 
 // --- all results of a run --------------------------------------------------------------------
 
-registerMock("export_results", async ({ connectionId, req, onProgress }) => {
+async function runExportResults(
+  { connectionId, req, onProgress }: InvokeArgs,
+  job: MockTransferJob,
+) {
   const r = req as ExportResultsRequest;
   const channel = onProgress as { send?: (p: ExportTablesProgress) => void } | undefined;
-  if (!r.exportId?.trim()) mockError("INVALID_INPUT", "exportId is required");
-  if (running.has(r.exportId))
-    mockError("INVALID_INPUT", `export "${r.exportId}" is already running`);
   if (r.results.length === 0) mockError("INVALID_INPUT", "no results to export");
   if (!r.target.startsWith("/")) mockError("INVALID_INPUT", "the export target must be absolute");
   if (r.layout === "singleFile" && (r.format.format === "csv" || r.format.format === "json"))
@@ -421,38 +434,34 @@ registerMock("export_results", async ({ connectionId, req, onProgress }) => {
   const started = performance.now();
   const stem = (r.name?.trim() || "result").replace(/[/\\:*?"<>|]/g, "_");
   let rows = 0;
-  running.add(r.exportId);
-  try {
-    const results = [];
-    for (const [i, item] of r.results.entries()) {
-      await sleep(delay);
-      if (cancelled.has(r.exportId)) mockError("CANCELLED", "export cancelled");
-      rows += item.rows.length;
-      channel?.send?.({
-        tableIndex: i,
-        tableCount: r.results.length,
-        table: item.label,
-        tableRows: item.rows.length,
-        rows,
-        bytes: rows * perRow,
-      });
-      const path =
-        r.layout === "singleFile" ? r.target : `${r.target}/${stem}-${i + 1}.${fileExt(r.format)}`;
-      results.push({ label: item.label, path, rows: item.rows.length });
-    }
-    return {
-      results,
-      paths: r.layout === "singleFile" ? [r.target] : results.map((x) => x.path),
+  const results = [];
+  for (const [i, item] of r.results.entries()) {
+    await sleep(delay);
+    if (job.cancelled) mockError("CANCELLED", "export cancelled");
+    rows += item.rows.length;
+    channel?.send?.({
+      tableIndex: i,
+      tableCount: r.results.length,
+      table: item.label,
+      tableRows: item.rows.length,
       rows,
       bytes: rows * perRow,
-      durationMs: Math.max(1, Math.round(performance.now() - started)),
-      ...replacedFor(r.encoding, rows),
-    } satisfies ExportResultsResult;
-  } finally {
-    running.delete(r.exportId);
-    cancelled.delete(r.exportId);
+    });
+    const path =
+      r.layout === "singleFile" ? r.target : `${r.target}/${stem}-${i + 1}.${fileExt(r.format)}`;
+    results.push({ label: item.label, path, rows: item.rows.length });
   }
-});
+  return {
+    results,
+    paths: r.layout === "singleFile" ? [r.target] : results.map((x) => x.path),
+    rows,
+    bytes: rows * perRow,
+    durationMs: Math.max(1, Math.round(performance.now() - started)),
+    ...replacedFor(r.encoding, rows),
+  } satisfies ExportResultsResult;
+}
+
+registerMock("export_results", exports.track(runExportResults));
 
 // --- multi-database export ------------------------------------------------------------------
 

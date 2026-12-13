@@ -402,9 +402,10 @@ export function supportsIndexPrefix(dataType: string): boolean {
   return PREFIX_TYPES.has(typeWord(dataType));
 }
 
-/** TEXT and BLOB columns cannot be indexed in full: MySQL needs a prefix length (error 1170). */
-export function requiresIndexPrefix(dataType: string): boolean {
-  return LONG_TYPES.has(typeWord(dataType));
+/** MySQL requires a prefix for TEXT / BLOB. MariaDB can size a single TEXT key by default. */
+export function requiresIndexPrefix(dataType: string, mariadbDefault = false): boolean {
+  const type = typeWord(dataType);
+  return LONG_TYPES.has(type) && !(mariadbDefault && type.endsWith("text"));
 }
 
 /** The `ON UPDATE …` expression of a MySQL `EXTRA` text (`on update CURRENT_TIMESTAMP(3)`). */

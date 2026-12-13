@@ -21,7 +21,10 @@ each feature compares with TablePlus is in [`tableplus-parity.md`](tableplus-par
 - **Connection rail**: every open connection is its own workspace of tabs. Each database gets its
   own workspace too, with a database icon rail.
 - **Sidebar** with Items | History.
-- **Bottom bar** of a table: `Data | Structure`, `+ Row`, Filters, Columns and paging.
+- **Bottom bar** of a table: `Data | Structure`, `+ Row`, Filters, Columns and paging. Columns
+  offers **Columns to Show…**, **Jump to Column…** (`Ctrl+L` on Windows), and **Search and Replace
+  Within Table…**; column changes apply to the grid layout and find/replace stages edits for the
+  loaded page.
 - **Welcome screen** listing the connections with their environment tag (Local, Testing,
   Development, Staging, Production).
 - The sidebar, the status pill and the accent colour always follow the visible tab's connection.
@@ -32,7 +35,7 @@ each feature compares with TablePlus is in [`tableplus-parity.md`](tableplus-par
   in TablePlus. The sidebar keeps the last five tables under "Recent".
 - Data and Structure are two views of the same tab (⌃⌘[ / ⌃⌘]).
 - One table can sit in several tabs: Open in New Tab, middle-click, ⌘↩ / ⌘-click in Open Anything,
-  or Duplicate Tab.
+  or the palette's Open in New Tab action.
 - Rename Tab, and tool tabs for Item Overview, Metrics Board and SQL Viewer.
 - Unsaved-change guards: closing a tab or the window, or quitting from the menu bar, ⌘Q or the Dock
   asks first.
@@ -40,7 +43,8 @@ each feature compares with TablePlus is in [`tableplus-parity.md`](tableplus-par
 
 ### Windows and workspaces
 
-- Multiple windows (⌘N, Window ▸ Move Tab to New Window) and split workspaces (⇧⌘D).
+- Multiple workspaces (⌘N / Ctrl+N opens or raises the connection list; Window ▸ Move Tab to New
+  Window) and split workspaces (⇧⌘D).
 - Show Workspaces (⇧⌘\\).
 - Workspaces and SQL tabs reopen at startup (setting: Auto Save SQL Query Tab — none / first / all).
 
@@ -52,17 +56,21 @@ each feature compares with TablePlus is in [`tableplus-parity.md`](tableplus-par
 
 ### Menu bar
 
-The native macOS menu bar is wired to the same actions as the app:
+The native menu bar is wired to the same actions as the app:
 
-| Menu       | Commands                                                                                                                                                    |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| File       | New Query Tab, Open SQL File…, Open Recent, Close Tab / Window, Close All Tabs, Reopen Closed Tab, Backup…, Restore…, Export…, Import ▸, Connection Manager |
-| Edit       | The standard Undo / Cut / Copy / Paste / Select All for text fields                                                                                         |
-| View       | Open Anything, Switch Database, Switch Connection, Data, Structure, Toggle Sidebar, Toggle Row Detail, Toggle Console Log, Refresh, Full Screen             |
-| Navigate   | Select Next / Previous Pane (⇧⌘] / ⇧⌘[)                                                                                                                     |
-| Connection | Process List…, User Management…, Reconnect, Disconnect                                                                                                      |
-| Window     | Show Workspaces, Select Next / Previous Workspace                                                                                                           |
-| Help       | Changelog, Report a Bug / Send Feedback… (the project's releases and issue tracker), Enable SSH Debug Log, Show Log File                                    |
+| Menu       | Commands                                                                                                                                                                           |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| File       | New Workspace, Reopen last closed workspace…, Open…, Open Recent, SQL save actions, New SQL Viewer, Backup…, Restore…, Export…, Import ▸, Close, Connection Manager                |
+| Edit       | Undo, Redo, Commit, Discard, Preview, Add Row, Duplicate Rows, standard text editing, SQL formatting and comments, Delete, Set Value, Copy Selected Cells, Paste to Selected Cells |
+| View       | Columns, Filters, Toggle Sidebar, Toggle Row Detail, Toggle Console Log, Toggle Query Results Pane, Full Screen                                                                    |
+| Tools      | Process List…, Show Diagram, Metrics Board, User Management…, Manage Plugins…                                                                                                      |
+| Connection | New…, Edit…, Open a Database…, Open a Connection…, Run Current Query, Run All Queries, View Using Encoding…, Reload Workspace, Reload Current Tab, Reconnect, Disconnect           |
+| Plugins    | Enabled plugin commands, Open Plugins Folder                                                                                                                                       |
+| Navigate   | Open Anything, New Tab, Close Tab, Data, Structure, Split Pane Right, Show Workspaces, Go Back / Go Forward, tabs, workspaces, next / previous pane                                |
+| Window     | Show Workspaces, Select Next / Previous Workspace                                                                                                                                  |
+| Help       | Changelog, Report a Bug / Send Feedback… (the project's releases and issue tracker), Enable SSH Debug Log, Show Log File                                                           |
+
+On Windows and Linux, **Settings…** is a root item and the **Window** menu is omitted.
 
 The app menu has **About Tabler** (the build's version and commit) and **Check for Updates…**
 (in Help on Windows and Linux): see [updates.md](updates.md).
@@ -237,8 +245,7 @@ Connection URLs also carry libpq parameters:
 
 ### Copying
 
-- Copy as TSV / CSV / JSON / INSERT / Markdown (⌥⌘C opens the picker).
-- Copy Rows As ▸ Plain text / JSON / HTML / Markdown / CSV / CSV with header / SQL Insert.
+- The grid's right-click **Copy Rows As** submenu matches TablePlus Windows 27.2: Plain Text, JSON, Markdown Table, TSV, TSV with Header, CSV, CSV with Header and INSERT Statement.
 - A result grid's right-click menu has **Export Result…**.
 
 ## Editing data
@@ -387,7 +394,7 @@ tab of a written table reloads.
 
 ### Export formats
 
-- Streaming CSV, JSON / NDJSON, SQL `INSERT`, HTML and Excel (.xlsx) export of tables or queries,
+- Streaming CSV, JSON / NDJSON, SQL `INSERT` and Excel (.xlsx) export of tables or queries,
   with progress and cancel. Partial files are removed on cancel and on quit.
 - SQL export options: DROP, structure, content and Gzip.
 
@@ -395,6 +402,8 @@ tab of a written table reloads.
 
 - **⇧⌘E / File ▸ Export…** is the multi-table export (the active table is checked). Several
   databases can be exported at once.
+- File-per-table exports can customize each filename with connection, database, schema, table, tag,
+  date/time and separator tokens; the preview shows the selected table's name.
 - **A table tab's Export buttons** export that table's filtered rows, or only the current page. A
   page after the first is a slice of the table query (`OFFSET`, ordered by the sort, then the
   primary key, `rowid`, or every column when there is no key), so hidden and generated columns are
@@ -403,13 +412,13 @@ tab of a written table reloads.
   - A result cut at the row limit can export all its rows by running a read-only statement again,
     never a `DELETE … RETURNING` or `CALL`.
   - When the run holds several results, the dialog offers **This result / All results (N)**: one
-    Excel workbook with a sheet per result, one HTML page with a heading per result, one SQL
-    script, or a file per result (`<name>-1.csv`, `-2`…) in a folder for CSV / JSON.
+    Excel workbook with a sheet per result, one SQL script, or a file per result
+    (`<name>-1.csv`, `-2`…) in a folder for CSV / JSON.
 - The file follows the grid's column order and hidden columns ("Columns in grid order").
 
 ### CSV options
 
-- Delimiter, line break, NULL → empty.
+- Delimiter: comma, Tab, semicolon or a custom single ASCII character; line break; NULL → empty.
 - Quote: `"`, `'`, **Space** (every value between spaces, a space inside doubled), or only when
   needed.
 - Decimal separator: `.`, `,` or **Other…** (one ASCII character that is not a digit, a quote or
@@ -435,10 +444,11 @@ preselect that encoding. The text itself is Unicode; what the encoding cannot ho
 
 ### Import
 
-- CSV import wizard: create a table, matching strategies, STOP ON ERROR / REPLACE / UPDATE ON
-  DUPLICATE.
-- JSON import.
-- SQL dump import (.sql / .sql.gz), streamed.
+- CSV / JSON wizard: the first 100 rows, per-column mapping, destination table, matching strategy,
+  encoding, and insert behavior. CSV import accepts custom delimiter and quote characters. Creating
+  a table supports detected types or all-text columns.
+- SQL dump import previews the first 100,000 characters and stops at the first failed statement by
+  default; full backups use Restore… instead.
 
 ### Backup and restore
 
@@ -464,7 +474,7 @@ picker, option chips, Gzip and a file-name pattern.
 
 ## Console log
 
-⇧⌘C opens a log of every statement the app runs — the SQL that really ran:
+⌃⌘C opens a log of every statement the app runs — the SQL that really ran:
 
 - catalog SELECTs, `COUNT(*)`, page loads and edits;
 - the `EXPLAIN` an Explain runs, and the transaction an Analyze wraps around it;

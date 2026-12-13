@@ -28,19 +28,22 @@ import { readSortKeys, writeSortKeys } from "@/features/datagrid/quicklook/jsonP
 import { sortJsonKeys } from "@/features/datagrid/quicklook/jsonTree";
 import { detectLanguage, type ValueLanguage } from "@/features/datagrid/quicklook/languages";
 import { choiceKeyOf, choicesFor, NULL_CHOICE } from "@/features/datagrid/editors/registry";
+import { commitTabSoon } from "@/features/datagrid/editors/saveKey";
 import { NOW_KINDS, NOW_LABEL, nowValue } from "@/features/datagrid/setValue";
 import { acceptsEmpty, type GridColumn } from "@/features/datagrid/types";
-import { actions } from "@/features/palette/actions";
+import { useDraftWork, useRestoreEditGuard } from "@/features/datagrid/useDraftWork";
+import { focusActiveGrid } from "@/features/palette/focus";
 import type { Value } from "@/lib/ipc";
 import { comboFromEvent } from "@/lib/keys/combo";
 import { windowsChrome } from "@/lib/platform";
 import { cn } from "@/lib/utils";
-import { decodeBytesText, editText, formatBytes, hasLineBreak } from "@/lib/values";
+import { decodeBytesText, editText, formatBytes, hasLineBreak, valuesEqual } from "@/lib/values";
 import { copy } from "./copy";
 import {
   clearedPlaceholder,
   copyText,
   fieldText,
+  focusDetailsField,
   isChoiceColumn,
   parseFieldText,
   placeholderOf,
@@ -71,15 +74,10 @@ export interface FieldBlockProps {
   changed: boolean;
   /** Bulk edit: the selected rows hold different values here ("Multiple values"). */
   mixed?: boolean;
-  /** Stages a value into this field; absent when the field is read-only. */
-  onEdit?: (value: Value) => void;
+  /** Stages a value into this field. False keeps the draft available for retry. */
+  onEdit?: (value: Value) => boolean | void;
   /** Shows this field in the Cell view (hex dump, full blob load). */
   onViewCell: () => void;
-}
-
-/** Leaves the panel for the active tab's grid (⎋ in a field with nothing to revert). */
-function focusGrid() {
-  document.querySelector<HTMLElement>('[data-scope="grid"]')?.focus({ preventScroll: true });
 }
 
 /**
@@ -105,6 +103,7 @@ export function FieldBlock({
   onViewCell,
 }: FieldBlockProps) {
   const lacksFields = useLacksFields();
+  const restore = useRestoreEditGuard();
   /** The field's "Pretty JSON" (on: valid JSON shows indented; off: as stored). */
   const [prettyJson, setPrettyJson] = useState(true);
   /** "Sort keys" (remembered): the stored JSON's object entries in key order, for display only. */
@@ -117,25 +116,37 @@ export function FieldBlock({
     const text = mixed ? "" : prettyJson ? fieldText(value) : editText(value);
     return sortKeys && sortable ? sortJsonKeys(text) : text;
   }, [mixed, prettyJson, value, sortKeys, sortable]);
-  const ident = `${rowKey}\u0000${mixed ? "mixed" : value.t}\u0000${base}`;
-  const [seen, setSeen] = useState(ident);
-  /** Unstaged text; null while the box shows the value itself. */
-  const [draft, setDraft] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [jsonOpen, setJsonOpen] = useState(false);
-  // Another row, or a new value for this one (staged here or in the grid): drop the draft.
-  if (seen !== ident) {
-    setSeen(ident);
-    setDraft(null);
+  const [seenRowKey, setSeenRowKey] = useState(rowKey);
+  const [editDraft, setEditDraft] = useState<{
+    text: string;
+    original: Value;
+    mixed: boolean;
+  } | null>(null);
+  const [validationError, setError] = useState<string | null>(null);
+  const [jsonRowKey, setJsonRowKey] = useState<string | null>(null);
+  // Never carry a draft into a different row or bulk selection.
+  if (seenRowKey !== rowKey) {
+    setSeenRowKey(rowKey);
+    setEditDraft(null);
     setError(null);
   }
   const blockRef = useRef<HTMLDivElement>(null);
+  const draftStaged = useRef(false);
 
   const editable = !!onEdit;
+  const jsonOpen = (editable || restore.held) && jsonRowKey === rowKey;
+  // The native editor can answer after the Inspector has published a different row.
+  if (jsonRowKey !== null && !jsonOpen) setJsonRowKey(null);
   const isBytes = value.t === "bytes" && !mixed;
   const typeable = editable && col.kind !== "bytes" && !isBytes;
+  const draft = editDraft?.text ?? null;
   const text = draft ?? base;
-  const dirty = draft !== null && draft !== base;
+  const dirty = editDraft !== null && text !== base;
+  const conflict = dirty && (editDraft.mixed !== mixed || !valuesEqual(editDraft.original, value));
+  const error = conflict
+    ? "This value changed while you were editing. Press Escape to see the updated value."
+    : validationError;
+  const hasDraft = (typeable || restore.held) && dirty;
   const multiline = col.kind === "json" || hasLineBreak(text) || hasLineBreak(base);
   /** The text-like kinds are a CodeMirror; the others a one-line input. */
   const useCode = TEXTAREA_KINDS.has(col.kind);
@@ -165,16 +176,18 @@ export function FieldBlock({
     writeSortKeys("details", next);
   };
 
-  const stage = (v: Value) => {
-    setDraft(null);
+  const stage = (v: Value): boolean => {
+    if (restore.isHeld() || conflict || onEdit?.(v) === false) return false;
+    setEditDraft(null);
     setError(null);
-    onEdit?.(v);
+    return true;
   };
-  /** Stages the draft; false when it does not parse (the error shows and nothing is staged). */
+  /** Stages a valid draft. A rejected edit stays in the field. */
   const commit = (): boolean => {
-    if (draft === null) return true;
+    if (draft === null || draftStaged.current) return true;
+    if (restore.isHeld() || conflict) return false;
     if (draft === base) {
-      setDraft(null);
+      setEditDraft(null);
       setError(null);
       return true;
     }
@@ -183,27 +196,51 @@ export function FieldBlock({
       setError(result.error);
       return false;
     }
-    stage(result.value);
-    return true;
+    // Pointer down, blur and a navigation guard can see the same draft before React clears it.
+    draftStaged.current = true;
+    if (stage(result.value)) return true;
+    draftStaged.current = false;
+    return false;
   };
-  const revert = () => {
-    setDraft(null);
+  useDraftWork(
+    hasDraft,
+    col.name,
+    () => {
+      if (commit()) return true;
+      focusDetailsField(blockRef.current);
+      return false;
+    },
+    "inspector",
+  );
+  const changeDraft = (next: string) => {
+    if (restore.isHeld()) return;
+    draftStaged.current = false;
+    setEditDraft((previous) =>
+      next === base
+        ? null
+        : { text: next, original: previous?.original ?? value, mixed: previous?.mixed ?? mixed },
+    );
     setError(null);
   };
-  /** The JSON editor's Save: stages its text (an unchanged one stages nothing); false when invalid. */
+  const revert = () => {
+    setEditDraft(null);
+    setError(null);
+  };
+  /** Saves and closes the JSON editor once the field accepts its text. */
   const applyJson = (t: string): boolean => {
-    setJsonOpen(false);
+    if (restore.isHeld()) return false;
     if (t === base) {
       revert();
-      return true;
+    } else {
+      const result = parseFieldText(col, t, value, lacksFields);
+      if (!result.ok) {
+        setError(result.error);
+        return false;
+      }
+      if (!stage(result.value)) return false;
     }
-    const result = parseFieldText(col, t, value, lacksFields);
-    if (result.ok) {
-      stage(result.value);
-      return true;
-    }
-    setError(result.error);
-    return false;
+    setJsonRowKey(null);
+    return true;
   };
 
   // A click outside the field (a grid row, the toolbar's Commit…) stages the draft BEFORE that
@@ -229,11 +266,11 @@ export function FieldBlock({
       // The box's `grid-edit` scope keeps the global ⌘S away; stage first, then commit the tab
       // once it has re-rendered with the new change.
       e.preventDefault();
-      if (commit()) window.setTimeout(() => void actions.run("grid.commit"), 0);
+      if (!e.repeat) commitTabSoon(commit);
     } else if (e.key === "Escape") {
       e.preventDefault();
       if (draft !== null || error) revert();
-      else focusGrid();
+      else focusActiveGrid();
     } else if (e.key === "Enter") {
       // A one-line input: ↩ (and ⌘↩) stages.
       e.preventDefault();
@@ -246,7 +283,7 @@ export function FieldBlock({
     const combo = comboFromEvent(e);
     if (combo === "Mod+S") {
       e.preventDefault();
-      if (commit()) window.setTimeout(() => void actions.run("grid.commit"), 0);
+      if (!e.repeat) commitTabSoon(commit);
       return true;
     }
     if (e.key === "Escape") {
@@ -254,7 +291,7 @@ export function FieldBlock({
       if (searchPanelOpen(view.state) || view.state.selection.ranges.length > 1) return false;
       e.preventDefault();
       if (draft !== null || error) revert();
-      else focusGrid();
+      else focusActiveGrid();
       return true;
     }
     if (e.key === "Enter") {
@@ -281,7 +318,7 @@ export function FieldBlock({
   const onReadOnlyCodeKeyDown = (e: KeyboardEvent, view: EditorView): boolean => {
     if (e.key !== "Escape") return false;
     if (searchPanelOpen(view.state) || view.state.selection.ranges.length > 1) return false;
-    focusGrid();
+    focusActiveGrid();
     return true;
   };
 
@@ -370,7 +407,8 @@ export function FieldBlock({
         language={language}
         placeholder={placeholder}
         invalid={!!error}
-        readOnly={!typeable}
+        readOnly={!typeable || restore.held}
+        allowChange={() => !restore.isHeld()}
         // Keeps the grid's shortcuts (⌘Z, ⌘S…) off a box being typed in, like the native ones.
         shortcutScope={typeable ? "grid-edit" : "global"}
         onChange={
@@ -378,8 +416,7 @@ export function FieldBlock({
             ? (t) => {
                 // What the user typed; the document following a new value is not an edit.
                 if (t === text) return;
-                setDraft(t);
-                setError(null);
+                changeDraft(t);
               }
             : undefined
         }
@@ -403,7 +440,7 @@ export function FieldBlock({
         value={text}
         aria-label={label}
         aria-invalid={error ? true : undefined}
-        readOnly={!typeable}
+        readOnly={!typeable || restore.held}
         placeholder={placeholder}
         spellCheck={false}
         autoComplete="off"
@@ -411,15 +448,12 @@ export function FieldBlock({
         autoCapitalize="off"
         // Keeps grid shortcuts (⌘Z, ⌘S…) off a box being typed in; see `onKeyDown` for ⌘S.
         data-scope={typeable ? "grid-edit" : undefined}
-        onChange={(e) => {
-          setDraft(e.target.value);
-          setError(null);
-        }}
+        onChange={(e) => changeDraft(e.target.value)}
         onKeyDown={
           typeable
             ? onKeyDown
             : (e) => {
-                if (e.key === "Escape") focusGrid();
+                if (e.key === "Escape") focusActiveGrid();
               }
         }
         onBlur={
@@ -439,7 +473,14 @@ export function FieldBlock({
     <div
       ref={blockRef}
       role="listitem"
+      data-details-draft={hasDraft || undefined}
       data-focused={focused || undefined}
+      onKeyDownCapture={(e) => {
+        // Escape can dismiss Find, revert a draft or move back to the grid. Each takes a press.
+        if (e.key !== "Escape" || !e.repeat) return;
+        e.preventDefault();
+        e.stopPropagation();
+      }}
       className={cn(
         "group/field relative rounded-md pt-1",
         windowsChrome ? "px-1 pb-1" : "px-2 pb-2",
@@ -479,7 +520,9 @@ export function FieldBlock({
             canCopy={!truncatedBlob && !mixed}
             onStage={stage}
             onCopy={() => copy(copyText(value))}
-            onEditJson={() => setJsonOpen(true)}
+            onEditJson={() => {
+              if (!restore.isHeld()) setJsonRowKey(rowKey);
+            }}
             onViewCell={onViewCell}
             json={
               jsonText
@@ -563,23 +606,24 @@ export function FieldBlock({
         <JsonEditorDialog
           col={col}
           initialText={text}
-          onCancel={() => setJsonOpen(false)}
+          onCancel={() => setJsonRowKey(null)}
           onSetNull={
             col.nullable
               ? () => {
-                  setJsonOpen(false);
-                  stage({ t: "null" });
+                  if (!stage({ t: "null" })) return false;
+                  setJsonRowKey(null);
+                  return true;
                 }
               : undefined
           }
-          onSave={(t) => void applyJson(t)}
-          // ⌘S in the dialog: the text is staged, and only then is the tab committed.
-          onSaveAndCommit={applyJson}
+          onSave={applyJson}
         />
       )}
     </div>
   );
 }
+
+const NO_CHOICE = "\u0000unselected";
 
 /** bool / enum box: a native picker; choosing stages at once. */
 function ChoiceBox({
@@ -604,9 +648,10 @@ function ChoiceBox({
     <div className="relative">
       <select
         aria-label={col.name}
-        value={key ?? ""}
+        value={key ?? NO_CHOICE}
         onChange={(e) => {
           const picked = e.target.value;
+          if (picked === NO_CHOICE) return;
           if (picked === NULL_CHOICE) return onPick({ t: "null" });
           const result = parseFieldText(col, picked, value, lacksFields);
           onPick(result.ok ? result.value : null);
@@ -619,7 +664,7 @@ function ChoiceBox({
         )}
       >
         {key === null && (
-          <option value="" disabled>
+          <option value={NO_CHOICE} disabled>
             {mixed
               ? "Multiple values"
               : value.t === "default"
@@ -631,7 +676,7 @@ function ChoiceBox({
         )}
         {choices.map((c) => (
           <option key={c.key} value={c.key}>
-            {c.label}
+            {c.key === "" ? "Empty string" : c.label}
           </option>
         ))}
       </select>
@@ -688,7 +733,7 @@ function FieldMenu({
           <Ellipsis className="size-3" />
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-auto min-w-40">
+      <DropdownMenuContent align="end" className="w-auto min-w-40" data-row-details="">
         {col.nullable && (
           <DropdownMenuItem
             disabled={!mixed && value.t === "null"}

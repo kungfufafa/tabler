@@ -3,9 +3,34 @@ import { KbdHint } from "@/components/KbdHint";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { reformatJson } from "@/features/datagrid/editors/json";
+import { commitTabSoon, isSaveKey } from "@/features/datagrid/editors/saveKey";
 import { insertAtCaret } from "@/features/datagrid/editors/useGrabFocus";
+import { useDraftWork, useRestoreEditGuard } from "@/features/datagrid/useDraftWork";
+import { comboFromEvent } from "@/lib/keys/combo";
 import { cn } from "@/lib/utils";
-import { documentChanges, PLAIN_JSON, type DocumentFields, type DocumentFormat } from "./formats";
+import {
+  documentChanges,
+  MISSING,
+  PLAIN_JSON,
+  sameValue,
+  type DocumentFields,
+  type DocumentFormat,
+} from "./formats";
+
+const SAVE_SHORTCUT = "Mod+Enter";
+
+interface DocumentDraft {
+  text: string;
+  original: DocumentFields;
+  /** Parsed values before changing formats, for values that print alike in the new format. */
+  formatBaseline?: DocumentFields;
+  /** Shows a staged value until its new source snapshot arrives. */
+  stagedAgainst?: DocumentFields;
+}
+
+function fieldValue(fields: DocumentFields, name: string) {
+  return (Object.hasOwn(fields, name) ? fields[name] : undefined) ?? MISSING;
+}
 
 /**
  * A document of a document store (a MongoDB document, an Elasticsearch `_source`, a DynamoDB
@@ -28,6 +53,7 @@ export function JsonDocumentEditor({
   saveLabel = "Save",
   onSave,
   onCancel,
+  validateChanges,
   toolbar,
   footer,
   className,
@@ -45,8 +71,10 @@ export function JsonDocumentEditor({
   label?: string;
   saveLabel?: string;
   /** The changed fields; absent when the document cannot be edited. */
-  onSave?: (changes: DocumentFields) => void;
+  onSave?: (changes: DocumentFields) => boolean | void;
   onCancel?: () => void;
+  /** Driver-specific validation of changed fields before enabling Save. */
+  validateChanges?: (changes: DocumentFields) => string | undefined;
   /** The lane's own controls, after the format toggle. */
   toolbar?: ReactNode;
   /** The lane's own lines, above the buttons. */
@@ -55,37 +83,94 @@ export function JsonDocumentEditor({
 }) {
   const first = formats[0] ?? PLAIN_JSON;
   const [format, setFormat] = useState<DocumentFormat>(first);
-  const [text, setText] = useState(() => first.write(document));
-  // Another document (the selection moved): start over from it.
-  const [shown, setShown] = useState(document);
-  if (shown !== document) {
-    setShown(document);
-    setText(format.write(document));
-  }
+  const [draft, setDraft] = useState<DocumentDraft | null>(null);
+  const [rejected, setRejected] = useState(false);
+  const receipt = useRef<DocumentDraft | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
-  const editable = !readOnly && onSave !== undefined;
+  const restore = useRestoreEditGuard();
+  const editable = !readOnly && !restore.held && onSave !== undefined;
+  const input = draft?.stagedAgainst && draft.stagedAgainst !== document ? null : draft;
+  const original = input?.original ?? document;
+  const current = input?.stagedAgainst ? original : document;
+  const originalText = useMemo(() => format.write(original), [format, original]);
+  const currentText = useMemo(() => format.write(current), [format, current]);
 
-  const read = useMemo(() => format.read(text, document), [format, text, document]);
-  const result = useMemo(
-    () =>
-      "error" in read
-        ? read
-        : documentChanges(document, read.fields, { readOnlyFields, canRemoveFields }),
-    [read, document, readOnlyFields, canRemoveFields],
+  const read = useMemo(
+    () => format.read(input?.text ?? currentText, input?.formatBaseline ?? original),
+    [format, input, currentText, original],
   );
-  const error = "error" in result ? result.error : null;
+  const result = useMemo(() => {
+    if ("error" in read) return read;
+    const edited = documentChanges(original, read.fields, { readOnlyFields, canRemoveFields });
+    if ("error" in edited) return edited;
+    const touched = Object.entries(edited.changes).filter(
+      ([name, value]) => !sameValue(fieldValue(current, name), value),
+    );
+    const conflict = touched.find(
+      ([name]) => !sameValue(fieldValue(current, name), fieldValue(original, name)),
+    );
+    if (conflict)
+      return {
+        error: `${JSON.stringify(conflict[0])} changed while you were editing. Press Escape to reload the document.`,
+      };
+    const changes = Object.fromEntries(touched);
+    const error = validateChanges?.(changes);
+    return error ? { error } : { changes };
+  }, [read, original, current, readOnlyFields, canRemoveFields, validateChanges]);
+  const error = "error" in result ? result.error : undefined;
   const changed = "changes" in result ? Object.keys(result.changes).length : 0;
+  const dirty = input !== null && (!!error || changed > 0);
+  const shown = dirty || originalText === currentText ? input : null;
+  const text = shown?.text ?? currentText;
+  const status = error ?? (dirty && rejected ? "Could not stage this document. Try again." : null);
 
-  const save = () => {
-    if (editable && "changes" in result && changed > 0) onSave?.(result.changes);
+  const changeText = (next: string) => {
+    if (restore.isHeld()) return;
+    setRejected(false);
+    setDraft({
+      text: next,
+      original: shown?.original ?? current,
+      formatBaseline: shown?.formatBaseline,
+    });
   };
+  const revert = () => {
+    setRejected(false);
+    setDraft(null);
+  };
+
+  const save = (): boolean => {
+    if (!dirty || receipt.current === input) return true;
+    if (!editable || restore.isHeld() || "error" in result) return false;
+    receipt.current = input;
+    if (onSave?.(result.changes) === false) {
+      receipt.current = null;
+      setRejected(true);
+      return false;
+    }
+    const staged = { ...document, ...result.changes };
+    setRejected(false);
+    setDraft({ text: format.write(staged), original: staged, stagedAgainst: document });
+    return true;
+  };
+  useDraftWork(
+    dirty,
+    label.toLowerCase(),
+    () => {
+      if (save()) return true;
+      ref.current?.focus({ preventScroll: true });
+      return false;
+    },
+    "inspector",
+  );
   const switchTo = (next: DocumentFormat) => {
     if (next === format || "error" in read) return;
-    setText(next.write(read.fields));
+    setDraft(
+      shown ? { ...shown, text: next.write(read.fields), formatBaseline: read.fields } : null,
+    );
     setFormat(next);
   };
   const reformat = (indent: number | null) => {
-    if (!("error" in read)) setText(reformatJson(text, indent));
+    if (!("error" in read)) changeText(reformatJson(text, indent));
     ref.current?.focus();
   };
 
@@ -135,29 +220,39 @@ export function JsonDocumentEditor({
         ref={ref}
         value={text}
         readOnly={!editable}
+        data-scope={editable || dirty ? "grid-edit" : undefined}
+        data-local-shortcut={editable ? SAVE_SHORTCUT : undefined}
         aria-label={label}
-        aria-invalid={error ? true : undefined}
+        aria-invalid={status ? true : undefined}
         spellCheck={false}
         autoComplete="off"
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => changeText(e.target.value)}
         onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing || !editable) return;
-          if (e.key === "Tab" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Escape" && dirty) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!e.repeat) revert();
+          } else if (!editable) return;
+          else if (e.key === "Tab" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
             e.preventDefault();
             insertAtCaret(e.currentTarget, "  ");
-          } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+          } else if (comboFromEvent(e.nativeEvent) === SAVE_SHORTCUT) {
             e.preventDefault();
-            save();
+            if (!e.repeat) save();
+          } else if (isSaveKey(e.nativeEvent)) {
+            e.preventDefault();
+            if (!e.repeat) commitTabSoon(save);
           }
         }}
         className="[field-sizing:fixed] min-h-32 flex-1 resize-y rounded-md font-mono text-xs leading-5 md:text-xs"
       />
       <div
-        role={error ? "alert" : undefined}
-        className={cn("min-h-4 truncate text-xs", error ? "text-error" : "text-muted-foreground")}
-        title={error ?? undefined}
+        role={status ? "alert" : undefined}
+        className={cn("min-h-4 truncate text-xs", status ? "text-error" : "text-muted-foreground")}
+        title={status ?? undefined}
       >
-        {error ??
+        {status ??
           (changed === 0 ? "No changes" : `${changed} changed field${changed === 1 ? "" : "s"}`)}
       </div>
       {footer}
@@ -171,7 +266,7 @@ export function JsonDocumentEditor({
           {editable && (
             <Button type="button" size="sm" disabled={!!error || changed === 0} onClick={save}>
               {saveLabel}
-              <KbdHint combo="Mod+Enter" />
+              <KbdHint combo={SAVE_SHORTCUT} />
             </Button>
           )}
         </div>

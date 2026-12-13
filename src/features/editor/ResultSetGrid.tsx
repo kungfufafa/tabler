@@ -12,7 +12,18 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { DataGrid, type FocusedCell, type GridAction } from "@/features/datagrid/DataGrid";
+import {
+  blockWhileCommitting,
+  COMMIT_BUSY_REASON,
+  useWorkspaceBusyReason,
+} from "@/features/commit/store";
+import {
+  DataGrid,
+  type FocusedCell,
+  type GridAction,
+  type GridViewport,
+} from "@/features/datagrid/DataGrid";
+import { insertTarget, mysqlLongLat } from "@/features/datagrid/clipboard";
 import { nowValue } from "@/features/datagrid/setValue";
 import {
   acceptsEmpty,
@@ -22,6 +33,7 @@ import {
   type ColumnState,
   type ViewRow,
 } from "@/features/datagrid/types";
+import { CellDraftTableContext } from "@/features/datagrid/useDraftWork";
 import {
   bufferIndex,
   duplicateCells,
@@ -37,6 +49,7 @@ import {
   resultEditability,
   resultGridColumns,
   sameTable,
+  sameTarget,
   type ResultEditability,
 } from "@/features/results/editability";
 import { autoLimitLabel, durationLabel } from "@/features/results/footer";
@@ -45,13 +58,17 @@ import {
   dirtyResultOf,
   setResultEditability,
   setResultStaging,
+  stagedTargetOf,
   stagingOf,
   useResultsStore,
+  type PinnedResult,
 } from "@/features/results/store";
 import {
+  canRedo,
   deleteRows,
   insertRow,
   insertRows,
+  redo,
   revertRow,
   setCell,
   setCells,
@@ -76,20 +93,51 @@ import {
 } from "@/lib/ipc";
 import { has, useCaps } from "@/lib/caps";
 import { cn } from "@/lib/utils";
+import { useUiText } from "@/lib/i18n/messages";
 import { useConnectionsStore } from "@/stores/connections";
-import { useInspectorStore, type CellFetch } from "@/stores/inspector";
+import {
+  currentInspectedCell,
+  useInspectorStore,
+  type CellFetch,
+  type InspectorOwner,
+} from "@/stores/inspector";
 import { setPref, usePrefs } from "@/stores/prefs";
-import { resultData, useResultRowCount } from "@/stores/resultData";
+import { resultData, useResultRowCount, type ResultBuffer } from "@/stores/resultData";
+import { useTabsStore } from "@/stores/tabs";
 import { rowsLabel } from "./labels";
 import { resultGridColumns as readOnlyGridColumns, sortedOrder } from "./resultColumns";
 import type { ResultSetInfo } from "./runModel";
+import { useAction } from "@/features/palette/actions";
+import { JumpBar } from "@/features/table-tab/JumpBar";
 import { FindBar } from "./search/FindBar";
 import type { ReplaceEdit } from "./search/model";
-import { useFind } from "./search/store";
+import { closeFind, useFind } from "./search/store";
 
 const NULL: Value = { t: "null" };
 const NO_ROWS: Value[][] = [];
 const PENDING: ResultEditability = { kind: "pending" };
+// A result can outlive its grid. Keep its sort until its result buffer is released.
+const resultSorts = new WeakMap<ResultBuffer, SortSpec[]>();
+
+function useResultInspectorOwner(tabId: string, gridId: string, connectionId: string | null) {
+  // Associate the buffer with the connection it was first rendered for. A later switch closes
+  // the old database's query tabs, whose selection must never read from the replacement session.
+  const owner = useMemo<InspectorOwner | null>(() => {
+    const connection = connectionId ? useConnectionsStore.getState().byId[connectionId] : null;
+    return connectionId && connection
+      ? { tabId, gridId, kind: "query", connectionId, database: connection.info.currentDatabase }
+      : null;
+  }, [tabId, gridId, connectionId]);
+  useEffect(
+    () => () => {
+      // A result or Plan can close without closing its query tab.
+      const inspector = useInspectorStore.getState();
+      if (inspector.cell?.owner?.gridId === gridId) inspector.set(null);
+    },
+    [gridId],
+  );
+  return owner;
+}
 
 /**
  * `useQueries` combine: each table's metadata, null when it failed (also a failed reload, whose
@@ -105,6 +153,7 @@ const metaData = (rs: UseQueryResult<TableMeta>[]) => rs.map((r) => (r.isError ?
  * store, where ⌘S / Commit read the edit target.
  */
 function useResultEditability(
+  tabId: string,
   connectionId: string | null,
   info: ResultSetInfo,
   sql: string | null,
@@ -138,14 +187,19 @@ function useResultEditability(
           }),
     [info.done, info.columns, connectionId, metas, tables, readOnly, sql, dialect, canEditRows],
   );
-  useEffect(() => setResultEditability(info.id, editability), [info.id, editability]);
+  useEffect(() => {
+    if (connectionId !== null) setResultEditability(tabId, info.id, connectionId, editability);
+  }, [tabId, info.id, connectionId, editability]);
   return editability;
 }
 
 /** The subtle notice of an edit attempt on a read-only result. */
-function notifyReadOnly(editability: ResultEditability): void {
+function notifyReadOnly(editability: ResultEditability, t: (message: string) => string): void {
   if (editability.kind !== "readOnly") return;
-  toast.message(READ_ONLY_RESULT, { id: "read-only-result", description: editability.reason });
+  toast.message(t(READ_ONLY_RESULT), {
+    id: "read-only-result",
+    description: t(editability.reason),
+  });
 }
 
 export interface ResultGridProps {
@@ -187,20 +241,31 @@ export function ResultGrid({
   footer,
   onExport,
 }: ResultGridProps) {
+  const t = useUiText();
   const rowCount = useResultRowCount(info.id);
   // Streamed rows are appended to this array in place (`rowCount` re-renders); a commit replaces
   // it, so its identity changes then.
-  const rows = resultData.get(info.id)?.rows ?? NO_ROWS;
-  const editability = useResultEditability(connectionId, info, sql, dialect);
+  const buffer = resultData.get(info.id);
+  const rows = buffer?.rows ?? NO_ROWS;
+  const editability = useResultEditability(tabId, connectionId, info, sql, dialect);
   const target = editability.kind === "editable" ? editability.target : null;
+  const insert = useMemo(() => insertTarget(info.columns), [info.columns]);
+  const serverVersion = useConnectionsStore((s) =>
+    connectionId ? (s.byId[connectionId]?.info.serverVersion ?? "") : "",
+  );
   const staging = useResultsStore((s) => stagingOf(s, info.id));
   const driver = useConnectionsStore((s) =>
     connectionId ? s.byId[connectionId]?.info.driver : undefined,
   );
   const rowNumbers = usePrefs((p) => p.resultRowNumbers);
   const columns = useMemo(() => resultGridColumns(info.columns, target), [info.columns, target]);
-  const [sort, setSort] = useState<SortSpec[]>([]);
+  const [sort, setSort] = useState<SortSpec[]>(() => (buffer && resultSorts.get(buffer)) ?? []);
+  const changeSort = (next: SortSpec[]) => {
+    if (buffer) resultSorts.set(buffer, next);
+    setSort(next);
+  };
   const [columnState, setColumnState] = useState<ColumnState>(EMPTY_COLUMN_STATE);
+  const viewport = useRef<GridViewport>({});
   // Client-side sort; recomputed as rows stream in or a commit changes them.
   const order = useMemo(
     () => (sort.length > 0 && rowCount > 0 ? sortedOrder(rows, sort) : null),
@@ -212,7 +277,8 @@ export function ResultGrid({
     (i: number): ViewRow | undefined => resultRow(rows, order, staging, i, inserted, width),
     [rows, order, staging, inserted, width],
   );
-  const editable = target !== null && info.done;
+  const busyReason = useWorkspaceBusyReason(connectionId);
+  const editable = target !== null && info.done && busyReason === null;
 
   // ---- staging ---------------------------------------------------------------------------
   const originalOf = useCallback(
@@ -229,33 +295,44 @@ export function ResultGrid({
    */
   const stage = useCallback(
     (fn: (s: StagingState) => StagingState): boolean => {
+      if (blockWhileCommitting(connectionId)) return false;
       if (!editable || !target) {
-        notifyReadOnly(editability);
+        notifyReadOnly(editability, t);
         return false;
       }
       const st = useResultsStore.getState();
       const other = dirtyResultOf(st, tabId);
       if (other && other !== info.id) {
-        toast.message("Commit or discard the other result's changes first", {
+        toast.message(t("Commit or discard the other result's changes first"), {
           id: "result-edits-elsewhere",
-          description: "Only one result at a time can hold uncommitted changes.",
+          description: t("Only one result at a time can hold uncommitted changes."),
         });
         return false;
       }
       if (!canStageAgainst(st, info.id, target)) {
-        toast.error(TARGET_CHANGED, { id: "result-target-changed" });
+        toast.error(t(TARGET_CHANGED), { id: "result-target-changed" });
         return false;
       }
-      setResultStaging(tabId, info.id, fn, target);
-      return true;
+      return setResultStaging(tabId, info.id, fn, target);
     },
-    [editable, editability, target, tabId, info.id],
+    [connectionId, editable, editability, target, tabId, info.id, t],
   );
+
+  // Undo can leave zero pending edits and still leave redo history on this grid.
+  const redoEdit = () => {
+    const originalTarget = stagedTargetOf(useResultsStore.getState(), info.id);
+    if (!target || !originalTarget || !sameTarget(originalTarget, target)) {
+      toast.error(t(TARGET_CHANGED), { id: "result-target-changed" });
+      return;
+    }
+    stage(redo);
+  };
+  useAction("grid.redo", active && editable && canRedo(staging) ? redoEdit : null);
 
   const onEditCommit = (r: number, c: number, value: Value) => {
     const row = getRow(r);
     if (!row) return;
-    stage((s) => setCell(s, row.key, c, value, originalOf(row.key)));
+    return stage((s) => setCell(s, row.key, c, value, originalOf(row.key)));
   };
 
   /** Stages `value` into column `col` of row `key` from the right sidebar (the grid's guards). */
@@ -267,19 +344,19 @@ export function ResultGrid({
       if (value.t === "default") {
         if (!column.hasDefault) return;
         if (driver === "sqlite" && !key.startsWith("new:")) {
-          toast.message("SQLite cannot set an existing value to DEFAULT", {
-            description: "DEFAULT works on new rows only.",
+          toast.message(t("SQLite cannot set an existing value to DEFAULT"), {
+            description: t("DEFAULT works on new rows only."),
           });
           return;
         }
       }
       if (value.t === "text" && value.v === "" && !acceptsEmpty(column)) {
-        toast.message("EMPTY applies to text columns only");
+        toast.message(t("EMPTY applies to text columns only"));
         return;
       }
       stage((s) => setCell(s, key, col, value, originalOf(key)));
     },
-    [columns, driver, stage, originalOf],
+    [columns, driver, stage, originalOf, t],
   );
 
   /** Stages cell values (Set Value, Find's Replace) as one undo step; false when none was. */
@@ -294,7 +371,7 @@ export function ResultGrid({
   };
 
   const onAction = (a: GridAction) => {
-    if (!target) return notifyReadOnly(editability);
+    if (!target) return notifyReadOnly(editability, t);
     switch (a.type) {
       case "setNull":
       case "setEmpty":
@@ -326,10 +403,11 @@ export function ResultGrid({
           edits.push({ rowKey: row.key, col: c, value, original: originalOf(row.key) });
         }
         if (sqliteDefaults > 0)
-          toast.message("SQLite cannot set an existing value to DEFAULT", {
-            description: "DEFAULT works on new rows only.",
+          toast.message(t("SQLite cannot set an existing value to DEFAULT"), {
+            description: t("DEFAULT works on new rows only."),
           });
-        if (notText > 0 && edits.length === 0) toast.message("EMPTY applies to text columns only");
+        if (notText > 0 && edits.length === 0)
+          toast.message(t("EMPTY applies to text columns only"));
         if (edits.length > 0) stage((s) => setCells(s, edits));
         return;
       }
@@ -394,19 +472,30 @@ export function ResultGrid({
 
   // ---- the right sidebar's row details -----------------------------------------------------
   const setInspector = useInspectorStore((s) => s.set);
+  const owner = useResultInspectorOwner(tabId, info.id, connectionId);
+  const resultTable = target?.table;
+  const draftTarget = useMemo(
+    () =>
+      owner && resultTable
+        ? { connectionId: owner.connectionId, database: owner.database, table: resultTable }
+        : null,
+    [owner, resultTable],
+  );
   const focused = useRef<{ key: string; sourceIndex: number } | null>(null);
   const onFocusCell = (cell: FocusedCell | null) => {
     if (!cell) {
       focused.current = null;
-      return setInspector(null);
+      if (active) setInspector(null);
+      return;
     }
     const prev = focused.current;
     focused.current = { key: cell.row.key, sourceIndex: cell.sourceIndex };
+    if (!active || !owner) return;
     // Reported again because the rows changed (an edit): keep the field the sidebar shows.
-    const shown = useInspectorStore.getState().cell;
+    const shown = currentInspectedCell();
     const again = prev?.key === cell.row.key && prev.sourceIndex === cell.sourceIndex;
     const col =
-      again && shown?.row && shown.source === label && shown.rowIndex === cell.pos.r
+      again && shown?.row && shown.owner?.gridId === info.id && shown.rowIndex === cell.pos.r
         ? shown.row.focused
         : cell.sourceIndex;
     const column = columns[col];
@@ -418,7 +507,13 @@ export function ResultGrid({
     const fetchAt = (c: number): CellFetch | null => {
       const origin = target?.columns[c];
       return target && origin && original && connectionId && row.status !== "inserted"
-        ? { connectionId, table: target.table, key: keyOf(target, original), column: origin.name }
+        ? {
+            connectionId,
+            table: target.table,
+            key: keyOf(target, original),
+            column: origin.name,
+            databaseTarget: { database: owner.database },
+          }
         : null;
     };
     setInspector({
@@ -426,6 +521,8 @@ export function ResultGrid({
       value: row.cells[col] ?? NULL,
       rowIndex: cell.pos.r,
       source: label,
+      owner,
+      ...(draftTarget ? { draftTarget } : {}),
       row: {
         columns,
         cells: row.cells,
@@ -445,15 +542,32 @@ export function ResultGrid({
   const find = useFind(tabId);
   const showFind = active && find.open && info.columns.length > 0;
   const [reveal, setReveal] = useState<CellPos | null>(null);
-  const onReveal = useCallback((cell: CellPos) => setReveal({ r: cell.r, c: cell.c }), []);
+  const [jumpOpen, setJumpOpen] = useState(false);
+  const [jumpReveal, setJumpReveal] = useState(false);
+  const [jumpColumn, setJumpColumn] = useState<{ id: string; request: number } | null>(null);
+  const jumpSequence = useRef(0);
+  const onReveal = useCallback((cell: CellPos) => {
+    setJumpReveal(false);
+    setReveal({ r: cell.r, c: cell.c });
+  }, []);
+  const openJump = useCallback(() => {
+    closeFind(tabId);
+    setJumpOpen(true);
+  }, [tabId]);
+  useAction("grid.jump-column", active && info.columns.length > 0 ? openJump : null);
+  useEffect(() => {
+    if (!active) setJumpOpen(false);
+  }, [active]);
   const gridBox = useRef<HTMLDivElement>(null);
   const readOnlyReason = editable
     ? null
-    : !info.done
-      ? "The query is still running."
-      : editability.kind === "readOnly"
-        ? editability.reason || READ_ONLY_RESULT
-        : READ_ONLY_RESULT;
+    : busyReason
+      ? t(busyReason)
+      : !info.done
+        ? t("The query is still running.")
+        : editability.kind === "readOnly"
+          ? t(editability.reason || READ_ONLY_RESULT)
+          : t(READ_ONLY_RESULT);
   // The columns the grid shows (Hide Column), in display order: Find searches those only.
   const visibleColumns = useMemo(
     () => layoutColumns(columns, columnState).src,
@@ -468,12 +582,11 @@ export function ResultGrid({
   const onDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
     if (editable || editability.kind !== "readOnly") return;
     const hit = document.elementFromPoint(e.clientX, e.clientY);
-    if (hit?.closest("[data-cell]")) notifyReadOnly(editability);
+    if (hit?.closest("[data-cell]")) notifyReadOnly(editability, t);
   };
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (editable || editability.kind !== "readOnly" || e.defaultPrevented) return;
-    if ((e.key === "Enter" || e.key === "F2") && !e.metaKey && !e.ctrlKey && !e.altKey)
-      notifyReadOnly(editability);
+    if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) notifyReadOnly(editability, t);
   };
 
   return (
@@ -481,6 +594,32 @@ export function ResultGrid({
       className="flex min-h-0 flex-col"
       style={height === undefined ? { height: "100%" } : { height }}
     >
+      <JumpBar
+        open={jumpOpen && active}
+        onOpenChange={setJumpOpen}
+        columns={columns}
+        hidden={columnState.hidden}
+        rowCount={rowCount + inserted.length}
+        getRow={getRow}
+        visibleColumns={visibleColumns}
+        onSelectColumn={(id) => {
+          const column = columns.find((c) => c.id === id);
+          setColumnState((state) => ({
+            ...state,
+            hidden: state.hidden.filter((h) => h !== id && h !== column?.name),
+          }));
+          setJumpColumn({ id, request: ++jumpSequence.current });
+        }}
+        onJumpCell={(cell) => {
+          setJumpReveal(true);
+          setReveal({ r: cell.r, c: cell.c });
+        }}
+        onJumpRow={(rowNumber) => {
+          setJumpReveal(true);
+          setReveal({ r: rowNumber - 1, c: visibleColumns[0] ?? 0 });
+        }}
+        onClose={focusGrid}
+      />
       {showFind && (
         <FindBar
           tabId={tabId}
@@ -500,35 +639,42 @@ export function ResultGrid({
         onDoubleClick={onDoubleClick}
         onKeyDown={onKeyDown}
       >
-        <DataGrid
-          columns={columns}
-          rowCount={rowCount + inserted.length}
-          getRow={getRow}
-          loading={!info.done && rowCount === 0}
-          emptyText={info.columns.length === 0 ? "No columns" : "No rows"}
-          sort={sort}
-          onSortChange={setSort}
-          columnState={columnState}
-          onColumnStateChange={setColumnState}
-          copyContext={
-            dialect
-              ? {
-                  dialect,
-                  schema: target?.table.schema ?? null,
-                  table: target?.table.name ?? info.columns.find((c) => c.table)?.table ?? "result",
-                }
-              : undefined
-          }
-          editable={editable}
-          readOnlyNotice={editability.kind === "readOnly" ? READ_ONLY_RESULT : undefined}
-          active={active}
-          rowNumbers={rowNumbers}
-          onEditCommit={onEditCommit}
-          onAction={onAction}
-          onFocusCell={onFocusCell}
-          onExportResult={onExport}
-          revealCell={showFind ? reveal : null}
-        />
+        <CellDraftTableContext.Provider value={draftTarget}>
+          <DataGrid
+            columns={columns}
+            rowCount={rowCount + inserted.length}
+            getRow={getRow}
+            loading={!info.done && rowCount === 0}
+            emptyText={info.columns.length === 0 ? "No columns" : "No rows"}
+            sort={sort}
+            onSortChange={changeSort}
+            columnState={columnState}
+            onColumnStateChange={setColumnState}
+            copyContext={
+              dialect
+                ? {
+                    dialect,
+                    schema: insert.schema,
+                    table: insert.name,
+                    mysqlLongLat: mysqlLongLat(dialect, serverVersion),
+                  }
+                : undefined
+            }
+            editable={editable}
+            readOnlyNotice={editability.kind === "readOnly" ? t(READ_ONLY_RESULT) : undefined}
+            active={active}
+            rowNumbers={rowNumbers}
+            onEditCommit={onEditCommit}
+            onAction={onAction}
+            onFocusCell={onFocusCell}
+            onExportResult={info.done ? onExport : undefined}
+            revealCell={showFind || jumpReveal ? reveal : null}
+            jumpColumn={jumpColumn}
+            viewport={viewport.current}
+            // The buffer slot is the row key. A commit can reuse that slot for another record.
+            deselectKey={rows}
+          />
+        </CellDraftTableContext.Provider>
       </div>
       {footer}
     </div>
@@ -544,30 +690,46 @@ export function ResultFooter({
   info,
   rows,
   pinned,
+  stopped,
   onShowMessage,
   onTogglePin,
+  pinDisabled = false,
   onExport,
 }: {
   info: ResultSetInfo;
   rows: number;
   pinned: boolean;
+  stopped: PinnedResult["stopped"];
   onShowMessage: (() => void) | null;
-  onTogglePin: () => void;
-  onExport: () => void;
+  onTogglePin: (button: HTMLButtonElement) => void;
+  pinDisabled?: boolean;
+  onExport?: () => void;
 }) {
+  const t = useUiText();
   const rowNumbers = usePrefs((p) => p.resultRowNumbers);
   const duration = durationLabel(info.durationMs);
+  const receivingRows = !pinned && !info.done;
   return (
-    <BottomBarFrame aria-label="Result" className="h-7 px-3 text-[12px]">
+    <BottomBarFrame aria-label={t("Result")} className="h-7 px-3 text-[12px]">
       <span className="truncate tabular-nums" data-slot="result-rows">
         {info.truncated ? (
-          <BarTooltip label="The row limit stopped reading more rows (the editor bar's limit).">
-            <span className="text-warning">{autoLimitLabel(rows)}</span>
+          <BarTooltip label={t("The result was truncated by the row limit set in the editor bar.")}>
+            <span className="text-warning">{autoLimitLabel(rows, t)}</span>
           </BarTooltip>
         ) : (
-          rowsLabel(rows)
+          rowsLabel(rows, t)
         )}
       </span>
+      {stopped && (
+        <>
+          <BarSeparator />
+          <BarTooltip
+            label={t("The statement stopped before it finished. These rows may be incomplete.")}
+          >
+            <span className="text-warning shrink-0 whitespace-nowrap">{t("Partial result")}</span>
+          </BarTooltip>
+        </>
+      )}
       {duration && (
         <>
           <BarSeparator />
@@ -581,7 +743,7 @@ export function ResultFooter({
         <Button
           variant="ghost"
           size="xs"
-          aria-label="Show Message"
+          aria-label={t("Show Message")}
           className={cn(
             "text-muted-foreground hover:text-foreground gap-1 px-2 text-[12px]",
             BAR_HOVER,
@@ -589,46 +751,70 @@ export function ResultFooter({
           onClick={onShowMessage}
         >
           <MessageSquareText />
-          <span className="@max-[420px]:hidden">Show Message</span>
+          <span className="@max-[420px]:hidden">{t("Show Message")}</span>
         </Button>
       )}
       <BarIconButton
-        label={pinned ? "Unpin Result" : "Pin Result"}
-        tooltip={pinned ? "Unpin Result" : "Pin Result: keep it when the query runs again"}
+        label={t(pinned ? "Unpin Result" : "Pin Result")}
+        tooltip={t(
+          pinDisabled
+            ? COMMIT_BUSY_REASON
+            : receivingRows
+              ? "Wait for the result to finish loading before pinning it."
+              : pinned
+                ? "Unpin Result"
+                : "Pin Result: keep it when the query runs again",
+        )}
+        disabled={pinDisabled || receivingRows}
         aria-pressed={pinned}
         className={cn(pinned && PRESSED)}
-        onClick={onTogglePin}
+        onClick={(event) => onTogglePin(event.currentTarget)}
       >
         {pinned ? <PinOff /> : <Pin />}
       </BarIconButton>
       <BarIconButton
-        label={rowNumbers ? "Hide Row Numbers" : "Show Row Numbers"}
+        label={t(rowNumbers ? "Hide Row Numbers" : "Show Row Numbers")}
         aria-pressed={rowNumbers}
         className={cn(rowNumbers && PRESSED)}
         onClick={() => setPref("resultRowNumbers", !rowNumbers)}
       >
         <Hash />
       </BarIconButton>
-      <BarSeparator />
-      <Button
-        variant="ghost"
-        size="xs"
-        className={cn("text-muted-foreground hover:text-foreground px-2 text-[12px]", BAR_HOVER)}
-        onClick={onExport}
-      >
-        Export…
-      </Button>
+      {onExport && (
+        <>
+          <BarSeparator />
+          <Button
+            variant="ghost"
+            size="xs"
+            className={cn(
+              "text-muted-foreground hover:text-foreground px-2 text-[12px]",
+              BAR_HOVER,
+            )}
+            onClick={onExport}
+            // A running result has nothing to export yet; Export… would read the editor instead.
+            disabled={!info.done}
+          >
+            {t("Export")}…
+          </Button>
+        </>
+      )}
     </BottomBarFrame>
   );
 }
 
 /** Read-only grid over rows that arrived in one piece (an EXPLAIN result). */
 export function StaticGrid({
+  tabId,
+  gridId,
+  connectionId,
   columns: resultColumns,
   rows,
   label,
   dialect,
 }: {
+  tabId: string;
+  gridId: string;
+  connectionId: string | null;
   columns: readonly ResultColumn[];
   rows: readonly Value[][];
   label: string;
@@ -636,6 +822,7 @@ export function StaticGrid({
 }) {
   const columns = useMemo(() => readOnlyGridColumns(resultColumns), [resultColumns]);
   const [sort, setSort] = useState<SortSpec[]>([]);
+  const viewport = useRef<GridViewport>({});
   const order = useMemo(
     () => (sort.length > 0 && rows.length > 0 ? sortedOrder(rows, sort) : null),
     [sort, rows],
@@ -649,6 +836,8 @@ export function StaticGrid({
     [order, rows],
   );
   const setInspector = useInspectorStore((s) => s.set);
+  const active = useTabsStore((s) => s.activeId === tabId);
+  const owner = useResultInspectorOwner(tabId, gridId, connectionId);
   return (
     <DataGrid
       columns={columns}
@@ -659,7 +848,11 @@ export function StaticGrid({
       onSortChange={setSort}
       copyContext={dialect ? { dialect, schema: null, table: "result" } : undefined}
       editable={false}
-      onFocusCell={(cell) =>
+      active={active}
+      viewport={viewport.current}
+      deselectKey={rows}
+      onFocusCell={(cell) => {
+        if (!active || !owner) return;
         setInspector(
           cell
             ? {
@@ -667,12 +860,13 @@ export function StaticGrid({
                 value: cell.value,
                 rowIndex: cell.pos.r,
                 source: label,
+                owner,
                 row: { columns, cells: cell.row.cells, focused: cell.sourceIndex },
                 fetch: null,
               }
             : null,
-        )
-      }
+        );
+      }}
     />
   );
 }

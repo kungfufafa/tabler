@@ -1,10 +1,10 @@
-import { toast } from "sonner";
+import { toast, type Action } from "sonner";
 
 /** What the progress toast of a job running behind its closed window says. */
 export interface JobToastContent {
   title: string;
   description: string;
-  action?: { label: string; onClick: () => void };
+  action?: Action;
 }
 
 /** Progress text changes at most this often (a stream reports many times a second). */
@@ -45,6 +45,7 @@ export function createJobToast({
 
   const show = (content: JobToastContent) => {
     const mine = generation;
+    const action = content.action ?? { label: "Show", onClick: onShow };
     shown = content;
     pending = null;
     at = now();
@@ -52,7 +53,16 @@ export function createJobToast({
       id,
       description: content.description,
       duration: Number.POSITIVE_INFINITY,
-      action: content.action ?? { label: "Show", onClick: onShow },
+      action: {
+        ...action,
+        onClick: (event) => {
+          if (mine !== generation || dismissedByUser || shown?.action !== content.action) {
+            event.preventDefault();
+            return;
+          }
+          action.onClick(event);
+        },
+      },
       onDismiss: () => {
         if (shown && mine === generation) dismissedByUser = true;
       },
@@ -87,7 +97,8 @@ export function createJobToast({
         pending = null;
         return;
       }
-      const wait = shown ? at + throttleMs - now() : 0;
+      // The available action may change when a workspace disconnects, even if progress stalls.
+      const wait = shown && shown.action === content.action ? at + throttleMs - now() : 0;
       if (wait <= 0) {
         clearTimer();
         show(content);

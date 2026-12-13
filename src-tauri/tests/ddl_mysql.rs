@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use tabler_lib::commands::ddl::{DDL_LOCK_TIMEOUT_SECS, apply_plan};
+use tabler_lib::commands::ddl::{DDL_LOCK_TIMEOUT_SECS, apply_plan, plan_on};
 use tabler_lib::drivers::{CancelSlot, CollectSink, ConnectTarget, DbSession, connect};
 use tabler_lib::sqlgen::Dialect;
 use tabler_lib::sqlgen::ddl::{create_table_sql, plan_ddl};
@@ -240,7 +240,10 @@ async fn steps(session: Arc<dyn DbSession>, prefix: String) {
     );
     let note = column(&meta, "note");
     assert!(!note.nullable);
-    assert_eq!(note.default_expr.as_deref(), Some("n/a"));
+    assert_eq!(
+        note.default_expr.as_deref(),
+        Some(if session.is_mariadb() { "'n/a'" } else { "n/a" })
+    );
     assert_eq!(note.comment.as_deref(), Some("free text"));
 
     // 3. rename a column
@@ -319,18 +322,23 @@ async fn steps(session: Arc<dyn DbSession>, prefix: String) {
     )
     .await;
     let meta = session.table_meta(&items).await.expect("meta");
+    let (bigint_unsigned, signed_int) = if session.is_mariadb() {
+        ("bigint(20) unsigned", "int(11)")
+    } else {
+        ("bigint unsigned", "int")
+    };
     let qty = column(&meta, "qty");
-    assert_eq!(qty.data_type, "bigint unsigned");
+    assert_eq!(qty.data_type, bigint_unsigned);
     assert!(!qty.nullable);
     assert_eq!(qty.default_expr.as_deref(), Some("0"));
     assert_eq!(qty.comment.as_deref(), Some("how many"));
     let id = column(&meta, "id");
-    assert_eq!(id.data_type, "bigint unsigned");
+    assert_eq!(id.data_type, bigint_unsigned);
     assert!(id.is_auto_increment);
     let name = column(&meta, "name");
     assert!(name.nullable);
     assert_eq!(name.collation.as_deref(), Some("utf8mb4_bin"));
-    assert_eq!(column(&meta, "code").data_type, "int");
+    assert_eq!(column(&meta, "code").data_type, signed_int);
     assert_eq!(
         scalar(
             &session,
@@ -431,7 +439,9 @@ async fn steps(session: Arc<dyn DbSession>, prefix: String) {
     assert_eq!(column(&meta, "qty").default_expr.as_deref(), Some("5"));
     let ddl = create_table_sql(Dialect::Mysql, &meta);
     assert!(
-        ddl.contains("`qty` bigint unsigned NOT NULL DEFAULT 5 COMMENT 'how many'"),
+        ddl.contains(&format!(
+            "`qty` {bigint_unsigned} NOT NULL DEFAULT 5 COMMENT 'how many'"
+        )),
         "{ddl}"
     );
     assert!(
@@ -839,8 +849,7 @@ async fn a_grouped_plan_whose_last_clause_fails_leaves_the_table_as_it_was() {
     .await;
 }
 
-/// MySQL refuses a TEXT column in a plain index without a prefix length (1170); the planner says so
-/// before anything is sent, and the prefixed entry is what the server takes.
+/// MySQL requires a prefix, while MariaDB can choose one for a single TEXT column.
 #[tokio::test]
 async fn a_text_column_needs_a_prefix_length_in_an_index() {
     with_prefixed_tables("fx3", &["t"], |session, prefix| async move {
@@ -848,7 +857,7 @@ async fn a_text_column_needs_a_prefix_length_in_an_index() {
         session
             .execute(
                 &format!(
-                    "CREATE TABLE `{}` (id int PRIMARY KEY, body text NULL, name varchar(500) NULL)",
+                    "CREATE TABLE `{}` (id int PRIMARY KEY, body text NULL, name varchar(500) NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
                     table.name
                 ),
                 &[],
@@ -860,17 +869,39 @@ async fn a_text_column_needs_a_prefix_length_in_an_index() {
             table: table.clone(),
             index: idx("fx3_ix", columns, false),
         };
-        // what the server itself says without the length
-        let err = session
-            .execute(
-                &format!("ALTER TABLE `{}` ADD INDEX fx3_raw (body)", table.name),
-                &[],
-            )
-            .await
-            .expect_err("1170");
-        assert!(err.to_string().contains("key length"), "{err}");
+        if session.is_mariadb() {
+            for (name, unique) in [("fx3_raw", false), ("fx3_unique", true)] {
+                let op = DdlOp::AddIndex {
+                    table: table.clone(),
+                    index: idx(name, &["body"], unique),
+                };
+                let plan = plan_on(session.as_ref(), Some(&meta), &[op]).await.expect("MariaDB plan");
+                let result = apply_plan(session.as_ref(), &plan).await;
+                assert!(result.error.is_none(), "{result:?}");
+            }
+            let after = session.table_meta(&table).await.expect("meta after unprefixed indexes");
+            let raw = after.indexes.iter().find(|i| i.name == "fx3_raw").expect("raw index");
+            assert_eq!(raw.method.as_deref(), Some("BTREE"));
+            assert!(raw.columns[0].starts_with("body("), "{raw:?}");
+            let unique = after.indexes.iter().find(|i| i.name == "fx3_unique").expect("unique index");
+            assert!(unique.unique);
+            assert_eq!(unique.method.as_deref(), Some("HASH"));
+            assert_eq!(unique.columns, ["body"]);
+            session.execute(&format!("INSERT INTO `{}` (id,body) VALUES (1,CONCAT(REPEAT('x',900),'a')),(2,CONCAT(REPEAT('x',900),'b'))", table.name), &[])
+                .await.expect("different values with the same prefix");
+            let duplicate = session.execute(&format!("INSERT INTO `{}` (id,body) VALUES (3,CONCAT(REPEAT('x',900),'a'))", table.name), &[])
+                .await.expect_err("duplicate full text");
+            assert!(duplicate.to_string().to_ascii_lowercase().contains("duplicate"), "{duplicate}");
+        } else {
+            let err = session
+                .execute(&format!("ALTER TABLE `{}` ADD INDEX fx3_raw (body)", table.name), &[])
+                .await
+                .expect_err("1170");
+            assert!(err.to_string().contains("key length"), "{err}");
+            assert!(plan_on(session.as_ref(), Some(&meta), &[add(&["body"])]).await.is_err());
+        }
         // the planner refuses it first, naming the column
-        let refused = plan_ddl(Dialect::Mysql, Some(&meta), &[add(&["name", "body"])]);
+        let refused = plan_on(session.as_ref(), Some(&meta), &[add(&["name", "body"])]).await;
         let msg = refused.expect_err("refused").to_string();
         assert!(msg.contains("body") && msg.contains("prefix length"), "{msg}");
         // a varchar needs none; with a length the TEXT column is indexed
@@ -880,6 +911,50 @@ async fn a_text_column_needs_a_prefix_length_in_an_index() {
         assert_eq!(ix.columns, ["name", "body(20)"]);
     })
     .await;
+}
+
+#[tokio::test]
+async fn mariadb_drops_a_composite_primary_key_member_atomically() {
+    with_prefixed_tables("fx3", &["keep", "duplicate", "explicit"], |session, prefix| async move {
+        if !session.is_mariadb() {
+            println!("skipped: MariaDB composite primary key behavior");
+            return;
+        }
+        for (suffix, values) in [("keep", "(1,10,100),(2,20,200)"),
+            ("duplicate", "(1,10,100),(1,20,200)"), ("explicit", "(1,10,100),(1,20,200)")] {
+            let table = TableRef::new(None, &format!("{prefix}_{suffix}"));
+            session.execute(&format!("CREATE TABLE `{}` (id int NOT NULL, a int NOT NULL, b int NOT NULL, PRIMARY KEY (id,a)) ENGINE=InnoDB",table.name), &[])
+                .await.expect("create composite primary key");
+            session.execute(&format!("INSERT INTO `{}` VALUES {values}",table.name),&[]).await.expect("seed rows");
+            let before = session.table_meta(&table).await.expect("original schema");
+            let mut ops = vec![DdlOp::DropColumn { table: table.clone(), name: "a".into() }];
+            if suffix == "explicit" {
+                ops.extend([DdlOp::DropPrimaryKey { table: table.clone() },
+                    DdlOp::AddPrimaryKey { table: table.clone(), columns: vec!["b".into()] }]);
+            }
+            let plan = plan_on(session.as_ref(),Some(&before),&ops).await.expect("MariaDB plan");
+            assert!(plan.transactional);
+            assert_eq!(plan.statements.len(),1);
+            let key = if suffix == "explicit" { "b" } else { "id" };
+            assert!(plan.statements[0].ends_with(&format!("DROP PRIMARY KEY, DROP COLUMN `a`, ADD PRIMARY KEY (`{key}`)")),"{plan:?}");
+            let result = apply_plan(session.as_ref(), &plan).await;
+            let after = session.table_meta(&table).await.expect("final schema");
+            if suffix == "duplicate" {
+                let error = result.error.expect("narrowing the key should fail on duplicate id");
+                assert!(error.message.to_ascii_lowercase().contains("duplicate"),"{error:?}");
+                assert!(result.executed.is_empty());
+                assert_eq!(names(&after),["id","a","b"]);
+                assert_eq!(after.primary_key,["id","a"]);
+                assert_eq!(scalar(&session,&format!("SELECT sum(a) FROM `{}`",table.name)).await,30);
+            } else {
+                assert!(result.error.is_none(),"{result:?}");
+                assert_eq!(names(&after),["id","b"]);
+                assert_eq!(after.primary_key,[key]);
+            }
+            assert_eq!(scalar(&session,&format!("SELECT count(*) FROM `{}`",table.name)).await,2);
+            assert_eq!(scalar(&session,&format!("SELECT sum(b) FROM `{}`",table.name)).await,300);
+        }
+    }).await;
 }
 
 /// Two tables are two statements: a failure in the second leaves the first applied (the plan is
@@ -1063,7 +1138,14 @@ async fn a_grouped_plan_gives_the_schema_of_the_per_op_plan() {
             names(&a),
             ["id", "name", "code", "qty", "note", "ref_id", "stamp"]
         );
-        assert_eq!(column(&a, "name").default_expr.as_deref(), Some("anon"));
+        assert_eq!(
+            column(&a, "name").default_expr.as_deref(),
+            Some(if session.is_mariadb() {
+                "'anon'"
+            } else {
+                "anon"
+            })
+        );
         assert_eq!(a.primary_key, ["id", "qty"]);
     })
     .await;
@@ -1123,8 +1205,12 @@ async fn current_timestamp_takes_the_precision_of_the_column() {
         };
         assert!(extra("d").contains("on update current_timestamp(3)"), "{}", extra("d"));
         assert!(extra("t").contains("on update current_timestamp(6)"), "{}", extra("t"));
-        assert!(extra("plain").contains("on update current_timestamp"), "{}", extra("plain"));
-        assert!(!extra("plain").contains("current_timestamp("), "{}", extra("plain"));
+        let plain = extra("plain");
+        let plain = plain
+            .strip_suffix("()")
+            .or_else(|| plain.strip_suffix("(0)"))
+            .unwrap_or(&plain);
+        assert!(plain.ends_with("on update current_timestamp"), "{plain}");
         assert_eq!(
             column(&meta, "d").default_expr.as_deref().map(str::to_ascii_lowercase),
             Some("current_timestamp(3)".to_string())
@@ -1564,7 +1650,7 @@ async fn grouped_plans_match_the_per_op_plans_on_sequences_the_server_is_picky_a
             let mut old_error = None;
             for op in ops(&per_op, &prefix) {
                 let meta = session.table_meta(&per_op).await.expect("meta");
-                let plan = match plan_ddl(Dialect::Mysql, Some(&meta), &[op]) {
+                let plan = match plan_on(session.as_ref(), Some(&meta), &[op]).await {
                     Ok(plan) => plan,
                     Err(e) => {
                         old_error = Some(format!("plan: {e}"));
@@ -1583,7 +1669,7 @@ async fn grouped_plans_match_the_per_op_plans_on_sequences_the_server_is_picky_a
             }
             // the grouped plan
             let meta = session.table_meta(&grouped).await.expect("meta");
-            let plan = match plan_ddl(Dialect::Mysql, Some(&meta), &ops(&grouped, &prefix)) {
+            let plan = match plan_on(session.as_ref(), Some(&meta), &ops(&grouped, &prefix)).await {
                 Ok(plan) => plan,
                 Err(e) => {
                     failures.push(format!("{label}: plan {e}"));

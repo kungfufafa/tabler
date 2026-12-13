@@ -53,19 +53,55 @@ export const sameTable = (a: TableRef, b: TableRef): boolean =>
 /** `schema.table` (or just `table`) for messages. */
 export const tableLabel = (t: TableRef): string => (t.schema ? `${t.schema}.${t.name}` : t.name);
 
+const sameOrder = <T>(a: readonly T[], b: readonly T[]): boolean =>
+  a.length === b.length && a.every((value, i) => value === b[i]);
+
+/** Catalog column properties that identify the destination or affect its values and writes. */
+const WRITE_COLUMN_FIELDS = [
+  "name",
+  "ordinal",
+  "dataType",
+  "kind",
+  "baseType",
+  "arrayElemType",
+  "nullable",
+  "defaultExpr",
+  "isPk",
+  "pkOrdinal",
+  "isGenerated",
+  "isAutoIncrement",
+  "isUnsigned",
+  "collation",
+  "charMaxLen",
+  "numericPrecision",
+  "numericScale",
+  "extra",
+] as const satisfies readonly (keyof ColumnMeta)[];
+
+function sameMappedColumn(a: ColumnMeta | null, b: ColumnMeta | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (!WRITE_COLUMN_FIELDS.every((field) => (a[field] ?? null) === (b[field] ?? null)))
+    return false;
+  const aValues = a.enumValues ?? null;
+  const bValues = b.enumValues ?? null;
+  return (
+    aValues === bValues || (aValues !== null && bValues !== null && sameOrder(aValues, bValues))
+  );
+}
+
 /**
- * Whether two edit targets write the same columns of the same table under the same key: staged
- * edits keep the target they were made against, and a commit refuses when it moved.
+ * Staged edits keep the original key and the write metadata for each mapped result column.
+ * A metadata refresh can change those properties while keeping the same table and column names.
  */
 export function sameTarget(a: ResultEditTarget, b: ResultEditTarget): boolean {
-  const same = <T>(x: readonly T[], y: readonly T[]) =>
-    x.length === y.length && x.every((v, i) => v === y[i]);
-  const names = (t: ResultEditTarget) => t.columns.map((c) => c?.name ?? null);
   return (
     sameTable(a.table, b.table) &&
-    same(a.meta.primaryKey, b.meta.primaryKey) &&
-    same(a.keyIndexes, b.keyIndexes) &&
-    same(names(a), names(b))
+    a.meta.kind === b.meta.kind &&
+    sameOrder(a.meta.primaryKey, b.meta.primaryKey) &&
+    sameOrder(a.keyIndexes, b.keyIndexes) &&
+    a.columns.length === b.columns.length &&
+    a.columns.every((column, i) => sameMappedColumn(column, b.columns[i] ?? null))
   );
 }
 

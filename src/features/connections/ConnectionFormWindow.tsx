@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { UnsavedChangesDialog } from "@/features/tabs/UnsavedChangesDialog";
 import { useAction } from "@/features/palette/actions";
 import { requestWindowClose, useUnsavedGuard } from "@/hooks/useUnsavedGuard";
-import { PrefsLoader } from "@/features/settings/SettingsPanel";
 import { LockHost } from "@/features/lock/LockHost";
 import { Button } from "@/components/ui/button";
 import { kindOf } from "@/features/drivers/catalog";
+import { useUiText } from "@/lib/i18n/messages";
 import { ipc, type ConnectionProfile, type DatabaseKind } from "@/lib/ipc";
+import { hasUnsaved, useTabsStore } from "@/stores/tabs";
 import type { ParsedConnectionUrl } from "./url";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { HostKeyPromptHost } from "./HostKeyPrompt";
@@ -15,13 +16,21 @@ import { SshPromptHost } from "./SshPrompt";
 
 /** Native child window for the connection form selected in the Welcome provider picker. */
 export function ConnectionFormWindow() {
+  const text = useUiText();
   const [initial, setInitial] = useState<{
     kind: DatabaseKind;
     profile: ConnectionProfile | null;
     prefill: ParsedConnectionUrl | null;
   } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  useUnsavedGuard();
+  const formClose = useRef<(() => void) | null>(null);
+  const handleNativeClose = useCallback(() => {
+    const tabs = useTabsStore.getState();
+    if (!formClose.current || !hasUnsaved() || tabs.closeRequest) return tabs.requestWindowClose();
+    formClose.current();
+    return false;
+  }, []);
+  useUnsavedGuard(handleNativeClose);
 
   const close = useCallback(() => void requestWindowClose(), []);
   useAction("tab.close", close);
@@ -82,14 +91,14 @@ export function ConnectionFormWindow() {
             type="button"
             variant="ghost"
             size="icon-xs"
-            aria-label="Close connection form"
+            aria-label={text("Close connection form")}
             onClick={close}
           >
             ×
           </Button>
         </header>
         <p role="alert" className="text-muted-foreground p-4 text-sm">
-          Could not load this connection form: {loadError}
+          {text("Could not load this connection form.")} {text(loadError)}
         </p>
       </main>
     );
@@ -103,6 +112,7 @@ export function ConnectionFormWindow() {
           initialKind={initial.profile ? null : initial.kind}
           prefill={initial.prefill}
           windowMode
+          windowCloseRequest={formClose}
           onOpenChange={(open) => {
             if (!open)
               void ipc.windows.closeConnectionForm().catch((error: unknown) => {
@@ -110,15 +120,18 @@ export function ConnectionFormWindow() {
               });
           }}
           onSaved={(profile) => saved(profile, false)}
-          onSaveNotice={(profile, notice) =>
-            void ipc.windows.connectionFormResult(profile.id, false, notice).catch(() => undefined)
+          onConnect={(profile, testedPassword) =>
+            testedPassword === undefined
+              ? ipc.windows.connectionFormResult(profile.id, true)
+              : ipc.windows.connectionFormResult(profile.id, true, {
+                  formPassword: testedPassword,
+                  profileRevision: profile.updatedAt,
+                })
           }
-          onConnect={(profile) => ipc.windows.connectionFormResult(profile.id, true)}
           onDirtyChange={reportDirty}
         />
       )}
       <UnsavedChangesDialog />
-      <PrefsLoader />
       <LockHost />
       <HostKeyPromptHost />
       <PasswordPromptHost />

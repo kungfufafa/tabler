@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
+import { CellDraftTabContext, CellDraftTableContext } from "@/features/datagrid/useDraftWork";
 import type { Value } from "@/lib/ipc";
 import { windowsChrome } from "@/lib/platform";
 import type { InspectedCell, InspectedRow, InspectorMode } from "@/stores/inspector";
@@ -29,7 +30,7 @@ export function DetailsView({
   query: string;
   onQuery: (query: string) => void;
   /** Switches the sidebar to Details / Cell View (the search row's options menu). */
-  onMode: (mode: InspectorMode) => void;
+  onMode: (mode: InspectorMode) => boolean;
 }) {
   const row: InspectedRow = cell.row ?? {
     columns: [cell.column],
@@ -39,9 +40,9 @@ export function DetailsView({
   const listRef = useRef<HTMLDivElement>(null);
   const hidden = useMemo(() => new Set(row.hidden ?? []), [row.hidden]);
   const bulk = row.bulk;
-  const rowKey = bulk
-    ? `${cell.source}\u0000bulk\u0000${bulk.id}`
-    : `${cell.source}\u0000${cell.rowIndex}`;
+  const rowKey =
+    row.identity ??
+    (bulk ? `${cell.source}\u0000bulk\u0000${bulk.id}` : `${cell.source}\u0000${cell.rowIndex}`);
   const edit = row.status === "deleted" ? undefined : row.edit;
   const fields = row.columns
     .map((col, i) => ({ col, i }))
@@ -77,20 +78,24 @@ export function DetailsView({
         {fields.length === 0 && (
           <div className="text-muted-foreground px-3 py-2 text-xs">No matches</div>
         )}
-        {fields.map(({ col, i }) => (
-          <FieldBlock
-            key={`${i}\u0000${col.id}`}
-            col={col}
-            value={row.cells[i] ?? NULL}
-            rowKey={rowKey}
-            focused={i === row.focused}
-            hidden={hidden.has(col.id)}
-            changed={row.changed?.has(i) ?? false}
-            mixed={bulk?.mixed.has(i) ?? false}
-            onEdit={edit && col.editable ? (value) => edit(i, value) : undefined}
-            onViewCell={() => onViewCell(i)}
-          />
-        ))}
+        <CellDraftTabContext.Provider value={cell.owner?.tabId ?? null}>
+          <CellDraftTableContext.Provider value={cell.draftTarget ?? null}>
+            {fields.map(({ col, i }) => (
+              <FieldBlock
+                key={`${i}\u0000${col.id}`}
+                col={col}
+                value={row.cells[i] ?? NULL}
+                rowKey={rowKey}
+                focused={i === row.focused}
+                hidden={hidden.has(col.id)}
+                changed={row.changed?.has(i) ?? false}
+                mixed={bulk?.mixed.has(i) ?? false}
+                onEdit={edit && col.editable ? (value) => edit(i, value) : undefined}
+                onViewCell={() => onViewCell(i)}
+              />
+            ))}
+          </CellDraftTableContext.Provider>
+        </CellDraftTabContext.Provider>
       </div>
     </div>
   );

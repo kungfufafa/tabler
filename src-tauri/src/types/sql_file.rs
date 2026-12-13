@@ -31,4 +31,16 @@ pub struct SqlFileHead {
     /// Set when the file was not UTF-8: the encoding it was read as ("Windows-1252", "UTF-16 LE",
     /// "UTF-16 BE"). Saving the buffer writes UTF-8.
     pub encoding: Option<String>,
+    /// Opaque revision of the raw bytes that produced a complete read.
+    #[ts(optional = nullable)]
+    pub revision: Option<String>,
+}
+
+/// An editor's last known revision for a linked SQL file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SqlFileLink {
+    pub path: String,
+    /// Missing when the editor cannot safely replace this file.
+    pub revision: Option<String>,
 }

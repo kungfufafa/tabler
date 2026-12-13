@@ -364,6 +364,10 @@ pub struct DriverDescriptor {
     #[serde(skip)]
     #[ts(skip)]
     pub wire: SqlWire,
+    /// Extra guidance when closing or replacing a session would abandon an editor transaction.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub editor_transaction_hint: Option<&'static str>,
 }
 
 impl DriverDescriptor {
@@ -456,6 +460,7 @@ const BASE: DriverDescriptor = DriverDescriptor {
     core_reuse: &[],
     cargo_feature: None,
     wire: SqlWire::NONE,
+    editor_transaction_hint: None,
 };
 
 static POSTGRES: DriverDescriptor = DriverDescriptor {
@@ -488,6 +493,7 @@ static MYSQL: DriverDescriptor = DriverDescriptor {
     url_schemes: &["mysql", "mariadb"],
     system_schemas: &["information_schema", "mysql", "performance_schema", "sys"],
     read_only: ReadOnlyMode::Server,
+    editor_transaction_hint: Some("If autocommit is disabled, turn it back on afterward."),
     ..BASE
 };
 

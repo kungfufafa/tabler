@@ -33,6 +33,7 @@ use crate::drivers::{
 use crate::error::AppError;
 use crate::secrets::CommandPassword;
 use crate::sqlgen::dialect::spec::ExplainForm;
+use crate::sqlgen::search_path as schema_path;
 use crate::sqlgen::{Dialect, SqlDialect};
 use crate::types::admin::{KillOutcome, KillScope, ProcessRow, UserDetail, UserRef, UserSummary};
 use crate::types::browse::TracedSql;
@@ -57,6 +58,8 @@ pub struct PgSession {
     pool: Pool,
     /// Dedicated SQL-editor client; `None` once the session is closed.
     editor: Mutex<Option<Client>>,
+    /// Holds the SQL dump splitter and this editor to the same string interpretation.
+    dump_string_mode: Option<connect::DumpStringMode>,
     /// Set when the editor's connection task finishes (server closed it, network dropped…).
     editor_lost: Arc<AtomicBool>,
     /// Cancel token of the editor connection, usable while a statement holds the editor.
@@ -109,7 +112,18 @@ impl PgSession {
     /// profile's), and runs that engine's session init on the editor and on each pool
     /// connection.
     async fn open_with(target: ConnectTarget<'_>, pick: PickHooks) -> Result<PgSession, AppError> {
+        Self::open_with_purpose(target, pick, false).await
+    }
+
+    async fn open_with_purpose(
+        target: ConnectTarget<'_>,
+        pick: PickHooks,
+        for_sql_dump: bool,
+    ) -> Result<PgSession, AppError> {
         let profile = target.profile;
+        if for_sql_dump {
+            connect::check_dump_profile_mode(&profile.options)?;
+        }
         let profile_flavor = profile.options.pg_flavor;
         let tls = connect::make_tls(&target)?;
         let profile_config = connect::make_config(&target, pick(profile_flavor).default_database());
@@ -119,6 +133,7 @@ impl PgSession {
             &tls,
             timeout,
             profile.ssl == SslMode::Prefer,
+            for_sql_dump,
         )
         .await?;
         let found = flavor::detect(&connect::server_version(&editor.client).await?);
@@ -140,6 +155,9 @@ impl PgSession {
         hooks.check_init(profile, read_only, &statements)?;
         let init = connect::SessionInit::new(statements, hooks.init_one_by_one());
         init.run(&editor.client).await?;
+        if let Some(mode) = &editor.dump_string_mode {
+            mode.require_standard().await?;
+        }
         let pool_config = connect::pool_config(&profile_config, &editor.config);
         let token = CommandPassword::for_profile(profile, target.password);
         let pool = connect::build_pool(pool_config.clone(), tls.clone(), init, token.clone())?;
@@ -147,6 +165,7 @@ impl PgSession {
             pool,
             editor_token: editor.client.cancel_token(),
             editor: Mutex::new(Some(editor.client)),
+            dump_string_mode: editor.dump_string_mode,
             editor_lost: editor.lost,
             editor_task: editor.task,
             closing: AtomicBool::new(false),
@@ -353,6 +372,20 @@ async fn run_execute_checked(
     })
 }
 
+async fn query_server_info(client: &Client) -> Result<ServerInfo, AppError> {
+    let row = client
+        .query_one(
+            "SELECT version()::text, current_database()::text, current_user::text",
+            &[],
+        )
+        .await?;
+    Ok(ServerInfo {
+        version: row.try_get(0)?,
+        current_database: row.try_get(1)?,
+        current_user: row.try_get(2)?,
+    })
+}
+
 #[async_trait]
 impl DbSession for PgSession {
     fn driver(&self) -> Driver {
@@ -364,18 +397,35 @@ impl DbSession for PgSession {
     }
 
     async fn server_info(&self) -> Result<ServerInfo, AppError> {
+        if self.dump_string_mode.is_some() {
+            // Target verification for a dump describes its writer without starting a second
+            // connection or running the profile's startup commands a second time.
+            let editor = self.editor.lock().await;
+            let client = editor.as_ref().ok_or(AppError::NotConnected)?;
+            return query_server_info(client).await;
+        }
         let client = self.client().await?;
+        query_server_info(&client).await
+    }
+
+    async fn require_sql_dump_string_mode(&self) -> Result<(), AppError> {
+        let editor = self.editor.lock().await;
+        let client = editor.as_ref().ok_or(AppError::NotConnected)?;
+        if self.editor_unusable(client) {
+            return Err(AppError::NotConnected);
+        }
+        if let Some(mode) = &self.dump_string_mode {
+            return mode.require_standard().await;
+        }
+        // A direct Rust caller can run a dump on an existing editor. Read its active
+        // setting once, without extending mode tracking to sessions used for normal queries.
         let row = client
-            .query_one(
-                "SELECT version()::text, current_database()::text, current_user::text",
-                &[],
-            )
+            .query_one("SHOW standard_conforming_strings", &[])
             .await?;
-        Ok(ServerInfo {
-            version: row.try_get(0)?,
-            current_database: row.try_get(1)?,
-            current_user: row.try_get(2)?,
-        })
+        if row.try_get::<_, &str>(0)? != "on" {
+            return Err(AppError::SqlDumpSessionStringMode);
+        }
+        Ok(())
     }
 
     fn flavor(&self) -> Option<Flavor> {
@@ -720,6 +770,11 @@ impl DbSession for PgSession {
         if self.editor_unusable(client) {
             return Err(AppError::NotConnected);
         }
+        if let Some(mode) = &self.dump_string_mode
+            && !sql.trim().eq_ignore_ascii_case("ROLLBACK")
+        {
+            mode.require_standard().await?;
+        }
         let armed = arm_cancel(&cancel, CancelHandle::Postgres(client.cancel_token()))?;
         self.notices.hand_over_earlier(sink);
         // tokio-postgres keeps its type-lookup queries prepared on the connection for good: put
@@ -755,6 +810,15 @@ impl DbSession for PgSession {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = prepared;
         }
+        if self.dump_string_mode.is_some() && result.is_err() {
+            // A statement error can arrive before ReadyForQuery. Synchronize the connection
+            // before another mode check, including when the dump keeps going after an error.
+            // PostgreSQL accepts an empty query even in an aborted transaction.
+            client
+                .batch_execute("")
+                .await
+                .map_err(|_| AppError::NotConnected)?;
+        }
         if let Some(open) = tx_effect(sql, Dialect::Postgres, result.as_ref().err()) {
             self.tx_state.set(Some(open));
         }
@@ -778,20 +842,60 @@ impl DbSession for PgSession {
         cancel: CancelSlot,
     ) -> Result<u64, AppError> {
         let client = self.client().await?;
-        let result = {
-            let _armed = arm_cancel(&cancel, CancelHandle::Postgres(client.cancel_token()))?;
-            self.trace
-                .run_async(
-                    classify_statement(sql, Dialect::Postgres),
-                    trace_sql(Dialect::Postgres, sql, params),
-                    |rows: &u64| TraceCounts::rows(*rows as usize),
-                    self.stream_on(&client, sql, params, sink),
-                )
-                .await
-        };
+        self.stream_traced_on(&client, sql, params, sink, &cancel)
+            .await
+    }
+
+    async fn stream_query_in_namespace(
+        &self,
+        sql: &str,
+        params: &[Value],
+        scope: schema_path::ReplayNamespace<'_>,
+        sink: &mut dyn RowSink,
+        cancel: CancelSlot,
+    ) -> Result<u64, AppError> {
+        let mut client = self.client().await?;
         if cancel_requested(&cancel) {
-            // The pooled connection goes back to the pool: no late cancel may follow it there.
-            settle(&cancel).await;
+            return Err(AppError::Cancelled);
+        }
+        // Scoped exports replay a result. Keep the worker's path and any session side effects
+        // local to this transaction, and leave its editor connection free for other work.
+        let tx = client.transaction().await?;
+        let result = async {
+            match scope {
+                schema_path::ReplayNamespace::Schema(schema) if !schema_path::script_sets_path(sql) => {
+                    let previous: String = tx.query_one(schema_path::SHOW_SEARCH_PATH, &[]).await?.try_get(0)?;
+                    tx.batch_execute(&schema_path::apply_local(schema, &previous)?).await?;
+                    let current: Option<String> = tx.query_one(schema_path::CURRENT_SCHEMA, &[]).await?.try_get(0)?;
+                    if current.as_deref() != Some(schema) {
+                        return Err(AppError::InvalidInput(
+                            "The query's schema is no longer available. Review the result and try again."
+                                .into(),
+                        ));
+                    }
+                }
+                schema_path::ReplayNamespace::SearchPath(saved) => {
+                    tx.batch_execute(&schema_path::apply_exact_local(saved)?).await?;
+                    let current: Option<String> = tx.query_one(schema_path::RESOLVED_REPLAY_PATH, &[]).await?.try_get(0)?;
+                    let current: Option<Vec<String>> = current.and_then(|json| serde_json::from_str(&json).ok());
+                    if current.as_deref() != Some(saved) {
+                        return Err(AppError::InvalidInput(
+                            "The query's search path is no longer available. Review the result and try again."
+                                .into(),
+                        ));
+                    }
+                }
+                schema_path::ReplayNamespace::Schema(_) => {}
+            }
+            self.stream_traced_on(tx.client(), sql, params, sink, &cancel)
+                .await
+        }
+        .await;
+        if let Err(error) = tx.rollback().await {
+            // A worker in an unknown state must not return to the pool.
+            drop(Object::take(client));
+            log::warn!("postgres: could not roll back scoped export: {error}");
+            return result.and(Err(error.into()));
         }
         result
     }
@@ -872,6 +976,33 @@ impl EditorRun {
 }
 
 impl PgSession {
+    /// Holds the stream's cancel slot until the worker is ready for its next statement.
+    async fn stream_traced_on(
+        &self,
+        client: &Client,
+        sql: &str,
+        params: &[Value],
+        sink: &mut dyn RowSink,
+        cancel: &CancelSlot,
+    ) -> Result<u64, AppError> {
+        let result = {
+            let _armed = arm_cancel(cancel, CancelHandle::Postgres(client.cancel_token()))?;
+            self.trace
+                .run_async(
+                    classify_statement(sql, Dialect::Postgres),
+                    trace_sql(Dialect::Postgres, sql, params),
+                    |rows: &u64| TraceCounts::rows(*rows as usize),
+                    self.stream_on(client, sql, params, sink),
+                )
+                .await
+        };
+        if cancel_requested(cancel) {
+            // No late cancel may reach rollback or the next user of this pool connection.
+            settle(cancel).await;
+        }
+        result
+    }
+
     /// Describes and runs one editor statement (the editor is locked and the slot armed).
     ///
     /// Stopping a read at the row cap cancels it on the server, which inside a transaction
@@ -1020,6 +1151,14 @@ pub async fn connect(target: ConnectTarget<'_>) -> Result<Arc<dyn DbSession>, Ap
     Ok(Arc::new(PgSession::open(target).await?))
 }
 
+pub(super) async fn connect_for_sql_dump(
+    target: ConnectTarget<'_>,
+) -> Result<Arc<dyn DbSession>, AppError> {
+    Ok(Arc::new(
+        PgSession::open_with_purpose(target, flavor::hooks, true).await?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
@@ -1153,6 +1292,298 @@ mod tests {
             profile,
             password: Some("pw"),
             host_override: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sql_dump_refuses_a_legacy_startup_mode_before_profile_sql() {
+        crate::testkit::install_crypto();
+        let pg = FakePg::new()
+            .standard_strings("off")
+            .version("PostgreSQL 18.4")
+            .rows(
+                "SHOW standard_conforming_strings",
+                vec![Col::text("standard_conforming_strings")],
+                vec![vec![Cell::text("off")]],
+            )
+            .start()
+            .await;
+        let mut profile = fake_profile(pg.port());
+        profile.options.startup_sql = Some("INSERT INTO startup_marker VALUES (1)".into());
+        assert!(matches!(
+            PgSession::open_with_purpose(target(&profile), flavor::hooks, true).await,
+            Err(AppError::SqlDumpSessionStringMode)
+        ));
+        assert!(pg.queries().is_empty(), "{:?}", pg.queries());
+
+        let ordinary = PgSession::open(target(&profile)).await.unwrap();
+        assert!(
+            pg.queries()
+                .iter()
+                .any(|sql| sql.contains("INSERT INTO startup_marker"))
+        );
+        assert!(matches!(
+            ordinary.require_sql_dump_string_mode().await,
+            Err(AppError::SqlDumpSessionStringMode)
+        ));
+        ordinary.close().await;
+    }
+
+    #[tokio::test]
+    async fn sql_dump_rechecks_mode_after_startup_sql() {
+        crate::testkit::install_crypto();
+        let pg = FakePg::new()
+            .standard_strings("on")
+            .version("PostgreSQL 18.4")
+            .change_standard_strings("CALL change_startup_mode()", "off")
+            .start()
+            .await;
+        let mut profile = fake_profile(pg.port());
+        profile.options.startup_sql = Some("CALL change_startup_mode()".into());
+        assert!(matches!(
+            PgSession::open_with_purpose(target(&profile), flavor::hooks, true).await,
+            Err(AppError::SqlDumpSessionStringMode)
+        ));
+        assert!(
+            pg.queries()
+                .iter()
+                .any(|sql| sql.contains("CALL change_startup_mode()"))
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_dump_keeps_startup_settings_and_stops_before_the_next_sql_after_mode_change() {
+        crate::testkit::install_crypto();
+        let pg = FakePg::new()
+            .standard_strings("on")
+            .version("PostgreSQL 18.4")
+            .change_standard_strings("CALL change_mode()", "off")
+            .start()
+            .await;
+        let mut profile = fake_profile(pg.port());
+        profile.options.startup_sql = Some("SET search_path = import_scope".into());
+        let session = PgSession::open_with_purpose(target(&profile), flavor::hooks, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .server_info()
+                .await
+                .unwrap()
+                .current_database
+                .as_deref(),
+            Some("tabler")
+        );
+        const ORDINARY_SQL: &str = r"INSERT INTO notes VALUES ('C:\folder\')";
+        on_editor(&session, ORDINARY_SQL).await.unwrap();
+        on_editor(&session, "CALL change_mode()").await.unwrap();
+        assert!(matches!(
+            on_editor(&session, "INSERT INTO should_not_run VALUES (1)").await,
+            Err(AppError::SqlDumpSessionStringMode)
+        ));
+        on_editor(&session, "ROLLBACK").await.unwrap();
+        let queries = pg.queries();
+        assert_eq!(pg.startups().len(), 1);
+        assert_eq!(
+            queries
+                .iter()
+                .filter(|sql| sql.contains("SET search_path = import_scope"))
+                .count(),
+            1
+        );
+        assert!(queries.iter().any(|sql| sql == ORDINARY_SQL));
+        assert!(queries.iter().any(|sql| sql == "ROLLBACK"));
+        assert!(!queries.iter().any(|sql| sql.contains("should_not_run")));
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn scoped_query_export_checks_the_schema_and_restores_its_worker() {
+        let sql = "SELECT id FROM customers";
+        let schema = "Inventory, Q4";
+        for current in [schema, "public"] {
+            let pg = FakePg::new()
+                .rows(
+                    schema_path::SHOW_SEARCH_PATH,
+                    vec![Col::text("search_path")],
+                    vec![vec![Cell::text("\"$user\", public")]],
+                )
+                .rows(
+                    schema_path::CURRENT_SCHEMA,
+                    vec![Col::text("current_schema")],
+                    vec![vec![Cell::text(current)]],
+                )
+                .rows(sql, vec![Col::int4("id")], vec![vec![Cell::Int(7)]])
+                .start()
+                .await;
+            let session = PgSession::open(target(&fake_profile(pg.port())))
+                .await
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("customers.csv");
+            let req = serde_json::from_value(serde_json::json!({
+                "exportId": "scope-test",
+                "source": {"kind": "sql", "sql": sql, "schema": schema},
+                "format": {"format": "csv", "delimiter": ",", "header": true, "nullAs": ""},
+                "path": path,
+            }))
+            .unwrap();
+            let result = crate::export::run_export(
+                &session,
+                &req,
+                None,
+                |_| {},
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+
+            let sent = pg.statements();
+            let (worker, _) = sent
+                .iter()
+                .find(|(_, sql)| sql == "START TRANSACTION")
+                .unwrap();
+            assert_ne!(*worker, sent[0].0, "the editor was used for the export");
+            let statements: Vec<_> = sent
+                .iter()
+                .filter(|(pid, _)| pid == worker)
+                .map(|(_, sql)| sql.as_str())
+                .collect();
+            let scoped: Vec<_> = statements
+                .iter()
+                .copied()
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "START TRANSACTION"
+                            | "ROLLBACK"
+                            | schema_path::SHOW_SEARCH_PATH
+                            | schema_path::CURRENT_SCHEMA
+                    ) || s.starts_with("SET LOCAL search_path TO")
+                })
+                .collect();
+            assert_eq!(
+                scoped,
+                [
+                    "START TRANSACTION",
+                    schema_path::SHOW_SEARCH_PATH,
+                    "SET LOCAL search_path TO \"Inventory, Q4\", \"$user\", public",
+                    schema_path::CURRENT_SCHEMA,
+                    "ROLLBACK",
+                ]
+            );
+            if current == schema {
+                let resolve = statements
+                    .iter()
+                    .position(|s| *s == schema_path::CURRENT_SCHEMA)
+                    .unwrap();
+                let query = statements.iter().position(|s| *s == sql).unwrap();
+                let rollback = statements.iter().position(|s| *s == "ROLLBACK").unwrap();
+                assert!(resolve < query && query < rollback, "{statements:?}");
+                assert_eq!(result.unwrap().rows, 1);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "id\n7\n");
+            } else {
+                assert!(!statements.contains(&sql));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("schema is no longer available")
+                );
+                assert!(!path.exists());
+            }
+            session.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn captured_postgres_search_path_is_replayed_without_worker_fallbacks() {
+        let sql = "SELECT 7 AS id";
+        for (saved, current, set, success) in [
+            (
+                vec!["reporting", "fall,back"],
+                r#"["reporting","fall,back"]"#,
+                "SET LOCAL search_path TO \"reporting\", \"fall,back\"",
+                true,
+            ),
+            (
+                vec!["reporting", "fall,back"],
+                r#"["reporting"]"#,
+                "SET LOCAL search_path TO \"reporting\", \"fall,back\"",
+                false,
+            ),
+            (vec![], "[]", "SET LOCAL search_path TO ''", true),
+        ] {
+            let pg = FakePg::new()
+                .rows(
+                    schema_path::RESOLVED_REPLAY_PATH,
+                    vec![Col::text("path")],
+                    vec![vec![Cell::text(current)]],
+                )
+                .rows(sql, vec![Col::int4("id")], vec![vec![Cell::Int(7)]])
+                .start()
+                .await;
+            let session = PgSession::open(target(&fake_profile(pg.port())))
+                .await
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("result.csv");
+            let req = serde_json::from_value(serde_json::json!({
+                "exportId": "script-path-test",
+                "source": {"kind": "sql", "sql": sql, "searchPath": saved},
+                "format": {"format": "csv", "delimiter": ",", "header": true, "nullAs": ""},
+                "path": path,
+            }))
+            .unwrap();
+            let result = crate::export::run_export(
+                &session,
+                &req,
+                None,
+                |_| {},
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+
+            let sent = pg.statements();
+            let (worker, _) = sent
+                .iter()
+                .find(|(_, sql)| sql == "START TRANSACTION")
+                .unwrap();
+            assert_ne!(*worker, sent[0].0);
+            let statements: Vec<_> = sent
+                .iter()
+                .filter(|(pid, _)| pid == worker)
+                .map(|(_, sql)| sql.as_str())
+                .collect();
+            let set_at = statements.iter().position(|s| *s == set).unwrap();
+            let verify_at = statements
+                .iter()
+                .position(|s| *s == schema_path::RESOLVED_REPLAY_PATH)
+                .unwrap();
+            let rollback_at = statements.iter().position(|s| *s == "ROLLBACK").unwrap();
+            assert!(
+                set_at < verify_at && verify_at < rollback_at,
+                "{statements:?}"
+            );
+            assert!(!statements.contains(&schema_path::SHOW_SEARCH_PATH));
+            if success {
+                let read_at = statements.iter().position(|s| *s == sql).unwrap();
+                assert!(
+                    verify_at < read_at && read_at < rollback_at,
+                    "{statements:?}"
+                );
+                assert_eq!(result.unwrap().rows, 1);
+                assert_eq!(std::fs::read_to_string(path).unwrap(), "id\n7\n");
+            } else {
+                assert!(!statements.contains(&sql));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("search path is no longer available")
+                );
+                assert!(!path.exists());
+            }
+            session.close().await;
         }
     }
 

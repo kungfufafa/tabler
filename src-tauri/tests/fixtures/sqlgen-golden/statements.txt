@@ -238,7 +238,7 @@
   sqlite: write, side effect no, cancel-safe no, single yes, tx same/same/same
 "ANALYZE users"
   postgres: write, side effect no, cancel-safe no, single yes, tx same/same/same
-  mysql: write, side effect no, cancel-safe no, single yes, tx closed/closed/same
+  mysql: write, side effect no, cancel-safe no, single yes, tx same/same/same
   sqlite: write, side effect no, cancel-safe no, single yes, tx same/same/same
 ""
   postgres: write, side effect no, cancel-safe no, single yes, tx same/same/same

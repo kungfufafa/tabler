@@ -20,22 +20,40 @@ interface Anchor {
 
 /** Per tab, the latest run and the latest explain (the only submissions the UI shows). */
 const anchors = new Map<string, Partial<Record<SubmissionKind, Anchor>>>();
+const pending = new Map<string, Pick<Anchor, "changes">>();
 const versions = new Map<string, number>();
 const listeners = new Map<string, Set<() => void>>();
 
-/** Starts tracking edits for a submission made against the tab's current document. */
-export function anchorSubmission(tabId: string, kind: SubmissionKind, id: string): void {
-  anchors.set(tabId, { ...anchors.get(tabId), [kind]: { id, changes: null } });
+/** Starts tracking edits for a submission and includes any edits made while preparing it. */
+export function anchorSubmission(
+  tabId: string,
+  kind: SubmissionKind,
+  id: string,
+  changes: ChangeDesc | null = null,
+): void {
+  anchors.set(tabId, { ...anchors.get(tabId), [kind]: { id, changes } });
+}
+
+/** Tracks edits during preparation without replacing the anchors of the results still shown. */
+export function trackSubmission(tabId: string) {
+  const tracked: Pick<Anchor, "changes"> = { changes: null };
+  pending.set(tabId, tracked);
+  return {
+    submit: (kind: SubmissionKind, id: string) => {
+      if (pending.get(tabId) === tracked) anchorSubmission(tabId, kind, id, tracked.changes);
+    },
+    release: () => {
+      if (pending.get(tabId) === tracked) pending.delete(tabId);
+    },
+  };
 }
 
 /** Called for every document change of the tab (view updates and off-screen transactions). */
 export function recordDocChanges(tabId: string, changes: ChangeDesc): void {
   if (changes.empty) return;
   const tracked = anchors.get(tabId);
-  if (tracked) {
-    for (const a of Object.values(tracked)) {
-      if (a) a.changes = a.changes ? a.changes.composeDesc(changes) : changes;
-    }
+  for (const anchor of [tracked?.run, tracked?.plan, pending.get(tabId)]) {
+    if (anchor) anchor.changes = anchor.changes?.composeDesc(changes) ?? changes;
   }
   versions.set(tabId, (versions.get(tabId) ?? 0) + 1);
   listeners.get(tabId)?.forEach((l) => l());
@@ -43,6 +61,7 @@ export function recordDocChanges(tabId: string, changes: ChangeDesc): void {
 
 export function dropAnchors(tabId: string): void {
   anchors.delete(tabId);
+  pending.delete(tabId);
   versions.delete(tabId);
 }
 

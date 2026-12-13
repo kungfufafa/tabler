@@ -1,5 +1,7 @@
+import { EditorView } from "@codemirror/view";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -14,6 +16,8 @@ import { useConnectionsStore } from "@/stores/connections";
 import { resetPrefsForTests } from "@/stores/prefs";
 import { useTabsStore, type Tab } from "@/stores/tabs";
 import { useColumnSelectionStore } from "./columnSelection";
+import type { IndexRow } from "./model";
+import { IndexesSection } from "./OtherSections";
 import { OrderedPicker, type PrefixLengths } from "./parts";
 import { useStructureStore } from "./store";
 import { StructureTab } from "./StructureTab";
@@ -183,6 +187,33 @@ describe("double-click a blank row (columns, indexes, triggers)", () => {
     expect(useStructureStore.getState().byTab).toEqual({});
   });
 });
+
+it.each(["Enter", "double-click"] as const)(
+  "returns to the unchanged trigger row after opening with %s and cancelling",
+  async (opening) => {
+    const { ops } = await setup("p-local-pg", { schema: "public", name: "posts" });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Triggers" }));
+    const row = screen.getByRole("row", { name: /posts_set_updated_at/ });
+    act(() => row.focus());
+
+    if (opening === "Enter") await user.keyboard("{Enter}");
+    else fireEvent.doubleClick(row);
+    const editor = await screen.findByRole("dialog", { name: "Edit Trigger" });
+    const view = EditorView.findFromDOM(editor.querySelector<HTMLElement>(".cm-editor")!);
+    expect(view?.state.doc.toString()).toBe(
+      "CREATE TRIGGER posts_set_updated_at BEFORE UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION set_updated_at()",
+    );
+    await user.click(within(editor).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() => expect(editor).not.toBeInTheDocument());
+    await waitFor(() => expect(document.activeElement).toBe(row));
+
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("dialog", { name: "Edit Trigger" })).toBeInTheDocument();
+    expect(ops()).toEqual([]);
+  },
+);
 
 describe("Delete on selected columns", () => {
   it("clicking a column selects and focuses its row: Delete drops it with no focus call", async () => {
@@ -357,6 +388,50 @@ describe("prefix lengths of MySQL index columns", () => {
     required: (c) => /text|blob/.test(TYPES[c] ?? ""),
   };
 
+  it("lets MariaDB choose a default for one TEXT column in the current index draft", () => {
+    const row: IndexRow = {
+      key: "new-index",
+      name: "body_index",
+      columns: [],
+      include: [],
+      unique: false,
+      primary: false,
+      method: null,
+      predicate: null,
+      definition: null,
+      comment: null,
+      status: "added",
+      opIndex: 0,
+      addAt: null,
+      original: null,
+    };
+    render(
+      <TooltipProvider>
+        <IndexesSection
+          rows={[row]}
+          dialect="mysql"
+          mariadb
+          editable
+          columns={["body", "name"]}
+          columnTypes={new Map(Object.entries(TYPES))}
+          onAdd={vi.fn()}
+          onEdit={vi.fn()}
+          onDrop={vi.fn()}
+          onRestore={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "body_index columns" }));
+    fireEvent.click(screen.getByRole("button", { name: "body" }));
+    expect(screen.getByLabelText("body prefix length")).toHaveAttribute(
+      "title",
+      "Index prefix: the first N characters (empty: server default)",
+    );
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "name" }));
+    expect(screen.getByRole("status")).toHaveTextContent("type a length");
+  });
+
   it("typing a length on a varchar chip makes `name(10)`, clearing it makes `name` again", () => {
     const seen = vi.fn();
     render(<Harness options={["name", "qty"]} lengths={LENGTHS} onValue={seen} />);
@@ -434,6 +509,7 @@ describe("prefix lengths of MySQL index columns", () => {
 
   it("MySQL structure: the index grid offers lengths; a TEXT column without one blocks Apply, with one it applies as name(10)", async () => {
     const { ops } = await setup("p-shop-mysql", MY_USERS);
+    const apply = vi.spyOn(ipc.workspace, "apply");
     // email is TEXT in the mock's users table: + Index starts on it
     fireEvent.click(screen.getAllByRole("button", { name: "Index" })[0]!);
     await waitFor(() => expect(ops().map((o) => o.op)).toEqual(["addIndex"]));
@@ -449,8 +525,11 @@ describe("prefix lengths of MySQL index columns", () => {
     await act(() => actions.run("grid.preview"));
     const sheet = await screen.findByRole("dialog", { name: "Preview Changes" });
     expect(await within(sheet).findByText(/MySQL needs a prefix length/)).toBeInTheDocument();
-    fireEvent.click(within(sheet).getByRole("button", { name: /^Commit/ }));
-    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(within(sheet).getByRole("button", { name: /^Commit/ })).toBeDisabled();
+    await act(async () => {
+      fireEvent.keyDown(sheet, { key: "Enter", ctrlKey: true });
+    });
+    expect(apply).not.toHaveBeenCalled();
     expect(ops()).toHaveLength(1);
     fireEvent.click(within(sheet).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -471,6 +550,7 @@ describe("prefix lengths of MySQL index columns", () => {
     await waitFor(() => expect(section).toHaveTextContent("`email`(10)"));
     fireEvent.click(within(preview).getByRole("button", { name: /^Commit/ }));
     await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(apply).toHaveBeenCalledOnce();
     expect(ops()).toEqual([]);
   });
 });
@@ -582,7 +662,67 @@ describe("the last apply failed with nothing applied", () => {
     expect(screen.queryByText(/All changes were reverted/)).toBeNull();
   });
 
-  it("MySQL: a plan that stopped partway still says so, not that it was reverted", async () => {
+  it.each(["Discard and Refresh", "workspace discard"] as const)(
+    "MySQL: holds structure edits while %s recovers a partial apply",
+    async (method) => {
+      const { ops } = await setup("p-shop-mysql", MY_USERS);
+      type(cell("c:nickname:name"), "nick");
+      type(cell("c:bio:dataType"), "nosuchtype");
+      await act(() => actions.run("grid.preview"));
+      const sheet = await screen.findByRole("dialog", { name: "Preview Changes" });
+      await within(sheet).findByRole("region", { name: /^Structure / });
+      await waitFor(() => expect(sheet.textContent).toMatch(/RENAME COLUMN/));
+      fireEvent.click(within(sheet).getByRole("button", { name: /^Commit/ }));
+      await screen.findByText("Applied changes stay committed. Remaining changes stay pending.");
+      fireEvent.click(within(sheet).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(screen.getByText(/The last apply stopped partway/)).toBeInTheDocument();
+      expect(screen.queryByText(/All changes were reverted/)).toBeNull();
+      expect(ops()).toHaveLength(2);
+
+      let finishReload!: () => void;
+      const pending = new Promise<void>((resolve) => (finishReload = resolve));
+      const read = ipc.schema.table;
+      const reload = vi.spyOn(ipc.schema, "table").mockImplementation(async (...args) => {
+        if (args[2] === true) await pending;
+        return read(...args);
+      });
+      const discard = screen.getByRole("button", { name: "Discard and Refresh" });
+      if (method === "Discard and Refresh") fireEvent.click(discard);
+      else await act(() => actions.run("grid.discard"));
+
+      try {
+        await waitFor(() =>
+          expect(reload).toHaveBeenCalledWith(expect.any(String), MY_USERS, true),
+        );
+        expect(discard).toBeDisabled();
+        expect(cell("c:bio:name")).toHaveAttribute("readonly");
+        expect(ops()).toHaveLength(2);
+        expect(toast.message).not.toHaveBeenCalledWith("Discarded 2 changes");
+        await act(() => actions.run("grid.preview"));
+        expect(screen.queryByRole("dialog", { name: "Preview Changes" })).toBeNull();
+        fireEvent.click(discard);
+        expect(reload.mock.calls.filter(([, , fresh]) => fresh === true)).toHaveLength(1);
+
+        await act(async () => finishReload());
+        await waitFor(() =>
+          expect(screen.queryByText(/The last apply stopped partway/)).toBeNull(),
+        );
+        expect(ops()).toHaveLength(0);
+        if (method === "workspace discard")
+          expect(toast.message).toHaveBeenCalledWith("Discarded 2 changes");
+        expect(cell("c:bio:name")).not.toHaveAttribute("readonly");
+        type(cell("c:bio:name"), "profile_text");
+        expect(ops()).toEqual([
+          expect.objectContaining({ op: "renameColumn", newName: "profile_text" }),
+        ]);
+      } finally {
+        await act(async () => finishReload());
+      }
+    },
+  );
+
+  it("MySQL: keeps partial recovery retryable when metadata cannot be refreshed", async () => {
     const { ops } = await setup("p-shop-mysql", MY_USERS);
     type(cell("c:nickname:name"), "nick");
     type(cell("c:bio:dataType"), "nosuchtype");
@@ -591,12 +731,35 @@ describe("the last apply failed with nothing applied", () => {
     await within(sheet).findByRole("region", { name: /^Structure / });
     await waitFor(() => expect(sheet.textContent).toMatch(/RENAME COLUMN/));
     fireEvent.click(within(sheet).getByRole("button", { name: /^Commit/ }));
-    await screen.findByText(/Changes before it stay committed/);
+    await screen.findByText("Applied changes stay committed. Remaining changes stay pending.");
     fireEvent.click(within(sheet).getByRole("button", { name: "Cancel" }));
+    const recover = await screen.findByRole("button", { name: "Discard and Refresh" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(screen.getByText(/The last apply stopped partway/)).toBeInTheDocument();
-    expect(screen.queryByText(/All changes were reverted/)).toBeNull();
+
+    const reload = vi.spyOn(ipc.schema, "table").mockRejectedValue(new Error("network lost"));
+    await act(() => actions.run("grid.discard"));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Could not refresh the table structure", {
+        description: "network lost",
+      }),
+    );
+    expect(recover).toBeEnabled();
+    expect(toast.message).not.toHaveBeenCalledWith("Discarded 2 changes");
+    expect(screen.getByText(/The last apply stopped partway/)).toBeVisible();
+    expect(cell("c:bio:name")).toHaveAttribute("readonly");
     expect(ops()).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("Could not load the table");
+    const retry = screen.getByRole("button", { name: "Discard and Refresh" });
+    expect(ops()).toHaveLength(2);
+
+    reload.mockRestore();
+    fireEvent.click(retry);
+    await waitFor(() => expect(cell("c:nick:name").value).toBe("nick"));
+    expect(screen.queryByText(/The last apply stopped partway/)).toBeNull();
+    expect(ops()).toHaveLength(0);
+    expect(cell("c:bio:name")).not.toHaveAttribute("readonly");
   });
 
   it("PostgreSQL: a failed apply is reverted as well, and the note stays after the sheet closes", async () => {

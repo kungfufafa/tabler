@@ -26,6 +26,7 @@ pub mod objects;
 // Builders of the extension dialects, reached through `sql`.
 pub mod portable;
 pub mod quote;
+pub mod search_path;
 pub mod security;
 pub mod select;
 pub mod split;
@@ -36,3 +37,14 @@ pub mod transfer;
 pub use dialect::SqlDialect;
 pub use quote::Dialect;
 pub use select::BuiltSql;
+
+/// SQLite's implicit rowid can only be addressed under a name the source does not declare.
+pub(crate) fn sqlite_rowid_alias(
+    columns: &[crate::types::schema::ColumnMeta],
+) -> Option<&'static str> {
+    ["rowid", "_rowid_", "oid"].into_iter().find(|alias| {
+        !columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(alias))
+    })
+}

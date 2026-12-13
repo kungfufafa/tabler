@@ -22,6 +22,7 @@ use crate::sqlgen::quote::MysqlLiteralMode;
 use crate::types::admin::{
     AdminDdl, KillScope, ObjectPrivileges, ResourceLimits, RoleAttributes, UserChange, UserState,
 };
+use crate::types::value::Value;
 
 /// Stands in for a password in `AdminStatement::display`.
 pub const PASSWORD_MASK: &str = "'********'";
@@ -127,6 +128,22 @@ pub const PG_DATABASE_PRIVILEGES: &[&str] = &["CONNECT", "CREATE", "TEMPORARY"];
 pub const PG_SCHEMA_PRIVILEGES: &[&str] = &["USAGE", "CREATE"];
 pub const PG_TABLE_PRIVILEGES: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgPrivilegeScope {
+    Database,
+    Schema,
+    TablesInSchema,
+}
+
+/// The direct ACL changes expected from one grouped PostgreSQL GRANT or REVOKE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgPrivilegeCheck {
+    pub scope: PgPrivilegeScope,
+    pub object: String,
+    pub privileges: Vec<String>,
+    pub granted: bool,
+}
+
 /// One statement of an admin plan: `sql` runs, `display` is shown (passwords masked).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminStatement {
@@ -134,6 +151,8 @@ pub struct AdminStatement {
     pub display: String,
     /// The password literal `sql` contains, as written there (to mask it in server messages).
     pub secret: Option<String>,
+    /// The ACLs that PostgreSQL must have changed before this statement can be committed.
+    pub pg_privilege_check: Option<PgPrivilegeCheck>,
 }
 
 impl AdminStatement {
@@ -142,6 +161,7 @@ impl AdminStatement {
             display: sql.clone(),
             sql,
             secret: None,
+            pg_privilege_check: None,
         }
     }
 
@@ -151,6 +171,7 @@ impl AdminStatement {
             sql: format!("{head}{secret_literal}{tail}"),
             display: format!("{head}{PASSWORD_MASK}{tail}"),
             secret: Some(secret_literal.to_string()),
+            pg_privilege_check: None,
         }
     }
 }
@@ -518,22 +539,45 @@ pub const MYSQL_LIST_USERS: &str =
 /// Attributes of the role `$1`.
 pub const PG_ROLE_ATTRIBUTES: &str = "SELECT rolsuper::text, rolcreatedb::text, \
      rolcreaterole::text, rolcanlogin::text, rolreplication::text, rolinherit::text, \
-     rolconnlimit::text, rolvaliduntil::text FROM pg_roles WHERE rolname::text = $1::text";
+     rolconnlimit::text, rolvaliduntil::text, oid::text \
+     FROM pg_catalog.pg_roles WHERE rolname::text = $1::text";
 
-/// Privileges granted directly to role `$1` on each database: (database, privilege).
+/// Whether the server has the object-address function introduced in PostgreSQL 9.5.
+pub const PG_ROLE_LOCK_AVAILABLE: &str =
+    "SELECT pg_catalog.current_setting('server_version_num')::int >= 90500";
+
+pub const PG_ROLE_MATCH: &str = "SELECT 1 FROM pg_catalog.pg_roles \
+     WHERE rolname::text = $1::text AND oid::text = $2::text";
+
+/// Holds a lock on the resolved role until the current transaction ends. DROP ROLE takes a
+/// conflicting lock, so a concurrent drop cannot replace the role between the check and Apply.
+pub const PG_LOCK_ROLE: &str = "SELECT 1 FROM pg_catalog.pg_roles r \
+     CROSS JOIN LATERAL pg_catalog.pg_get_object_address(\
+         'role', ARRAY[r.rolname::text], ARRAY[]::text[]\
+     ) AS locked \
+     WHERE r.rolname::text = $1::text AND r.oid::text = $2::text AND locked.objid = r.oid";
+
+pub const PG_ROLE_REMOVED: &str = "SELECT 1 WHERE NOT EXISTS (\
+     SELECT 1 FROM pg_catalog.pg_roles WHERE oid::text = $1::text\
+     )";
+
+/// Privileges granted directly to the role on each database: (database, privilege).
+/// `$1` is its name, `$2` its loaded OID when available.
 pub const PG_DATABASE_GRANTS: &str = "SELECT d.datname::text, a.privilege_type::text \
      FROM pg_database d, aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a \
-     WHERE a.grantee = (SELECT oid FROM pg_roles WHERE rolname::text = $1::text) \
+     WHERE a.grantee = (SELECT oid FROM pg_catalog.pg_roles \
+         WHERE oid::text = $2::text OR ($2::text IS NULL AND rolname::text = $1::text)) \
      AND NOT d.datistemplate ORDER BY 1, 2";
 
-/// Privileges granted directly to role `$1` on each schema of the current database.
+/// Privileges granted directly to the role on each schema of the current database.
 pub const PG_SCHEMA_GRANTS: &str = "SELECT n.nspname::text, a.privilege_type::text \
      FROM pg_namespace n, aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) a \
-     WHERE a.grantee = (SELECT oid FROM pg_roles WHERE rolname::text = $1::text) \
+     WHERE a.grantee = (SELECT oid FROM pg_catalog.pg_roles \
+         WHERE oid::text = $2::text OR ($2::text IS NULL AND rolname::text = $1::text)) \
      AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' ORDER BY 1, 2";
 
 /// Per schema and table privilege: how many relations there are and on how many of them role
-/// `$1` holds the privilege directly. Columns: schema, privilege, total, granted.
+/// holds the privilege directly. Columns: schema, privilege, total, granted.
 pub const PG_TABLE_GRANTS: &str = "SELECT n.nspname::text, p.priv, count(*)::text, \
      (count(*) FILTER (WHERE EXISTS (SELECT 1 \
          FROM aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) a \
@@ -541,9 +585,53 @@ pub const PG_TABLE_GRANTS: &str = "SELECT n.nspname::text, p.priv, count(*)::tex
      FROM pg_namespace n \
      JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
      CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) AS p(priv) \
-     CROSS JOIN (SELECT oid FROM pg_roles WHERE rolname::text = $1::text) r \
+     CROSS JOIN (SELECT oid FROM pg_catalog.pg_roles \
+         WHERE oid::text = $2::text OR ($2::text IS NULL AND rolname::text = $1::text)) r \
      WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' \
      GROUP BY n.nspname, p.priv ORDER BY 1, 2";
+
+/// A one-row postcondition for the exact privilege group that was just submitted. PostgreSQL
+/// can complete a GRANT or REVOKE with a warning and update only the ACLs its caller controls.
+pub fn pg_privilege_postcondition(
+    check: &PgPrivilegeCheck,
+    role: &str,
+    oid: Option<&str>,
+) -> (String, Vec<Value>) {
+    let acl = match check.scope {
+        PgPrivilegeScope::Database => PG_DATABASE_GRANTS,
+        PgPrivilegeScope::Schema => PG_SCHEMA_GRANTS,
+        PgPrivilegeScope::TablesInSchema => PG_TABLE_GRANTS,
+    };
+    let mismatch = if check.scope == PgPrivilegeScope::TablesInSchema {
+        // An empty schema has no tables with a failing ACL condition.
+        format!(
+            "EXISTS (SELECT 1 FROM ({acl}) AS actual(\
+                 object_name, privilege_name, total_count, granted_count) \
+             WHERE actual.object_name = $3::text \
+               AND actual.privilege_name = expected.privilege_name \
+               AND actual.granted_count::bigint <> \
+                   CASE WHEN $5::bool THEN actual.total_count::bigint ELSE 0 END)"
+        )
+    } else {
+        format!(
+            "EXISTS (SELECT 1 FROM ({acl}) AS actual(object_name, privilege_name) \
+             WHERE actual.object_name = $3::text \
+               AND actual.privilege_name = expected.privilege_name) <> $5::bool"
+        )
+    };
+    let sql = format!(
+        "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.unnest($4::text[]) AS expected(privilege_name) \
+         WHERE {mismatch})"
+    );
+    let params = vec![
+        Value::Text(role.into()),
+        oid.map_or(Value::Null, |oid| Value::Text(oid.into())),
+        Value::Text(check.object.clone()),
+        Value::Array(check.privileges.iter().cloned().map(Value::Text).collect()),
+        Value::Bool(check.granted),
+    ];
+    (sql, params)
+}
 
 /// Schemas of the current database (for the Database Privileges tab).
 pub const PG_SCHEMAS: &str = "SELECT nspname::text FROM pg_namespace \
@@ -634,6 +722,32 @@ fn ordered<'a>(set: &BTreeSet<&'a str>, order: &[&'a str]) -> Vec<&'a str> {
     order.iter().copied().filter(|p| set.contains(p)).collect()
 }
 
+fn privilege_statement(
+    privileges: &[&str],
+    on: &str,
+    grantee: &str,
+    granted: bool,
+    pg_target: Option<(PgPrivilegeScope, &str)>,
+) -> AdminStatement {
+    let list = privileges.join(", ");
+    let sql = if granted {
+        format!("GRANT {list} ON {on} TO {grantee}")
+    } else {
+        format!("REVOKE {list} ON {on} FROM {grantee}")
+    };
+    let mut statement = AdminStatement::plain(sql);
+    statement.pg_privilege_check = pg_target.map(|(scope, object)| PgPrivilegeCheck {
+        scope,
+        object: object.into(),
+        privileges: privileges
+            .iter()
+            .map(|privilege| (*privilege).into())
+            .collect(),
+        granted,
+    });
+    statement
+}
+
 /// GRANT / REVOKE of one object: `on` is the SQL after `ON` (`*.*`, `DATABASE "d"`…).
 fn grant_revoke(
     out: &mut Vec<AdminStatement>,
@@ -642,20 +756,27 @@ fn grant_revoke(
     order: &[&str],
     on: &str,
     grantee: &str,
+    pg_target: Option<(PgPrivilegeScope, &str)>,
 ) {
     let added: BTreeSet<&str> = after.difference(before).copied().collect();
     let removed: BTreeSet<&str> = before.difference(after).copied().collect();
     if !added.is_empty() {
-        out.push(AdminStatement::plain(format!(
-            "GRANT {} ON {on} TO {grantee}",
-            ordered(&added, order).join(", ")
-        )));
+        out.push(privilege_statement(
+            &ordered(&added, order),
+            on,
+            grantee,
+            true,
+            pg_target,
+        ));
     }
     if !removed.is_empty() {
-        out.push(AdminStatement::plain(format!(
-            "REVOKE {} ON {on} FROM {grantee}",
-            ordered(&removed, order).join(", ")
-        )));
+        out.push(privilege_statement(
+            &ordered(&removed, order),
+            on,
+            grantee,
+            false,
+            pg_target,
+        ));
     }
 }
 
@@ -762,6 +883,7 @@ fn mysql_user_statements(
         &order,
         "*.*",
         &account,
+        None,
     );
     let db_order: Vec<&str> = MYSQL_DB_PRIVILEGES.iter().map(|(p, _)| *p).collect();
     for db in objects(&[&base.database_privileges, &edited.database_privileges]) {
@@ -780,6 +902,7 @@ fn mysql_user_statements(
             &db_order,
             &format!("{}.*", Dialect::Mysql.quote_ident(&pattern)),
             &account,
+            None,
         );
     }
     Ok(out)
@@ -949,6 +1072,7 @@ fn pg_privilege_statements(
             PG_DATABASE_PRIVILEGES,
             &format!("DATABASE {}", q(db)),
             role,
+            Some((PgPrivilegeScope::Database, db)),
         );
     }
     for schema in objects(&[&base.schema_privileges, &edited.schema_privileges]) {
@@ -960,6 +1084,7 @@ fn pg_privilege_statements(
             PG_SCHEMA_PRIVILEGES,
             &format!("SCHEMA {}", q(schema)),
             role,
+            Some((PgPrivilegeScope::Schema, schema)),
         );
     }
     let table_lists = [
@@ -983,17 +1108,24 @@ fn pg_privilege_statements(
             .filter(|p| !all_after.contains(p) && !some_after.contains(p))
             .collect();
         let on = format!("ALL TABLES IN SCHEMA {}", q(schema));
+        let pg_target = Some((PgPrivilegeScope::TablesInSchema, schema));
         if !grant.is_empty() {
-            out.push(AdminStatement::plain(format!(
-                "GRANT {} ON {on} TO {role}",
-                ordered(&grant, PG_TABLE_PRIVILEGES).join(", ")
-            )));
+            out.push(privilege_statement(
+                &ordered(&grant, PG_TABLE_PRIVILEGES),
+                &on,
+                role,
+                true,
+                pg_target,
+            ));
         }
         if !revoke.is_empty() {
-            out.push(AdminStatement::plain(format!(
-                "REVOKE {} ON {on} FROM {role}",
-                ordered(&revoke, PG_TABLE_PRIVILEGES).join(", ")
-            )));
+            out.push(privilege_statement(
+                &ordered(&revoke, PG_TABLE_PRIVILEGES),
+                &on,
+                role,
+                false,
+                pg_target,
+            ));
         }
     }
     Ok(())
@@ -1571,6 +1703,66 @@ mod tests {
         assert_eq!(
             display(&out)[2],
             r#"ALTER ROLE "app2" WITH PASSWORD '********'"#
+        );
+        let checks = out
+            .iter()
+            .filter_map(|statement| statement.pg_privilege_check.as_ref())
+            .map(|check| {
+                (
+                    check.scope,
+                    check.object.as_str(),
+                    check
+                        .privileges
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    check.granted,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            checks,
+            [
+                (PgPrivilegeScope::Database, "hr", vec!["CONNECT"], true),
+                (PgPrivilegeScope::Database, "shop", vec!["CREATE"], false),
+                (PgPrivilegeScope::Schema, "public", vec!["CREATE"], false),
+                (
+                    PgPrivilegeScope::TablesInSchema,
+                    "public",
+                    vec!["UPDATE", "DELETE"],
+                    true
+                ),
+                (
+                    PgPrivilegeScope::TablesInSchema,
+                    "public",
+                    vec!["SELECT"],
+                    false
+                ),
+                (
+                    PgPrivilegeScope::TablesInSchema,
+                    "sales",
+                    vec!["SELECT"],
+                    false
+                ),
+            ]
+        );
+        let check = out[6].pg_privilege_check.as_ref().unwrap();
+        let (query, params) = pg_privilege_postcondition(check, "app2", Some("42"));
+        assert!(query.contains(PG_TABLE_GRANTS));
+        assert!(query.contains("actual.object_name = $3::text"));
+        assert!(query.contains("pg_catalog.unnest($4::text[])"));
+        assert_eq!(
+            params,
+            vec![
+                Value::Text("app2".into()),
+                Value::Text("42".into()),
+                Value::Text("public".into()),
+                Value::Array(vec![
+                    Value::Text("UPDATE".into()),
+                    Value::Text("DELETE".into())
+                ]),
+                Value::Bool(true),
+            ]
         );
         let drop = UserChange {
             original: Some(pg_role("old", RoleAttributes::default())),

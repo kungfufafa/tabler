@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { usePaletteStore } from "@/features/palette/store";
 import { ipc, type ConnectionProfile } from "@/lib/ipc";
 import { SEED_PROFILES } from "@/lib/ipc/mock/fixtures";
 import { mockProfiles } from "@/lib/ipc/mock/handlers";
@@ -32,19 +33,24 @@ const ASK: ConnectionProfile = {
   options: { ...SEED_PROFILES[0]!.options, passwordMode: "ask" },
 };
 
-function renderConnect({ withHost = true } = {}) {
+function renderConnectionHook<T>(
+  useHook: () => T,
+  cached: ConnectionProfile[] | null = [...SEED_PROFILES, ASK],
+) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  qc.setQueryData(profileKeys.all, [...SEED_PROFILES, ASK]);
+  if (cached) qc.setQueryData(profileKeys.all, cached);
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={qc}>
       {children}
-      {withHost && <PasswordPromptHost />}
+      <PasswordPromptHost />
     </QueryClientProvider>
   );
-  return renderHook(() => useConnect(), { wrapper }).result;
+  return renderHook(useHook, { wrapper }).result;
 }
+
+const renderConnect = () => renderConnectionHook(useConnect);
 
 beforeAll(async () => {
   await import("@/lib/ipc/mock");
@@ -61,6 +67,33 @@ afterEach(() => {
 });
 
 describe("“Ask every time” connections", () => {
+  it("starts a queued fallback password prompt focused and blank after the previous Cancel", async () => {
+    const user = userEvent.setup();
+    renderConnect();
+    let first!: Promise<string | null>;
+    let second!: Promise<string | null>;
+    act(() => {
+      first = requestPassword({ title: "Password for first connection" });
+      second = requestPassword({ title: "Password for second connection" });
+    });
+
+    const firstPrompt = await screen.findByRole("dialog", {
+      name: "Password for first connection",
+    });
+    await user.type(within(firstPrompt).getByLabelText("Password"), "first-test-value");
+    await user.click(within(firstPrompt).getByRole("button", { name: "Cancel" }));
+    await expect(first).resolves.toBeNull();
+
+    const secondPrompt = await screen.findByRole("dialog", {
+      name: "Password for second connection",
+    });
+    const secondField = within(secondPrompt).getByLabelText("Password");
+    expect(secondField).toHaveValue("");
+    expect(secondField).toHaveFocus();
+    await user.keyboard("second-test-value{Enter}");
+    await expect(second).resolves.toBe("second-test-value");
+  });
+
   it("ask for the password on connect and pass it to the backend", async () => {
     const connect = vi.spyOn(ipc.connections, "connect");
     const user = userEvent.setup();
@@ -72,6 +105,40 @@ describe("“Ask every time” connections", () => {
     await waitFor(() => expect(useConnectionsStore.getState().order).toHaveLength(1));
     expect(connect).toHaveBeenCalledWith(ASK.id, "pw");
     expect(useUiStore.getState().view).toBe("workspace");
+  });
+
+  it.each(["missing", "stale"] as const)(
+    "asks before connecting when the profile list is %s",
+    async (cache) => {
+      const latest = { ...ASK, id: `p-ask-${cache}`, name: "Current profile" };
+      mockProfiles.set(latest.id, latest);
+      const old = { ...latest, options: { ...latest.options, passwordMode: "keychain" as const } };
+      const connect = vi.spyOn(ipc.connections, "connect");
+      const open = renderConnectionHook(useOpenProfile, cache === "missing" ? null : [old]);
+      const user = userEvent.setup();
+      act(() => open.current(latest.id));
+
+      const prompt = await screen.findByRole("dialog", { name: "Password for Current profile" });
+      expect(connect).not.toHaveBeenCalled();
+      await user.type(within(prompt).getByLabelText("Password"), "current-password{Enter}");
+      await waitFor(() => expect(useConnectionsStore.getState().order).toHaveLength(1));
+      expect(connect).toHaveBeenCalledExactlyOnceWith(latest.id, "current-password");
+    },
+  );
+
+  it("follows the saved password mode after Ask every time is turned off elsewhere", async () => {
+    const previous = { ...ASK, id: "p-ask-mode-removed" };
+    mockProfiles.set(previous.id, {
+      ...previous,
+      options: { ...previous.options, passwordMode: "none" },
+    });
+    const connect = vi.spyOn(ipc.connections, "connect");
+    const open = renderConnectionHook(useOpenProfile, [previous]);
+    act(() => open.current(previous.id));
+
+    await waitFor(() => expect(useConnectionsStore.getState().order).toHaveLength(1));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(connect).toHaveBeenCalledExactlyOnceWith(previous.id);
   });
 
   it("a cancelled prompt connects nothing and shows no error", async () => {
@@ -109,6 +176,50 @@ describe("“Ask every time” connections", () => {
     act(() => result.current.mutate(ASK.id));
     await waitFor(() => expect(connect).toHaveBeenCalledWith(ASK.id, "from-form"));
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it.each([false, true])(
+    "keeps the accepted password when a second Open is rejected (new password: %s)",
+    async (secondPassword) => {
+      const open = renderConnectionHook(useOpenProfile);
+      const connect = vi.spyOn(ipc.connections, "connect");
+      act(() => {
+        handOverPassword(ASK.id, "from-form");
+        open.current(ASK.id);
+        if (secondPassword) handOverPassword(ASK.id, "from-later-form");
+        open.current(ASK.id);
+      });
+
+      await waitFor(() => expect(connect).toHaveBeenCalledExactlyOnceWith(ASK.id, "from-form"));
+      await waitFor(() => expect(useConnectionsStore.getState().order).toHaveLength(1));
+      await waitFor(() => expect(usePaletteStore.getState().connecting).not.toContain(ASK.id));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(takeHandedOverPassword(ASK.id)).toBeUndefined();
+    },
+  );
+
+  it("asks for a new password when Open is retried after a rejected handoff", async () => {
+    const user = userEvent.setup();
+    const open = renderConnectionHook(useOpenProfile);
+    const connect = vi.spyOn(ipc.connections, "connect");
+    handOverPassword(ASK.id, "wrong");
+    act(() => open.current(ASK.id));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    await waitFor(() => expect(usePaletteStore.getState().connecting).not.toContain(ASK.id));
+    expect(useConnectionsStore.getState().order).toEqual([]);
+
+    act(() => open.current(ASK.id));
+    const prompt = await screen.findByRole("dialog", { name: "Password for Ask me" });
+    const password = within(prompt).getByLabelText("Password");
+    expect(password).toHaveFocus();
+    expect(password).toHaveValue("");
+    await user.keyboard("new-test-value{Enter}");
+    await waitFor(() => expect(useConnectionsStore.getState().order).toHaveLength(1));
+    await waitFor(() => expect(usePaletteStore.getState().connecting).not.toContain(ASK.id));
+    expect(connect.mock.calls).toEqual([
+      [ASK.id, "wrong"],
+      [ASK.id, "new-test-value"],
+    ]);
   });
 
   it("drops a handed-over password when the profile is already open", async () => {

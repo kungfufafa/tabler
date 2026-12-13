@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type ConnectionInfo, type ConnectionProfile } from "@/lib/ipc";
@@ -67,17 +67,17 @@ async function settle() {
 }
 
 /** The status details of connection `c1`, following the store as the app does. */
-function Harness() {
-  const conn = useConnectionsStore((s) => s.byId["c1"]);
+function Harness({ profile }: { profile: ConnectionProfile | null }) {
+  const conn = useConnectionsStore((s) => s.byId[s.activeId ?? ""]);
   if (!conn) return null;
-  return <StatusDetails conn={conn} profile={null} details={null} onClose={() => {}} />;
+  return <StatusDetails conn={conn} profile={profile} details={null} onClose={() => {}} />;
 }
 
-function mount() {
+function mount(profile: ConnectionProfile | null = null) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <Harness />
+      <Harness profile={profile} />
     </QueryClientProvider>,
   );
 }
@@ -102,6 +102,115 @@ async function openPicker(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("radio", { name: "Custom…" }));
   return (await screen.findByLabelText("Color picker")) as HTMLInputElement;
 }
+
+describe("connection details", () => {
+  it("shows the DuckDB path as a file alongside the active catalog", async () => {
+    const path = String.raw`C:\Reporting\warehouse.duckdb`;
+    const profile: ConnectionProfile = {
+      ...(await ipc.profiles.get("p-local-pg")),
+      id: INFO.profileId,
+      driver: "duckdb",
+      host: null,
+      port: null,
+      sqlitePath: path,
+    };
+    useConnectionsStore.getState().setInfo({
+      ...INFO,
+      driver: profile.driver,
+      serverVersion: "DuckDB v1.5.6",
+      currentDatabase: "warehouse",
+    });
+    mount(profile);
+
+    expect(screen.getByText("File", { selector: "dt" }).nextElementSibling).toHaveTextContent(path);
+    expect(screen.getByText("Database", { selector: "dt" }).nextElementSibling).toHaveTextContent(
+      "warehouse",
+    );
+    expect(screen.getByText("TLS", { selector: "dt" }).nextElementSibling).toHaveTextContent(
+      "Local file",
+    );
+  });
+
+  it.each(["page", "another control"] as const)(
+    "restores the retry button only when a failed reconnect leaves focus on the %s",
+    async (destination) => {
+      const user = userEvent.setup();
+      let refuse!: () => void;
+      const attempt = new Promise<ConnectionInfo>((_resolve, reject) => {
+        refuse = () => reject(new Error("Connection refused"));
+      });
+      vi.spyOn(ipc.connections, "ping").mockResolvedValue("lost");
+      const connect = vi
+        .spyOn(ipc.connections, "connect")
+        .mockReturnValueOnce(attempt)
+        .mockRejectedValue(new Error("Connection refused"));
+      useConnectionsStore.getState().setStatus(INFO.connectionId, "lost");
+      mount();
+      const reconnect = screen.getByRole("button", { name: "Reconnect" });
+      const switchConnection = screen.getByRole("button", { name: "Switch Connection…" });
+      act(() => reconnect.focus());
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(connect).toHaveBeenCalledOnce());
+      expect(reconnect).toBeDisabled();
+
+      if (destination === "page") {
+        document.body.tabIndex = -1;
+        act(() => document.body.focus());
+        document.body.removeAttribute("tabindex");
+        expect(document.body).toHaveFocus();
+      } else {
+        act(() => switchConnection.focus());
+        expect(switchConnection).toHaveFocus();
+      }
+      await act(async () => refuse());
+      await waitFor(() => expect(reconnect).toBeEnabled());
+      if (destination === "page") {
+        await waitFor(() => expect(reconnect).toHaveFocus());
+        await user.keyboard("{Enter}");
+        await waitFor(() => expect(connect).toHaveBeenCalledTimes(2));
+      } else {
+        expect(switchConnection).toHaveFocus();
+      }
+    },
+  );
+
+  it.each([
+    "the recovered details",
+    "the control selected while waiting",
+    "the page after switching workspaces",
+  ])("leaves keyboard focus on %s after reconnecting successfully", async (destination) => {
+    const user = userEvent.setup();
+    let finish!: (value: ConnectionInfo) => void;
+    const attempt = new Promise<ConnectionInfo>((resolve) => (finish = resolve));
+    vi.spyOn(ipc.connections, "ping").mockResolvedValue("lost");
+    const connect = vi.spyOn(ipc.connections, "connect").mockReturnValue(attempt);
+    vi.spyOn(ipc.connections, "sameSource").mockResolvedValue(true);
+    vi.spyOn(ipc.connections, "disconnect").mockResolvedValue(undefined);
+    useConnectionsStore.getState().setStatus(INFO.connectionId, "lost");
+    const view = mount();
+    const details = view.container.querySelector<HTMLElement>('[data-slot="status-details"]')!;
+    const reconnect = screen.getByRole("button", { name: "Reconnect" });
+    const switchConnection = screen.getByRole("button", { name: "Switch Connection…" });
+    act(() => reconnect.focus());
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(connect).toHaveBeenCalledOnce());
+    if (destination === "the control selected while waiting") act(() => switchConnection.focus());
+    if (destination === "the page after switching workspaces")
+      act(() => useConnectionsStore.getState().add({ ...INFO, connectionId: "other" }));
+
+    await act(async () => finish({ ...INFO, connectionId: "c2" }));
+    await waitFor(() => expect(reconnect).not.toBeInTheDocument());
+    await waitFor(() =>
+      expect(
+        destination === "the recovered details"
+          ? details
+          : destination === "the control selected while waiting"
+            ? switchConnection
+            : document.body,
+      ).toHaveFocus(),
+    );
+  });
+});
 
 describe("the colour row of the status details", () => {
   it("saves the colour a drag in the custom picker was released on", async () => {

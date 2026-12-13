@@ -27,6 +27,9 @@ pub enum AssistantProvider {
     ClaudeCode,
     /// The Codex CLI (`codex app-server`, JSON-RPC over stdio), signed in on its own.
     Codex,
+    /// The GitHub Copilot CLI (`copilot --acp --stdio`), signed in on its own; database tools
+    /// reach it through the request-scoped MCP server and still pass Tabler's approval checks.
+    Copilot,
 }
 
 impl AssistantProvider {
@@ -38,6 +41,7 @@ impl AssistantProvider {
             AssistantProvider::Ollama => "assistant:ollama",
             AssistantProvider::ClaudeCode => "assistant:claude-code",
             AssistantProvider::Codex => "assistant:codex",
+            AssistantProvider::Copilot => "assistant:copilot",
         }
     }
 
@@ -45,7 +49,7 @@ impl AssistantProvider {
     pub fn is_cli(self) -> bool {
         matches!(
             self,
-            AssistantProvider::ClaudeCode | AssistantProvider::Codex
+            AssistantProvider::ClaudeCode | AssistantProvider::Codex | AssistantProvider::Copilot
         )
     }
 }
@@ -61,7 +65,7 @@ pub struct AssistantProviderConfig {
     /// (`http://localhost:11434`). Ignored for Anthropic.
     #[ts(optional = nullable)]
     pub base_url: Option<String>,
-    /// Claude Code / Codex: the executable chosen in Settings (None: found on PATH).
+    /// Claude Code / Codex / Copilot: the executable chosen in Settings (None: found on PATH).
     #[serde(default)]
     #[ts(optional = nullable)]
     pub cli_path: Option<String>,

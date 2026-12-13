@@ -17,53 +17,83 @@ const table = ["id", "email", "name", "created_at"];
 
 describe("matchColumns", () => {
   it("matches by name, then the rest by position (the default)", () => {
-    expect(matchColumns(["email", "ID", "x", "y"], table, "nameAndOrder", true)).toEqual([
-      "email",
-      null, // `ID` is not `id`; position 1 (`email`) is taken
-      "name",
-      "created_at",
-    ]);
+    expect(matchColumns(["email", "ID", "x", "y"], table, "nameAndOrder", true)).toEqual({
+      targets: ["email", null, "name", "created_at"], // position 1 is taken
+      ambiguousIndexes: [],
+    });
   });
 
   it("case-insensitive variants match ID to id", () => {
-    expect(matchColumns(["email", "ID", "x"], table, "nameAndOrderCi", true)).toEqual([
-      "email",
-      "id",
-      "name",
-    ]);
-    expect(matchColumns(["EMAIL", "Name", "zzz"], table, "nameCi", true)).toEqual([
-      "email",
-      "name",
-      null,
-    ]);
+    expect(matchColumns(["email", "ID", "x"], table, "nameAndOrderCi", true)).toEqual({
+      targets: ["email", "id", "name"],
+      ambiguousIndexes: [],
+    });
+    expect(matchColumns(["EMAIL", "Name", "zzz"], table, "nameCi", true)).toEqual({
+      targets: ["email", "name", null],
+      ambiguousIndexes: [],
+    });
+  });
+
+  it.each(["nameCi", "nameAndOrderCi"] as const)(
+    "reserves both exact spellings before folding destination names with %s",
+    (strategy) => {
+      expect(
+        matchColumns(["status", "ID", "Status"], ["id", "Status", "status"], strategy, true),
+      ).toEqual({ targets: ["status", "id", "Status"], ambiguousIndexes: [] });
+      expect(matchColumns(["ID", "id"], table, strategy, true)).toEqual({
+        targets: [null, "id"],
+        ambiguousIndexes: [],
+      });
+    },
+  );
+
+  it.each(["nameCi", "nameAndOrderCi"] as const)(
+    "leaves a folded collision unassigned even after an exact match with %s",
+    (strategy) => {
+      expect(
+        matchColumns(["STATUS", "Status", "ID"], ["status", "Status", "id"], strategy, true),
+      ).toEqual({ targets: [null, "Status", "id"], ambiguousIndexes: [0] });
+      expect(
+        matchColumns(["Status", "Status", "ID"], ["Status", "status", "id"], strategy, true),
+      ).toEqual({ targets: ["Status", null, "id"], ambiguousIndexes: [1] });
+    },
+  );
+
+  it("keeps positional fallback for ordinary unmatched and duplicate headers", () => {
+    expect(matchColumns(["ID", "ID", "other"], table, "nameAndOrderCi", true)).toEqual({
+      targets: ["id", "email", "name"],
+      ambiguousIndexes: [],
+    });
   });
 
   it("by name only leaves unknown columns out", () => {
-    expect(matchColumns(["name", "nope", "id"], table, "name", true)).toEqual(["name", null, "id"]);
+    expect(matchColumns(["name", "nope", "id"], table, "name", true)).toEqual({
+      targets: ["name", null, "id"],
+      ambiguousIndexes: [],
+    });
     // Without a header row there are no names to match.
-    expect(matchColumns(["column_1"], table, "name", false)).toEqual([null]);
+    expect(matchColumns(["column_1"], table, "name", false)).toEqual({
+      targets: [null],
+      ambiguousIndexes: [],
+    });
   });
 
   it("by order maps position to position, extra CSV columns are not imported", () => {
-    expect(matchColumns(["a", "b", "c", "d", "e"], table, "order", true)).toEqual([
-      "id",
-      "email",
-      "name",
-      "created_at",
-      null,
-    ]);
-    expect(matchColumns(["column_1", "column_2"], table, "nameAndOrder", false)).toEqual([
-      "id",
-      "email",
-    ]);
+    expect(matchColumns(["a", "b", "c", "d", "e"], table, "order", true)).toEqual({
+      targets: ["id", "email", "name", "created_at", null],
+      ambiguousIndexes: [],
+    });
+    expect(matchColumns(["column_1", "column_2"], table, "nameAndOrder", false)).toEqual({
+      targets: ["id", "email"],
+      ambiguousIndexes: [],
+    });
   });
 
   it("fills each table column once", () => {
-    expect(matchColumns(["id", "id", "x"], table, "nameAndOrder", true)).toEqual([
-      "id",
-      "email",
-      "name",
-    ]);
+    expect(matchColumns(["id", "id", "x"], table, "nameAndOrder", true)).toEqual({
+      targets: ["id", "email", "name"],
+      ambiguousIndexes: [],
+    });
   });
 });
 
@@ -101,9 +131,9 @@ describe("insert options and names", () => {
     expect(fileNameOf("users.csv")).toBe("users.csv");
   });
 
-  it("offers the double quote, the single quote and Space", () => {
+  it("offers the built-in quotes and remembers a custom printable quote", () => {
     expect(QUOTES.map((q) => q.value)).toEqual(['"', "'", " "]);
-    // A Space quote is remembered like the others; unknown quotes fall back to the default.
+    // Space and custom printable quotes are remembered; invalid multi-character values fall back.
     const data = new Map<string, string>();
     const s = {
       getItem: (k: string) => data.get(k) ?? null,
@@ -112,7 +142,7 @@ describe("insert options and names", () => {
     saveCsvPrefs({ ...DEFAULT_CSV_PREFS, quote: " " }, s);
     expect(loadCsvPrefs(s).quote).toBe(" ");
     data.set("tabler.import.csv", '{"quote":"x"}');
-    expect(loadCsvPrefs(s).quote).toBe('"');
+    expect(loadCsvPrefs(s).quote).toBe("x");
   });
 
   it("remembers the wizard's options", () => {
@@ -129,7 +159,7 @@ describe("insert options and names", () => {
       emptyAsNull: false,
       strategy: "order",
     });
-    data.set("tabler.import.csv", '{"strategy":"bogus","quote":"x"}');
+    data.set("tabler.import.csv", '{"strategy":"bogus","quote":"xy"}');
     expect(loadCsvPrefs(s)).toEqual(DEFAULT_CSV_PREFS);
   });
 });

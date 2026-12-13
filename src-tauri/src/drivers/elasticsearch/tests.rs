@@ -1081,6 +1081,9 @@ async fn session_commit_reports_each_change() {
     let es = fake(ES8_ROOT, 3);
     let (server, s) = served(&es, vec![], serde_json::json!({})).await;
     let meta = s.table_meta(&table("items")).await.unwrap();
+    s.browse(&meta, &browse_req("items", 10, None), CancelSlot::default())
+        .await
+        .unwrap();
     let req = ApplyRequest {
         table: table("items"),
         changes: three_changes(),
@@ -1134,6 +1137,139 @@ async fn session_commit_reports_each_change() {
         returning: false,
     };
     assert!(s.plan_changes(&meta, &bad).is_err());
+}
+
+#[tokio::test]
+async fn session_edits_the_full_array_without_rewriting_projected_fields() {
+    let es = Arc::new(FakeEs::new(ES8_ROOT));
+    es.index(
+        "items",
+        MAPPING,
+        &[
+            (
+                "array",
+                r#"{"user":[{"id":"first","label":"keep"},{"label":"also"}]}"#,
+            ),
+            ("empty", r#"{"user":[]}"#),
+            ("object", r#"{"user":{"id":"old","label":"keep"}}"#),
+            ("literal", r#"{"user.id":"literal"}"#),
+        ],
+    );
+    let (server, s) = served(&es, vec![], serde_json::json!({})).await;
+    let meta = s.table_meta(&table("items")).await.unwrap();
+    let update = |id: &str, seq, name: &str, value| ApplyRequest {
+        table: table("items"),
+        changes: vec![StagedChange::Update {
+            row_id: id.into(),
+            key: key(id, seq),
+            changes: [(name.to_string(), value)].into_iter().collect(),
+            exprs: None,
+        }],
+        returning: false,
+    };
+    let unsafe_update = update("array", 0, "user.id", Value::Text("wrong".into()));
+    assert!(s.plan_changes(&meta, &unsafe_update).is_err());
+
+    let page = s
+        .browse(&meta, &browse_req("items", 10, None), CancelSlot::default())
+        .await
+        .unwrap();
+    let column = |name: &str| page.columns.iter().position(|c| c.name == name).unwrap();
+    assert_eq!(
+        page.rows[0][column("user.id")],
+        Value::other("esArrayProjection", r#"["first"]"#)
+    );
+    assert_eq!(
+        page.rows[1][column("user.id")],
+        Value::other("esArrayProjection", "[]")
+    );
+    assert_eq!(
+        page.rows[0][column("user")],
+        Value::Json(r#"[{"id":"first","label":"keep"},{"label":"also"}]"#.into())
+    );
+    assert!(matches!(&page.rows[2][column("user.id")], Value::Text(id) if id == "old"));
+    assert!(super::values::is_missing(&page.rows[2][column("user")]));
+
+    for bad in [
+        unsafe_update,
+        update("empty", 1, "user.id", Value::Text("wrong".into())),
+        update("object", 3, "user.id", Value::Text("wrong version".into())),
+        update("literal", 3, "user.id", Value::Text("wrong shape".into())),
+    ] {
+        assert!(s.plan_changes(&meta, &bad).is_err());
+    }
+    assert!(!server.requests().iter().any(|r| r.path == "/_bulk"));
+    assert!(
+        es.doc("items", "array")
+            .unwrap()
+            .source
+            .get("user")
+            .unwrap()
+            .as_array()
+            .is_some()
+    );
+
+    let whole = update(
+        "array",
+        0,
+        "user",
+        Value::Json(r#"[{"id":"new","label":"keep"},{"label":"also"}]"#.into()),
+    );
+    let partial = update("object", 2, "user.id", Value::Text("changed".into()));
+    let duplicate = |include_array| {
+        let mut fields = BTreeMap::from([
+            ("_id".into(), Value::Text("copy".into())),
+            ("user.id".into(), page.rows[0][column("user.id")].clone()),
+        ]);
+        if include_array {
+            fields.insert("user".into(), page.rows[0][column("user")].clone());
+        }
+        StagedChange::Insert {
+            row_id: "copy".into(),
+            values: fields,
+            exprs: None,
+        }
+    };
+    let copy = ApplyRequest {
+        table: table("items"),
+        changes: vec![duplicate(false)],
+        returning: false,
+    };
+    assert!(s.plan_changes(&meta, &copy).is_err());
+    let request = ApplyRequest {
+        table: table("items"),
+        changes: whole
+            .changes
+            .into_iter()
+            .chain(partial.changes)
+            .chain([duplicate(true)])
+            .collect(),
+        returning: false,
+    };
+    let plan = s.plan_changes(&meta, &request).unwrap();
+    let result = s.apply_changes(&meta, &request, plan).await;
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(
+        es.doc("items", "array")
+            .unwrap()
+            .source
+            .get("user")
+            .unwrap()
+            .to_text(),
+        r#"[{"id":"new","label":"keep"},{"label":"also"}]"#
+    );
+    let object = es.doc("items", "object").unwrap().source;
+    assert_eq!(object.at(&["user", "id"]), Some(&Json::str("changed")));
+    assert_eq!(object.at(&["user", "label"]), Some(&Json::str("keep")));
+    assert_eq!(
+        es.doc("items", "copy")
+            .unwrap()
+            .source
+            .get("user")
+            .unwrap()
+            .to_text(),
+        r#"[{"id":"first","label":"keep"},{"label":"also"}]"#
+    );
 }
 
 #[tokio::test]

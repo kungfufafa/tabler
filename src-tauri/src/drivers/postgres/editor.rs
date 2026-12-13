@@ -31,7 +31,7 @@ use crate::drivers::{
 };
 use crate::error::AppError;
 use crate::sqlgen::Dialect;
-use crate::sqlgen::split::{code_only, leading_keywords};
+use crate::sqlgen::split::{code_only, leading_keywords, postgres_copy_stream};
 use crate::types::query::{ColumnOrigin, ResultColumn, ServerNotice, StatementKind};
 use crate::types::schema::ValueKind;
 use crate::types::value::Value;
@@ -177,15 +177,12 @@ fn code_upper(sql: &str) -> String {
 /// Statements the simple protocol cannot run here: `COPY … FROM STDIN / TO STDOUT` would leave
 /// the connection waiting for client-side copy data.
 pub(crate) fn reject_unsupported(sql: &str) -> Result<(), AppError> {
-    if leading_keywords(sql, 1).first().map(String::as_str) == Some("COPY") {
-        let upper = code_upper(sql);
-        if contains_word(&upper, "STDIN") || contains_word(&upper, "STDOUT") {
-            return Err(AppError::Unsupported(
-                "COPY … FROM STDIN / TO STDOUT needs a client-side data stream; use a server-side \
-                 file or the export feature instead"
-                    .into(),
-            ));
-        }
+    if postgres_copy_stream(sql).is_some() {
+        return Err(AppError::Unsupported(
+            "COPY … FROM STDIN / TO STDOUT needs a client-side data stream; use a server-side \
+             file or the export feature instead"
+                .into(),
+        ));
     }
     Ok(())
 }

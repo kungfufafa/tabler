@@ -18,4 +18,16 @@ pub struct WindowHandoff {
     /// A moved tab, in the renderer's saved-session tab format (opaque here).
     #[ts(type = "unknown")]
     pub tab: Option<serde_json::Value>,
+    /// A tentative move that needs to be accepted by the source window before opening the tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub move_id: Option<Uuid>,
+}
+
+/// The section requested by a Windows Settings activation, and its order for this window.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct SettingsActivation {
+    pub section: Option<String>,
+    pub revision: u32,
 }

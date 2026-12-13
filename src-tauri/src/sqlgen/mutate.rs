@@ -124,6 +124,70 @@ pub struct Where {
     pub suffix: String,
 }
 
+fn has_truncated_binary(value: &Value) -> bool {
+    match value {
+        Value::Bytes(bytes) => bytes.truncated,
+        Value::Array(items) => items.iter().any(has_truncated_binary),
+        _ => false,
+    }
+}
+
+fn validate_row_key_values(
+    dialect: Dialect,
+    map: &BTreeMap<String, Value>,
+) -> Result<(), AppError> {
+    if map.is_empty() {
+        return Err(AppError::InvalidInput("row key is empty".into()));
+    }
+    for value in map.values() {
+        let reason = match value {
+            _ if has_truncated_binary(value) => "A truncated binary preview cannot identify a row",
+            Value::Other(_) if dialect == Dialect::Sqlite => {
+                "A value in the SQLite row key cannot be matched exactly"
+            }
+            _ => continue,
+        };
+        return Err(AppError::InvalidInput(reason.into()));
+    }
+    Ok(())
+}
+
+/// Predicates shared by mutation and whole-cell fetches using original row values.
+pub(super) fn all_columns_predicate(
+    spec: &TableSpec<'_>,
+    map: &BTreeMap<String, Value>,
+    params: &mut Vec<Value>,
+) -> Result<String, AppError> {
+    let d = spec.dialect;
+    validate_row_key_values(d, map)?;
+    let mut parts = Vec::with_capacity(map.len());
+    for (name, v) in map {
+        let col = spec.column(name)?;
+        let ident = d.quote_ident(name);
+        parts.push(match d {
+            Dialect::Postgres
+                if matches!(v, Value::Bytes(_))
+                    || (v.is_null() && col.kind == ValueKind::Bytes) =>
+            {
+                let ph = spec.placeholder(params, v.clone(), Some("bytea"));
+                format!("{ident} IS NOT DISTINCT FROM {ph}")
+            }
+            // The remaining types use the text the grid was given, including JSON and arrays.
+            Dialect::Postgres => {
+                let ph = spec.placeholder(
+                    params,
+                    v.as_text().map(Value::Text).unwrap_or(Value::Null),
+                    Some("text"),
+                );
+                format!("{ident}::text IS NOT DISTINCT FROM {ph}")
+            }
+            Dialect::Mysql => format!("{ident} <=> {}", spec.placeholder(params, v.clone(), None)),
+            Dialect::Sqlite => format!("{ident} IS {}", spec.placeholder(params, v.clone(), None)),
+        });
+    }
+    Ok(parts.join(" AND "))
+}
+
 /// Builds the WHERE for a `RowKey`, appending bind params.
 pub fn row_key_where(
     spec: &TableSpec<'_>,
@@ -133,16 +197,24 @@ pub fn row_key_where(
     let d = spec.dialect;
     match key {
         RowKey::Rowid(id) => {
+            let alias = if d == Dialect::Sqlite {
+                crate::sqlgen::sqlite_rowid_alias(spec.columns).ok_or_else(|| {
+                    AppError::InvalidInput(
+                        "SQLite's hidden rowid is unavailable. Refresh the table and try again."
+                            .into(),
+                    )
+                })?
+            } else {
+                "rowid"
+            };
             let ph = spec.placeholder(params, Value::from_i64(*id), None);
             Ok(Where {
-                condition: format!("rowid = {ph}"),
+                condition: format!("{alias} = {ph}"),
                 suffix: String::new(),
             })
         }
         RowKey::Pk(map) => {
-            if map.is_empty() {
-                return Err(AppError::InvalidInput("row key is empty".into()));
-            }
+            validate_row_key_values(d, map)?;
             let mut parts = Vec::new();
             for (name, v) in map {
                 let col = spec.column(name)?;
@@ -160,34 +232,7 @@ pub fn row_key_where(
             })
         }
         RowKey::AllColumns(map) => {
-            if map.is_empty() {
-                return Err(AppError::InvalidInput("row key is empty".into()));
-            }
-            let mut parts = Vec::new();
-            for (name, v) in map {
-                spec.column(name)?;
-                let ident = d.quote_ident(name);
-                parts.push(match d {
-                    // Compare textual forms: works for every type, including json and arrays.
-                    Dialect::Postgres => {
-                        let ph = spec.placeholder(
-                            params,
-                            v.as_text().map(Value::Text).unwrap_or(Value::Null),
-                            Some("text"),
-                        );
-                        format!("{ident}::text IS NOT DISTINCT FROM {ph}")
-                    }
-                    Dialect::Mysql => {
-                        let ph = spec.placeholder(params, v.clone(), None);
-                        format!("{ident} <=> {ph}")
-                    }
-                    Dialect::Sqlite => {
-                        let ph = spec.placeholder(params, v.clone(), None);
-                        format!("{ident} IS {ph}")
-                    }
-                });
-            }
-            let all = parts.join(" AND ");
+            let all = all_columns_predicate(spec, map, params)?;
             Ok(match d {
                 Dialect::Postgres => Where {
                     condition: format!(
@@ -200,16 +245,46 @@ pub fn row_key_where(
                     condition: all,
                     suffix: " LIMIT 1".into(),
                 },
-                Dialect::Sqlite => Where {
-                    condition: format!(
-                        "rowid = (SELECT rowid FROM {} WHERE {all} LIMIT 1)",
-                        spec.target()
-                    ),
-                    suffix: String::new(),
-                },
+                Dialect::Sqlite => {
+                    let target = spec.target();
+                    let condition = match crate::sqlgen::sqlite_rowid_alias(spec.columns) {
+                        Some(alias) => {
+                            format!("{alias} = (SELECT {alias} FROM {target} WHERE {all} LIMIT 1)")
+                        }
+                        // Without a hidden rowid, predicate matches can only identify a single
+                        // row when the predicates are unique in the statement's snapshot.
+                        None => format!(
+                            "{all} AND (SELECT count(*) FROM (SELECT 1 FROM {target} WHERE {all} LIMIT 2)) = 1"
+                        ),
+                    };
+                    Where {
+                        condition,
+                        suffix: String::new(),
+                    }
+                }
             })
         }
     }
+}
+
+fn mutation_where(
+    spec: &TableSpec<'_>,
+    key: &RowKey,
+    params: &mut Vec<Value>,
+) -> Result<Where, AppError> {
+    let condition = row_key_where(spec, key, params)?;
+    if let RowKey::AllColumns(map) = key
+        && let Some(missing) = spec
+            .columns
+            .iter()
+            .find(|col| col.kind == ValueKind::Bytes && !map.contains_key(&col.name))
+    {
+        return Err(AppError::InvalidInput(format!(
+            "The row key is missing binary column \"{}\". Refresh the table and try again.",
+            missing.name
+        )));
+    }
+    Ok(condition)
 }
 
 fn returning_clause(spec: &TableSpec<'_>) -> String {
@@ -274,7 +349,7 @@ pub fn build_update_cells(
             }
         }
     }
-    let w = row_key_where(spec, key, &mut params)?;
+    let w = mutation_where(spec, key, &mut params)?;
     let mut sql = format!(
         "UPDATE {} SET {} WHERE {}{}",
         spec.target(),
@@ -338,7 +413,7 @@ pub fn build_insert_cells(
 
 pub fn build_delete(spec: &TableSpec<'_>, key: &RowKey) -> Result<BuiltSql, AppError> {
     let mut params = Vec::new();
-    let w = row_key_where(spec, key, &mut params)?;
+    let w = mutation_where(spec, key, &mut params)?;
     Ok(BuiltSql {
         sql: format!(
             "DELETE FROM {} WHERE {}{}",
@@ -546,6 +621,172 @@ mod tests {
             build_delete(&spec, &key).unwrap().sql,
             "DELETE FROM \"t\" WHERE rowid = (SELECT rowid FROM \"t\" WHERE \"age\" IS ?1 AND \"name\" IS ?2 LIMIT 1)"
         );
+    }
+
+    #[test]
+    fn keyless_binary_values_and_nulls_bind_exactly_for_reads_and_writes() {
+        let columns = [
+            col("label", "text", ValueKind::Text, false),
+            col("payload", "bytea", ValueKind::Bytes, false),
+        ];
+        let table = TableRef::new(None, "keyless");
+        for (dialect, predicate) in [
+            (
+                Dialect::Postgres,
+                "\"label\"::text IS NOT DISTINCT FROM $1::text AND \"payload\" IS NOT DISTINCT FROM $2::bytea",
+            ),
+            (Dialect::Mysql, "`label` <=> ? AND `payload` <=> ?"),
+            (Dialect::Sqlite, "\"label\" IS ?1 AND \"payload\" IS ?2"),
+        ] {
+            let spec = TableSpec {
+                dialect,
+                table: &table,
+                columns: &columns,
+            };
+            for payload in [Value::from_bytes(b"\0\xff"), Value::Null] {
+                let key = RowKey::AllColumns(BTreeMap::from([
+                    ("label".into(), Value::Null),
+                    ("payload".into(), payload.clone()),
+                ]));
+                let delete = build_delete(&spec, &key).unwrap();
+                assert!(delete.sql.contains(predicate), "{}", delete.sql);
+                assert_eq!(delete.params, [Value::Null, payload.clone()]);
+                let (fetch, params) =
+                    crate::sqlgen::select::build_fetch_cell(&spec, &columns[1], &key).unwrap();
+                assert!(
+                    fetch.ends_with(&format!(" WHERE {predicate} LIMIT 1")),
+                    "{fetch}"
+                );
+                assert_eq!(params, [Value::Null, payload.clone()]);
+
+                let label = Value::Text("updated".into());
+                let update = build_update(
+                    &spec,
+                    &key,
+                    &BTreeMap::from([("label".into(), label.clone())]),
+                    false,
+                )
+                .unwrap();
+                assert_eq!(update.params, [label, Value::Null, payload]);
+            }
+        }
+    }
+
+    #[test]
+    fn lossy_binary_keys_cannot_write_or_address_another_cell() {
+        let columns = [
+            col("label", "text", ValueKind::Text, false),
+            col("payload", "bytea", ValueKind::Bytes, false),
+        ];
+        let table = TableRef::new(None, "keyless");
+        let truncated = Value::from_bytes(&vec![0; crate::types::value::BYTES_PREVIEW_CAP + 1]);
+        let values = BTreeMap::from([("label".into(), Value::Text("same".into()))]);
+        let mut with_preview = values.clone();
+        with_preview.insert("payload".into(), truncated);
+        let legacy = RowKey::AllColumns(values);
+        let keyless = RowKey::AllColumns(with_preview.clone());
+        let pk = RowKey::Pk(with_preview);
+        let changes = BTreeMap::from([("label".into(), Value::Text("updated".into()))]);
+
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            let spec = TableSpec {
+                dialect,
+                table: &table,
+                columns: &columns,
+            };
+            // Older reads may still address a cell by the non-binary values alone.
+            assert!(crate::sqlgen::select::build_fetch_cell(&spec, &columns[1], &legacy).is_ok());
+            for key in [&legacy, &keyless, &pk] {
+                assert!(matches!(
+                    build_delete(&spec, key),
+                    Err(AppError::InvalidInput(_))
+                ));
+                assert!(matches!(
+                    build_update(&spec, key, &changes, false),
+                    Err(AppError::InvalidInput(_))
+                ));
+            }
+            for key in [&keyless, &pk] {
+                assert!(matches!(
+                    crate::sqlgen::select::build_fetch_cell(&spec, &columns[0], key),
+                    Err(AppError::InvalidInput(_))
+                ));
+            }
+            assert!(matches!(
+                crate::sqlgen::select::build_fetch_cell(&spec, &columns[1], &pk),
+                Err(AppError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_truncated_binary_in_a_nested_array_cannot_identify_a_row() {
+        let columns = [col("data", "bytea[][]", ValueKind::Array, false)];
+        let table = TableRef::new(None, "keyless");
+        let preview = Value::from_bytes(&vec![0; crate::types::value::BYTES_PREVIEW_CAP + 1]);
+        let values = BTreeMap::from([(
+            "data".into(),
+            Value::Array(vec![Value::Array(vec![preview])]),
+        )]);
+        for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+            let spec = TableSpec {
+                dialect,
+                table: &table,
+                columns: &columns,
+            };
+            for key in [
+                RowKey::Pk(values.clone()),
+                RowKey::AllColumns(values.clone()),
+            ] {
+                let error = build_delete(&spec, &key).unwrap_err();
+                assert!(
+                    matches!(error, AppError::InvalidInput(reason) if reason.contains("truncated binary"))
+                );
+                let error =
+                    crate::sqlgen::select::build_fetch_cell(&spec, &columns[0], &key).unwrap_err();
+                assert!(
+                    matches!(error, AppError::InvalidInput(reason) if reason.contains("truncated binary"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_row_keys_require_exact_values() {
+        let c = [col("payload", "BLOB", ValueKind::Bytes, false)];
+        let t = TableRef::new(None, "t");
+        let spec = TableSpec {
+            dialect: Dialect::Sqlite,
+            table: &t,
+            columns: &c,
+        };
+        let full = Value::from_bytes(b"complete");
+        let preview = Value::from_bytes(&vec![0; crate::types::value::BYTES_PREVIEW_CAP + 1]);
+        for key in [RowKey::Pk, RowKey::AllColumns] {
+            let complete = key(BTreeMap::from([("payload".into(), full.clone())]));
+            assert_eq!(
+                build_delete(&spec, &complete).unwrap().params.as_slice(),
+                std::slice::from_ref(&full)
+            );
+            assert_eq!(
+                crate::sqlgen::select::build_fetch_cell(&spec, &c[0], &complete)
+                    .unwrap()
+                    .1
+                    .as_slice(),
+                std::slice::from_ref(&full)
+            );
+            for inexact in [preview.clone(), Value::other("text", "invalid UTF-8")] {
+                let inexact = key(BTreeMap::from([("payload".into(), inexact)]));
+                assert!(matches!(
+                    build_delete(&spec, &inexact),
+                    Err(AppError::InvalidInput(_))
+                ));
+                assert!(matches!(
+                    crate::sqlgen::select::build_fetch_cell(&spec, &c[0], &inexact),
+                    Err(AppError::InvalidInput(_))
+                ));
+            }
+        }
     }
 
     #[test]

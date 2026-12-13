@@ -5,11 +5,11 @@ import { ipc } from "@/lib/ipc";
 export const diagramKey = (connectionId: string, schema: string) =>
   ["tables", connectionId, schema, "diagram"] as const;
 
-export function useDiagramSchema(connectionId: string, schema: string | null) {
+export function useDiagramSchema(connectionId: string, schema: string | null, available: boolean) {
   return useQuery({
     queryKey: diagramKey(connectionId, schema ?? ""),
     queryFn: () => ipc.diagram.schemaRelations(connectionId, schema!),
-    enabled: schema !== null,
+    enabled: available && schema !== null,
     staleTime: 60_000,
   });
 }

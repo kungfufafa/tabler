@@ -11,7 +11,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Tabs as TabsPrimitive } from "radix-ui";
-import { useEffect, useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { AppearanceSettings } from "@/features/appearance";
 import { AssistantSettingsGroup } from "@/features/assistant/AssistantSettings";
@@ -21,13 +21,16 @@ import { Kbd } from "@/components/Kbd";
 import { comboFromEvent, isMac } from "@/lib/keys/combo";
 import { isCapturingShortcut } from "@/lib/keys/useShortcuts";
 import { cn } from "@/lib/utils";
-import { flushPrefs, loadPrefs, usePrefs } from "@/stores/prefs";
-import { applyUiFontSize } from "./applyPrefs";
 import { SectionShell } from "./controls";
-import { installCrossWindowSync } from "./crossWindow";
 import { ConnectionsSection, EditorSection, GeneralSection, SecuritySection } from "./sections";
 import { ShortcutsSection } from "./ShortcutsSection";
-import { SETTINGS_SECTIONS, useSettingsDialog, type SettingsSection } from "./store";
+import {
+  SETTINGS_SEARCH_SHORTCUT,
+  SETTINGS_SECTION_SHORTCUTS,
+  SETTINGS_SECTIONS,
+  useSettingsDialog,
+  type SettingsSection,
+} from "./store";
 
 const SECTION_META: Record<SettingsSection, { label: string; icon: LucideIcon }> = {
   general: { label: "General", icon: SlidersHorizontal },
@@ -68,32 +71,11 @@ function McpSection() {
   );
 }
 
-/**
- * Loads preferences once per session, applies the interface text size, flushes saves on exit and
- * follows the settings other windows change. Every window mounts one (the app shell through the
- * settings dialog, the Settings window itself).
- */
-export function PrefsLoader() {
-  const uiFontSize = usePrefs((p) => p.uiFontSize);
-  useLayoutEffect(() => applyUiFontSize(uiFontSize), [uiFontSize]);
-  useEffect(() => installCrossWindowSync(), []);
-  useEffect(() => {
-    void loadPrefs();
-    const flush = () => void flushPrefs();
-    window.addEventListener("pagehide", flush);
-    window.addEventListener("beforeunload", flush);
-    return () => {
-      window.removeEventListener("pagehide", flush);
-      window.removeEventListener("beforeunload", flush);
-    };
-  }, []);
-  return null;
-}
-
 /** Element attribute of the areas that drag the Settings window (Windows, no title bar). */
 export const SETTINGS_DRAG_ATTR = "data-settings-drag";
 
 const CONTENT_CLASS = "flex min-h-0 flex-1 flex-col outline-none";
+const MODAL_ROLES = "[role='dialog'], [role='alertdialog']";
 
 /** The panel's keyboard handler, for the container that hears the keys (see `SettingsPanel`). */
 export type SettingsKeys = (e: globalThis.KeyboardEvent) => void;
@@ -125,7 +107,22 @@ export function SettingsPanel({
   const setQuery = useSettingsDialog((s) => s.setQuery);
   const ownSearchRef = useRef<HTMLInputElement>(null);
   const searchRef = outerSearchRef ?? ownSearchRef;
+  const panel = useRef<HTMLDivElement>(null);
   const triggerRefs = useRef<Partial<Record<SettingsSection, HTMLButtonElement | null>>>({});
+  const previousSection = useRef(section);
+
+  useLayoutEffect(() => {
+    if (previousSection.current === section) return;
+    previousSection.current = section;
+    // Radix removes the previous panel after the section changes. Check focus once it is gone.
+    const frame = requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (!active || active === document.body || active === document.documentElement) {
+        triggerRefs.current[section]?.focus();
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [section]);
 
   /**
    * Shows a section and focuses an element in it. The render is flushed first so the new section is
@@ -138,16 +135,18 @@ export function SettingsPanel({
   };
 
   const onKeyDown = (e: globalThis.KeyboardEvent) => {
+    if (e.isComposing) return;
+    // Portaled child dialogs bubble here. They own their draft and keyboard until they close.
+    const modal = e.target instanceof Element ? e.target.closest(MODAL_ROLES) : null;
+    if (modal && modal !== panel.current?.closest(MODAL_ROLES)) return;
     const combo = comboFromEvent(e);
-    const digit = /^Mod\+([1-9])$/.exec(combo)?.[1];
-    if (digit) {
-      const next = SETTINGS_SECTIONS[Number(digit) - 1];
-      if (!next) return;
+    const next = SETTINGS_SECTIONS[SETTINGS_SECTION_SHORTCUTS.indexOf(combo)];
+    if (next) {
       e.preventDefault();
       goToSection(next, () => triggerRefs.current[next]);
       return;
     }
-    if (combo === "Mod+F") {
+    if (combo === SETTINGS_SEARCH_SHORTCUT) {
       e.preventDefault();
       goToSection("shortcuts", () => searchRef.current);
       return;
@@ -172,6 +171,7 @@ export function SettingsPanel({
 
   return (
     <TabsPrimitive.Root
+      ref={panel}
       orientation="vertical"
       value={section}
       onValueChange={(v) => setSection(v as SettingsSection)}

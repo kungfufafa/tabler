@@ -20,7 +20,7 @@ export interface SelectionState {
   rows: Span[];
   /** Selected whole (visual) columns; only set while `rows` is empty. */
   cols: Span[];
-  /** The focused cell (VISUAL position): what ↩ edits and the row details show. */
+  /** The focused cell (VISUAL position): what ↩ / ⇥ edit and the row details show. */
   focus: CellPos | null;
   /** The fixed corner of a cell range; null outside a range. */
   anchor?: CellPos | null;
@@ -179,6 +179,59 @@ export function selectedColumns(s: SelectionState): number[] {
   return expand(mergeSpans(s.cols));
 }
 
+/** Keeps selection tied to the same fields as the grid hides, shows, or moves columns. */
+export function remapSelectionColumns(
+  selection: SelectionState,
+  before: readonly string[],
+  after: readonly string[],
+): SelectionState {
+  if (before.length === after.length && before.every((id, index) => id === after[index]))
+    return selection;
+  if (after.length === 0) return EMPTY_SELECTION;
+
+  const newIndexes = new Map(after.map((id, index) => [id, index]));
+  const remap = (column: number) => {
+    const id = before[column];
+    return id === undefined ? undefined : newIndexes.get(id);
+  };
+  const mappedSpan = (span: Span) =>
+    before.slice(lo(span), hi(span) + 1).flatMap((id) => newIndexes.get(id) ?? []);
+  const focusedIndex = selection.focus ? remap(selection.focus.c) : undefined;
+  const focus =
+    selection.focus && focusedIndex !== undefined
+      ? { r: selection.focus.r, c: focusedIndex }
+      : null;
+  if (selection.cols.length > 0) {
+    const cols = selection.cols.flatMap((span) => {
+      const ranges = mergeSpans(mappedSpan(span).map((c) => ({ anchor: c, focus: c })));
+      return span.anchor <= span.focus
+        ? ranges.map(([anchor, focus]) => ({ anchor, focus }))
+        : ranges.reverse().map(([focus, anchor]) => ({ anchor, focus }));
+    });
+    return cols.length > 0 ? { ...selection, cols, focus } : EMPTY_SELECTION;
+  }
+
+  const { anchor } = selection;
+  const end = selection.end ?? selection.focus;
+  if (!anchor || !end) return { ...selection, focus };
+  const columns = mappedSpan({ anchor: anchor.c, focus: end.c }).sort((a, b) => a - b);
+  const first = columns[0];
+  const last = columns.at(-1);
+  // A rectangle spanning a newly interleaved field would select cells the user never chose.
+  if (first === undefined || last === undefined || columns.length !== last - first + 1)
+    return EMPTY_SELECTION;
+
+  const anchorIndex = remap(anchor.c);
+  const forward = anchorIndex === first || (anchorIndex !== last && anchor.c <= end.c);
+  const nextEnd = { r: end.r, c: forward ? last : first };
+  return {
+    ...selection,
+    anchor: { r: anchor.r, c: forward ? first : last },
+    end: nextEnd,
+    focus: focus ?? nextEnd,
+  };
+}
+
 export function selectionReducer(s: SelectionState, a: SelectionAction, b: Bounds): SelectionState {
   if (b.rows === 0 || b.cols === 0) return EMPTY_SELECTION;
   switch (a.type) {
@@ -240,7 +293,9 @@ export function selectionReducer(s: SelectionState, a: SelectionAction, b: Bound
       };
     }
     case "move": {
-      const from = s.focus ?? { r: 0, c: 0 };
+      const lastRow = s.rows.at(-1);
+      // Hiding the focused field clears the cell focus but keeps the row selection.
+      const from = s.focus ?? { r: lastRow?.focus ?? 0, c: 0 };
       const target = a.jump
         ? {
             r: a.dr === 0 ? from.r : a.dr < 0 ? 0 : b.rows - 1,
@@ -250,17 +305,17 @@ export function selectionReducer(s: SelectionState, a: SelectionAction, b: Bound
       const pos = clampPos(target, b);
       // ⇧← / ⇧→ start (or grow) a cell range from the selected rows' first row; ⇧↑ / ⇧↓ grow one.
       if (a.shift && s.focus && (s.anchor || (a.dr === 0 && s.cols.length === 0))) {
-        const anchor = s.anchor ?? { r: s.rows[s.rows.length - 1]?.anchor ?? from.r, c: from.c };
+        const anchor = s.anchor ?? { r: lastRow?.anchor ?? from.r, c: from.c };
         if (s.focus.r === pos.r && s.focus.c === pos.c) return s;
         return range(anchor, pos);
       }
-      // ←→ / ⇥ move the focused cell within its row; the selected rows stay.
+      // ←→ / ⇧⇥ move the focused cell within its row; the selected rows stay.
       if (a.dr === 0 && s.rows.length > 0 && !s.anchor) {
         if (s.focus && s.focus.r === pos.r && s.focus.c === pos.c) return s;
         return { ...s, focus: pos };
       }
-      if (a.shift && s.focus) {
-        const anchor = s.rows[s.rows.length - 1]?.anchor ?? from.r;
+      if (a.shift && (s.focus || lastRow)) {
+        const anchor = lastRow?.anchor ?? from.r;
         return {
           rows: [...s.rows.slice(0, -1), { anchor, focus: pos.r }],
           cols: [],

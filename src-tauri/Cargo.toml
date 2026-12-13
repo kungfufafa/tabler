@@ -98,13 +98,17 @@ base64 = "0.23"
 async-trait = "0.1"
 regex = "1"
 # SQLCipher (encrypted SQLite, b100): bundled, with CommonCrypto on macOS (no OpenSSL needed).
-rusqlite = { version = "0.40", features = ["bundled-sqlcipher", "column_decltype", "column_metadata"] }
+rusqlite = { version = "0.40", features = ["bundled-sqlcipher", "column_decltype", "column_metadata", "hooks"] }
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 ts-rs = { version = "12", features = ["uuid-impl", "chrono-impl"] }
 # Import / export: .sql.gz files and the deflate streams of .xlsx workbooks (already in the lock).
 flate2 = "1"
+# Exclusive temporary files for atomic SQL saves (already in the lock).
+tempfile = "3"
+# Compare live file identities while recovering a failed multi-file export (already in the lock).
+same-file = "1"
 # Connection export files: AES-256-GCM + PBKDF2 (already built for rustls).
 aws-lc-rs = "1.18"
 # SASLprep of PostgreSQL passwords for client-side SCRAM verifiers (already in the lock via tokio-postgres).
@@ -181,6 +185,10 @@ strip = true
 # it statically too, so one AppImage / .deb / .rpm runs whatever OpenSSL the distribution ships.
 [target.'cfg(windows)'.dependencies]
 dunce = "1"
+# Forward Explorer and protocol launches to the desktop app that's already open.
+tauri-plugin-single-instance = "2"
+# PowerShell serializes redirected error diagnostics as CLIXML.
+quick-xml = "0.42"
 rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
 # The SSH tunnel's check for a wildcard listener on a pinned port: a dual-stack `[::]` probe
 # needs IPV6_V6ONLY off (already in the lock via tokio).
@@ -207,13 +215,10 @@ block2 = "0.6"
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls", "legacy-tls"] }
 
 [dev-dependencies]
-tempfile = "3"
 # Reads back CSV exports in tests.
 csv = "1"
 # Paused-clock tests (`#[tokio::test(start_paused = true)]`) of timeouts and cancel retries.
 tokio = { version = "1", features = ["test-util"] }
-# Authorizer hooks: the D1 fake refuses statements the way D1 does, not by judging their text.
-rusqlite = { version = "0.40", features = ["hooks"] }
 
 # The real-server suites of the driver lanes (dev/lanes.json) are built only with their lane's
 # feature: a build without it skips them instead of parsing them, so a lane's unfinished suite

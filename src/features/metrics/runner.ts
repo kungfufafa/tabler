@@ -44,6 +44,8 @@ export interface BoardQuery {
   automatic?: boolean;
   /** The object's "Query timeout" in seconds (the backend keeps it between 5 and 600). */
   timeoutSecs?: number;
+  /** Whether the board still owns this run after the Safe Mode prompt. */
+  isCurrent?: () => boolean;
 }
 
 /**
@@ -75,6 +77,8 @@ export async function runBoardQuery(q: BoardQuery): Promise<MetricsResult> {
   if (writes && !q.allowWrites) throw new BoardQueryError(WRITE_REFUSED, "refused");
   if (writes && q.automatic) throw new BoardQueryError(AUTOMATIC_WRITE_REFUSED, "refused");
   if (writes && !(await guardExecution(q.connectionId, { kind: "query", statements: [sql] })))
+    throw new BoardQueryError("Not sent: the query was canceled.", "declined");
+  if (q.isCurrent?.() === false)
     throw new BoardQueryError("Not sent: the query was canceled.", "declined");
   return ipc.metrics.run(
     q.connectionId,

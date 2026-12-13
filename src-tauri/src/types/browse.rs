@@ -164,6 +164,8 @@ pub struct BrowsePage {
     pub pk_columns: Vec<String>,
     pub identity: RowIdentity,
     /// Parallel to `rows` when `identity == Rowid`.
+    #[serde(default, with = "rowid_wire::list")]
+    #[ts(type = "Array<number | string> | null")]
     pub row_ids: Option<Vec<i64>>,
     pub offset: u64,
     pub limit: u32,
@@ -218,6 +220,170 @@ pub struct TracedSql {
 #[ts(export)]
 pub enum RowKey {
     Pk(BTreeMap<String, Value>),
-    Rowid(i64),
+    Rowid(
+        #[serde(with = "rowid_wire")]
+        #[ts(type = "number | string")]
+        i64,
+    ),
     AllColumns(BTreeMap<String, Value>),
+}
+
+/// SQLite identifies rows with signed 64-bit integers. Keep rowids exact through JavaScript.
+mod rowid_wire {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+    use crate::types::value::JS_SAFE_INT;
+
+    struct ExactRowid(i64);
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WireRowid {
+        Number(i64),
+        Decimal(String),
+    }
+
+    fn is_safe(rowid: i64) -> bool {
+        (-JS_SAFE_INT..=JS_SAFE_INT).contains(&rowid)
+    }
+
+    impl Serialize for ExactRowid {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            if is_safe(self.0) {
+                serializer.serialize_i64(self.0)
+            } else {
+                serializer.serialize_str(&self.0.to_string())
+            }
+        }
+    }
+
+    impl<'de> Deserialize<'de> for ExactRowid {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            match WireRowid::deserialize(deserializer)? {
+                WireRowid::Number(rowid) if is_safe(rowid) => Ok(Self(rowid)),
+                WireRowid::Number(_) => Err(D::Error::custom(
+                    "rowid outside the JavaScript safe integer range must be a decimal string",
+                )),
+                WireRowid::Decimal(text) => text
+                    .parse::<i64>()
+                    .map(Self)
+                    .map_err(|_| D::Error::custom("rowid must be a signed 64-bit decimal integer")),
+            }
+        }
+    }
+
+    pub fn serialize<S: Serializer>(rowid: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        ExactRowid(*rowid).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        ExactRowid::deserialize(deserializer).map(|rowid| rowid.0)
+    }
+
+    pub mod list {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            rowids: &Option<Vec<i64>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            rowids
+                .as_ref()
+                .map(|rowids| rowids.iter().copied().map(ExactRowid).collect::<Vec<_>>())
+                .serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Vec<i64>>, D::Error> {
+            Option::<Vec<ExactRowid>>::deserialize(deserializer)
+                .map(|rowids| rowids.map(|rowids| rowids.into_iter().map(|id| id.0).collect()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::value::JS_SAFE_INT;
+    use serde_json::json;
+
+    #[test]
+    fn rowids_round_trip_without_changing_safe_numbers_on_the_wire() {
+        let rowids = vec![
+            i64::MIN,
+            -JS_SAFE_INT - 1,
+            -JS_SAFE_INT,
+            0,
+            JS_SAFE_INT,
+            JS_SAFE_INT + 1,
+            JS_SAFE_INT + 2,
+            i64::MAX,
+        ];
+        let expected = json!([
+            "-9223372036854775808",
+            "-9007199254740992",
+            -JS_SAFE_INT,
+            0,
+            JS_SAFE_INT,
+            "9007199254740992",
+            "9007199254740993",
+            "9223372036854775807"
+        ]);
+        for (&rowid, wire_value) in rowids.iter().zip(expected.as_array().unwrap()) {
+            let key = RowKey::Rowid(rowid);
+            let wire_key = json!({ "kind": "rowid", "value": wire_value });
+            assert_eq!(serde_json::to_value(&key).unwrap(), wire_key);
+            assert_eq!(serde_json::from_value::<RowKey>(wire_key).unwrap(), key);
+        }
+
+        let mut page = BrowsePage {
+            columns: vec![],
+            rows: vec![vec![]; rowids.len()],
+            pk_columns: vec![],
+            identity: RowIdentity::Rowid,
+            row_ids: Some(rowids.clone()),
+            offset: 0,
+            limit: 100,
+            sql: String::new(),
+            duration_ms: 0,
+            next_cursor: None,
+        };
+        let wire_page = serde_json::to_value(&page).unwrap();
+        assert_eq!(wire_page["rowIds"], expected);
+        assert_eq!(
+            serde_json::from_value::<BrowsePage>(wire_page)
+                .unwrap()
+                .row_ids,
+            Some(rowids)
+        );
+        page.row_ids = None;
+        let mut wire_page = serde_json::to_value(&page).unwrap();
+        assert!(wire_page["rowIds"].is_null());
+        wire_page.as_object_mut().unwrap().remove("rowIds");
+        assert!(
+            serde_json::from_value::<BrowsePage>(wire_page)
+                .unwrap()
+                .row_ids
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rowid_keys_reject_unsafe_numbers_and_values_outside_i64() {
+        for value in [
+            json!(JS_SAFE_INT + 1),
+            json!(-JS_SAFE_INT - 1),
+            json!("9223372036854775808"),
+            json!("-9223372036854775809"),
+            json!(0.5),
+            json!("1e8"),
+        ] {
+            assert!(
+                serde_json::from_value::<RowKey>(json!({ "kind": "rowid", "value": value }))
+                    .is_err(),
+                "{value}"
+            );
+        }
+    }
 }

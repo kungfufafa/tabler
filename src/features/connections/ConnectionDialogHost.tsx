@@ -1,47 +1,55 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { toast } from "sonner";
 import { ConnectionDialog } from "./ConnectionDialog";
 import { ConnectionUrlDialog } from "./ConnectionUrlDialog";
 import { ExportConnectionsDialog } from "./ExportConnectionsDialog";
 import { GroupNameDialog } from "./GroupNameDialog";
-import { knownGroups, useGroupActions, useStoredGroups } from "./groups";
+import { knownGroups, saveGroup, useStoredGroups, type GroupAppearanceChanges } from "./groups";
 import { ImportConnectionsDialog } from "./ImportConnectionsDialog";
 import { useConnectionsIo, type GroupDialogRequest } from "./ioStore";
 import { PasswordPromptHost } from "./PasswordPrompt";
-import { openConnectionDialog, useConnectionDialog, useLauncherPrefs } from "./store";
+import {
+  openConnectionDialog,
+  takeInlineFileChoice,
+  takeNativeFileChoice,
+  useConnectionDialog,
+  useLauncherPrefs,
+} from "./store";
 import { profileKeys, useProfiles } from "./useConnections";
 import { useOpenProfile } from "./openProfile";
-import { ipc } from "@/lib/ipc";
-import { listenEvent } from "@/lib/ipc/events";
-import { registerWindowWork, useTabsStore } from "@/stores/tabs";
+import { listenWindowEvent } from "@/lib/ipc/events";
+import { registerWindowWork } from "@/stores/tabs";
 
 /** "New Group…" / "Rename Group…", with the groups it must not clash with. */
 function GroupDialogHost() {
+  const qc = useQueryClient();
   const request = useConnectionsIo((s) => s.groupDialog);
   const profiles = useProfiles();
   const stored = useStoredGroups();
-  const actions = useGroupActions();
   const groups = useMemo(
     () => knownGroups(stored.data ?? [], profiles.data ?? []),
     [stored.data, profiles.data],
   );
-  const submit = async (req: GroupDialogRequest, name: string) => {
-    if (req.kind === "new") {
-      const created = await actions.create(name);
-      if (created && req.moveIds.length > 0) return actions.moveTo(req.moveIds, name);
-      return created;
-    }
-    const renamed = await actions.rename(req.group, name);
-    if (renamed) useLauncherPrefs.getState().renameCollapsed(req.group, name);
-    return renamed;
+  const submit = async (
+    req: GroupDialogRequest,
+    name: string,
+    appearance: GroupAppearanceChanges,
+  ) => {
+    await saveGroup(qc, req, name, appearance);
+    if (req.kind === "rename" && req.group !== name)
+      useLauncherPrefs.getState().renameCollapsed(req.group, name);
+    return true;
   };
   return (
     <GroupNameDialog
       request={request}
       groups={groups}
       onSubmit={submit}
-      onClose={() => useConnectionsIo.setState({ groupDialog: null })}
+      onClose={() =>
+        useConnectionsIo.setState((state) =>
+          state.groupDialog === request ? { groupDialog: null } : state,
+        )
+      }
     />
   );
 }
@@ -59,6 +67,7 @@ export function ConnectionDialogHost() {
   const profile = useConnectionDialog((s) => s.profile);
   const initialKind = useConnectionDialog((s) => s.initialKind);
   const prefill = useConnectionDialog((s) => s.prefill);
+  const fileChoice = useConnectionDialog((s) => s.fileChoice);
   const setOpen = useConnectionDialog((s) => s.setOpen);
   const urlOpen = useConnectionDialog((s) => s.urlOpen);
   const setUrlOpen = useConnectionDialog((s) => s.setUrlOpen);
@@ -67,21 +76,27 @@ export function ConnectionDialogHost() {
   useEffect(() => {
     let disposed = false;
     let stop: (() => void) | undefined;
-    void listenEvent("connection:form-result", (event) => {
-      if (event.notice) toast.success(event.notice);
-      void (async () => {
-        await queryClient.invalidateQueries({ queryKey: profileKeys.all });
-        await queryClient.fetchQuery({
-          queryKey: profileKeys.all,
-          queryFn: ipc.profiles.list,
-          staleTime: 0,
-        });
-        useConnectionDialog.setState({ savedId: event.profileId });
-        if (event.connect) openProfile(event.profileId);
-      })().catch((error: unknown) => {
-        console.warn("[connection-form] could not refresh the saved connection", error);
-      });
-    }).then((unlisten) => {
+    void listenWindowEvent(
+      "connection:form-result",
+      ({ child, profileId, connect, passwordTicket }) => {
+        useConnectionDialog.setState({ savedId: profileId });
+        // Opening fetches the saved profile independently of the launcher's list.
+        if (connect)
+          void takeNativeFileChoice(child).then((choice) => {
+            if (disposed) choice?.finish();
+            else if (passwordTicket) openProfile(profileId, choice, passwordTicket);
+            else openProfile(profileId, choice);
+          });
+        void queryClient
+          .invalidateQueries(
+            { queryKey: profileKeys.all, exact: true },
+            { cancelRefetch: false, throwOnError: true },
+          )
+          .catch((error: unknown) => {
+            console.warn("[connection-form] could not refresh the saved connection", error);
+          });
+      },
+    ).then((unlisten) => {
       if (disposed) unlisten();
       else stop = unlisten;
     });
@@ -93,7 +108,8 @@ export function ConnectionDialogHost() {
   useEffect(() => {
     let disposed = false;
     let stop: (() => void) | undefined;
-    void listenEvent("connection:form-dirty", (event) => {
+    void listenWindowEvent("connection:form-dirty", (event) => {
+      if (event.closed) void takeNativeFileChoice(event.child).then((choice) => choice?.finish());
       setNativeFormWork((current) => {
         const next = { ...current };
         if (event.dirty && event.title) next[event.child] = event.title;
@@ -109,13 +125,6 @@ export function ConnectionDialogHost() {
       stop?.();
     };
   }, []);
-  // Owned picker/form windows stay above this window and would cover its close prompt.
-  const closePromptShown = useTabsStore((s) => s.closeRequest?.kind === "window");
-  useEffect(() => {
-    if (!closePromptShown) return;
-    void ipc.windows.hideConnectionChildren(true).catch(() => undefined);
-    return () => void ipc.windows.hideConnectionChildren(false).catch(() => undefined);
-  }, [closePromptShown]);
   useEffect(
     () =>
       registerWindowWork(() =>
@@ -135,7 +144,20 @@ export function ConnectionDialogHost() {
         initialKind={initialKind}
         prefill={prefill}
         onOpenChange={setOpen}
+        onCloseAutoFocus={(event) => {
+          const { open, restoreInlineFocus } = useConnectionDialog.getState();
+          if (!restoreInlineFocus) return;
+          event.preventDefault();
+          if (open) return;
+          useConnectionDialog.setState({ restoreInlineFocus: null });
+          restoreInlineFocus();
+        }}
         onSaved={(p) => useConnectionDialog.setState({ savedId: p.id })}
+        onConnect={
+          fileChoice
+            ? (saved) => openProfile(saved.id, takeInlineFileChoice(fileChoice) ? fileChoice : null)
+            : undefined
+        }
       />
       <ConnectionUrlDialog
         open={urlOpen}

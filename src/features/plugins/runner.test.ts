@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ipc } from "@/lib/ipc";
+import { mockHandler, registerMock } from "@/lib/ipc/mock/transport";
+import { useConnectionsStore } from "@/stores/connections";
 import { PluginCancelled } from "./execute";
 import { createHostServices } from "./host";
 import {
@@ -14,12 +17,6 @@ import type { PluginSnapshot } from "./sandbox/protocol";
 import { compilePlugin, createRuntime } from "./sandbox/runtime";
 import { answerPluginPrompt, resetPluginsStoreForTests, usePluginsStore } from "./store";
 import type { HostServices, PluginInvocation } from "./types";
-
-const { cancel } = vi.hoisted(() => ({ cancel: vi.fn(async () => {}) }));
-vi.mock("@/lib/ipc", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/ipc")>();
-  return { ...actual, ipc: { ...actual.ipc, query: { ...actual.ipc.query, cancel } } };
-});
 
 /** A "worker" running the sandbox runtime in-process (jsdom has no Worker). */
 function inProcessWorker(): WorkerLike & { terminated: boolean } {
@@ -79,6 +76,7 @@ const run = (code: string, s: HostServices, timeoutMs?: number) =>
 beforeEach(() => resetPluginsStoreForTests());
 afterEach(() => {
   setPluginWorkerFactory(null);
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -112,6 +110,7 @@ describe("runInWorker", () => {
 
   it("stops a script after the time-out and cancels its queries", async () => {
     vi.useFakeTimers();
+    const cancel = vi.spyOn(ipc.query, "cancel").mockResolvedValue(undefined);
     let worker!: ReturnType<typeof inProcessWorker>;
     setPluginWorkerFactory(() => (worker = inProcessWorker()));
     const p = runInWorker({
@@ -132,7 +131,7 @@ describe("runInWorker", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     await outcome;
     expect(worker.terminated).toBe(true);
-    expect(cancel).toHaveBeenCalledWith("c1", "plugin-q1");
+    expect(cancel).toHaveBeenCalledWith("c1", "plugin-q1", true);
   });
 
   it("does not count the time a dialog is open", async () => {
@@ -171,7 +170,13 @@ const INVOCATION: PluginInvocation = {
 };
 
 /** A run whose services are the real ones (alerts reach the plugins store, as in the app). */
-const runWithRealServices = (code: string, extra: { timeoutMs?: number; maxRunMs?: number } = {}) =>
+const runWithRealServices = (
+  code: string,
+  {
+    connectionId,
+    ...limits
+  }: { connectionId?: string; timeoutMs?: number; maxRunMs?: number } = {},
+) =>
   runInWorker({
     plugin: { identifier: "com.example.t", name: "T" },
     code,
@@ -180,13 +185,74 @@ const runWithRealServices = (code: string, extra: { timeoutMs?: number; maxRunMs
     services: (hooks) =>
       createHostServices({
         plugin: { identifier: "com.example.t", name: "T" },
-        invocation: INVOCATION,
+        invocation: { ...INVOCATION, connectionId: connectionId ?? null },
         ...hooks,
       }),
-    ...extra,
+    ...limits,
   });
 
 const queued = () => usePluginsStore.getState().prompts.length;
+
+describe("plugin SQL at worker termination", () => {
+  it.each(["script", "sandbox"] as const)(
+    "cancels SQL awaiting registration when the %s fails",
+    async (failure) => {
+      const connection = await ipc.connections.connect("p-local-pg");
+      const { connectionId } = connection;
+      useConnectionsStore.getState().add(connection);
+      let worker!: ReturnType<typeof inProcessWorker>;
+      setPluginWorkerFactory(() => (worker = inProcessWorker()));
+      const cancel = vi.spyOn(ipc.query, "cancel");
+      const runSql = vi.spyOn(ipc.query, "run");
+      const write = "update posts set views = 0 where id = 1";
+      const original = mockHandler("run_sql")!;
+      let received!: (queryId: unknown) => void;
+      const waiting = new Promise((resolve) => (received = resolve));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      registerMock("run_sql", async (args) => {
+        if (args.sql === write) {
+          received(args.queryId);
+          await gate;
+        }
+        return original(args);
+      });
+      try {
+        const outcome = expect(
+          runWithRealServices(
+            `await context.execute("select 1");
+             context.execute(${JSON.stringify(write)}).catch(() => {});
+             await context.alert("Query queued", "");
+             throw new Error("script failed");`,
+            { connectionId },
+          ),
+        ).rejects.toThrow(failure === "script" ? "script failed" : "the plugin sandbox failed");
+        const queryId = await waiting;
+        if (failure === "script") {
+          answerPluginPrompt(usePluginsStore.getState().prompts[0]!.prompt.id, true);
+        } else {
+          worker.onerror?.({ message: "worker crashed" });
+        }
+        await outcome;
+        expect(worker.terminated).toBe(true);
+        expect(queued()).toBe(0);
+        // The SELECT has settled. The UPDATE is still waiting to register its query slot.
+        expect(cancel).toHaveBeenCalledExactlyOnceWith(connectionId, queryId, true);
+        await cancel.mock.results[0]!.value;
+        const update = expect(runSql.mock.results[1]!.value).rejects.toMatchObject({
+          payload: { code: "CANCELLED" },
+        });
+        release();
+        await update;
+      } finally {
+        release();
+        registerMock("run_sql", original);
+        useConnectionsStore.getState().remove(connectionId);
+        await ipc.connections.disconnect(connectionId);
+      }
+    },
+  );
+});
 
 /** Answers every dialog the moment it shows; counts them. */
 function answerEveryDialog() {
@@ -232,7 +298,7 @@ describe("the limits of a run", () => {
   });
 
   it("cancels the queries of a run it stops", async () => {
-    cancel.mockClear();
+    const cancel = vi.spyOn(ipc.query, "cancel").mockResolvedValue(undefined);
     setPluginWorkerFactory(inProcessWorker);
     const p = runInWorker({
       plugin: { identifier: "com.example.t", name: "T" },
@@ -250,7 +316,7 @@ describe("the limits of a run", () => {
         }),
     });
     await expect(p).rejects.toThrow("too many requests");
-    expect(cancel).toHaveBeenCalledWith("c1", "plugin-q9");
+    expect(cancel).toHaveBeenCalledWith("c1", "plugin-q9", true);
   });
 
   it("stops a plugin that keeps opening dialogs one after the other", async () => {

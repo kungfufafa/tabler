@@ -1,11 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ipc } from "@/lib/ipc";
 import "@/lib/ipc/mock";
 import { mockSettingsOpens, resetMockSettingsWindow } from "@/lib/ipc/mock/windows";
 import { isSettingsWindow, setSettingsOwnWindowForTests, windowView } from "@/lib/windowKind";
-import { isSettingsSection, openSettings, useSettingsDialog } from "./store";
+import { closeSettings, isSettingsSection, openSettings, useSettingsDialog } from "./store";
 
 const setUrl = (search: string) => window.history.replaceState(null, "", `/${search}`);
 const tick = () => new Promise((r) => setTimeout(r, 0));
+
+function failingOpen() {
+  let reject!: (error: Error) => void;
+  const result = new Promise<void>((_resolve, fail) => (reject = fail));
+  return { result, fail: () => reject(new Error("Native Settings unavailable")) };
+}
 
 describe("openSettings", () => {
   beforeEach(() => {
@@ -30,12 +37,70 @@ describe("openSettings", () => {
 
   it("falls back to the dialog when the window cannot be opened", async () => {
     setSettingsOwnWindowForTests(true);
-    const { ipc } = await import("@/lib/ipc");
     vi.spyOn(ipc.windows, "openSettings").mockRejectedValueOnce(new Error("no webview"));
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     openSettings("security");
     await tick();
     expect(useSettingsDialog.getState()).toMatchObject({ open: true, section: "security" });
+  });
+
+  it("does not open a stale fallback after a later native Settings request succeeds", async () => {
+    setSettingsOwnWindowForTests(true);
+    const first = failingOpen();
+    const open = vi
+      .spyOn(ipc.windows, "openSettings")
+      .mockReturnValueOnce(first.result)
+      .mockResolvedValueOnce(undefined);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    openSettings("security");
+    openSettings("appearance");
+    await tick();
+    first.fail();
+    await tick();
+
+    expect(open.mock.calls).toEqual([["security"], ["appearance"]]);
+    expect(useSettingsDialog.getState().open).toBe(false);
+  });
+
+  it("opens the latest requested section if both native attempts fail", async () => {
+    setSettingsOwnWindowForTests(true);
+    const first = failingOpen();
+    const open = vi
+      .spyOn(ipc.windows, "openSettings")
+      .mockReturnValueOnce(first.result)
+      .mockRejectedValueOnce(new Error("Still unavailable"));
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    openSettings("security");
+    openSettings("shortcuts");
+    openSettings("appearance");
+    openSettings();
+    first.fail();
+    await tick();
+
+    expect(useSettingsDialog.getState()).toMatchObject({ open: true, section: "appearance" });
+    expect(open.mock.calls).toEqual([["security"], ["appearance"]]);
+  });
+
+  it("switches sections in the open fallback and retries native after it closes", async () => {
+    setSettingsOwnWindowForTests(true);
+    const open = vi
+      .spyOn(ipc.windows, "openSettings")
+      .mockRejectedValueOnce(new Error("no window"));
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    openSettings("general");
+    await tick();
+    openSettings("appearance");
+    expect(useSettingsDialog.getState()).toMatchObject({ open: true, section: "appearance" });
+    expect(open.mock.calls).toEqual([["general"]]);
+
+    closeSettings();
+    openSettings("security");
+    await tick();
+    expect(open.mock.calls).toEqual([["general"], ["security"]]);
+    expect(useSettingsDialog.getState().open).toBe(false);
   });
 
   it("keeps the in-window dialog in the browser mock", async () => {

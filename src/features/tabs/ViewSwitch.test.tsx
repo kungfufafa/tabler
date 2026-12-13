@@ -1,11 +1,56 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { CellEditor, type CellEditorProps } from "@/features/datagrid/CellEditor";
+import { CellDraftTabContext } from "@/features/datagrid/useDraftWork";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
-import { useTabsStore } from "@/stores/tabs";
+import { isTableTab, useTabsStore } from "@/stores/tabs";
 import { ViewSwitch } from "./ViewSwitch";
 
 const kind = (id: string) => useTabsStore.getState().tabs.find((t) => t.id === id)?.kind;
+
+function EditableView({ id, stage }: { id: string; stage: CellEditorProps["onCommit"] }) {
+  const [editing, setEditing] = useState(true);
+  const tab = useTabsStore((s) => s.tabs.find((entry) => entry.id === id));
+  if (!isTableTab(tab)) return null;
+  return (
+    <>
+      {tab.kind === "table" && editing && (
+        <CellDraftTabContext.Provider value={id}>
+          <CellEditor
+            col={{
+              id: "quantity",
+              name: "quantity",
+              kind: "int",
+              dataType: "integer",
+              nullable: false,
+              isPk: false,
+              hasDefault: false,
+              isAutoInc: false,
+              editable: true,
+              align: "right",
+            }}
+            previous={{ t: "int", v: 5 }}
+            initialText="5"
+            left={0}
+            top={0}
+            width={120}
+            height={28}
+            onCommit={stage}
+            onCancel={() => setEditing(false)}
+          />
+        </CellDraftTabContext.Provider>
+      )}
+      <ViewSwitch
+        tabId={id}
+        view={tab.kind}
+        section={tab.kind === "structure" ? tab.section : undefined}
+      />
+    </>
+  );
+}
 
 describe("ViewSwitch", () => {
   beforeEach(() => {
@@ -50,6 +95,33 @@ describe("ViewSwitch", () => {
     fireEvent.click(structure);
     expect(kind(id)).toBe("structure");
   });
+
+  it.each(["Structure", "Index"] as const)(
+    "keeps an invalid data cell focused before opening %s and stages a correction",
+    async (target) => {
+      const id = useTabsStore.getState().openTable("c1", { schema: "public", name: "users" });
+      const stage = vi.fn();
+      const user = userEvent.setup();
+      render(<EditableView id={id} stage={stage} />);
+      const editor = screen.getByRole("textbox", { name: "Edit quantity" });
+      const view = screen.getByRole("radio", { name: target });
+      fireEvent.change(editor, { target: { value: "invalid quantity" } });
+
+      await user.click(view);
+      expect(kind(id)).toBe("table");
+      expect(editor).toHaveFocus();
+      expect(editor).toHaveValue("invalid quantity");
+      expect(editor).toHaveAttribute("aria-invalid", "true");
+      expect(stage).not.toHaveBeenCalled();
+
+      fireEvent.change(editor, { target: { value: "21" } });
+      await user.click(view);
+      expect(stage).toHaveBeenCalledExactlyOnceWith({ t: "int", v: 21 }, "blur");
+      expect(useTabsStore.getState().activeId).toBe(id);
+      expect(kind(id)).toBe("structure");
+      expect(screen.getByRole("radio", { name: target })).toBeChecked();
+    },
+  );
 
   it("has TablePlus's Index segment: the structure view showing the indexes alone", () => {
     const id = useTabsStore.getState().openTable("c1", { schema: "public", name: "users" });

@@ -1,0 +1,457 @@
+{
+    "type_count":  6638,
+    "loader_error_count":  17,
+    "direct_window_count":  90,
+    "windows":  [
+                    {
+                        "name":  "ICSharpCode.AvalonEdit.CodeCompletion.CompletionWindowBase",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200014f"
+                    },
+                    {
+                        "name":  "TablePlus.MainWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020004ad"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.DatabaseBackup.DatabaseBackupWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000867"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.DatabaseBackup.ProcessLogWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000866"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.DatabaseRestore.DatabaseRestoreWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000865"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Form.FormConnection",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200084c"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Form.FormDatabase",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000850"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Form.FormGroup",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000852"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Form.StartupCommandsWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000862"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Form.Tags.FormTagsManageWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000864"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Layout.AlertInputWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000839"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Layout.AlertWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200083d"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Layout.LicenseActivationWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200083b"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Layout.MissingPasswordWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000840"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Layout.PasscodeConfirmationWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000841"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Layout.PasscodeSetupWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000842"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Layout.SimpleInputWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000845"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Layout.SSHDebugLogWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200083e"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Layout.StartupScriptPromptWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000846"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Main.ConnectionListWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000837"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.MCP.MCPApprovalWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200082e"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.MCP.MCPIntegrationsActivityWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200082f"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.MCP.MCPTokenSetupWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000836"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Register.ActivateiOSPremiumWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020007f6"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Register.LicenseExpiredWarningWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020007f7"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Register.LicenseExpiredWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020007f8"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Register.LicenseTrialPopover",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020007fa"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Register.RegisterWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020007f9"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Schedules.BackupHistoryWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000899"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Schedules.BackupRunLogSheet",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200089a"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Schedules.ScheduleApprovalSheet",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008b9"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Sync.CommandLogWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000889"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Sync.SyncAlertWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000868"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Sync.SyncRenameWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000869"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Sync.SyncWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200086c"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Update.UpdateWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020007f0"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.UserManagement.UserManagementMySQL",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020007f5"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.UserManagement.UserManagementPostgreSQL",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020007f2"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.AcknowledgementsWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008f7"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.BinaryQuickLookWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200090f"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ColumnDefaultWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008c9"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.CommonDialog",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008d5"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.Components.ConfirmationWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000920"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.Components.SecureConfirmationWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000921"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.Control.Assistant.AssistantContextPopover",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020009f2"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.Control.Assistant.AssistantHistoryPopover",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020009f6"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.Control.Assistant.AssistantQueryApprovalPopover",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020009f3"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.Control.FindAndReplaceWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000968"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.CreateDatabaseWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008d9"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.DatabaseWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008fc"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.DeleteItemValidationWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008da"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.EditorWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008dc"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ExportConfirmationWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008e3"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ExportFileNameCustomizeWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008df"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ExportFilterResultWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008e0"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ExportMultipleResultsWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008e2"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ExportResultWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008fd"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ExportTableWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008cb"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ExportWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008d1"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.FavoriteConfirmWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008e4"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.FavoriteEditorWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008fe"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.FavoriteGroupEditorWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008ff"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ForeignKeyWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008e9"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.HistoryRetentionWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008e5"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ImportCsvWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000903"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ImportJSONWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000904"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ImportSQLWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008ea"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ItemGroupWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008eb"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.OpenAnythingWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200091c"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.OpenWorkspaceWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008ee"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.PluginWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008f0"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008f2"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ProcessingListWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008fa"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ProgressBarWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200090a"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.QueryParamsWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008fb"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.QuickLookWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200090c"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.SafeModeConfirmWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000911"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.StickyQuicklookWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008d2"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.TableCloneWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000912"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.TableDataCounterPopup",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000913"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.TableDefinitionWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000914"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ThemeGitImportWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008f8"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.TruncateValidationWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000916"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.VariablesWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000918"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.ViewSQLWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x02000919"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.WebViewWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200091a"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.WorkspaceInformationWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200091b"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x0200091f"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.XAxisColumnPickerWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008d3"
+                    },
+                    {
+                        "name":  "TablePlus.Source.Windows.Workspace.YAxisColumnsPickerWindow",
+                        "base":  "System.Windows.Window",
+                        "token":  "0x020008d4"
+                    }
+                ]
+}

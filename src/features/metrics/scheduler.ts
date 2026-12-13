@@ -1,7 +1,14 @@
 import type { RefreshMode } from "./model";
 
 /** Why an object runs: the board opened, its timer, an input / button event, ⌘R or Refresh. */
-export type RunTrigger = "open" | "interval" | "event" | "manual";
+export type RunTrigger = "open" | "interval" | "event" | "button" | "manual";
+const triggerPriority: Record<RunTrigger, number> = {
+  interval: 0,
+  open: 1,
+  event: 2,
+  button: 3,
+  manual: 4,
+};
 
 /** What the scheduler needs to know of an object. */
 export interface Scheduled {
@@ -24,13 +31,13 @@ interface Timer {
  * When a board's objects run (spec §8.4): every object once when the board opens; "After N
  * seconds" again N seconds after its previous run finished (runs never overlap); "Refresh on
  * event" when an input or dropdown wired to it changes or a wired button is clicked; "Do not
- * refresh" only on a manual refresh. A trigger that arrives while the object runs makes it run
- * once more afterwards.
+ * refresh" only on a manual refresh. A trigger that arrives while the object runs can queue one
+ * follow-up. An explicit request takes precedence over an automatic one.
  */
 export class RefreshScheduler {
   private objects = new Map<string, Scheduled>();
   private timers = new Map<string, Timer>();
-  private running = new Set<string>();
+  private running = new Map<string, RunTrigger>();
   private again = new Map<string, RunTrigger>();
   private active = false;
 
@@ -73,7 +80,10 @@ export class RefreshScheduler {
    * source that fires on its own (a dropdown that took its first option when the board opened)
    * says so with `trigger`, so that the runs it causes count as automatic ones.
    */
-  fire(sourceId: string, trigger: Extract<RunTrigger, "event" | "open"> = "event"): void {
+  fire(
+    sourceId: string,
+    trigger: Extract<RunTrigger, "event" | "open" | "button"> = "event",
+  ): void {
     const source = this.objects.get(sourceId);
     if (!source) return;
     for (const id of source.targets) {
@@ -98,13 +108,21 @@ export class RefreshScheduler {
 
   private run(id: string, trigger: RunTrigger): void {
     if (!this.active) return;
-    if (this.running.has(id)) {
-      // A timer never queues; an event or a manual refresh runs once more afterwards.
-      if (trigger !== "interval" && !this.again.has(id)) this.again.set(id, trigger);
+    const current = this.running.get(id);
+    if (current) {
+      // Keep repeated button clicks from replaying an explicit query after it finishes.
+      if (
+        trigger === "interval" ||
+        (trigger === "button" && triggerPriority[current] >= triggerPriority.button)
+      )
+        return;
+      const queued = this.again.get(id);
+      if (!queued || triggerPriority[trigger] > triggerPriority[queued])
+        this.again.set(id, trigger);
       return;
     }
     this.clear(id);
-    this.running.add(id);
+    this.running.set(id, trigger);
     let done: Promise<unknown>;
     try {
       done = this.runner(id, trigger);

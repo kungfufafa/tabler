@@ -1,13 +1,20 @@
+import type { UiLocale } from "@/lib/i18n/languages";
+import { uiText } from "@/lib/i18n/messages";
 import type { UpdateProgress } from "@/lib/ipc";
 import { formatBytes } from "@/lib/values";
 
 // What the update dialog says about a download and a release's date.
 
 /** "12.4 MB of 48.0 MB", or only what came in while the server has not said the size. */
-export function progressLabel(progress: UpdateProgress | null): string {
-  if (!progress) return "Starting the download…";
-  const got = formatBytes(progress.downloaded);
-  return progress.total ? `${got} of ${formatBytes(progress.total)}` : got;
+export function progressLabel(progress: UpdateProgress | null, locale: UiLocale = "en-US"): string {
+  if (!progress) return uiText("Starting the download…", locale);
+  const downloaded = formatBytes(progress.downloaded, locale);
+  return progress.total
+    ? uiText("{downloaded} of {total}", locale, {
+        downloaded,
+        total: formatBytes(progress.total, locale),
+      })
+    : downloaded;
 }
 
 /** 0–100 for the bar; null while the size is unknown (the bar then only pulses). */
@@ -17,11 +24,11 @@ export function progressPercent(progress: UpdateProgress | null): number | null 
 }
 
 /** "12 November 2026" from the release's RFC 3339 date; "" when it has none or it is not a date. */
-export function publishedLabel(date: string | null): string {
+export function publishedLabel(date: string | null, locale?: UiLocale): string {
   if (!date) return "";
   const at = new Date(date);
   if (Number.isNaN(at.getTime())) return "";
-  return at.toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
+  return at.toLocaleDateString(locale, { day: "numeric", month: "long", year: "numeric" });
 }
 
 /** A line that is nothing but a version opens that version's part of the notes. */

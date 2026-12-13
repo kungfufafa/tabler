@@ -78,13 +78,74 @@ describe("the document formats", () => {
     expect(fresh).toEqual({
       _id: { t: "other", v: { ty: "objectId", text: "65f1a2b3c4d5e6f708192a3c" } },
       at: { t: "timestampTz", v: "2025-01-01T00:00:00Z" },
-      n: int(12),
+      n: { t: "other", v: { ty: "numberLong", text: "12" } },
       d: { t: "decimal", v: "1.10" },
       u: { t: "uuid", v: "0e1f" },
       big: { t: "bigInt", v: "18446744073709551616" },
       f: { t: "float", v: 1.5 },
       sub: { t: "json", v: '{"x":1}' },
       ts: { t: "other", v: { ty: "timestamp", text: '{"$timestamp":{"t":1,"i":2}}' } },
+    });
+  });
+
+  it("stages a BSON integer width change even when the number stays the same", () => {
+    const original = { count: int(41), next: MISSING };
+    const edited = fieldsOf(
+      EXTENDED_JSON,
+      '{"count":{"$numberInt":"41"},"next":{"$numberLong":"12"}}',
+      original,
+    );
+    expect(documentChanges(original, edited)).toEqual({
+      changes: {
+        count: { t: "other", v: { ty: "numberInt", text: "41" } },
+        next: { t: "other", v: { ty: "numberLong", text: "12" } },
+      },
+    });
+    expect(JSON.parse(EXTENDED_JSON.write(edited))).toEqual({
+      count: { $numberInt: "41" },
+      next: { $numberLong: "12" },
+    });
+    expect(fieldsOf(EXTENDED_JSON, '{"count":42}', original).count).toEqual(int(42));
+  });
+
+  it("validates integer wrappers against their BSON ranges without rounding", () => {
+    const bounds = {
+      i32Min: { $numberInt: "-2147483648" },
+      i32Max: { $numberInt: "2147483647" },
+      i64Min: { $numberLong: "-9223372036854775808" },
+      i64Max: { $numberLong: "9223372036854775807" },
+    };
+    expect(
+      JSON.parse(EXTENDED_JSON.write(fieldsOf(EXTENDED_JSON, JSON.stringify(bounds)))),
+    ).toEqual(bounds);
+
+    for (const [type, value] of [
+      ["$numberInt", "2147483648"],
+      ["$numberInt", "-2147483649"],
+      ["$numberLong", "9223372036854775808"],
+      ["$numberLong", "-9223372036854775809"],
+      ["$numberLong", "1.5"],
+      ["$numberInt", 12],
+    ] as const) {
+      expect(EXTENDED_JSON.read(JSON.stringify({ count: { [type]: value } }), {})).toEqual({
+        error: expect.stringContaining(type),
+      });
+    }
+  });
+
+  it("stages fields whose names are inherited from Object.prototype", () => {
+    const edited = fieldsOf(EXTENDED_JSON, '{"__proto__":"a","constructor":"b"}');
+    const changes = Object.fromEntries([
+      ["__proto__", text("a")],
+      ["constructor", text("b")],
+    ]);
+    expect(edited).toEqual(changes);
+    expect(documentChanges({}, edited)).toEqual({ changes });
+    expect(documentChanges(edited, {}, { canRemoveFields: true })).toEqual({
+      changes: Object.fromEntries([
+        ["__proto__", MISSING],
+        ["constructor", MISSING],
+      ]),
     });
   });
 
@@ -160,6 +221,30 @@ describe("the document formats", () => {
       expect(DYNAMODB_JSON.read('{"a": "x"}', {})).toEqual({
         error: expect.stringContaining('Field "a" is not DynamoDB JSON'),
       });
+    });
+
+    it("keeps an explicit String distinct from the old Number and from plain text", () => {
+      const original = { value: int(42) };
+      const edited = fieldsOf(DYNAMODB_JSON, '{"value":{"S":"42"}}', original);
+      expect(documentChanges(original, edited)).toEqual({
+        changes: { value: { t: "other", v: { ty: "dynamodbAttribute", text: '{"S":"42"}' } } },
+      });
+      expect(JSON.parse(DYNAMODB_JSON.write(edited))).toEqual({ value: { S: "42" } });
+      expect(JSON.parse(DYNAMODB_PLAIN_JSON.write(edited))).toEqual({ value: "42" });
+      expect(fieldsOf(DYNAMODB_PLAIN_JSON, '{"value":"42"}', original).value).toEqual(text("42"));
+    });
+
+    it("rejects malformed nested DynamoDB values and empty sets", () => {
+      for (const attribute of [
+        { M: { nested: { N: "invalid" } } },
+        { L: [{ NULL: false }] },
+        { SS: [] },
+        { BS: ["invalid base64"] },
+      ]) {
+        expect(DYNAMODB_JSON.read(JSON.stringify({ value: attribute }), {})).toEqual({
+          error: expect.stringContaining('Field "value"'),
+        });
+      }
     });
   });
 });

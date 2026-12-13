@@ -13,8 +13,8 @@ import type { MetricsResult } from "../bindings/MetricsResult";
 import type { QueryEvent } from "../bindings/QueryEvent";
 import type { ResultColumn } from "../bindings/ResultColumn";
 import type { Value } from "../bindings/Value";
-// The query mock registers run_sql (plain SELECTs run there).
-import "./query";
+import type { InvokeArgs } from "../transport";
+import { runMockSql, withQuerySlot, type MockQueryRun } from "./query";
 import { mockError, mockInvoke, registerMock } from "./transport";
 
 const MAX_ROWS = 5_000;
@@ -367,7 +367,10 @@ function synthesize(sql: string): { columns: ResultColumn[]; rows: Value[][] } |
   return { columns, rows };
 }
 
-registerMock("metrics_run", async ({ connectionId, queryId, query }) => {
+async function runMockMetrics(
+  { connectionId, query }: InvokeArgs,
+  run: MockQueryRun,
+): Promise<MetricsResult> {
   const q = query as MetricsQuery;
   if (q.parts.length !== q.values.length + 1)
     mockError("INVALID_INPUT", "the query's variables do not match their values");
@@ -376,6 +379,7 @@ registerMock("metrics_run", async ({ connectionId, queryId, query }) => {
     return acc + (v ? ` ${literal(v)} ` : "") + part;
   }, "");
   const list = await mockInvoke<ConnectionInfo[]>("list_connections", {});
+  if (run.cancelled) mockError("CANCELLED", "query cancelled");
   const info = list.find((c) => c.connectionId === connectionId);
   if (!info) mockError("NOT_CONNECTED", "not connected");
   const driver =
@@ -400,12 +404,11 @@ registerMock("metrics_run", async ({ connectionId, queryId, query }) => {
   // The object's "Query timeout" (5 to 600 s, 60 by default), as the backend enforces it: reads
   // and writes alike are cancelled once they outlive it.
   const limit = Math.min(600, Math.max(5, Math.round(q.timeoutSecs ?? 60)));
-  if (sleepSeconds(asCalled(text, driver)) > limit) {
-    await new Promise((r) => setTimeout(r, 30));
-    mockError("DB_ERROR", `Query timed out after ${limit} s`);
-  }
+  const timedOut = sleepSeconds(asCalled(text, driver)) > limit;
   const t0 = performance.now();
-  await new Promise((r) => setTimeout(r, 30 + Math.random() * 120));
+  await new Promise((r) => setTimeout(r, timedOut ? 30 : 30 + Math.random() * 120));
+  if (run.cancelled) mockError("CANCELLED", "query cancelled");
+  if (timedOut) mockError("DB_ERROR", `Query timed out after ${limit} s`);
   const maxRows = Math.min(q.maxRows || MAX_ROWS, MAX_ROWS);
   const done = (columns: ResultColumn[], rows: Value[][], affected: number | null) =>
     ({
@@ -422,20 +425,25 @@ registerMock("metrics_run", async ({ connectionId, queryId, query }) => {
   // Anything else runs through the mock SQL editor (errors come back in-band).
   let columns: ResultColumn[] = [];
   const rows: Value[][] = [];
-  let error: string | null = null;
-  await mockInvoke("run_sql", {
-    connectionId,
-    queryId,
-    sql: text,
-    options: { maxRows: maxRows + 1 },
-    onEvent: {
-      send: (e: QueryEvent) => {
-        if (e.event === "columns" && e.data.set === 0) columns = e.data.columns;
-        if (e.event === "rows" && e.data.set === 0) rows.push(...e.data.rows);
-        if (e.event === "failed") error = e.data.error.message;
+  const [result] = await runMockSql(
+    {
+      connectionId,
+      sql: text,
+      options: { maxRows: maxRows + 1 },
+      onEvent: {
+        send: (e: QueryEvent) => {
+          if (e.event === "columns" && e.data.set === 0) columns = e.data.columns;
+          if (e.event === "rows" && e.data.set === 0) rows.push(...e.data.rows);
+        },
       },
     },
-  });
-  if (error) mockError("DB", error);
+    run,
+  );
+  if (result?.error) {
+    const error = result.error;
+    mockError(error.code === "CANCELLED" ? error.code : "DB", error.message);
+  }
   return done(columns, rows, null);
-});
+}
+
+registerMock("metrics_run", withQuerySlot(runMockMetrics));

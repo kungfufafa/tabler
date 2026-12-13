@@ -1,7 +1,8 @@
 //! Regression tests (against real servers) of the object and admin fixes: drop / truncate of
 //! tables that reference each other or are partitions, clones that keep serial sequences,
 //! self-references and indexes of their own, MySQL literals under `NO_BACKSLASH_ESCAPES`,
-//! database-level grants on names with `_`, and PostgreSQL passwords sent as SCRAM verifiers.
+//! database-level grants on names with `_`, PostgreSQL passwords sent as SCRAM verifiers, and
+//! PostgreSQL grants that report success after applying only part of the request.
 //! Gated on `TABLER_TEST_PG_URL` / `TABLER_TEST_MYSQL_URL` (the SQLite test always runs); every
 //! schema, database, table and account it creates is named `fix_obj_<random>…` and dropped at
 //! the end.
@@ -417,6 +418,165 @@ async fn fix_obj_postgres() {
 
     exec(s, &format!("DROP ROLE \"{role}\"")).await;
     exec(s, &format!("DROP SCHEMA \"{schema}\" CASCADE")).await;
+}
+
+#[tokio::test]
+async fn postgres_partial_grants_roll_back_and_can_be_retried() {
+    let Ok(url) = std::env::var("TABLER_TEST_PG_URL") else {
+        println!("skipped: TABLER_TEST_PG_URL unset");
+        return;
+    };
+    let (profile, password) = profile_from_url(&url, Driver::Postgres);
+    let owner = open_profile(&profile, password.as_deref())
+        .await
+        .expect("connect as fixture owner");
+    let id = suffix();
+    let target = format!("fix_obj_{id}_target");
+    let control = format!("fix_obj_{id}_control");
+    let grantor = format!("fix_obj_{id}_grantor");
+    let recipient = format!("fix_obj_{id}_recipient");
+    let grantor_password = uuid::Uuid::new_v4().to_string();
+
+    for sql in [
+        format!("CREATE ROLE \"{grantor}\" LOGIN PASSWORD '{grantor_password}'"),
+        format!("CREATE ROLE \"{recipient}\" NOLOGIN"),
+        format!("CREATE SCHEMA \"{target}\""),
+        format!("CREATE SCHEMA \"{control}\""),
+        format!("CREATE TABLE \"{target}\".first_table (value text)"),
+        format!("CREATE TABLE \"{target}\".second_table (value text)"),
+        format!("CREATE TABLE \"{control}\".marker (value text)"),
+        format!("INSERT INTO \"{control}\".marker VALUES ('control')"),
+        format!("GRANT USAGE ON SCHEMA \"{target}\" TO \"{grantor}\" WITH GRANT OPTION"),
+        format!(
+            "GRANT SELECT ON ALL TABLES IN SCHEMA \"{target}\" TO \"{grantor}\" WITH GRANT OPTION"
+        ),
+        format!("GRANT INSERT ON \"{target}\".first_table TO \"{grantor}\" WITH GRANT OPTION"),
+        format!("GRANT USAGE ON SCHEMA \"{control}\" TO \"{recipient}\""),
+        format!("GRANT SELECT ON \"{control}\".marker TO \"{recipient}\""),
+    ] {
+        exec(owner.as_ref(), &sql).await;
+    }
+
+    let acl = format!(
+        "SELECT concat_ws(',', \
+         has_schema_privilege('{recipient}', '{target}', 'USAGE'), \
+         has_schema_privilege('{recipient}', '{target}', 'CREATE'), \
+         has_table_privilege('{recipient}', '{target}.first_table', 'SELECT'), \
+         has_table_privilege('{recipient}', '{target}.first_table', 'INSERT'), \
+         has_table_privilege('{recipient}', '{target}.second_table', 'SELECT'), \
+         has_table_privilege('{recipient}', '{target}.second_table', 'INSERT'), \
+         has_schema_privilege('{recipient}', '{control}', 'USAGE'), \
+         has_table_privilege('{recipient}', '{control}.marker', 'SELECT'), \
+         (SELECT value FROM \"{control}\".marker))"
+    );
+    let before = scalar(owner.as_ref(), &acl).await;
+    let mut restricted_profile = profile;
+    restricted_profile.id = uuid::Uuid::new_v4();
+    restricted_profile.user = Some(grantor.clone());
+    let restricted = open_profile(&restricted_profile, Some(&grantor_password))
+        .await
+        .expect("connect as the restricted grantor");
+    let user = UserRef {
+        name: recipient.clone(),
+        host: None,
+    };
+    let mut outcomes = Vec::new();
+    for (table_grants, allowed, denied, statement_target) in [
+        (false, "USAGE", "CREATE", "SCHEMA"),
+        (true, "SELECT", "INSERT", "ALL TABLES IN SCHEMA"),
+    ] {
+        let original = admin::load_user(restricted.as_ref(), &user)
+            .await
+            .expect("load the recipient as the restricted grantor")
+            .state;
+        let change = |requested: &[&str]| {
+            let mut edited = original.clone();
+            let privileges = if table_grants {
+                &mut edited.table_privileges
+            } else {
+                &mut edited.schema_privileges
+            };
+            privileges.push(privs(&target, requested));
+            UserChange {
+                original: Some(original.clone()),
+                edited: Some(edited),
+                password: None,
+            }
+        };
+        let combined = change(&[allowed, denied]);
+        let preview = admin::preview_user_on(restricted.as_ref(), &combined).await;
+        let rejected = admin::apply_user(restricted.as_ref(), &combined).await;
+        let after_rejection = scalar(owner.as_ref(), &acl).await;
+        let retry = admin::apply_user(restricted.as_ref(), &change(&[allowed])).await;
+        let after_retry = scalar(owner.as_ref(), &acl).await;
+        outcomes.push((
+            allowed,
+            denied,
+            statement_target,
+            original.role_oid,
+            preview,
+            rejected,
+            after_rejection,
+            retry,
+            after_retry,
+        ));
+    }
+
+    restricted.close().await;
+    for sql in [
+        format!("DROP SCHEMA \"{target}\" CASCADE"),
+        format!("DROP SCHEMA \"{control}\" CASCADE"),
+        format!("DROP ROLE \"{grantor}\", \"{recipient}\""),
+    ] {
+        exec(owner.as_ref(), &sql).await;
+    }
+
+    assert_eq!(before.as_deref(), Some("f,f,f,f,f,f,t,t,control"));
+    let mut previous = before;
+    for (
+        (
+            allowed,
+            denied,
+            statement_target,
+            role_oid,
+            preview,
+            rejected,
+            after_rejection,
+            retry,
+            after_retry,
+        ),
+        expected_acl,
+    ) in outcomes
+        .into_iter()
+        .zip(["t,f,f,f,f,f,t,t,control", "t,f,t,f,t,f,t,t,control"])
+    {
+        let preview = preview.expect("preview the delegated grant");
+        assert!(role_oid.is_some());
+        assert_eq!(
+            preview,
+            [format!(
+                "GRANT {allowed}, {denied} ON {statement_target} \"{target}\" TO \"{recipient}\""
+            )]
+        );
+        let rejected = rejected.expect("report the rejected transaction");
+        assert!(rejected.executed.is_empty(), "{rejected:?}");
+        assert_eq!(rejected.failed_index, Some(0));
+        let error = rejected.error.expect("partial grant must fail");
+        assert_eq!(error.statement_index, Some(0));
+        assert!(error.message.contains("grant options"), "{error:?}");
+        assert_eq!(after_rejection, previous);
+        let retry = retry.expect("report the retry");
+        assert!(retry.error.is_none(), "{retry:?}");
+        assert_eq!(retry.failed_index, None);
+        assert_eq!(
+            retry.executed,
+            [format!(
+                "GRANT {allowed} ON {statement_target} \"{target}\" TO \"{recipient}\""
+            )]
+        );
+        assert_eq!(after_retry.as_deref(), Some(expected_acl));
+        previous = after_retry;
+    }
 }
 
 #[tokio::test]

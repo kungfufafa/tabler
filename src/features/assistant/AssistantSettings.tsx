@@ -24,6 +24,7 @@ import {
   CODEX_EFFORT_LABELS,
   CODEX_EFFORTS,
   CODEX_MODELS,
+  COPILOT_MODELS,
   isCliPath,
   isCliProvider,
   isModelName,
@@ -44,7 +45,8 @@ export const STRUCTURE_ONLY_NOTE =
 type TextKey =
   | "assistantClaudeCodePath"
   | "assistantCodexPath"
-  | "assistantOpenaiBaseUrl"
+  | "assistantCopilotPath"
+  | "assistantCopilotModel"
   | "assistantOpenaiBaseUrl"
   | "assistantOpenaiModel"
   | "assistantOllamaBaseUrl"
@@ -258,22 +260,43 @@ function TestRow({ settings }: { settings: Settings }) {
 }
 
 const pathError = (v: string) => (isCliPath(v) ? null : "Not a valid path");
+const modelValidate = (v: string) =>
+  !v.trim() ? "Enter a model" : isModelName(v) ? null : "Not a valid model name";
 
-/** Claude Code / Codex: model, the executable, whether it is installed and signed in. */
+/** CLI providers: model, executable, installation, and sign-in. */
 function AgentRows({
   provider,
   settings,
 }: {
-  provider: "claudeCode" | "codex";
+  provider: "claudeCode" | "codex" | "copilot";
   settings: Settings;
 }) {
   const codex = provider === "codex";
-  const path = (codex ? settings.assistantCodexPath : settings.assistantClaudeCodePath) || null;
+  const copilot = provider === "copilot";
+  const path =
+    (codex
+      ? settings.assistantCodexPath
+      : copilot
+        ? settings.assistantCopilotPath
+        : settings.assistantClaudeCodePath) || null;
   const entry = useAgentStatus(provider, path);
   const [busy, setBusy] = useState(false);
   const status = entry?.kind === "ready" ? entry.status : null;
-  const models: readonly string[] = codex ? CODEX_MODELS : CLAUDE_CODE_MODELS;
-  const model = codex ? settings.assistantCodexModel : settings.assistantClaudeCodeModel;
+  const models: readonly string[] = codex
+    ? CODEX_MODELS
+    : copilot
+      ? COPILOT_MODELS
+      : CLAUDE_CODE_MODELS;
+  const model = codex
+    ? settings.assistantCodexModel
+    : copilot
+      ? settings.assistantCopilotModel
+      : settings.assistantClaudeCodeModel;
+  const setModel = (value: string) => {
+    if (codex) setPref("assistantCodexModel", value);
+    else if (copilot) setPref("assistantCopilotModel", value);
+    else setPref("assistantClaudeCodeModel", value);
+  };
   const [login, setLogin] = useState<AssistantAgentLogin | null>(null);
   const signIn = async () => {
     setBusy(true);
@@ -291,24 +314,44 @@ function AgentRows({
   };
   return (
     <>
-      <SettingRow id={`pref-assistant-${provider}-model`} label="Model">
-        <Select
-          value={models.includes(model) ? model : "default"}
-          onValueChange={(v) =>
-            setPref(codex ? "assistantCodexModel" : "assistantClaudeCodeModel", v)
-          }
-        >
-          <SelectTrigger id={`pref-assistant-${provider}-model`} size="sm" className="w-44 text-xs">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent data-scope="dialog">
-            {models.map((m) => (
-              <SelectItem key={m} value={m} className="text-xs">
-                {m === "default" ? "Default" : m}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+      <SettingRow
+        id={`pref-assistant-${provider}-model`}
+        label="Model"
+        description={copilot ? "Choose a listed model or enter another model ID." : undefined}
+      >
+        {copilot ? (
+          <>
+            <TextPrefField
+              id={`pref-assistant-${provider}-model`}
+              prefKey="assistantCopilotModel"
+              validate={modelValidate}
+              placeholder="Model ID"
+              list="assistant-copilot-models"
+            />
+            <datalist id="assistant-copilot-models">
+              {COPILOT_MODELS.map((m) => (
+                <option key={m} value={m === "default" ? "default" : m} />
+              ))}
+            </datalist>
+          </>
+        ) : (
+          <Select value={models.includes(model) ? model : "default"} onValueChange={setModel}>
+            <SelectTrigger
+              id={`pref-assistant-${provider}-model`}
+              size="sm"
+              className="w-44 text-xs"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent data-scope="dialog">
+              {models.map((m) => (
+                <SelectItem key={m} value={m} className="text-xs">
+                  {m === "default" ? "Default" : m}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
       </SettingRow>
       {codex && (
         <SettingRow id="pref-assistant-codex-effort" label="Reasoning">
@@ -332,13 +375,19 @@ function AgentRows({
       <SettingRow
         id={`pref-assistant-${provider}-path`}
         label="Executable"
-        description={`Empty: ${codex ? "codex" : "claude"} found on PATH or in the usual install folders.`}
+        description={`Empty: ${codex ? "codex" : copilot ? "copilot" : "claude"} found on PATH or in the usual install folders.`}
       >
         <TextPrefField
           id={`pref-assistant-${provider}-path`}
-          prefKey={codex ? "assistantCodexPath" : "assistantClaudeCodePath"}
+          prefKey={
+            codex
+              ? "assistantCodexPath"
+              : copilot
+                ? "assistantCopilotPath"
+                : "assistantClaudeCodePath"
+          }
           validate={pathError}
-          placeholder={codex ? "codex" : "claude"}
+          placeholder={codex ? "codex" : copilot ? "copilot" : "claude"}
         />
       </SettingRow>
       <SettingRow
@@ -370,9 +419,22 @@ function AgentRows({
         }
       >
         <div className="flex items-center gap-1.5">
-          {status?.installed && status.loggedIn === false && (
+          {copilot && status?.installed === false && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() =>
+                void openHttpsPage(
+                  "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli",
+                )
+              }
+            >
+              Install CLI…
+            </Button>
+          )}
+          {status?.installed && (status.loggedIn === false || copilot) && (
             <Button size="sm" variant="outline" disabled={busy} onClick={() => void signIn()}>
-              Sign In…
+              {copilot ? "Sign In with GitHub…" : "Sign In…"}
             </Button>
           )}
           <Button
@@ -394,7 +456,7 @@ function AgentRows({
             </span>
           }
         >
-          <Button size="sm" variant="outline" onClick={() => void openSignInPage(login.url!)}>
+          <Button size="sm" variant="outline" onClick={() => void openHttpsPage(login.url!)}>
             Open
           </Button>
         </SettingRow>
@@ -404,20 +466,20 @@ function AgentRows({
 }
 
 /** Opens the agent's sign-in page in the default browser (only https pages). */
-async function openSignInPage(url: string): Promise<void> {
+async function openHttpsPage(url: string): Promise<void> {
   if (!url.startsWith("https://")) return;
   try {
     const { openUrl } = await import("@tauri-apps/plugin-opener");
     await openUrl(url);
   } catch (err) {
-    toast.error("Could not open the sign-in page", { description: toIpcError(err).message });
+    toast.error("Could not open the link", { description: toIpcError(err).message });
   }
 }
 
 /**
  * Settings ▸ AI Assistant: the TablePlus toggle "Enable Assistant tab on the right
- * sidebar", then the provider (Anthropic, OpenAI-compatible, Ollama, Claude Code, Codex), its
- * model / server and key, or the agent CLI's path and sign-in.
+ * sidebar", then the provider (Anthropic, OpenAI-compatible, Ollama, Claude Code, Codex, GitHub
+ * Copilot), its model / server and key, or the agent CLI's path and sign-in.
  */
 export function AssistantSettingsGroup() {
   const enabled = usePrefs((p) => p.assistantEnabled);
@@ -427,9 +489,6 @@ export function AssistantSettingsGroup() {
   useEffect(() => {
     void refreshKeyStatus();
   }, []);
-  const modelValidate = (v: string) =>
-    !v.trim() ? "Enter a model" : isModelName(v) ? null : "Not a valid model name";
-
   return (
     <div id={ASSISTANT_SETTINGS_ID} className="scroll-mt-4">
       <SettingGroup>

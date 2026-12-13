@@ -102,7 +102,7 @@ describe("⌘. in a SQL tab", () => {
     expect(panel()).toBe("processList");
   });
 
-  it("leaves Connection ▸ Process List… and the palette opening the list while a query runs", async () => {
+  it("leaves Tools ▸ Process List… and the palette opening the list while a query runs", async () => {
     const { cancel, running } = setup();
     running();
     await act(() => actions.run("admin.process-list"));

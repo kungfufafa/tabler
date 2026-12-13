@@ -1,14 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
+import { useDatabaseSwitchStore } from "@/features/sidebar/switchDatabase";
 import { ipc, toIpcError, type Dialect } from "@/lib/ipc";
+import { useConnectionsStore } from "@/stores/connections";
 import { runsQuery, type BoardObject } from "./model";
 import { defaultVariables, dropdownOptions, initialOption, scoreNumber, valueKey } from "./results";
 import { runBoardQuery } from "./runner";
 import { RefreshScheduler, type RunTrigger, type Scheduled } from "./scheduler";
-import { patchRun, runKey, seedVariables, setVariable, useMetricsStore } from "./store";
+import {
+  boardRuntime,
+  seedVariables,
+  setRun,
+  setVariable,
+  useMetricsStore,
+  type BoardScope,
+  type ObjectRun,
+} from "./store";
 
 export interface BoardRuntime {
-  /** An input / dropdown changed or a button was clicked: its wired objects refresh. */
+  /** An input or dropdown changed: its wired objects refresh. */
   fire: (sourceId: string) => void;
   /** Runs one object now. */
   refresh: (objectId: string) => void;
@@ -19,7 +29,20 @@ export interface BoardRuntime {
 }
 
 const EMPTY: BoardObject[] = [];
-let seq = 0;
+
+interface PendingRun {
+  queryId: string;
+  previous: ObjectRun | undefined;
+  state: ObjectRun;
+}
+
+function canQuery(scope: BoardScope): boolean {
+  const { connectionId, database } = scope;
+  return (
+    useConnectionsStore.getState().byId[connectionId]?.info.currentDatabase === database &&
+    useDatabaseSwitchStore.getState().pending[connectionId] === undefined
+  );
+}
 
 /**
  * What the scheduler is told of the board. Buttons are in it too: `runsQuery` is false for them
@@ -40,14 +63,11 @@ function errorText(err: unknown): string {
  * errors and variables live in the metrics store, so they survive switching tabs. Running
  * queries are cancelled when the tab goes away.
  */
-export function useBoardRuntime(
-  connectionId: string,
-  boardId: string,
-  dialect: Dialect,
-): BoardRuntime {
+export function useBoardRuntime(scope: BoardScope, dialect: Dialect): BoardRuntime {
+  const { boardId, connectionId } = scope;
   const objects = useMetricsStore((s) => s.boards[boardId]?.objects ?? EMPTY);
   const scheduler = useRef<RefreshScheduler | null>(null);
-  const inflight = useRef(new Map<string, string>());
+  const inflight = useRef(new Map<string, PendingRun>());
 
   const objectOf = useCallback(
     (id: string) => useMetricsStore.getState().boards[boardId]?.objects.find((o) => o.id === id),
@@ -57,55 +77,85 @@ export function useBoardRuntime(
   /** A dropdown got its options: keep its value if it is one of them, else take the first. */
   const settleDropdown = useCallback(
     (o: BoardObject) => {
-      const state = useMetricsStore.getState();
-      const result = state.runs[runKey(boardId, o.id)]?.result ?? null;
+      const state = boardRuntime(useMetricsStore.getState(), scope);
+      const result = state.runs[o.id]?.result ?? null;
       const options = dropdownOptions(o, result);
-      const current = state.vars[boardId]?.[o.variable];
+      const current = state.vars[o.variable];
       if (current && options.some((opt) => valueKey(opt.value) === valueKey(current))) return;
-      setVariable(boardId, o.variable, initialOption(o, options));
+      setVariable(scope, o.variable, initialOption(o, options));
       // Nobody chose that option: what it refreshes is an automatic run (a write is not run).
       scheduler.current?.fire(o.id, "open");
     },
-    [boardId],
+    [scope],
   );
 
   const run = useCallback(
     async (id: string, trigger: RunTrigger) => {
       const o = objectOf(id);
-      if (!o) return;
-      const before = useMetricsStore.getState().runs[runKey(boardId, id)];
-      patchRun(boardId, id, { status: "running" });
-      const queryId = `metrics:${id}:${++seq}`;
-      inflight.current.set(id, queryId);
+      if (!o || !scheduler.current || inflight.current.has(id) || !canQuery(scope)) return false;
+      const runtime = boardRuntime(useMetricsStore.getState(), scope);
+      const before = runtime.runs[id];
+      if (before?.status === "running") return false;
+      const queryId = crypto.randomUUID();
+      const pending: PendingRun = {
+        queryId,
+        previous: before,
+        state: {
+          result: before?.result ?? null,
+          previous: before?.previous ?? null,
+          at: before?.at ?? null,
+          status: "running",
+          error: null,
+        },
+      };
+      inflight.current.set(id, pending);
+      setRun(scope, id, pending.state);
+      const ownsRun = () =>
+        inflight.current.get(id) === pending &&
+        boardRuntime(useMetricsStore.getState(), scope).runs[id] === pending.state;
+      const isCurrent = () => ownsRun() && canQuery(scope);
       try {
         const result = await runBoardQuery({
           connectionId,
           dialect,
           sql: o.sql,
-          values: useMetricsStore.getState().vars[boardId] ?? {},
+          values: runtime.vars,
           allowWrites: o.allowWrites,
           timeoutSecs: o.timeoutSecs,
           queryId,
-          quiet: trigger === "interval" || trigger === "open" || trigger === "event",
-          // The board opening, a timer and a wired input are not the user asking for a write.
-          automatic: trigger === "open" || trigger === "interval",
+          quiet: trigger !== "manual",
+          automatic: trigger !== "manual" && trigger !== "button",
+          isCurrent,
         });
+        if (!isCurrent()) return false;
         const previous =
           o.kind === "scoreboard" ? scoreNumber(before?.result, o.valueColumn) : null;
-        patchRun(boardId, id, { status: "ok", result, error: null, previous, at: Date.now() });
+        setRun(scope, id, { status: "ok", result, error: null, previous, at: Date.now() });
         if (o.kind === "dropdown" && o.variable) settleDropdown(o);
+        if (o.kind === "button" && result.affected !== null)
+          toast.success(
+            `${o.title}: ${result.affected} row${result.affected === 1 ? "" : "s"} affected`,
+          );
+        return true;
       } catch (err) {
-        patchRun(boardId, id, {
-          status: "error",
-          result: null,
-          error: errorText(err),
-          at: Date.now(),
-        });
+        if (isCurrent()) {
+          const error = errorText(err);
+          setRun(scope, id, {
+            ...pending.state,
+            status: "error",
+            result: o.kind === "button" ? pending.state.result : null,
+            error,
+            at: Date.now(),
+          });
+          if (o.kind === "button") toast.error(`Could not run ${o.title}`, { description: error });
+        }
+        return false;
       } finally {
-        if (inflight.current.get(id) === queryId) inflight.current.delete(id);
+        if (ownsRun()) setRun(scope, id, before);
+        if (inflight.current.get(id) === pending) inflight.current.delete(id);
       }
     },
-    [boardId, connectionId, dialect, objectOf, settleDropdown],
+    [connectionId, dialect, objectOf, scope, settleDropdown],
   );
 
   const objectsRef = useRef(objects);
@@ -115,65 +165,42 @@ export function useBoardRuntime(
     const s = new RefreshScheduler(run);
     scheduler.current = s;
     const current = objectsRef.current;
-    seedVariables(boardId, defaultVariables(current));
+    seedVariables(scope, defaultVariables(current));
     // Objects already showing a result (the tab was away) only refresh on their own schedule.
-    const runs = useMetricsStore.getState().runs;
+    const runs = boardRuntime(useMetricsStore.getState(), scope).runs;
     s.start(scheduled(current), (id) => {
-      const last = runs[runKey(boardId, id)];
+      const last = runs[id];
       const o = current.find((x) => x.id === id);
       return !last || last.status !== "ok" || o?.refresh.mode === "interval";
     });
-    const pending = inflight.current;
+    const running = inflight.current;
     return () => {
       s.stop();
       if (scheduler.current === s) scheduler.current = null;
-      for (const queryId of pending.values())
-        void ipc.query.cancel(connectionId, queryId).catch(() => {});
-      pending.clear();
+      const pending = [...running];
+      running.clear();
+      for (const [id, run] of pending) {
+        if (boardRuntime(useMetricsStore.getState(), scope).runs[id] === run.state)
+          setRun(scope, id, run.previous);
+        void ipc.query.cancel(connectionId, run.queryId, true).catch(() => {});
+      }
     };
-  }, [boardId, connectionId, run]);
+  }, [connectionId, run, scope]);
 
   useEffect(() => {
-    seedVariables(boardId, defaultVariables(objects));
+    seedVariables(scope, defaultVariables(objects));
     scheduler.current?.update(scheduled(objects));
-  }, [boardId, objects]);
+  }, [objects, scope]);
 
   const click = useCallback(
     async (buttonId: string) => {
       const o = objectOf(buttonId);
-      if (!o) return;
-      if (o.sql.trim() !== "") {
-        patchRun(boardId, buttonId, { status: "running", error: null });
-        // Tracked like a scheduled run: closing the tab cancels it.
-        const queryId = `metrics:${buttonId}:${++seq}`;
-        inflight.current.set(buttonId, queryId);
-        try {
-          const result = await runBoardQuery({
-            connectionId,
-            dialect,
-            sql: o.sql,
-            values: useMetricsStore.getState().vars[boardId] ?? {},
-            allowWrites: o.allowWrites,
-            timeoutSecs: o.timeoutSecs,
-            queryId,
-          });
-          patchRun(boardId, buttonId, { status: "ok", result, error: null, at: Date.now() });
-          if (result.affected !== null)
-            toast.success(
-              `${o.title}: ${result.affected} row${result.affected === 1 ? "" : "s"} affected`,
-            );
-        } catch (err) {
-          const message = errorText(err);
-          patchRun(boardId, buttonId, { status: "error", error: message, at: Date.now() });
-          toast.error(`Could not run ${o.title}`, { description: message });
-          return;
-        } finally {
-          if (inflight.current.get(buttonId) === queryId) inflight.current.delete(buttonId);
-        }
-      }
-      scheduler.current?.fire(buttonId);
+      const s = scheduler.current;
+      if (!o || !s) return;
+      if (o.sql.trim() !== "" && !(await run(buttonId, "manual"))) return;
+      if (scheduler.current === s) s.fire(buttonId, "button");
     },
-    [boardId, connectionId, dialect, objectOf],
+    [objectOf, run],
   );
 
   return useMemo(

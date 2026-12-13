@@ -1,6 +1,7 @@
 import { render } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { QueryEvent } from "@/lib/ipc";
+import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import { ResultStore } from "@/stores/resultData";
 import { firstLine } from "./labels";
 import { MessagesView, VIRTUALIZE_FROM } from "./MessagesView";
@@ -61,6 +62,7 @@ function runOf(n: number): RunState {
 beforeEach(() => {
   rowRenders.mockClear();
 });
+afterEach(() => resetPrefsForTests());
 
 describe("MessagesView", () => {
   it("re-renders only the statements an event changed", () => {
@@ -128,7 +130,12 @@ describe("MessagesView", () => {
 
   it("says the app's own error codes in plain words, or not at all", () => {
     const fail = (code: string) =>
-      failRun(newRun("r", "select 1", 0), normalizeError({ code, message: "It failed" }), 1);
+      failRun(
+        newRun("r", "select 1", 0),
+        normalizeError({ code, message: "It failed" }),
+        new ResultStore(),
+        1,
+      );
     const { container, rerender } = render(
       <MessagesView tabId="t-messages" run={fail("NOT_CONNECTED")} />,
     );
@@ -137,5 +144,34 @@ describe("MessagesView", () => {
     rerender(<MessagesView tabId="t-messages" run={fail("INTERNAL")} />);
     expect(container).toHaveTextContent("It failed");
     expect(container).not.toHaveTextContent("INTERNAL");
+  });
+
+  it.each([false, true])(
+    "shows one cancellation reason when a statement has started: %s",
+    (hasStarted) => {
+      const initial = newRun("r", "select 1", 0);
+      const running = hasStarted ? applyEvent(initial, started(0), sink) : initial;
+      const reason = "Stopped because the connection was reconnected.";
+      const run = failRun(running, normalizeError({ code: "CANCELLED", message: reason }), sink);
+      const { getAllByText } = render(<MessagesView tabId="t-messages" run={run} />);
+
+      expect(getAllByText(reason)).toHaveLength(1);
+    },
+  );
+
+  it("localizes the reconnect reason and preserves unknown cancellation text", () => {
+    resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" });
+    const cancel = (message: string) =>
+      failRun(newRun("r", "select 1", 0), normalizeError({ code: "CANCELLED", message }), sink);
+    const { getByText, rerender } = render(
+      <MessagesView
+        tabId="t-messages"
+        run={cancel("Execution stopped when the connection was reopened.")}
+      />,
+    );
+    expect(getByText("Eksekusi dihentikan saat koneksi dibuka kembali.")).toBeInTheDocument();
+
+    rerender(<MessagesView tabId="t-messages" run={cancel("constructor")} />);
+    expect(getByText("constructor")).toBeInTheDocument();
   });
 });

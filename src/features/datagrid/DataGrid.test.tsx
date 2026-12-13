@@ -2,6 +2,8 @@ import { EditorView } from "@codemirror/view";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ES_ARRAY_PROJECTION } from "@/features/drivers/elasticsearch/cellValues";
+import { polyfillLayout } from "@/features/inspector/cmTestUtils";
 import { actions } from "@/features/palette/actions";
 import type { Value } from "@/lib/ipc";
 import { formatCombo, isMac } from "@/lib/keys/combo";
@@ -11,6 +13,7 @@ import { useUiStore } from "@/stores/ui";
 import { EMPTY_PLACEHOLDER, MISSING_PLACEHOLDER } from "@/lib/values";
 import { DataGrid, type DataGridProps, type GridViewport } from "./DataGrid";
 import { LacksFieldsContext } from "./lacksFields";
+import type { QuickLookWindowOpenResult } from "./quicklook/windowContext";
 import {
   AUTO_FIT_MIN_W,
   buildGridColumns,
@@ -96,6 +99,16 @@ const openMenu = (el: Element) => {
   fireEvent.contextMenu(el);
 };
 const item = (name: RegExp | string) => screen.getByRole("menuitem", { name });
+const openSubmenu = (name: string) => {
+  const trigger = item(name);
+  fireEvent.pointerDown(trigger, { button: 0 });
+  fireEvent.keyDown(trigger, { key: "ArrowRight" });
+  return screen.getAllByRole("menu").at(-1)!;
+};
+const openCopyRowsAs = (cell: HTMLElement) => {
+  openMenu(cell);
+  return openSubmenu("Copy Rows As");
+};
 
 function setup(columnState: ColumnState, extra: Partial<DataGridProps> = {}) {
   const props = {
@@ -103,27 +116,272 @@ function setup(columnState: ColumnState, extra: Partial<DataGridProps> = {}) {
     onAction: vi.fn(),
     onFocusCell: vi.fn(),
   };
-  const { unmount } = render(
+  const node = (layout: ColumnState, data: ViewRow[] = rows) => (
     <DataGrid
       columns={columns}
-      rowCount={rows.length}
-      getRow={(i) => rows[i]}
-      columnState={columnState}
+      rowCount={data.length}
+      getRow={(i) => data[i]}
+      columnState={layout}
       editable
       active
       {...props}
       {...extra}
-    />,
+    />
   );
+  const { rerender, unmount } = render(node(columnState));
   const grid = document.querySelector<HTMLElement>('[data-scope="grid"]')!;
   const cell = (r: number, c: number) =>
     document.querySelector<HTMLElement>(`[data-cell][data-r="${r}"][data-c="${c}"]`)!;
   const click = (r: number, c: number) => fireEvent.pointerDown(cell(r, c), { button: 0 });
-  return { ...props, grid, cell, click, unmount };
+  return {
+    ...props,
+    grid,
+    cell,
+    click,
+    setColumnState: (next: ColumnState) => rerender(node(next)),
+    setRows: (next: ViewRow[]) => rerender(node(columnState, next)),
+    unmount,
+  };
 }
 
 describe("tab browsing context", () => {
   const layout: ColumnState = { widths: {}, order: [], hidden: [] };
+
+  it("keeps the inspected row until its draft allows moving to another row or bulk selection", () => {
+    const finishDraft = vi.fn<() => boolean>().mockReturnValue(false);
+    const { cell, click, grid, onFocusCell } = setup(layout, {
+      onBeforeLeaveInspectedRow: finishDraft,
+    });
+    click(0, 0);
+    click(0, 1);
+    expect(finishDraft).not.toHaveBeenCalled();
+
+    click(1, 1);
+    expect(finishDraft).toHaveBeenCalledOnce();
+    expect(onFocusCell).toHaveBeenLastCalledWith(expect.objectContaining({ pos: { r: 0, c: 1 } }));
+
+    fireEvent.keyDown(grid, { key: "ArrowDown", code: "ArrowDown" });
+    expect(finishDraft).toHaveBeenCalledTimes(2);
+    expect(onFocusCell).toHaveBeenLastCalledWith(expect.objectContaining({ pos: { r: 0, c: 1 } }));
+
+    fireEvent.pointerDown(cell(1, 1), { button: 2 });
+    fireEvent.contextMenu(cell(1, 1));
+    expect(finishDraft).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(grid, { key: "a", code: "KeyA", ...mod });
+    expect(finishDraft).toHaveBeenCalledTimes(4);
+    expect(grid.querySelectorAll("[data-row][data-selected]")).toHaveLength(1);
+
+    finishDraft.mockReturnValue(true);
+    click(1, 1);
+    expect(onFocusCell).toHaveBeenLastCalledWith(expect.objectContaining({ pos: { r: 1, c: 1 } }));
+  });
+
+  it.each(["moving the focus", "reordering the columns"] as const)(
+    "keeps an async paste tied to its starting cells after %s",
+    async (change) => {
+      let resolveClipboard!: (text: string) => void;
+      const readText = vi.fn(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveClipboard = resolve;
+          }),
+      );
+      const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText } });
+      try {
+        const { grid, click, setColumnState, onAction } = setup(layout);
+        click(0, 1);
+        fireEvent.keyDown(grid, { key: "V", code: "KeyV", shiftKey: true, ...mod });
+        expect(readText).toHaveBeenCalledOnce();
+        if (change === "moving the focus") click(1, 2);
+        else setColumnState({ ...layout, order: ["email", "id", "name"] });
+        await act(async () => resolveClipboard("Pasted name"));
+
+        if (change === "moving the focus") {
+          expect(onAction).toHaveBeenCalledExactlyOnceWith({
+            type: "setValues",
+            edits: [{ r: 0, c: 1, value: { t: "text", v: "Pasted name" } }],
+          });
+        } else {
+          expect(onAction).not.toHaveBeenCalled();
+          expect(toast.message).toHaveBeenCalledWith("The grid changed. Paste again.");
+        }
+      } finally {
+        if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+        else
+          Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+      }
+    },
+  );
+
+  it.each(["the destination", "another column"] as const)(
+    "keeps a pending clipboard paste from overwriting a later inline edit to %s",
+    async (changedCell) => {
+      let reply!: (text: string) => void;
+      const held = new Promise<string>((resolve) => (reply = resolve));
+      const readText = vi.fn().mockReturnValueOnce(held).mockResolvedValue("From clipboard");
+      const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText } });
+      const onAction = vi.fn();
+      function Fixture() {
+        const [list, setList] = useState(rows);
+        return (
+          <DataGrid
+            columns={columns}
+            rowCount={list.length}
+            getRow={(i) => list[i]}
+            columnState={layout}
+            editable
+            active
+            onAction={onAction}
+            onEditCommit={(r, c, value) => {
+              setList((current) =>
+                current.map((row, i) =>
+                  i === r
+                    ? { ...row, cells: row.cells.map((cell, j) => (j === c ? value : cell)) }
+                    : row,
+                ),
+              );
+            }}
+          />
+        );
+      }
+
+      try {
+        render(<Fixture />);
+        const grid = document.querySelector<HTMLElement>('[data-scope="grid"]')!;
+        const cell = (c: number) => grid.querySelector(`[data-cell][data-r="0"][data-c="${c}"]`)!;
+        const select = (c: number) => fireEvent.pointerDown(cell(c), { button: 0 });
+        const paste = () =>
+          fireEvent.keyDown(grid, { key: "V", code: "KeyV", shiftKey: true, ...mod });
+
+        select(1);
+        paste();
+        expect(readText).toHaveBeenCalledOnce();
+        const col = changedCell === "the destination" ? 1 : 2;
+        select(col);
+        fireEvent.keyDown(grid, { key: "Enter" });
+        const input = screen.getByRole("textbox", { name: `Edit ${columns[col]!.name}` });
+        fireEvent.change(input, { target: { value: "Newer edit" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+        expect(cell(col)).toHaveTextContent("Newer edit");
+
+        await act(async () => reply("From clipboard"));
+
+        if (col === 1) {
+          expect(onAction).not.toHaveBeenCalled();
+          expect(toast.message).toHaveBeenCalledWith("The grid changed. Paste again.");
+          expect(cell(col)).toHaveTextContent("Newer edit");
+          select(1);
+          await act(async () => paste());
+        }
+        expect(onAction).toHaveBeenCalledExactlyOnceWith({
+          type: "setValues",
+          edits: [{ r: 0, c: 1, value: { t: "text", v: "From clipboard" } }],
+        });
+      } finally {
+        reply("From clipboard");
+        if (descriptor) Object.defineProperty(navigator, "clipboard", descriptor);
+        else
+          Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+      }
+    },
+  );
+
+  it.each([
+    { column: 1, overlaps: true },
+    { column: 2, overlaps: false },
+  ])(
+    "keeps an open cell draft editable when a pending paste settles (same cell: $overlaps)",
+    async ({ column, overlaps }) => {
+      let reply!: (text: string) => void;
+      const held = new Promise<string>((resolve) => (reply = resolve));
+      const readText = vi.fn(() => held);
+      const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText } });
+      const onPaste = vi.fn();
+      const stage = vi.fn();
+      const clipboardValue = "From clipboard";
+      function Fixture() {
+        const [list, setList] = useState(rows);
+        const update = (r: number, c: number, value: Value) =>
+          setList((current) =>
+            current.map((row, i) =>
+              i === r
+                ? { ...row, cells: row.cells.map((cell, j) => (j === c ? value : cell)) }
+                : row,
+            ),
+          );
+        return (
+          <DataGrid
+            columns={columns}
+            rowCount={list.length}
+            getRow={(i) => list[i]}
+            columnState={layout}
+            editable
+            active
+            onAction={(action) => {
+              if (action.type !== "setValues") return;
+              onPaste(action);
+              for (const { r, c, value } of action.edits) update(r, c, value);
+            }}
+            onEditCommit={(r, c, value) => {
+              stage(r, c, value);
+              update(r, c, value);
+            }}
+          />
+        );
+      }
+
+      try {
+        render(<Fixture />);
+        const grid = document.querySelector<HTMLElement>('[data-scope="grid"]')!;
+        const cell = (c: number) => grid.querySelector(`[data-cell][data-r="0"][data-c="${c}"]`)!;
+        const select = (c: number) => fireEvent.pointerDown(cell(c), { button: 0 });
+
+        select(1);
+        fireEvent.keyDown(grid, { key: "V", code: "KeyV", shiftKey: true, ...mod });
+        expect(readText).toHaveBeenCalledOnce();
+        select(column);
+        fireEvent.keyDown(grid, { key: "Enter" });
+        const draft = screen.getByRole("textbox", { name: `Edit ${columns[column]!.name}` });
+        fireEvent.change(draft, { target: { value: "My open draft" } });
+        await act(async () => reply(clipboardValue));
+
+        if (overlaps) {
+          expect(onPaste).not.toHaveBeenCalled();
+          expect(cell(1)).not.toHaveTextContent(clipboardValue);
+          expect(toast.message).toHaveBeenCalledWith(
+            "Finish editing the target cell, then paste again.",
+          );
+        } else {
+          expect(onPaste).toHaveBeenCalledOnce();
+          expect(cell(1)).toHaveTextContent(clipboardValue);
+        }
+        expect(draft).toHaveValue("My open draft");
+        expect(draft).toHaveFocus();
+        fireEvent.keyDown(draft, { key: "Enter" });
+        expect(stage).toHaveBeenCalledExactlyOnceWith(0, column, { t: "text", v: "My open draft" });
+        expect(cell(column)).toHaveTextContent("My open draft");
+        if (overlaps) {
+          select(1);
+          await act(async () => {
+            fireEvent.keyDown(grid, { key: "V", code: "KeyV", shiftKey: true, ...mod });
+          });
+          expect(readText).toHaveBeenCalledTimes(2);
+          expect(onPaste).toHaveBeenCalledOnce();
+          expect(cell(1)).toHaveTextContent(clipboardValue);
+        }
+      } finally {
+        reply(clipboardValue);
+        if (original) Object.defineProperty(navigator, "clipboard", original);
+        else
+          Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+      }
+    },
+  );
 
   it("restores selection and both scroll axes after switching away and back", () => {
     const viewport: GridViewport = {};
@@ -143,13 +401,174 @@ describe("tab browsing context", () => {
     second.unmount();
   });
 
-  it("⇥ in an editor opens the next cell's editor; ⇥ in selection mode only moves", () => {
+  it.each(["same row", "empty page"] as const)(
+    "waits for the %s before restoring the inspector after a cache miss",
+    (result) => {
+      const viewport: GridViewport = {};
+      const scope = { offset: 0 };
+      const first = setup(layout, { viewport, scrollResetKey: scope });
+      first.click(1, 1);
+      first.grid.scrollTop = 120;
+      first.grid.scrollLeft = 80;
+      fireEvent.scroll(first.grid);
+      first.unmount();
+
+      const onFocusCell = vi.fn();
+      const props = { columns, viewport, scrollResetKey: scope, onFocusCell };
+      const waiting = render(<DataGrid {...props} loading rowCount={0} getRow={() => undefined} />);
+      expect(onFocusCell).toHaveBeenLastCalledWith(null);
+      expect(viewport.selection?.focus).toEqual({ r: 1, c: 1 });
+      const page = result === "same row" ? rows : [];
+      waiting.rerender(<DataGrid {...props} rowCount={page.length} getRow={(i) => page[i]} />);
+
+      if (result === "same row") {
+        expect(onFocusCell).toHaveBeenLastCalledWith(
+          expect.objectContaining({ pos: { r: 1, c: 1 }, row: rows[1] }),
+        );
+        const grid = waiting.container.querySelector<HTMLElement>('[data-scope="grid"]')!;
+        expect(grid.scrollTop).toBe(120);
+        expect(grid.scrollLeft).toBe(80);
+      } else {
+        expect(onFocusCell).toHaveBeenLastCalledWith(null);
+        expect(viewport.selection?.focus).toBeNull();
+      }
+    },
+  );
+
+  it("discards a pending restored selection when the page request changes", () => {
+    const viewport: GridViewport = {};
+    const first = setup(layout, { viewport, scrollResetKey: 0 });
+    first.click(1, 1);
+    first.unmount();
+
+    const onFocusCell = vi.fn();
+    const props = { columns, viewport, onFocusCell };
+    const waiting = render(
+      <DataGrid {...props} loading scrollResetKey={0} rowCount={0} getRow={() => undefined} />,
+    );
+    waiting.rerender(
+      <DataGrid {...props} loading scrollResetKey={200} rowCount={0} getRow={() => undefined} />,
+    );
+    waiting.rerender(
+      <DataGrid {...props} scrollResetKey={200} rowCount={rows.length} getRow={(i) => rows[i]} />,
+    );
+    expect(onFocusCell).toHaveBeenLastCalledWith(null);
+    expect(viewport.selection?.focus).toBeNull();
+  });
+
+  it("restores the remembered field when the same page reopens with fewer columns", () => {
+    const viewport: GridViewport = {};
+    const first = setup(layout, { viewport, scrollResetKey: 0 });
+    first.click(1, 1);
+    first.unmount();
+
+    const second = setup({ ...layout, hidden: ["id"] }, { viewport, scrollResetKey: 0 });
+    expect(second.onFocusCell).toHaveBeenLastCalledWith(
+      expect.objectContaining({ pos: { r: 1, c: 0 }, sourceIndex: 1 }),
+    );
+    second.unmount();
+  });
+
+  it("restores and uses the same selected record when a reopened page reordered its rows", () => {
+    const viewport: GridViewport = {};
+    const first = setup(layout, { viewport, scrollResetKey: 0 });
+    first.click(1, 1);
+    first.unmount();
+
+    const reordered = [rows[1]!, rows[0]!];
+    const second = setup(layout, {
+      viewport,
+      scrollResetKey: 0,
+      getRow: (index) => reordered[index],
+    });
+    expect(second.onFocusCell).toHaveBeenLastCalledWith(
+      expect.objectContaining({ pos: { r: 0, c: 1 }, row: rows[1] }),
+    );
+    fireEvent.keyDown(second.grid, { key: "Delete" });
+    expect(second.onAction).toHaveBeenLastCalledWith({ type: "deleteRows", rows: [0] });
+  });
+
+  it("keeps Delete aimed at the selected record when a mounted table refresh moves it", () => {
+    const { click, grid, onAction, onFocusCell, setRows } = setup(layout, {
+      viewport: {},
+      scrollResetKey: 0,
+    });
+    click(1, 1);
+    const updated = { ...rows[1]!, cells: [...rows[1]!.cells] };
+    updated.cells[1] = { t: "text", v: "Updated Bob" };
+    setRows([rows[0]!, updated]);
+    expect(onFocusCell).toHaveBeenLastCalledWith(
+      expect.objectContaining({ pos: { r: 1, c: 1 }, row: updated }),
+    );
+    setRows([updated, rows[0]!]);
+
+    fireEvent.keyDown(grid, { key: "Delete" });
+    expect(onAction).toHaveBeenLastCalledWith({ type: "deleteRows", rows: [0] });
+    expect(onFocusCell).toHaveBeenLastCalledWith(
+      expect.objectContaining({ pos: { r: 0, c: 1 }, row: updated }),
+    );
+  });
+
+  it("clears a mounted table's selected range when one row is replaced by a refresh", () => {
+    const { cell, click, grid, onAction, onFocusCell, setRows } = setup(layout, {
+      viewport: {},
+      scrollResetKey: 0,
+    });
+    click(0, 1);
+    fireEvent.pointerDown(cell(1, 1), { button: 0, shiftKey: true });
+    const replacement: ViewRow = {
+      key: "pk:3",
+      cells: [
+        { t: "int", v: 3 },
+        { t: "text", v: "Carol" },
+        { t: "text", v: "carol@x.io" },
+      ],
+    };
+    setRows([rows[0]!, replacement]);
+
+    fireEvent.keyDown(grid, { key: "Delete" });
+    expect(onAction).not.toHaveBeenCalled();
+    expect(onFocusCell).toHaveBeenLastCalledWith(null);
+  });
+
+  it.each(["one row", "a row range"] as const)(
+    "clears %s of restored selection when a selected row disappeared",
+    (selection) => {
+      const viewport: GridViewport = {};
+      const first = setup(layout, { viewport, scrollResetKey: 0 });
+      if (selection === "one row") first.click(1, 1);
+      else {
+        first.click(0, 1);
+        fireEvent.pointerDown(first.cell(1, 1), { button: 0, shiftKey: true });
+      }
+      first.unmount();
+
+      const replacement: ViewRow[] = [
+        rows[0]!,
+        {
+          key: "pk:3",
+          cells: [
+            { t: "int", v: 3 },
+            { t: "text", v: "Carol" },
+            { t: "text", v: "carol@x.io" },
+          ],
+        },
+      ];
+      const second = setup(layout, {
+        viewport,
+        scrollResetKey: 0,
+        getRow: (index) => replacement[index],
+      });
+      expect(second.onFocusCell).toHaveBeenLastCalledWith(null);
+      fireEvent.keyDown(second.grid, { key: "Delete" });
+      expect(second.onAction).not.toHaveBeenCalled();
+    },
+  );
+
+  it("⇥ starts editing the focused cell; ⇥ in an editor saves and opens the next cell", () => {
     const { grid, click, unmount } = setup(layout);
     click(1, 1);
     fireEvent.keyDown(grid, { key: "Tab" });
-    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
-    fireEvent.keyDown(grid, { key: "Tab", shiftKey: true });
-    fireEvent.keyDown(grid, { key: "Enter" });
     const name = screen.getByRole("textbox", { name: "Edit name" });
     fireEvent.keyDown(name, { key: "Tab" });
     expect(screen.getByRole("textbox", { name: "Edit email" })).toHaveValue("bob@x.io");
@@ -211,6 +630,56 @@ describe("DataGrid with hidden / reordered columns", () => {
     expect(last.value).toEqual({ t: "text", v: "bob@x.io" });
   });
 
+  it("keeps Set NULL on the selected field when Columns to Show hides an earlier column", async () => {
+    const layout = { widths: {}, order: [], hidden: [] };
+    const { click, onAction, onFocusCell, setColumnState } = setup(layout);
+    click(0, 1);
+    expect(onFocusCell).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sourceIndex: 1, column: expect.objectContaining({ id: "name" }) }),
+    );
+
+    setColumnState({ ...layout, hidden: ["id"] });
+    await act(() => actions.run("grid.set-null"));
+    expect(onAction).toHaveBeenLastCalledWith({ type: "setNull", cells: [{ r: 0, c: 1 }] });
+    expect(onFocusCell).toHaveBeenLastCalledWith(
+      expect.objectContaining({ pos: { r: 0, c: 0 }, sourceIndex: 1 }),
+    );
+  });
+
+  it("requires a new field selection once its focused column is hidden", async () => {
+    const layout = { widths: {}, order: [], hidden: [] };
+    const { click, onAction, onFocusCell, setColumnState } = setup(layout);
+    click(0, 1);
+    setColumnState({ ...layout, hidden: ["name"] });
+    await act(() => actions.run("grid.set-null"));
+    expect(onAction).toHaveBeenLastCalledWith({ type: "setNull", cells: [] });
+    expect(onFocusCell).toHaveBeenLastCalledWith(null);
+  });
+
+  it.each([
+    { key: "ArrowLeft", shiftKey: false },
+    { key: "ArrowRight", shiftKey: false },
+    { key: "ArrowLeft", shiftKey: true },
+    { key: "ArrowRight", shiftKey: true },
+  ])(
+    "keeps the selected row on $key (Shift: $shiftKey) after hiding its focused field",
+    ({ key, shiftKey }) => {
+      const layout = { widths: {}, order: [], hidden: [] };
+      const { grid, click, onFocusCell, setColumnState } = setup(layout);
+      click(1, 1);
+      setColumnState({ ...layout, hidden: ["name"] });
+      expect(onFocusCell).toHaveBeenLastCalledWith(null);
+
+      fireEvent.keyDown(grid, { key, shiftKey });
+
+      expect(onFocusCell).toHaveBeenLastCalledWith(
+        expect.objectContaining({ pos: expect.objectContaining({ r: 1 }), row: rows[1] }),
+      );
+      expect(grid.querySelector('[data-row="1"]')).toHaveAttribute("data-selected");
+      expect(grid.querySelector('[data-row="0"]')).not.toHaveAttribute("data-selected");
+    },
+  );
+
   it("edits and Set NULL target source columns", async () => {
     const { click, grid, onEditCommit, onAction } = setup(state);
     click(0, 1);
@@ -238,7 +707,7 @@ describe("DataGrid with hidden / reordered columns", () => {
     });
   });
 
-  it("copies the visible columns in display order", async () => {
+  it("⌘⇧C copies only the selected cell range in display order", async () => {
     const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -246,12 +715,15 @@ describe("DataGrid with hidden / reordered columns", () => {
     });
     const { click, grid } = setup(state, { active: false });
     click(0, 0);
-    fireEvent.pointerDown(document.querySelector('[data-cell][data-r="1"][data-c="1"]')!, {
-      button: 0,
-      shiftKey: true,
-    });
+    fireEvent.keyDown(grid, { key: "ArrowDown", shiftKey: true });
+    fireEvent.keyDown(grid, { key: "ArrowRight", shiftKey: true });
     await act(async () => {
-      fireEvent.keyDown(grid, { key: "c", code: "KeyC", [isMac ? "metaKey" : "ctrlKey"]: true });
+      fireEvent.keyDown(grid, {
+        key: "c",
+        code: "KeyC",
+        [isMac ? "metaKey" : "ctrlKey"]: true,
+        shiftKey: true,
+      });
     });
     expect(writeText).toHaveBeenCalledWith("ann@x.io\tAnn\nbob@x.io\tBob");
   });
@@ -307,6 +779,69 @@ describe("DataGrid with hidden / reordered columns", () => {
     fireEvent.paste(grid, { clipboardData: { getData: () => "x" } });
     expect(onAction).not.toHaveBeenCalled();
     expect(toast.message).toHaveBeenCalledWith("This table is read-only");
+  });
+
+  it("keeps a read-only row selectable while protecting it from edit, delete and paste", async () => {
+    const reason = "This row is read-only because its binary identity is incomplete.";
+    const { click, grid, onAction, onEditCommit, setRows } = setup(state, { quickLookKey: true });
+    setRows([{ ...rows[0]!, readOnlyReason: reason }, rows[1]!]);
+    click(0, 1);
+    expect(grid.querySelector('[data-row="0"]')).toHaveAttribute("data-selected");
+
+    fireEvent.keyDown(grid, { key: "Enter" });
+    expect(screen.queryByRole("textbox", { name: "Edit name" })).not.toBeInTheDocument();
+    fireEvent.keyDown(grid, { key: "Delete" });
+    await act(() => actions.run("grid.set-null"));
+    expect(onAction).not.toHaveBeenCalled();
+    expect(toast.message).toHaveBeenCalledWith(reason);
+
+    fireEvent.paste(grid, { clipboardData: { getData: () => "First\nSecond" } });
+    expect(onAction).toHaveBeenCalledExactlyOnceWith({
+      type: "setValues",
+      edits: [{ r: 1, c: 1, value: { t: "text", v: "Second" } }],
+    });
+    expect(toast.success).toHaveBeenCalledWith("Pasted 1 cell · 1 skipped");
+
+    await act(() => actions.run("grid.quick-look"));
+    const dialog = screen.getByRole("dialog", { name: /^name/ });
+    expect(within(dialog).queryByRole("button", { name: /Save/ })).not.toBeInTheDocument();
+    expect(onEditCommit).not.toHaveBeenCalled();
+  });
+
+  it("makes a projected array cell read-only and keeps scalar cells in that column editable", async () => {
+    const { click, grid, onAction, onEditCommit, setRows } = setup(state, { quickLookKey: true });
+    const projection: Value = {
+      t: "other",
+      v: { ty: ES_ARRAY_PROJECTION, text: '["Ada","Bela"]' },
+    };
+    setRows([
+      { ...rows[0]!, cells: [rows[0]!.cells[0]!, projection, rows[0]!.cells[2]!] },
+      rows[1]!,
+    ]);
+    click(0, 1);
+    fireEvent.keyDown(grid, { key: "Enter" });
+    expect(screen.queryByRole("textbox", { name: "Edit name" })).not.toBeInTheDocument();
+    expect(toast.message).toHaveBeenCalledWith("Edit the complete array to change this field.");
+
+    fireEvent.paste(grid, { clipboardData: { getData: () => "First\nSecond" } });
+    expect(onAction).toHaveBeenCalledExactlyOnceWith({
+      type: "setValues",
+      edits: [{ r: 1, c: 1, value: { t: "text", v: "Second" } }],
+    });
+
+    await act(() => actions.run("grid.quick-look"));
+    const dialog = screen.getByRole("dialog", { name: /^name/ });
+    expect(within(dialog).queryByRole("button", { name: /Save/ })).not.toBeInTheDocument();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(onEditCommit).not.toHaveBeenCalled();
+
+    click(1, 1);
+    fireEvent.keyDown(grid, { key: "Enter" });
+    const input = screen.getByRole("textbox", { name: "Edit name" });
+    expect(input).toHaveValue("Bob");
+    fireEvent.change(input, { target: { value: "Robert" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onEditCommit).toHaveBeenCalledExactlyOnceWith(1, 1, { t: "text", v: "Robert" });
   });
 
   it("edits a whole blob as hex, and explains that a cut-off preview is not edited inline", () => {
@@ -407,13 +942,13 @@ describe("DataGrid paste of a copied NULL / empty cell", () => {
     const copyCell = (r: number, c: number) => {
       openMenu(document.querySelector(`[data-cell][data-r="${r}"][data-c="${c}"]`)!);
       return act(async () => {
-        fireEvent.click(item("Copy Cell Value"));
+        fireEvent.click(item(/^Copy Selected Cells.*(?:Ctrl|⌘)/));
       });
     };
     return { grid, click, copy, copyCell, paste, onAction, writeText };
   }
 
-  it("round-trips Copy Cell Value / ⌘V of a NULL into NULL and of an empty string into ''", async () => {
+  it("round-trips Copy Selected Cells / ⌘V of NULL and EMPTY cells", async () => {
     const { click, copyCell, paste, onAction, writeText } = mount();
     click(0, 1);
     await copyCell(0, 1);
@@ -583,6 +1118,13 @@ describe("DataGrid context menus", () => {
       .filter((item) => item.firstElementChild?.tagName.toLowerCase() !== "svg")
       .filter((item) => !item.hasAttribute("data-inset"))
       .map((item) => item.textContent);
+  const cellMenuAlignmentIssues = () =>
+    [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .filter(
+        (item) =>
+          item.hasAttribute("data-inset") || item.querySelector(":scope > svg:not(.ml-auto)"),
+      )
+      .map((item) => item.textContent);
 
   it("aligns the header menu labels", () => {
     setup(
@@ -610,7 +1152,7 @@ describe("DataGrid context menus", () => {
     fireEvent.contextMenu(cell(0, 1));
     expect(screen.getByRole("menuitem", { name: /Copy Rows As/ })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /Set Value/ })).toBeInTheDocument();
-    expect(misaligned()).toEqual([]);
+    expect(cellMenuAlignmentIssues()).toEqual([]);
   });
 
   it("aligns the cell menu labels with Quick Filter", () => {
@@ -622,7 +1164,7 @@ describe("DataGrid context menus", () => {
     fireEvent.pointerDown(cell(0, 1), { button: 2 });
     fireEvent.contextMenu(cell(0, 1));
     expect(screen.getByRole("menuitem", { name: /Quick Filter/ })).toBeInTheDocument();
-    expect(misaligned()).toEqual([]);
+    expect(cellMenuAlignmentIssues()).toEqual([]);
   });
 });
 
@@ -782,13 +1324,66 @@ describe("DataGrid row detail (Space)", () => {
 });
 
 describe("DataGrid keys", () => {
-  it("opens Copy as… with its keymap shortcut", () => {
+  it.each([
+    ["single-line", "Ann", "INPUT"],
+    ["multiline", "Ann\nLee", "TEXTAREA"],
+  ])(
+    "requires a new Enter press to stage a %s cell or open the next row's editor",
+    (_, initialText, tag) => {
+      const first = rows[0]!;
+      const startingRow: ViewRow = {
+        ...first,
+        cells: first.cells.map((value, index) =>
+          index === 1 ? { t: "text", v: initialText } : value,
+        ),
+      };
+      const { grid, click, onEditCommit } = setup(
+        { widths: {}, order: [], hidden: [] },
+        { getRow: (index) => (index === 0 ? startingRow : rows[index]) },
+      );
+      const enter = { key: "Enter", code: "Enter" };
+      click(0, 1);
+      fireEvent.keyDown(grid, enter);
+      const input = screen.getByRole("textbox", { name: "Edit name" });
+      expect(input.tagName).toBe(tag);
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue(initialText);
+
+      fireEvent.keyDown(input, { ...enter, repeat: true });
+      expect(onEditCommit).not.toHaveBeenCalled();
+      expect(input).toHaveFocus();
+      fireEvent.keyUp(input, enter);
+
+      fireEvent.change(input, { target: { value: "Updated name" } });
+      fireEvent.keyDown(input, enter);
+      expect(onEditCommit).toHaveBeenCalledExactlyOnceWith(0, 1, {
+        t: "text",
+        v: "Updated name",
+      });
+      expect(grid).toHaveFocus();
+
+      fireEvent.keyDown(grid, { ...enter, repeat: true });
+      expect(screen.queryByRole("textbox", { name: "Edit name" })).not.toBeInTheDocument();
+      fireEvent.keyUp(grid, enter);
+      fireEvent.keyDown(grid, enter);
+      expect(screen.getByRole("textbox", { name: "Edit name" })).toHaveValue("Bob");
+    },
+  );
+
+  it("⌘⇧C copies the focused cell and no longer opens a Copy as… popup", async () => {
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText, readText: vi.fn() },
+    });
     const { grid, click } = setup({ widths: {}, order: [], hidden: [] }, { active: false });
     click(0, 1);
-    fireEvent.keyDown(grid, { key: "c", code: "KeyC", ...mod, shiftKey: true });
-    expect(screen.queryByText("Copy 1 row as")).not.toBeInTheDocument();
+    await act(async () => {
+      fireEvent.keyDown(grid, { key: "c", code: "KeyC", ...mod, shiftKey: true });
+    });
+    expect(writeText).toHaveBeenCalledWith("Ann");
     fireEvent.keyDown(grid, { key: "ç", code: "KeyC", ...mod, altKey: true });
-    expect(screen.getByText("Copy 1 row as")).toBeInTheDocument();
+    expect(screen.queryByText("Copy 1 row as")).not.toBeInTheDocument();
   });
 });
 
@@ -830,7 +1425,7 @@ describe("DataGrid row selection (TablePlus)", () => {
     delete (document as unknown as Record<string, unknown>).elementFromPoint;
   });
 
-  it("↑↓ move the row selection, ⇧↓ extends it, ←→ and ⇥ move the focused cell in the row", () => {
+  it("↑↓ move the row selection, ⇧↓ extends it, ←→ and ⇧⇥ move the focused cell in the row", () => {
     const { grid, click, onFocusCell, onSelectionChange } = mountMany();
     click(1, 1);
     expect(selected()).toEqual([1]);
@@ -842,7 +1437,7 @@ describe("DataGrid row selection (TablePlus)", () => {
     fireEvent.keyDown(grid, { key: "ArrowDown", shiftKey: true });
     expect(selected()).toEqual([2, 3, 4]);
     expect(onSelectionChange).toHaveBeenLastCalledWith(3);
-    // → / ⇥ / ← move the focused cell; the selected rows stay.
+    // → / ⇧⇥ / ← move the focused cell; the selected rows stay.
     fireEvent.keyDown(grid, { key: "ArrowRight" });
     expect(focusOf(onFocusCell)).toEqual({ r: 4, c: 2 });
     fireEvent.keyDown(grid, { key: "Tab", shiftKey: true });
@@ -938,7 +1533,7 @@ describe("DataGrid row selection (TablePlus)", () => {
     expect(toast.message).toHaveBeenCalledWith("This table is read-only");
   });
 
-  it("typing does nothing; ↩ and F2 edit the focused cell", () => {
+  it("typing and F2 do nothing; ↩ edits the focused cell", () => {
     const { grid, click, onAction, onEditCommit } = mountMany();
     click(1, 1);
     for (const key of ["x", "Z", "1", "=", "é"]) fireEvent.keyDown(grid, { key });
@@ -946,6 +1541,8 @@ describe("DataGrid row selection (TablePlus)", () => {
     expect(onAction).not.toHaveBeenCalled();
     expect(onEditCommit).not.toHaveBeenCalled();
     fireEvent.keyDown(grid, { key: "F2" });
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    fireEvent.keyDown(grid, { key: "Enter" });
     expect(screen.getByRole("textbox", { name: "Edit name" })).toHaveValue("Bob");
   });
 
@@ -966,9 +1563,6 @@ describe("DataGrid row selection (TablePlus)", () => {
       fireEvent.keyDown(grid, { key: "c", code: "KeyC", ...mod });
     });
     expect(writeText).toHaveBeenLastCalledWith("Ann\t1\nDee\t4");
-    // ⌥⌘C offers the formats over the same rows.
-    fireEvent.keyDown(grid, { key: "ç", code: "KeyC", ...mod, altKey: true });
-    expect(screen.getByText("Copy 2 rows as")).toBeInTheDocument();
   });
 
   it("⌘V of whole rows inserts them as new rows, then selects them", () => {
@@ -1051,18 +1645,20 @@ describe("DataGrid cell menu (TablePlus order)", () => {
       label.querySelectorAll('[data-slot="context-menu-shortcut"]').forEach((k) => k.remove());
       return label.textContent!.trim();
     });
-  /** Top-level items whose label neither starts with an icon nor is inset (see context menus). */
-  const misalignedItems = () =>
+  /** The TablePlus menu is plain text: no leading icons or indented labels. */
+  const alignmentIssues = () =>
     [...document.querySelectorAll<HTMLElement>('[role="menu"] > [role="menuitem"]')]
-      .filter((el) => el.firstElementChild?.tagName.toLowerCase() !== "svg")
-      .filter((el) => !el.hasAttribute("data-inset"))
+      .filter(
+        (el) => el.querySelector(":scope > svg:not(.ml-auto)") || el.hasAttribute("data-inset"),
+      )
       .map((el) => el.textContent);
 
-  it("lists the items in TablePlus's 2021 order", () => {
+  it("lists the items in TablePlus Windows 27.2 order", () => {
     const { cell, click } = setup(state, {
       quickLookKey: true,
       onQuickFilter: vi.fn(),
       onRefresh: vi.fn(),
+      importKinds: ["csv", "json", "sql"],
       onImport: vi.fn(),
       onExportPage: vi.fn(),
     });
@@ -1070,35 +1666,33 @@ describe("DataGrid cell menu (TablePlus order)", () => {
     openMenu(cell(0, 1));
     expect(entries()).toEqual([
       "Quick Look Editor",
-      "Open Row Details",
+      "Set Value",
       "Refresh",
       "—",
       "Paste",
-      "Add Row",
+      "Paste to Selected Cells",
+      "Add row",
       "Duplicate",
-      "Set Value",
       "—",
-      "Copy",
-      "Copy Cell Value",
-      "Copy All Column Values",
+      "Copy Rows",
       "Copy Rows As",
       "Copy Selected Cells",
       "Copy Selected Cells As",
+      "Copy All Column Values",
       "—",
       "Quick Filter",
       "—",
       "Import",
-      "Export Current Page…",
+      "Export current page…",
       "—",
-      "Delete",
+      "Delete Rows",
     ]);
-    // ⌫ (the Delete key off macOS) is Delete's shortcut, ⌘↩ Quick Look's, ⌥⌘R Refresh's, ⌥↩ Set
-    // Value's.
+    // ⌫ (the Delete key off macOS) is Delete's shortcut, ⌘↩ Quick Look's, and ⌥⌘R Refresh's.
     expect(item(/^Delete/)).toHaveTextContent(formatCombo(isMac ? "Backspace" : "Delete"));
     expect(item(/^Quick Look Editor/)).toHaveTextContent(formatCombo("Mod+Enter"));
     expect(item(/^Refresh/)).toHaveTextContent(formatCombo("Mod+Alt+R"));
-    expect(item(/^Set Value/)).toHaveTextContent(formatCombo("Alt+Enter"));
-    expect(misalignedItems()).toEqual([]);
+    expect(item(/^Set Value/)).not.toHaveTextContent(formatCombo("Alt+Enter"));
+    expect(alignmentIssues()).toEqual([]);
   });
 
   it("leaves out what the grid's owner does not offer", () => {
@@ -1107,23 +1701,22 @@ describe("DataGrid cell menu (TablePlus order)", () => {
     openMenu(cell(0, 1));
     expect(entries()).toEqual([
       "Quick Look Editor",
-      "Open Row Details",
-      "—",
-      "Paste",
-      "Add Row",
-      "Duplicate",
       "Set Value",
       "—",
-      "Copy",
-      "Copy Cell Value",
-      "Copy All Column Values",
+      "Paste",
+      "Paste to Selected Cells",
+      "Add row",
+      "Duplicate",
+      "—",
+      "Copy Rows",
       "Copy Rows As",
       "Copy Selected Cells",
       "Copy Selected Cells As",
+      "Copy All Column Values",
       "—",
       "Quick Filter",
       "—",
-      "Delete",
+      "Delete Rows",
     ]);
   });
 
@@ -1133,14 +1726,11 @@ describe("DataGrid cell menu (TablePlus order)", () => {
     openMenu(cell(1, 1));
     expect(entries()).toEqual([
       "Quick Look Editor",
-      "Open Row Details",
-      "—",
-      "Copy",
-      "Copy Cell Value",
-      "Copy All Column Values",
+      "Copy Rows",
       "Copy Rows As",
       "Copy Selected Cells",
       "Copy Selected Cells As",
+      "Copy All Column Values",
     ]);
   });
 
@@ -1156,18 +1746,18 @@ describe("DataGrid cell menu (TablePlus order)", () => {
     // Inside the selection: the rows stay selected, the clicked cell is focused.
     openMenu(cell(1, 2));
     expect(document.querySelectorAll("[data-row][data-selected]")).toHaveLength(2);
-    await act(async () => fireEvent.click(item("Copy Cell Value")));
+    await act(async () => fireEvent.click(item(/^Copy Selected Cells.*(?:Ctrl|⌘)/)));
     expect(writeText).toHaveBeenLastCalledWith("bob@x.io");
     openMenu(cell(0, 1));
     await act(async () => fireEvent.click(item("Copy All Column Values")));
-    expect(writeText).toHaveBeenLastCalledWith("'Ann', 'Bob'");
+    expect(writeText).toHaveBeenLastCalledWith("'Ann'\n'Bob'");
     expect(toast.success).toHaveBeenLastCalledWith("Copied 2 values");
     openMenu(cell(0, 0));
     await act(async () => fireEvent.click(item("Copy All Column Values")));
-    expect(writeText).toHaveBeenLastCalledWith("1, 2");
+    expect(writeText).toHaveBeenLastCalledWith("1\n2");
   });
 
-  it("Delete, Duplicate and Add Row act on the selected rows", () => {
+  it("Delete, Duplicate and Add row act on the selected rows", () => {
     const { cell, click, onAction } = setup(state);
     click(0, 1);
     fireEvent.pointerDown(cell(1, 1), { button: 0, shiftKey: true });
@@ -1178,37 +1768,64 @@ describe("DataGrid cell menu (TablePlus order)", () => {
     fireEvent.click(item(/^Delete/));
     expect(onAction).toHaveBeenLastCalledWith({ type: "deleteRows", rows: [0, 1] });
     openMenu(cell(1, 1));
-    fireEvent.click(item(/^Add Row/));
+    fireEvent.click(item(/^Add row/));
     expect(onAction).toHaveBeenLastCalledWith({ type: "newRow" });
   });
 
-  it("Refresh, Import ▸ From CSV… / JSON… / SQL Dump… and Export Current Page… call their owner", async () => {
+  it("Refresh, Import ▸ From CSV… / JSON… / SQL dump… and Export current page… call their owner", async () => {
     const onRefresh = vi.fn();
     const onImport = vi.fn();
     const onExportPage = vi.fn();
-    const { cell, click } = setup(state, { onRefresh, onImport, onExportPage });
+    const { cell, click } = setup(state, {
+      onRefresh,
+      importKinds: ["csv", "json", "sql"],
+      onImport,
+      onExportPage,
+    });
     click(0, 1);
     openMenu(cell(0, 1));
     fireEvent.click(item(/^Refresh/));
     expect(onRefresh).toHaveBeenCalledOnce();
     openMenu(cell(0, 1));
-    fireEvent.click(item(/^Export Current Page/));
+    fireEvent.click(item(/^Export current page/));
     await waitFor(() => expect(onExportPage).toHaveBeenCalledOnce());
     for (const [label, kind] of [
       ["From CSV…", "csv"],
       ["From JSON…", "json"],
-      ["From SQL Dump…", "sql"],
+      ["From SQL dump…", "sql"],
     ] as const) {
       openMenu(cell(0, 1));
       fireEvent.click(item(/^Import/));
       const labels = (await screen.findAllByRole("menuitem"))
         .map((el) => el.textContent)
         .filter((t) => t?.startsWith("From "));
-      expect(labels).toEqual(["From CSV…", "From JSON…", "From SQL Dump…"]);
+      expect(labels).toEqual(["From CSV…", "From JSON…", "From SQL dump…"]);
       fireEvent.click(await screen.findByRole("menuitem", { name: label }));
       await waitFor(() => expect(onImport).toHaveBeenLastCalledWith(kind));
     }
     expect(onImport).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows and dispatches only the supplied import formats", async () => {
+    const onImport = vi.fn();
+    const { cell, click } = setup(state, { importKinds: ["csv", "sql"], onImport });
+    click(0, 1);
+    openMenu(cell(0, 1));
+    const submenu = openSubmenu("Import");
+    expect(
+      within(submenu)
+        .getAllByRole("menuitem")
+        .map((el) => el.textContent),
+    ).toEqual(["From CSV…", "From SQL dump…"]);
+    fireEvent.click(within(submenu).getByRole("menuitem", { name: "From SQL dump…" }));
+    await waitFor(() => expect(onImport).toHaveBeenCalledExactlyOnceWith("sql"));
+  });
+
+  it("omits Import when no format is available", () => {
+    const { cell, click } = setup(state, { importKinds: [], onImport: vi.fn() });
+    click(0, 1);
+    openMenu(cell(0, 1));
+    expect(screen.queryByRole("menuitem", { name: "Import" })).toBeNull();
   });
 
   it("drops the selection when deselectKey changes (a commit deselects the edited rows)", () => {
@@ -1295,31 +1912,23 @@ describe("DataGrid cell menu (TablePlus order)", () => {
     expect(screen.queryByRole("menuitem", { name: /Generate JOIN/ })).not.toBeInTheDocument();
   });
 
-  it("offers Discard Changes only on rows with staged changes", () => {
+  it("keeps per-row Discard Changes out of the TablePlus cell menu", () => {
     const staged: ViewRow[] = [rows[0]!, { ...rows[1]!, status: "updated", changed: new Set([1]) }];
-    const { cell, click, onAction } = setup(state, { getRow: (i) => staged[i] });
+    const { cell, click } = setup(state, { getRow: (i) => staged[i] });
     click(0, 1);
     openMenu(cell(0, 1));
     expect(screen.queryByRole("menuitem", { name: /Discard Changes/ })).not.toBeInTheDocument();
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     click(1, 1);
     openMenu(cell(1, 1));
-    fireEvent.click(item(/Discard Changes/));
-    expect(onAction).toHaveBeenLastCalledWith({ type: "revertRows", rows: [1] });
+    expect(screen.queryByRole("menuitem", { name: /Discard Changes/ })).not.toBeInTheDocument();
   });
 
-  it("Open Row Details opens the details sidebar on the Row view, and keeps it open", () => {
+  it("does not add an Open Row Details command to the TablePlus cell menu", () => {
     const { cell, click } = setup(state);
     click(0, 1);
     openMenu(cell(0, 1));
-    fireEvent.click(item(/Open Row Details/));
-    expect(useUiStore.getState().inspectorOpen).toBe(true);
-    expect(useInspectorStore.getState().mode).toBe("row");
-    act(() => useInspectorStore.getState().setMode("cell"));
-    openMenu(cell(0, 1));
-    fireEvent.click(item(/Open Row Details/));
-    expect(useUiStore.getState().inspectorOpen).toBe(true);
-    expect(useInspectorStore.getState().mode).toBe("row");
+    expect(screen.queryByRole("menuitem", { name: /Open Row Details/ })).not.toBeInTheDocument();
   });
 });
 
@@ -1585,72 +2194,58 @@ describe("DataGrid M8 grid features", () => {
     expect(onAction).toHaveBeenLastCalledWith({ type: "setEmpty", cells: [{ r: 1, c: 1 }] });
   });
 
-  it("Copy Rows As offers TablePlus's nine formats and Raw, numbered in the ⌘⌥C popup", async () => {
+  it("Copy Rows As offers TablePlus's formats in the right-click submenu", async () => {
     const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText, readText: vi.fn() },
     });
-    const { grid, click } = setup(state, {
-      active: false,
+    const { cell, click } = setup(state, {
       copyContext: { dialect: "postgres", schema: null, table: "people" },
     });
     click(0, 1);
-    fireEvent.keyDown(grid, { key: "ç", code: "KeyC", ...mod, altKey: true });
-    const names = screen
+    const menu = openCopyRowsAs(cell(0, 1));
+    const names = within(menu)
       .getAllByRole("menuitem")
-      .map((el) => el.textContent?.replace(/\d$/, "").trim());
+      .map((el) => el.textContent?.trim());
     expect(names).toEqual([
-      "Plain text",
+      "Plain Text",
       "JSON",
-      "HTML",
-      "Markdown",
+      "Markdown Table",
       "TSV",
-      "TSV with header",
+      "TSV with Header",
       "CSV",
-      "CSV with header",
-      "SQL Insert statement",
-      "Raw",
+      "CSV with Header",
+      "INSERT Statement",
     ]);
-    // 6 is TSV with header.
     await act(async () => {
-      fireEvent.keyDown(screen.getByRole("menu"), { key: "6" });
+      fireEvent.click(within(menu).getByRole("menuitem", { name: "TSV with Header" }));
     });
     expect(writeText).toHaveBeenLastCalledWith("id\tname\temail\n1\tAnn\tann@x.io");
-    // 0 is the tenth, Raw.
-    fireEvent.keyDown(grid, { key: "ç", code: "KeyC", ...mod, altKey: true });
+    const markdownMenu = openCopyRowsAs(cell(0, 1));
     await act(async () => {
-      fireEvent.keyDown(screen.getByRole("menu"), { key: "0" });
+      fireEvent.click(within(markdownMenu).getByRole("menuitem", { name: "Markdown Table" }));
     });
-    expect(toast.success).toHaveBeenLastCalledWith("Copied 1 row as raw values");
-    // 3 is HTML.
-    fireEvent.keyDown(grid, { key: "ç", code: "KeyC", ...mod, altKey: true });
-    await act(async () => {
-      fireEvent.keyDown(screen.getByRole("menu"), { key: "3" });
-    });
-    expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("<td>Ann</td>"));
-    expect(toast.success).toHaveBeenLastCalledWith("Copied 1 row as HTML");
+    expect(writeText).toHaveBeenLastCalledWith(
+      "| id | name | email |\n| --- | --- | --- |\n| 1 | Ann | ann@x.io |",
+    );
+    expect(toast.success).toHaveBeenLastCalledWith("Copied 1 row as Markdown Table");
   });
 
-  it("offers no SQL INSERTs without a core dialect to write them in, and numbers the rest", async () => {
+  it("offers no SQL INSERTs without a core dialect to write them in", async () => {
     const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue();
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText, readText: vi.fn() },
     });
-    const { grid, click } = setup(state, { active: false });
+    const { cell, click } = setup(state);
     click(0, 1);
-    fireEvent.keyDown(grid, { key: "ç", code: "KeyC", ...mod, altKey: true });
-    const names = screen
+    const menu = openCopyRowsAs(cell(0, 1));
+    const names = within(menu)
       .getAllByRole("menuitem")
-      .map((el) => el.textContent?.replace(/\d$/, "").trim());
-    expect(names).not.toContain("SQL Insert statement");
-    expect(names.at(-1)).toBe("Raw");
-    // 9 is Raw now.
-    await act(async () => {
-      fireEvent.keyDown(screen.getByRole("menu"), { key: "9" });
-    });
-    expect(toast.success).toHaveBeenLastCalledWith("Copied 1 row as raw values");
+      .map((el) => el.textContent?.trim());
+    expect(names).not.toContain("INSERT Statement");
+    expect(names.at(-1)).toBe("CSV with Header");
   });
 
   it("Copy Rows As ▸ CSV follows Settings ▸ CSV default options", async () => {
@@ -1660,12 +2255,11 @@ describe("DataGrid M8 grid features", () => {
       configurable: true,
       value: { writeText, readText: vi.fn() },
     });
-    const { grid, click } = setup(state, { active: false });
+    const { cell, click } = setup(state);
     click(0, 1);
-    fireEvent.keyDown(grid, { key: "ç", code: "KeyC", ...mod, altKey: true });
-    // 8 is CSV with header.
+    const menu = openCopyRowsAs(cell(0, 1));
     await act(async () => {
-      fireEvent.keyDown(screen.getByRole("menu"), { key: "8" });
+      fireEvent.click(within(menu).getByRole("menuitem", { name: "CSV with Header" }));
     });
     expect(writeText).toHaveBeenLastCalledWith('"id";"name";"email"\n"1";"Ann";"ann@x.io"');
     resetPrefsForTests();
@@ -1833,7 +2427,7 @@ describe("DataGrid grid3 features", () => {
     fireEvent.keyDown(grid, { key: "ArrowDown", shiftKey: true });
     fireEvent.keyDown(grid, { key: "ArrowRight", shiftKey: true });
     openMenu(cell(1, 2));
-    await act(async () => fireEvent.click(item("Copy Selected Cells")));
+    await act(async () => fireEvent.click(item(/^Copy Selected Cells.*(?:Ctrl|⌘)/)));
     expect(writeText).toHaveBeenLastCalledWith("Ann\tann@x.io\nBob\tbob@x.io");
     expect(toast.success).toHaveBeenLastCalledWith("Copied 4 cells");
     // ⌘C on a range copies the range too.
@@ -1998,6 +2592,137 @@ describe("DataGrid grid3 features", () => {
       fireEvent.keyDown(grid, { key: "ArrowRight" });
       expect(shown()).toBe("bob@x.io");
     });
+
+    it("stages on the same record after a grid refresh moves its row", async () => {
+      const { click, onEditCommit, setRows } = setup(state, { quickLookKey: true, viewport: {} });
+      click(0, 1);
+      await act(() => actions.run("grid.quick-look"));
+      fireEvent.click(screen.getByRole("button", { name: /Detach/ }));
+      type("EDITED");
+
+      setRows([rows[1]!, rows[0]!]);
+      expect(shown()).toBe("EDITED");
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: /Save/ })));
+      expect(onEditCommit).toHaveBeenCalledExactlyOnceWith(1, 1, { t: "text", v: "EDITED" });
+    });
+
+    it.each(["missing", "updated"] as const)(
+      "preserves the draft when its original cell is %s",
+      async (change) => {
+        const { click, onEditCommit, setRows } = setup(state, { quickLookKey: true, viewport: {} });
+        click(0, 1);
+        await act(() => actions.run("grid.quick-look"));
+        fireEvent.click(screen.getByRole("button", { name: /Detach/ }));
+        type("EDITED");
+
+        const updated = { ...rows[0]!, cells: [...rows[0]!.cells] };
+        updated.cells[1] = { t: "text", v: "Ann changed elsewhere" };
+        setRows(change === "missing" ? [rows[1]!] : [updated, rows[1]!]);
+        expect(shown()).toBe("EDITED");
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: /Save/ })));
+        expect(onEditCommit).not.toHaveBeenCalled();
+        expect(shown()).toBe("EDITED");
+        expect(screen.getByText(/before this edit could be staged/)).toBeVisible();
+
+        setRows(rows);
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: /Save/ })));
+        expect(onEditCommit).toHaveBeenCalledExactlyOnceWith(0, 1, { t: "text", v: "EDITED" });
+      },
+    );
+
+    it("rechecks the record after opening its separate Quick Look window", async () => {
+      let completeOpen!: (outcome: QuickLookWindowOpenResult) => void;
+      const opening = new Promise<QuickLookWindowOpenResult>((resolve) => (completeOpen = resolve));
+      const onOpenQuickLookWindow = vi.fn().mockReturnValue(opening);
+      const { click, onEditCommit, setRows } = setup(state, {
+        quickLookKey: true,
+        onOpenQuickLookWindow,
+      });
+      click(0, 1);
+      await act(() => actions.run("grid.quick-look"));
+      const dialog = screen.getByRole("dialog", { name: /^name/ });
+      const view = EditorView.findFromDOM(dialog.querySelector<HTMLElement>(".cm-editor")!)!;
+      act(() =>
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "EDITED" } }),
+      );
+      fireEvent.click(within(dialog).getByRole("button", { name: "Open in Window" }));
+      expect(onOpenQuickLookWindow).toHaveBeenCalledExactlyOnceWith(
+        rows[0],
+        columns[1],
+        { t: "text", v: "EDITED" },
+        0,
+        1,
+        expect.any(Function),
+      );
+      expect(onEditCommit).not.toHaveBeenCalled();
+
+      setRows([rows[1]!, rows[0]!]);
+      await act(async () => completeOpen("opened"));
+
+      expect(onEditCommit).toHaveBeenCalledExactlyOnceWith(1, 1, { t: "text", v: "EDITED" });
+      expect(screen.queryByRole("dialog", { name: /^name/ })).not.toBeInTheDocument();
+    });
+
+    it.each(["opened", "unavailable", "blocked"] as const)(
+      "keeps another cell's Quick Look open after closing a pending separate window request (outcome: %s)",
+      async (outcome) => {
+        polyfillLayout();
+        let completeOpen!: (outcome: QuickLookWindowOpenResult) => void;
+        const opening = new Promise<QuickLookWindowOpenResult>(
+          (resolve) => (completeOpen = resolve),
+        );
+        const onOpenQuickLookWindow = vi.fn().mockReturnValue(opening);
+        const { click, onEditCommit } = setup(state, { quickLookKey: true, onOpenQuickLookWindow });
+        try {
+          click(0, 1);
+          await act(() => actions.run("grid.quick-look"));
+          const first = screen.getByRole("dialog", { name: /^name/ });
+          const editor = EditorView.findFromDOM(first.querySelector<HTMLElement>(".cm-editor")!)!;
+          act(() =>
+            editor.dispatch({
+              changes: { from: 0, to: editor.state.doc.length, insert: "Canceled draft" },
+            }),
+          );
+          fireEvent.click(within(first).getByRole("button", { name: "Open in Window" }));
+          expect(onOpenQuickLookWindow).toHaveBeenCalledOnce();
+          const isCurrent = onOpenQuickLookWindow.mock.calls[0]![5];
+          expect(isCurrent()).toBe(true);
+          fireEvent.click(within(first).getByRole("button", { name: "Cancel" }));
+          expect(isCurrent()).toBe(false);
+          expect(first).not.toBeInTheDocument();
+
+          click(1, 2);
+          await act(() => actions.run("grid.quick-look"));
+          const second = screen.getByRole("dialog", { name: /^email/ });
+          const secondEditor = EditorView.findFromDOM(
+            second.querySelector<HTMLElement>(".cm-editor")!,
+          )!;
+          expect(secondEditor.state.doc.toString()).toBe("bob@x.io");
+          act(() => {
+            secondEditor.focus();
+            secondEditor.dispatch({
+              changes: { from: 0, to: secondEditor.state.doc.length, insert: "bob@new.io" },
+            });
+          });
+
+          await act(async () => completeOpen(outcome));
+          expect(onEditCommit).not.toHaveBeenCalled();
+          expect(second).toBeVisible();
+          expect(secondEditor.contentDOM).toHaveFocus();
+          expect(secondEditor.state.doc.toString()).toBe("bob@new.io");
+          expect(document.querySelector('[data-quick-look="detached"]')).toBeNull();
+          await act(async () =>
+            fireEvent.click(within(second).getByRole("button", { name: /Save/ })),
+          );
+          expect(onEditCommit).toHaveBeenCalledExactlyOnceWith(1, 2, {
+            t: "text",
+            v: "bob@new.io",
+          });
+        } finally {
+          await act(async () => completeOpen("unavailable"));
+        }
+      },
+    );
 
     it("follows the focused cell again once the edit is discarded", async () => {
       await editAnn();
@@ -2301,17 +3026,17 @@ describe("DataGrid Export Result…", () => {
   const exportItems = () =>
     screen.queryAllByRole("menuitem", { name: /^Export / }).map((i) => i.textContent?.trim());
 
-  it("a result grid's cell menu has Export Result…, which calls its owner", async () => {
+  it("a result grid's cell menu has Export result…, which calls its owner", async () => {
     const onExportResult = vi.fn();
     const { cell, click } = setup(state, { onExportResult });
     click(0, 1);
     openMenu(cell(0, 1));
-    expect(exportItems()).toEqual(["Export Result…"]);
-    fireEvent.click(item(/^Export Result/));
+    expect(exportItems()).toEqual(["Export result…"]);
+    fireEvent.click(item(/^Export result/));
     await waitFor(() => expect(onExportResult).toHaveBeenCalledOnce());
   });
 
-  it("is shown only when the owner passes it, and never beside Export Current Page…", () => {
+  it("is shown only when the owner passes it, and never beside Export current page…", () => {
     const { cell, click } = setup(state);
     click(0, 1);
     openMenu(cell(0, 1));
@@ -2321,13 +3046,13 @@ describe("DataGrid Export Result…", () => {
     const page = setup(state, { onExportPage: vi.fn() });
     page.click(0, 1);
     openMenu(page.cell(0, 1));
-    expect(exportItems()).toEqual(["Export Current Page…"]);
+    expect(exportItems()).toEqual(["Export current page…"]);
     cleanup();
 
     const both = setup(state, { onExportPage: vi.fn(), onExportResult: vi.fn() });
     both.click(0, 1);
     openMenu(both.cell(0, 1));
-    expect(exportItems()).toEqual(["Export Result…"]);
+    expect(exportItems()).toEqual(["Export result…"]);
   });
 });
 
@@ -2603,48 +3328,132 @@ describe("DataGrid friendliness", () => {
     expect(screen.getByRole("textbox", { name: "Edit id" })).toHaveValue("12a");
   });
 
-  it("the toast's Edit finds the same row again after the rows moved", () => {
-    let setList: (l: ViewRow[]) => void = () => {};
-    const onFocusCell = vi.fn();
-    function Host() {
-      const [list, set] = useState<ViewRow[]>(rows);
-      setList = set;
-      return (
-        <DataGrid
-          columns={columns}
-          rowCount={list.length}
-          getRow={(i) => list[i]}
-          columnState={layout}
-          editable
-          active
-          onFocusCell={onFocusCell}
-        />
-      );
-    }
-    render(<Host />);
-    const grid = document.querySelector<HTMLElement>('[data-scope="grid"]')!;
-    // The second row's id (pk:2).
-    fireEvent.pointerDown(document.querySelector('[data-cell][data-r="1"][data-c="0"]')!, {
-      button: 0,
-    });
-    toast.error.mockClear();
+  it.each(["another row", "a changed cell", "an equivalent row"] as const)(
+    "keeps the inline draft bound to its original row when the grid loads %s",
+    (replacement) => {
+      let replaceRows!: (next: ViewRow[]) => void;
+      const stage = vi.fn();
+      function Fixture() {
+        const [list, setList] = useState(rows);
+        replaceRows = setList;
+        return (
+          <DataGrid
+            columns={columns}
+            rowCount={list.length}
+            getRow={(i) => list[i]}
+            columnState={layout}
+            editable
+            active
+            onEditCommit={(r, c, value) => stage(list[r]?.key, c, value)}
+          />
+        );
+      }
+      render(<Fixture />);
+      const grid = document.querySelector<HTMLElement>('[data-scope="grid"]')!;
+      fireEvent.pointerDown(grid.querySelector('[data-cell][data-r="0"][data-c="1"]')!, {
+        button: 0,
+      });
+      fireEvent.keyDown(grid, { key: "Enter" });
+      const input = screen.getByRole("textbox", { name: "Edit name" });
+      fireEvent.change(input, { target: { value: "Ann's draft" } });
+
+      if (replacement !== "an equivalent row") {
+        const startingRow = rows[0]!;
+        const changed: ViewRow =
+          replacement === "another row"
+            ? { ...startingRow, key: "pk:99" }
+            : {
+                ...startingRow,
+                cells: [
+                  startingRow.cells[0]!,
+                  { t: "text", v: "New value" },
+                  startingRow.cells[2]!,
+                ],
+              };
+        act(() => replaceRows([changed, rows[1]!]));
+        fireEvent.keyDown(input, { key: "Enter" });
+        expect(stage).not.toHaveBeenCalled();
+        expect(input).toHaveFocus();
+        expect(input).toHaveValue("Ann's draft");
+        expect(toast.message).toHaveBeenCalledWith(
+          "The edited cell changed while it was open",
+          expect.objectContaining({ description: "Your draft is still available in the editor." }),
+        );
+      }
+
+      act(() => replaceRows(structuredClone(rows)));
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(stage).toHaveBeenCalledExactlyOnceWith("pk:1", 1, { t: "text", v: "Ann's draft" });
+      expect(screen.queryByRole("textbox", { name: "Edit name" })).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps an inline draft on the original record when a refresh moves its row", () => {
+    const { grid, click, setRows, onEditCommit } = setup(layout, { viewport: {} });
+    click(0, 1);
     fireEvent.keyDown(grid, { key: "Enter" });
-    const input = screen.getByRole("textbox", { name: "Edit id" });
-    fireEvent.change(input, { target: { value: "x" } });
-    fireEvent.blur(input);
-    const [, options] = toast.error.mock.calls[0]! as unknown as [
-      string,
-      { action: { onClick: () => void } },
-    ];
-    // The rows swap places (a sort, a refresh) before the user clicks Edit.
-    act(() => setList([rows[1]!, rows[0]!]));
-    act(() => options.action.onClick());
-    expect(screen.getByRole("textbox", { name: "Edit id" })).toHaveValue("x");
-    const at = onFocusCell.mock.calls.at(-1)?.[0] as { pos: { r: number; c: number } };
-    // pk:2 is the first row now.
-    expect(at.pos.r).toBe(0);
-    expect(at.pos.c).toBe(0);
+    const editor = screen.getByRole("textbox", { name: "Edit name" });
+    fireEvent.change(editor, { target: { value: "Ann's draft" } });
+    expect(editor).toHaveFocus();
+
+    setRows([rows[1]!, rows[0]!]);
+    expect(editor).toHaveFocus();
+    expect(editor).toHaveValue("Ann's draft");
+    const top = editor.closest<HTMLElement>('[data-scope="grid-edit"]')?.style.top;
+    fireEvent.keyDown(editor, { key: "Enter" });
+
+    expect(onEditCommit).toHaveBeenCalledExactlyOnceWith(1, 1, { t: "text", v: "Ann's draft" });
+    expect(top).toBe(`${HEADER_H + ROW_H}px`);
+    expect(grid).toHaveFocus();
   });
+
+  it.each(["before", "after"] as const)(
+    "the toast's Edit finds the correct row when rows move %s blur",
+    (swap) => {
+      let setList: (l: ViewRow[]) => void = () => {};
+      const onFocusCell = vi.fn();
+      function Host() {
+        const [list, set] = useState<ViewRow[]>(rows);
+        setList = set;
+        return (
+          <DataGrid
+            columns={columns}
+            rowCount={list.length}
+            getRow={(i) => list[i]}
+            columnState={layout}
+            editable
+            active
+            onFocusCell={onFocusCell}
+          />
+        );
+      }
+      render(<Host />);
+      const grid = document.querySelector<HTMLElement>('[data-scope="grid"]')!;
+      // The second row's id (pk:2).
+      fireEvent.pointerDown(document.querySelector('[data-cell][data-r="1"][data-c="0"]')!, {
+        button: 0,
+      });
+      toast.error.mockClear();
+      fireEvent.keyDown(grid, { key: "Enter" });
+      const input = screen.getByRole("textbox", { name: "Edit id" });
+      fireEvent.change(input, { target: { value: "x" } });
+      const moveRows = () => act(() => setList([rows[1]!, rows[0]!]));
+      if (swap === "before") moveRows();
+      fireEvent.blur(input);
+      const [, options] = toast.error.mock.calls[0]! as unknown as [
+        string,
+        { action: { onClick: () => void } },
+      ];
+      // The rows swap places (a sort, a refresh) before the user clicks Edit.
+      if (swap === "after") moveRows();
+      act(() => options.action.onClick());
+      expect(screen.getByRole("textbox", { name: "Edit id" })).toHaveValue("x");
+      const at = onFocusCell.mock.calls.at(-1)?.[0] as { pos: { r: number; c: number } };
+      // pk:2 is the first row now.
+      expect(at.pos.r).toBe(0);
+      expect(at.pos.c).toBe(0);
+    },
+  );
 
   it("focuses a new row on the first column to fill, not on its auto-increment id", () => {
     const auto: GridColumn[] = [

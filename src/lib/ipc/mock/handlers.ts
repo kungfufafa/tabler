@@ -1,3 +1,4 @@
+import { CONNECTION_TAGS, TAG_NAME_MAX } from "@/features/connections/schema";
 import {
   driverLabel,
   extraSecrets as driverExtraSecrets,
@@ -5,12 +6,15 @@ import {
   KIND_DESCRIPTORS,
   kindOf,
 } from "@/features/drivers/catalog";
+import { rowKeyHasTruncatedBytes, valueHasTruncatedBytes } from "@/features/staging/toPayload";
+import { capsOf } from "@/lib/caps";
 import type { ApplyRequest } from "../bindings/ApplyRequest";
 import type { ApplyResult } from "../bindings/ApplyResult";
 import type { BrowsePage } from "../bindings/BrowsePage";
 import type { BrowseRequest } from "../bindings/BrowseRequest";
 import type { ConnectionInfo } from "../bindings/ConnectionInfo";
 import type { ConnectionProfile } from "../bindings/ConnectionProfile";
+import type { DatabaseTarget } from "../bindings/DatabaseTarget";
 import type { ExtraSecret } from "../bindings/ExtraSecret";
 import type { FilterGroup } from "../bindings/FilterGroup";
 import type { ProfileInput } from "../bindings/ProfileInput";
@@ -18,9 +22,12 @@ import type { RowCount } from "../bindings/RowCount";
 import type { RowIdentity } from "../bindings/RowIdentity";
 import type { RowKey } from "../bindings/RowKey";
 import type { RowResult } from "../bindings/RowResult";
+import type { SafeModeLevel } from "../bindings/SafeModeLevel";
 import type { StagedChange } from "../bindings/StagedChange";
+import type { TableMeta } from "../bindings/TableMeta";
 import type { TableRef } from "../bindings/TableRef";
 import type { Value } from "../bindings/Value";
+import { DRIVER_CATALOG } from "../bindings/driverCatalog";
 import { mockAdminDatabases, mockAdminSchemas } from "./admin";
 import {
   mockBootstrapScript,
@@ -43,11 +50,18 @@ import {
 } from "./drivers";
 import { mockCheckHostKey } from "./export";
 import { SEED_PROFILES, tableMetaFor, tablesFor } from "./fixtures";
+import { cancellableLoad } from "./loads";
 import { matchesGroup, rowsFor, sortRows } from "./rows";
+import { exactMockRowid } from "./rowid";
+import { equalJson, getMockSetting, setMockSetting } from "./settings";
+import { sameStrings } from "../ddlPlan";
+import { WORKSPACE_PLAN_CHANGED } from "../workspacePlan";
 import { mockEmit, mockError, registerMock } from "./transport";
 import { MOCK_APP_VERSION } from "./updater";
 
 const profiles = new Map<string, ConnectionProfile>(SEED_PROFILES.map((p) => [p.id, p]));
+const tagRenameRevisions = new Map<string, { current: string; previous: Set<string> }>();
+const temporaryProfiles = new Map<string, string>();
 const secrets = new Map<string, string>([["p-local-pg", "secret"]]);
 /** The DB password the mock stores for a profile (safe-mode prompts check it). */
 export const mockStoredPassword = (profileId: string): string | null =>
@@ -75,6 +89,7 @@ function storeExtraSecrets(input: ProfileInput): void {
   }
 }
 const connections = new Map<string, ConnectionInfo & { profile: ConnectionProfile }>();
+const openingProfiles = new Map<string, Set<Promise<ConnectionInfo>>>();
 /** "Ask every time" passwords typed this session, by profile id (see mock/connections_io.ts). */
 const sessionPasswords = new Map<string, string>();
 export { profiles as mockProfiles, secrets as mockSecrets };
@@ -143,6 +158,16 @@ function conn(connectionId: string) {
   return c;
 }
 
+/** The profile snapshot used to open this session, before later edits in the launcher. */
+export function mockConnectedProfile(connectionId: string): ConnectionProfile {
+  return conn(connectionId).profile;
+}
+
+/** The route snapshots of all connections that are still open. */
+export function mockConnectedProfiles(): [connectionId: string, profile: ConnectionProfile][] {
+  return [...connections.values()].map(({ connectionId, profile }) => [connectionId, profile]);
+}
+
 // The mock is a build of the core drivers (their databases in the picker's order), and of those
 // `?mockDrivers=` names.
 registerMock("app_info", () => ({
@@ -180,6 +205,96 @@ registerMock("create_sqlite_database", ({ path, key }) => {
 });
 
 // --- profiles ---
+export function profileUpdatedAt(previous: string): string {
+  const next = Date.parse(previous) + 1;
+  return next > Date.now() ? new Date(next).toISOString() : now();
+}
+
+/** Ordinary writes invalidate every form snapshot preceding that write. */
+export function writeMockProfile(profile: ConnectionProfile): void {
+  tagRenameRevisions.delete(profile.id);
+  profiles.set(profile.id, profile);
+}
+
+function customTagKey(name: string): string | undefined {
+  const trimmed = name.trim();
+  const key = trimmed.toLowerCase();
+  if (!trimmed || [...trimmed].length > TAG_NAME_MAX || CONNECTION_TAGS.some((tag) => tag === key))
+    return undefined;
+  return key;
+}
+
+registerMock("save_connection_tags", ({ expected, tags, renames }) => {
+  const key = "connectionTags";
+  const current = getMockSetting(key);
+  if (!equalJson(current, expected)) return false;
+  if (!Array.isArray(tags) || !Array.isArray(renames))
+    mockError("INVALID_INPUT", "Connection tags and renames must be lists");
+
+  const names = new Map<string, string>();
+  for (const tag of tags) {
+    if (typeof tag?.name !== "string" || typeof tag?.color !== "string")
+      mockError("INVALID_INPUT", "Each connection tag must have a name and color");
+    const name: string = tag.name;
+    const tagKey = customTagKey(name);
+    if (!tagKey || name.trim() !== name || names.has(tagKey))
+      mockError("INVALID_INPUT", "Connection tag names must be valid and unique");
+    names.set(tagKey, name);
+  }
+
+  const existingNames = new Set<string>();
+  if (Array.isArray(current)) {
+    for (const tag of current) {
+      const tagKey = typeof tag?.name === "string" ? customTagKey(tag.name) : undefined;
+      if (tagKey) existingNames.add(tagKey);
+    }
+  }
+  const renamedNames = new Map<string, string>();
+  for (const rename of renames) {
+    if (
+      !Array.isArray(rename) ||
+      rename.length !== 2 ||
+      typeof rename[0] !== "string" ||
+      typeof rename[1] !== "string"
+    )
+      mockError("INVALID_INPUT", "Each connection tag rename requires a source and target name");
+    const source = customTagKey(rename[0]);
+    const targetKey = customTagKey(rename[1]);
+    const target = targetKey && names.get(targetKey);
+    if (!source || !existingNames.has(source) || !target || renamedNames.has(source))
+      mockError("INVALID_INPUT", "Connection tag renames must match the saved and updated lists");
+    renamedNames.set(source, target);
+  }
+
+  const changed: Array<{ profile: ConnectionProfile; previous: string }> = [];
+  for (const profile of profiles.values()) {
+    const tag = profile.options.tag;
+    const tagKey = tag && customTagKey(tag);
+    const target = tagKey && renamedNames.get(tagKey);
+    if (!target || target === tag) continue;
+    changed.push({
+      profile: {
+        ...profile,
+        options: { ...profile.options, tag: target },
+        updatedAt: profileUpdatedAt(profile.updatedAt),
+      },
+      previous: profile.updatedAt,
+    });
+  }
+  changed.sort((a, b) => a.profile.id.localeCompare(b.profile.id));
+  setMockSetting(key, tags);
+  for (const { profile, previous } of changed) {
+    const earlier = tagRenameRevisions.get(profile.id);
+    const revisions = earlier?.current === previous ? earlier.previous : new Set<string>();
+    revisions.add(previous);
+    tagRenameRevisions.set(profile.id, { current: profile.updatedAt, previous: revisions });
+    profiles.set(profile.id, profile);
+  }
+  mockEmit("connection-tags:changed", null);
+  for (const { profile } of changed) mockEmit("profile:changed", profile.id);
+  return true;
+});
+
 registerMock("list_profiles", async () => {
   // `?mockDrivers=` adds its drivers' profiles once their mocks have loaded.
   await mockDriversSeeded();
@@ -191,28 +306,115 @@ registerMock(
   "get_profile",
   ({ id }) => profiles.get(id as string) ?? mockError("NOT_FOUND", `profile ${id}`),
 );
-registerMock("save_profile", ({ input }) => {
+registerMock("save_profile", ({ input, preserveTag }) => {
   const { profile, password, clearPassword } = input as ProfileInput;
   if (!profile.name.trim()) mockError("INVALID_INPUT", "Connection name is required");
   const existing = profiles.get(profile.id);
+  const expected = profile.updatedAt.trim() !== "";
+  if (!existing && (expected || preserveTag === true)) {
+    mockError(
+      "NOT_FOUND",
+      "not found: This connection was deleted. Open the Connection Manager to create a new connection.",
+    );
+  }
+  if (existing && (!expected || profile.updatedAt !== existing.updatedAt)) {
+    const renames = tagRenameRevisions.get(profile.id);
+    const onlyTagRenames =
+      expected &&
+      preserveTag === true &&
+      renames?.current === existing.updatedAt &&
+      renames.previous.has(profile.updatedAt);
+    if (!onlyTagRenames) {
+      mockError(
+        "INVALID_INPUT",
+        "This connection changed in another window. Reopen it to review the saved details.",
+      );
+    }
+  }
+  const updatedAt = profileUpdatedAt(existing?.updatedAt ?? "");
   const stored: ConnectionProfile = {
     ...profile,
-    createdAt: existing?.createdAt ?? now(),
-    updatedAt: now(),
+    options:
+      preserveTag === true && existing
+        ? { ...profile.options, tag: existing.options.tag }
+        : profile.options,
+    createdAt: existing?.createdAt ?? updatedAt,
+    updatedAt,
     sortOrder: existing?.sortOrder ?? profiles.size + 1,
     lastConnectedAt: existing?.lastConnectedAt ?? null,
   };
-  profiles.set(stored.id, stored);
+  writeMockProfile(stored);
   const keychain = (stored.options.passwordMode ?? "keychain") === "keychain";
   if (clearPassword || !keychain) secrets.delete(stored.id);
   else if (password) secrets.set(stored.id, password);
   storeExtraSecrets(input as ProfileInput);
+  mockEmit("profile:changed", stored.id);
   return stored;
 });
+registerMock("set_profile_safe_mode", ({ expected, level }) => {
+  const snapshot = expected as ConnectionProfile;
+  const current = profiles.get(snapshot.id);
+  if (
+    !current ||
+    !equalJson(current, {
+      ...snapshot,
+      sortOrder: current.sortOrder,
+      lastConnectedAt: current.lastConnectedAt,
+    })
+  )
+    mockError("INVALID_INPUT", "The connection changed. Review Safe Mode and try again.");
+  const updated: ConnectionProfile = {
+    ...current,
+    options: { ...current.options, safeMode: level as SafeModeLevel },
+    updatedAt: profileUpdatedAt(current.updatedAt),
+  };
+  writeMockProfile(updated);
+  if (temporaryProfiles.get(updated.id) === current.updatedAt)
+    temporaryProfiles.set(updated.id, updated.updatedAt);
+  mockEmit("profile:changed", updated.id);
+  return updated;
+});
+function deleteProfile(id: string): boolean {
+  const deleted = profiles.delete(id);
+  tagRenameRevisions.delete(id);
+  secrets.delete(id);
+  extraSecrets.delete(id);
+  sessionPasswords.delete(id);
+  return deleted;
+}
 registerMock("delete_profile", ({ id }) => {
-  profiles.delete(id as string);
-  secrets.delete(id as string);
-  extraSecrets.delete(id as string);
+  const profileId = id as string;
+  if (deleteProfile(profileId)) mockEmit("profile:changed", profileId);
+});
+registerMock("mark_temporary_profile", ({ profileId, temporary }) => {
+  const id = String(profileId);
+  if (temporary) {
+    const profile = profiles.get(id) ?? mockError("NOT_FOUND", `profile ${id}`);
+    temporaryProfiles.set(id, profile.updatedAt);
+  } else {
+    temporaryProfiles.delete(id);
+  }
+});
+registerMock("list_temporary_profiles", () => {
+  for (const [id, revision] of temporaryProfiles) {
+    if (profiles.get(id)?.updatedAt !== revision) temporaryProfiles.delete(id);
+  }
+  return [...temporaryProfiles.keys()];
+});
+registerMock("retire_temporary_profile", async ({ profileId }) => {
+  const id = String(profileId);
+  let opening = openingProfiles.get(id);
+  while (opening) {
+    await Promise.allSettled(opening);
+    opening = openingProfiles.get(id);
+  }
+  if ([...connections.values()].some((connection) => connection.profileId === id)) return false;
+  const revision = temporaryProfiles.get(id);
+  temporaryProfiles.delete(id);
+  if (revision === undefined || profiles.get(id)?.updatedAt !== revision) return false;
+  const deleted = deleteProfile(id);
+  if (deleted) mockEmit("profile:changed", id);
+  return deleted;
 });
 registerMock("duplicate_profile", ({ id }) => {
   const src = profiles.get(id as string) ?? mockError("NOT_FOUND", `profile ${id}`);
@@ -230,13 +432,19 @@ registerMock("duplicate_profile", ({ id }) => {
   if (pw) secrets.set(copy.id, pw);
   const extras = extraSecrets.get(src.id);
   if (extras) extraSecrets.set(copy.id, { ...extras });
+  mockEmit("profile:changed", copy.id);
   return copy;
 });
 registerMock("reorder_profiles", ({ ids }) => {
-  (ids as string[]).forEach((id, i) => {
+  const positions = new Map((ids as string[]).map((id, index) => [id, index + 1]));
+  const changed: string[] = [];
+  for (const [id, sortOrder] of positions) {
     const p = profiles.get(id);
-    if (p) profiles.set(id, { ...p, sortOrder: i + 1 });
-  });
+    if (!p || p.sortOrder === sortOrder) continue;
+    profiles.set(id, { ...p, sortOrder });
+    changed.push(id);
+  }
+  for (const id of changed) mockEmit("profile:changed", id);
 });
 registerMock("get_secret_status", ({ id }) => ({
   hasPassword: secrets.has(id as string),
@@ -297,9 +505,79 @@ registerMock("test_connection", async ({ input }) => {
   };
 });
 
+function sameSourceSettings(a: ConnectionProfile, b: ConnectionProfile): boolean {
+  // The backend deserializes these fields into Rust Option values, independently of JSON shape.
+  const defined = (fields: object | null) =>
+    fields && Object.fromEntries(Object.entries(fields).filter(([, value]) => value != null));
+  const sourceOptions = (options: ConnectionProfile["options"]) =>
+    defined({
+      ...options,
+      tag: undefined,
+      safeMode: undefined,
+      defaultRowLimit: undefined,
+      lazyLoad: undefined,
+      connectTimeoutSecs: undefined,
+    });
+  return (
+    a.id === b.id &&
+    a.driver === b.driver &&
+    a.host === b.host &&
+    a.port === b.port &&
+    a.user === b.user &&
+    a.sqlitePath === b.sqlitePath &&
+    equalJson(defined(a.ssh), defined(b.ssh)) &&
+    a.ssl === b.ssl &&
+    a.sslCaPath === b.sslCaPath &&
+    equalJson(sourceOptions(a.options), sourceOptions(b.options))
+  );
+}
+
+function touchLastConnected(profileId: string): void {
+  const saved = profiles.get(profileId);
+  if (saved) profiles.set(profileId, { ...saved, lastConnectedAt: now() });
+}
+
 // --- connections ---
-registerMock("connect", async ({ profileId, password, databaseOverride }) => {
-  const p = profiles.get(profileId as string) ?? mockError("NOT_FOUND", `profile ${profileId}`);
+registerMock("connect", (args) => {
+  const id = String(args.profileId);
+  const pending = openingProfiles.get(id) ?? new Set<Promise<ConnectionInfo>>();
+  const opening = mockConnect(args).finally(() => {
+    pending.delete(opening);
+    if (pending.size === 0) openingProfiles.delete(id);
+  });
+  pending.add(opening);
+  openingProfiles.set(id, pending);
+  return opening;
+});
+
+async function mockConnect({
+  profileId,
+  password,
+  databaseOverride,
+  reconnectFrom,
+  passwordTicket,
+}: Record<string, unknown>): Promise<ConnectionInfo> {
+  if (passwordTicket !== undefined)
+    mockError("INVALID_INPUT", "Native connection form unavailable");
+  const saved = profiles.get(profileId as string) ?? mockError("NOT_FOUND", `profile ${profileId}`);
+  const file = DRIVER_CATALOG.drivers[saved.driver].location === "file";
+  let database: string | null | undefined =
+    typeof databaseOverride === "string" && databaseOverride.trim() ? databaseOverride : undefined;
+  if (typeof reconnectFrom === "string") {
+    const old = conn(reconnectFrom);
+    const selectable = !file && capsOf(old).namespaces.databases;
+    if (
+      !sameSourceSettings(old.profile, saved) ||
+      (!selectable && old.profile.database !== saved.database)
+    )
+      mockError("RECONNECT_SOURCE_CHANGED", "The profile's connection settings changed.");
+    if (selectable) {
+      if (database !== undefined && database !== old.currentDatabase)
+        mockError("INVALID_INPUT", "The active database changed. Try reconnecting again.");
+      database = old.currentDatabase;
+    }
+  }
+  const p = !file && database !== undefined ? { ...saved, database } : saved;
   await new Promise((r) => setTimeout(r, 250));
   ensureBuilt(p);
   const lane = await laneDriver(p);
@@ -329,7 +607,7 @@ registerMock("connect", async ({ profileId, password, databaseOverride }) => {
   await mockSshPrompt(p, "connect");
   if ((p.host ?? "").includes("bad"))
     mockError("CONNECT_FAILED", `could not connect to ${p.host}:${p.port}: connection refused`);
-  if (lane) return connectLane(p, lane, ssh, databaseOverride);
+  if (lane) return connectLane(p, lane, ssh, !file ? database : undefined);
   const info: ConnectionInfo = {
     connectionId: uuid(),
     profileId: p.id,
@@ -337,10 +615,7 @@ registerMock("connect", async ({ profileId, password, databaseOverride }) => {
     color: p.color,
     driver: p.driver,
     serverVersion: serverVersion(p),
-    currentDatabase:
-      p.driver === "sqlite"
-        ? p.sqlitePath
-        : ((databaseOverride as string | null | undefined) ?? p.database ?? "postgres"),
+    currentDatabase: p.driver === "sqlite" ? p.sqlitePath : (p.database ?? "postgres"),
     currentUser: p.user,
     tunnel: ssh ? { localPort: 50000 + (connections.size % 1000) } : null,
     // Another encoding than UTF-8 makes the session read-only (see `set_connection_encoding`).
@@ -350,7 +625,7 @@ registerMock("connect", async ({ profileId, password, databaseOverride }) => {
         !/^(utf8|utf-8|utf8mb3|utf8mb4|unicode)?$/i.test(p.options.encoding?.trim() ?? "")),
   };
   connections.set(info.connectionId, { ...info, profile: p });
-  profiles.set(p.id, { ...p, lastConnectedAt: now() });
+  touchLastConnected(p.id);
   queueMicrotask(() =>
     mockEmit("connection:status", {
       connectionId: info.connectionId,
@@ -359,7 +634,7 @@ registerMock("connect", async ({ profileId, password, databaseOverride }) => {
     }),
   );
   return info;
-});
+}
 /**
  * A connection of a mock driver beyond the core ones: its session answers the connection's
  * commands, and its caps are the connection's.
@@ -390,7 +665,7 @@ function connectLane(
   };
   laneSessions.set(info.connectionId, session);
   connections.set(info.connectionId, { ...info, profile: p });
-  profiles.set(p.id, { ...p, lastConnectedAt: now() });
+  touchLastConnected(p.id);
   queueMicrotask(() =>
     mockEmit("connection:status", {
       connectionId: info.connectionId,
@@ -412,27 +687,8 @@ registerMock("list_connections", () =>
 registerMock("same_connection_source", ({ oldId, newId }) => {
   const old = conn(oldId as string);
   const next = conn(newId as string);
-  const { profile: a } = old;
-  const { profile: b } = next;
-  const sourceOptions = (options: ConnectionProfile["options"]) => ({
-    ...options,
-    tag: undefined,
-    safeMode: undefined,
-    defaultRowLimit: undefined,
-    lazyLoad: undefined,
-    connectTimeoutSecs: undefined,
-  });
   return (
-    a.id === b.id &&
-    a.driver === b.driver &&
-    a.host === b.host &&
-    a.port === b.port &&
-    a.user === b.user &&
-    a.sqlitePath === b.sqlitePath &&
-    JSON.stringify(a.ssh) === JSON.stringify(b.ssh) &&
-    a.ssl === b.ssl &&
-    a.sslCaPath === b.sslCaPath &&
-    JSON.stringify(sourceOptions(a.options)) === JSON.stringify(sourceOptions(b.options)) &&
+    sameSourceSettings(old.profile, next.profile) &&
     old.currentDatabase === next.currentDatabase &&
     old.currentUser === next.currentUser
   );
@@ -566,81 +822,122 @@ registerMock("get_completion_metadata", ({ connectionId }) => {
 registerMock("invalidate_schema_cache", () => undefined);
 
 // --- browse ---
-registerMock("browse_table", async ({ connectionId, req }) => {
-  const c = conn(connectionId as string);
-  const lane = mockLaneSession(c.connectionId);
-  if (lane) return lane.browse(req as BrowseRequest);
-  const { table, columns: selected, filter, sort, limit, offset } = req as BrowseRequest;
-  const schema = table.schema ?? "public";
-  const meta =
-    tableMetaFor(c.driver, schema, table.name) ?? mockError("NOT_FOUND", `table ${table.name}`);
-  const total = meta.rowEstimate ?? 25;
-  const all = rowsFor(`${c.driver}:${schema}.${table.name}`, meta.columns, total);
-  let rows = filter ? all.filter((r) => matchesGroup(filter, r, meta.columns)) : all;
-  rows = sortRows(rows, sort ?? [], meta.columns);
-  const page = rows.slice(offset, offset + limit);
-  const cols = selected ? meta.columns.filter((col) => selected.includes(col.name)) : meta.columns;
-  const idx = cols.map((col) => meta.columns.indexOf(col));
-  const identity: RowIdentity =
-    meta.primaryKey.length > 0 ? "pk" : c.driver === "sqlite" ? "rowid" : "none";
-  // The generator is O(rows); simulate the backend's latency for big tables so loading states show.
-  if (total > 50_000) await new Promise((r) => setTimeout(r, 120));
-  return {
-    columns: cols,
-    rows: page.map((r) => idx.map((i) => r[i]!)),
-    pkColumns: meta.primaryKey,
-    identity,
-    rowIds: identity === "rowid" ? page.map((_, i) => offset + i + 1) : null,
-    offset,
-    limit,
-    sql: `SELECT ${cols.map((col) => `"${col.name}"`).join(", ")} FROM "${schema}"."${table.name}"${sort?.length ? ` ORDER BY ${sort.map((s) => `"${s.column}" ${s.dir.toUpperCase()}`).join(", ")}` : ""} LIMIT ${limit} OFFSET ${offset}`,
-    durationMs: total > 50_000 ? 118 : 4,
-  } satisfies BrowsePage;
-});
-registerMock("count_table_rows", ({ connectionId, table, filter, exact, estimateAbove }) => {
-  const c = conn(connectionId as string);
-  const t = table as TableRef;
-  const lane = mockLaneSession(c.connectionId);
-  if (lane) {
-    if (!lane.count) unsupported("counting rows");
-    return lane.count(t, (filter as FilterGroup | null) ?? null, exact === true);
-  }
-  const schema = t.schema ?? "public";
-  const meta = tableMetaFor(c.driver, schema, t.name) ?? mockError("NOT_FOUND", `table ${t.name}`);
-  const total = meta.rowEstimate ?? 25;
-  const above = typeof estimateAbove === "number" ? estimateAbove : 500_000;
-  if (!filter && !exact && total > above) return { count: total, exact: false };
-  const all = rowsFor(`${c.driver}:${schema}.${t.name}`, meta.columns, total);
-  const rows = filter
-    ? all.filter((r) => matchesGroup(filter as FilterGroup, r, meta.columns))
-    : all;
-  return { count: rows.length, exact: true } satisfies RowCount;
-});
-registerMock("fetch_cell", ({ connectionId, table, key, column }) => {
-  const c = conn(connectionId as string);
-  const t = table as TableRef;
-  const lane = mockLaneSession(c.connectionId);
-  if (lane) {
-    if (!lane.fetchCell) unsupported("fetching a cell");
-    return lane.fetchCell(t, key as RowKey, String(column));
-  }
-  const schema = t.schema ?? "public";
-  const meta = tableMetaFor(c.driver, schema, t.name) ?? mockError("NOT_FOUND", `table ${t.name}`);
-  const all = rowsFor(`${c.driver}:${schema}.${t.name}`, meta.columns, meta.rowEstimate ?? 25);
-  const colIdx = meta.columns.findIndex((col) => col.name === column);
-  const k = key as RowKey;
-  const row =
-    k.kind === "rowid"
-      ? all[k.value - 1]
-      : all.find((r) =>
-          Object.entries(k.value).every(
-            ([name, v]) =>
-              JSON.stringify(r[meta.columns.findIndex((col) => col.name === name)]) ===
-              JSON.stringify(v),
-          ),
-        );
-  return row?.[colIdx] ?? { t: "null" };
-});
+function requireBrowseDatabase(c: ConnectionInfo, target: unknown): void {
+  if (target != null && c.currentDatabase !== (target as DatabaseTarget).database)
+    mockError(
+      "INVALID_INPUT",
+      "The active database changed. Reopen Quick Look from the current table.",
+    );
+}
+
+/** The built-in fixtures use one-based row positions as SQLite rowids. */
+function fixtureRowidIndex(value: number | string, rowCount: number): number {
+  const rowid = exactMockRowid(value);
+  return rowid >= 1n && rowid <= BigInt(rowCount) ? Number(rowid) - 1 : -1;
+}
+
+registerMock(
+  "browse_table",
+  cancellableLoad(async ({ connectionId, req, databaseTarget }) => {
+    const c = conn(connectionId as string);
+    requireBrowseDatabase(c, databaseTarget);
+    const lane = mockLaneSession(c.connectionId);
+    if (lane) return lane.browse(req as BrowseRequest);
+    const { table, columns: selected, filter, sort, limit, offset } = req as BrowseRequest;
+    const schema = table.schema ?? "public";
+    const meta =
+      tableMetaFor(c.driver, schema, table.name) ?? mockError("NOT_FOUND", `table ${table.name}`);
+    const total = meta.rowEstimate ?? 25;
+    const all = rowsFor(`${c.driver}:${schema}.${table.name}`, meta.columns, total);
+    let rows = filter ? all.filter((r) => matchesGroup(filter, r, meta.columns)) : all;
+    rows = sortRows(rows, sort ?? [], meta.columns);
+    const page = rows.slice(offset, offset + limit);
+    const cols = selected
+      ? meta.columns.filter((col) => selected.includes(col.name))
+      : meta.columns;
+    const idx = cols.map((col) => meta.columns.indexOf(col));
+    const identity: RowIdentity =
+      meta.primaryKey.length > 0 ? "pk" : c.driver === "sqlite" ? "rowid" : "none";
+    // The generator is O(rows); simulate the backend's latency for big tables so loading states show.
+    if (total > 50_000) await new Promise((r) => setTimeout(r, 120));
+    return {
+      columns: cols,
+      rows: page.map((r) => idx.map((i) => r[i]!)),
+      pkColumns: meta.primaryKey,
+      identity,
+      rowIds: identity === "rowid" ? page.map((_, i) => offset + i + 1) : null,
+      offset,
+      limit,
+      sql: `SELECT ${cols.map((col) => `"${col.name}"`).join(", ")} FROM "${schema}"."${table.name}"${sort?.length ? ` ORDER BY ${sort.map((s) => `"${s.column}" ${s.dir.toUpperCase()}`).join(", ")}` : ""} LIMIT ${limit} OFFSET ${offset}`,
+      durationMs: total > 50_000 ? 118 : 4,
+    } satisfies BrowsePage;
+  }),
+);
+registerMock(
+  "count_table_rows",
+  cancellableLoad(({ connectionId, table, filter, exact, estimateAbove }) => {
+    const c = conn(connectionId as string);
+    const t = table as TableRef;
+    const lane = mockLaneSession(c.connectionId);
+    if (lane) {
+      if (!lane.count) unsupported("counting rows");
+      return lane.count(t, (filter as FilterGroup | null) ?? null, exact === true);
+    }
+    const schema = t.schema ?? "public";
+    const meta =
+      tableMetaFor(c.driver, schema, t.name) ?? mockError("NOT_FOUND", `table ${t.name}`);
+    const total = meta.rowEstimate ?? 25;
+    const above = typeof estimateAbove === "number" ? estimateAbove : 500_000;
+    if (!filter && !exact && total > above) return { count: total, exact: false };
+    const all = rowsFor(`${c.driver}:${schema}.${t.name}`, meta.columns, total);
+    const rows = filter
+      ? all.filter((r) => matchesGroup(filter as FilterGroup, r, meta.columns))
+      : all;
+    return { count: rows.length, exact: true } satisfies RowCount;
+  }),
+);
+registerMock(
+  "fetch_cell",
+  cancellableLoad(({ connectionId, table, key, column, databaseTarget }) => {
+    const c = conn(connectionId as string);
+    requireBrowseDatabase(c, databaseTarget);
+    const t = table as TableRef;
+    const lane = mockLaneSession(c.connectionId);
+    if (lane) {
+      if (!lane.fetchCell) unsupported("fetching a cell");
+      return lane.fetchCell(t, key as RowKey, String(column));
+    }
+    const schema = t.schema ?? "public";
+    const meta =
+      tableMetaFor(c.driver, schema, t.name) ?? mockError("NOT_FOUND", `table ${t.name}`);
+    const all = rowsFor(`${c.driver}:${schema}.${t.name}`, meta.columns, meta.rowEstimate ?? 25);
+    const colIdx = meta.columns.findIndex((col) => col.name === column);
+    const k = key as RowKey;
+    if (k.kind === "rowid")
+      return all[fixtureRowidIndex(k.value, all.length)]?.[colIdx] ?? { t: "null" };
+    const truncated = rowKeyHasTruncatedBytes(k);
+    const target = k.value[String(column)];
+    const useUniqueMatch =
+      truncated && k.kind === "allColumns" && target?.t === "bytes" && target.v.truncated;
+    const entries = Object.entries(k.value).filter(([, value]) => !valueHasTruncatedBytes(value));
+    if (truncated && (!useUniqueMatch || entries.length === 0))
+      mockError("INVALID_INPUT", "A truncated binary preview cannot identify this row.");
+    const matches = (r: Value[]) =>
+      entries.every(
+        ([name, v]) =>
+          JSON.stringify(r[meta.columns.findIndex((col) => col.name === name)]) ===
+          JSON.stringify(v),
+      );
+    if (useUniqueMatch) {
+      const matching = all.filter(matches);
+      if (matching.length !== 1)
+        mockError("INVALID_INPUT", "The remaining values do not identify a single row.");
+      return matching[0]?.[colIdx] ?? { t: "null" };
+    }
+    const row = all.find(matches);
+    return row?.[colIdx] ?? { t: "null" };
+  }),
+);
 
 // --- mutate ---
 function literalOf(v: Value): string {
@@ -669,13 +966,32 @@ function literalOf(v: Value): string {
 }
 
 function whereOf(key: RowKey): string {
-  if (key.kind === "rowid") return `rowid = ${key.value}`;
+  if (key.kind === "rowid") return `rowid = ${exactMockRowid(key.value)}`;
   return Object.entries(key.value)
     .map(([k, v]) => (v.t === "null" ? `"${k}" IS NULL` : `"${k}" = ${literalOf(v)}`))
     .join(" AND ");
 }
 
-function statementsOf(req: ApplyRequest): Array<{ change: StagedChange; sql: string }> {
+function statementsOf(
+  req: ApplyRequest,
+  meta?: TableMeta | null,
+): Array<{ change: StagedChange; sql: string }> {
+  if (meta) {
+    const { primaryKey } = meta;
+    for (const change of req.changes) {
+      if (change.op === "insert" || change.key.kind !== "pk") continue;
+      const values = change.key.value;
+      if (
+        primaryKey.length === 0 ||
+        Object.keys(values).length !== primaryKey.length ||
+        primaryKey.some((column) => !Object.hasOwn(values, column))
+      )
+        mockError(
+          "INVALID_INPUT",
+          "The table's primary key changed. Refresh the data and stage the changes again.",
+        );
+    }
+  }
   const t = `"${req.table.schema ?? "public"}"."${req.table.name}"`;
   const order = [
     ...req.changes.filter((c) => c.op === "delete"),
@@ -683,6 +999,19 @@ function statementsOf(req: ApplyRequest): Array<{ change: StagedChange; sql: str
     ...req.changes.filter((c) => c.op === "insert"),
   ];
   return order.map((change) => {
+    if (change.op !== "insert") {
+      const { key } = change;
+      if (rowKeyHasTruncatedBytes(key))
+        mockError("INVALID_INPUT", "A truncated binary preview cannot identify this row.");
+      if (
+        key.kind === "allColumns" &&
+        meta?.columns.some((c) => c.kind === "bytes" && !Object.hasOwn(key.value, c.name))
+      )
+        mockError(
+          "INVALID_INPUT",
+          "A binary column is missing from the original row key. Refresh the table and try again.",
+        );
+    }
     if (change.op === "delete")
       return { change, sql: `DELETE FROM ${t} WHERE ${whereOf(change.key)}` };
     if (change.op === "update") {
@@ -705,20 +1034,40 @@ registerMock("preview_changes", ({ connectionId, req }) => {
     if (!lane.preview) unsupported("editing rows");
     return lane.preview(req as ApplyRequest);
   }
-  return statementsOf(req as ApplyRequest).map((s) => s.sql);
+  const r = req as ApplyRequest;
+  const c = typeof connectionId === "string" ? connections.get(connectionId) : undefined;
+  const meta = c && tableMetaFor(c.driver, r.table.schema ?? "public", r.table.name);
+  return statementsOf(r, meta).map((s) => s.sql);
 });
 
-registerMock("apply_changes", async ({ connectionId, req }) => {
+registerMock("apply_changes", async ({ connectionId, req, expectedSql }) => {
   const c = conn(connectionId as string);
   const r = req as ApplyRequest;
   const lane = mockLaneSession(c.connectionId);
+  const verify = (sql: string[]) => {
+    if (
+      expectedSql !== undefined &&
+      expectedSql !== null &&
+      (!Array.isArray(expectedSql) || !sameStrings(expectedSql, sql))
+    ) {
+      mockError(WORKSPACE_PLAN_CHANGED.code, WORKSPACE_PLAN_CHANGED.message);
+    }
+  };
   if (lane) {
     if (!lane.apply) unsupported("editing rows");
+    if (expectedSql !== undefined && expectedSql !== null) {
+      if (!lane.preview) unsupported("previewing edits");
+      verify(lane.preview(r));
+    }
     return lane.apply(r);
   }
   const schema = r.table.schema ?? "public";
   const meta =
     tableMetaFor(c.driver, schema, r.table.name) ?? mockError("NOT_FOUND", `table ${r.table.name}`);
+  const started = performance.now();
+  const statements = statementsOf(r, meta);
+  const sql = statements.map((s) => s.sql);
+  verify(sql);
   const all = rowsFor(
     `${c.driver}:${schema}.${r.table.name}`,
     meta.columns,
@@ -726,16 +1075,13 @@ registerMock("apply_changes", async ({ connectionId, req }) => {
   );
   const colIdx = (name: string) => meta.columns.findIndex((col) => col.name === name);
   const findRow = (key: RowKey): number => {
-    if (key.kind === "rowid") return key.value - 1;
+    if (key.kind === "rowid") return fixtureRowidIndex(key.value, all.length);
     return all.findIndex((row) =>
       Object.entries(key.value).every(
         ([name, v]) => JSON.stringify(row[colIdx(name)]) === JSON.stringify(v),
       ),
     );
   };
-  const started = performance.now();
-  const statements = statementsOf(r);
-  const sql = statements.map((s) => s.sql);
   const results: RowResult[] = [];
   const snapshot = all.map((row) => row.slice());
   const emailIdx = colIdx("email");

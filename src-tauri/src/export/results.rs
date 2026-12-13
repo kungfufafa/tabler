@@ -9,6 +9,7 @@
 //! encoding, progress per result and cancellation. Nothing runs on the server except the one
 //! statement that asks for the session time zone of a SQL script (see `session_time_zone`).
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,9 +24,10 @@ use crate::types::export::{
     ExportFormat, ExportLayout, ExportResultItem, ExportResultsRequest, ExportResultsResult,
     ExportTablesProgress, ExportedResult,
 };
+use crate::types::schema::TableRef;
 
 use super::encoding::{Encoded, effective_encoding, html_charset};
-use super::file::{Compressed, TempTarget, validate_folder, validate_target};
+use super::file::{Compressed, TempTarget, commit_targets, validate_folder, validate_target};
 use super::structure::{closing_text, script_layout};
 use super::tables::{file_extension, file_stem};
 use super::writer::{FormatSpec, HtmlWriter, RowWriter, SqlScript, UNTITLED_TABLE};
@@ -99,6 +101,48 @@ fn insert_target(item: &ExportResultItem) -> &str {
         .unwrap_or(UNTITLED_TABLE)
 }
 
+/// The selected target is a qualified source only if every projected name still names one of
+/// its columns. Keep explicit different targets and results with missing origins on the normal path.
+fn result_origin(item: &ExportResultItem) -> Option<&TableRef> {
+    let table = &item.columns.first()?.origin.as_ref()?.table;
+    if item.table.as_deref() != Some(table.name.as_str())
+        || table.schema.as_deref().is_none_or(str::is_empty)
+        || !item.columns.iter().all(|column| {
+            column
+                .origin
+                .as_ref()
+                .is_some_and(|origin| &origin.table == table && origin.column == column.name)
+        })
+    {
+        return None;
+    }
+    Some(table)
+}
+
+/// Keep the portable bare target unless two confirmed origins would otherwise name the same
+/// table in the script, even though their schemas differ.
+fn qualified_insert_targets(items: &[ExportResultItem]) -> Vec<Option<&TableRef>> {
+    let mut origins: Vec<_> = items.iter().map(result_origin).collect();
+    let mut schemas = HashMap::new();
+    let mut collisions = HashSet::new();
+    for table in origins.iter().flatten() {
+        let name = table.name.as_str();
+        let schema = table.schema.as_deref();
+        if schemas
+            .insert(name, schema)
+            .is_some_and(|old| old != schema)
+        {
+            collisions.insert(name);
+        }
+    }
+    for origin in &mut origins {
+        if !origin.is_some_and(|table| collisions.contains(table.name.as_str())) {
+            *origin = None;
+        }
+    }
+    origins
+}
+
 /// The format of one result of a script: the INSERTs name the result's own table.
 fn format_for(format: &ExportFormat, item: &ExportResultItem) -> ExportFormat {
     match format {
@@ -130,6 +174,9 @@ pub async fn run_export_results(
     mut progress: impl FnMut(ExportTablesProgress) + Send,
     cancel: CancellationToken,
 ) -> Result<ExportResultsResult, AppError> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
     let started = Instant::now();
     let dialect = export_dialect(session, &req.format)?;
     let outputs = plan_result_files(
@@ -154,6 +201,11 @@ pub async fn run_export_results(
     }
     // Validates the options once (batch size, CSV choices) with the first result's format.
     FormatSpec::from_request(&format_for(&req.format, &req.results[0]), dialect, None)?;
+    let qualified_targets = if script.is_some() {
+        qualified_insert_targets(&req.results)
+    } else {
+        Vec::new()
+    };
     let text_encoding = effective_encoding(&req.format, req.encoding);
     let replaced = Arc::new(AtomicU64::new(0));
     let bytes = Arc::new(AtomicU64::new(0));
@@ -161,6 +213,8 @@ pub async fn run_export_results(
     let mut done_rows = 0u64;
     let mut exported: Vec<ExportedResult> = Vec::with_capacity(req.results.len());
     let mut finished: Vec<TempTarget> = Vec::with_capacity(outputs.len());
+    // Choosing a folder does not approve replacing any of the files named by the plan.
+    let preserve_existing = req.layout == ExportLayout::FilePerTable;
     let written = bytes.clone();
     let mut report = |index: usize, table_rows: u64, rows: u64| {
         progress(ExportTablesProgress {
@@ -185,7 +239,10 @@ pub async fn run_export_results(
         }
         let (target, file) = {
             let path = output.path.clone();
-            blocking("file", move || TempTarget::create(&path)).await?
+            blocking("file", move || {
+                TempTarget::create_with_policy(&path, preserve_existing)
+            })
+            .await?
         };
         let path_text = output.path.to_string_lossy().into_owned();
         let out: FileOut = file_out(file, bytes.clone());
@@ -219,10 +276,14 @@ pub async fn run_export_results(
                     let mut spec =
                         FormatSpec::from_request(&format_for(&req.format, item), dialect, None)?;
                     if let FormatSpec::Insert {
+                        table,
                         mysql_long_lat: long,
                         ..
                     } = &mut spec
                     {
+                        if let Some(origin) = qualified_targets.get(i).copied().flatten() {
+                            *table = core.qualify(origin.schema.as_deref(), &origin.name);
+                        }
                         *long = long_lat;
                     }
                     let base = done_rows;
@@ -338,8 +399,10 @@ pub async fn run_export_results(
                 if let FormatSpec::Html { charset, .. } = &mut spec {
                     *charset = html_charset(text_encoding);
                 }
-                let mut writer =
-                    RowWriter::new(spec, Encoded::new(out, text_encoding, replaced.clone()));
+                let mut writer = RowWriter::new(
+                    spec,
+                    Encoded::for_export(out, &req.format, text_encoding, replaced.clone()),
+                );
                 let base = done_rows;
                 let mut on_rows = |rows: u64| report(i, rows, base + rows);
                 let rows = stream_plan(
@@ -363,20 +426,11 @@ pub async fn run_export_results(
         }
         finished.push(target);
     }
-    if cancel.is_cancelled() {
-        return Err(AppError::Cancelled);
-    }
     let paths: Vec<String> = outputs
         .iter()
         .map(|o| o.path.to_string_lossy().into_owned())
         .collect();
-    blocking("commit", move || {
-        for target in finished {
-            target.commit()?;
-        }
-        Ok(())
-    })
-    .await?;
+    blocking("commit", move || commit_targets(finished, &cancel)).await?;
     Ok(ExportResultsResult {
         results: exported,
         paths,

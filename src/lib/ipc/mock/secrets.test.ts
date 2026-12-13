@@ -16,20 +16,27 @@ afterEach(() => resetMockPasscode());
 
 describe("mock second secrets", () => {
   it("store, keep, copy and remove a driver's second secrets like the backend", async () => {
-    const aws = profile({ id: "p-mock-aws", name: "Orders", driver: "dynamodb" });
+    const fixture = profile({
+      id: "p-mock-aws",
+      name: "Orders",
+      driver: "dynamodb",
+      updatedAt: "",
+    });
     // DynamoDB takes a session token, no key passphrase.
-    await ipc.profiles.save(input(aws, { sessionToken: "tok", keyPassphrase: "not taken" }));
+    const aws = await ipc.profiles.save(
+      input(fixture, { sessionToken: "tok", keyPassphrase: "not taken" }),
+    );
     expect(await ipc.profiles.secretStatus(aws.id)).toMatchObject({
       hasSessionToken: true,
       hasKeyPassphrase: false,
     });
     // Untouched: kept.
-    await ipc.profiles.save(input(aws));
+    const kept = await ipc.profiles.save(input(aws));
     expect((await ipc.profiles.secretStatus(aws.id)).hasSessionToken).toBe(true);
     const copy = await ipc.profiles.duplicate(aws.id);
     expect((await ipc.profiles.secretStatus(copy.id)).hasSessionToken).toBe(true);
     // "" removes it; deleting the profile takes it along.
-    await ipc.profiles.save(input(aws, { sessionToken: "" }));
+    await ipc.profiles.save(input(kept, { sessionToken: "" }));
     expect((await ipc.profiles.secretStatus(aws.id)).hasSessionToken).toBe(false);
     await ipc.profiles.delete(copy.id);
     expect((await ipc.profiles.secretStatus(copy.id)).hasSessionToken).toBe(false);
@@ -39,7 +46,7 @@ describe("mock second secrets", () => {
 
 describe("mock Safe Mode check", () => {
   it("takes a token connection's passcode when one is set, else its name", async () => {
-    const d1 = profile({ id: "p-mock-d1", name: "Edge", driver: "d1" });
+    const d1 = profile({ id: "p-mock-d1", name: "Edge", driver: "d1", updatedAt: "" });
     await ipc.profiles.save(input(d1, { password: "api-token" }));
     expect(await ipc.safety.verifyPassword(d1.id, " Edge ")).toBe(true);
     expect(await ipc.safety.verifyPassword(d1.id, "api-token")).toBe(false);

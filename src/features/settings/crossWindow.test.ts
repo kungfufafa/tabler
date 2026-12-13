@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RENDERER_ID } from "@/lib/ipc/events";
 import { mockEmit } from "@/lib/ipc/mock/transport";
 import { getPrefs, resetPrefsForTests } from "@/stores/prefs";
@@ -6,6 +6,27 @@ import { useUiStore } from "@/stores/ui";
 import { installCrossWindowSync, themeFromStorage, UI_STORAGE_KEY } from "./crossWindow";
 
 let uninstall: () => void = () => {};
+
+const receiverUi = {
+  themePref: "light" as const,
+  sidebarOpen: true,
+  inspectorOpen: false,
+  consoleOpen: false,
+  railOrder: ["receiver-workspace"],
+  railShowDatabase: false,
+  railShowConnection: true,
+};
+const sharedUi = {
+  themePref: "custom:shared-theme" as const,
+  sidebarOpen: false,
+  inspectorOpen: true,
+  consoleOpen: true,
+  railOrder: ["other-workspace", "receiver-workspace"],
+  railShowDatabase: true,
+  railShowConnection: false,
+};
+const uiSnapshot = (state: typeof receiverUi | typeof sharedUi) =>
+  JSON.stringify({ state, version: 3 });
 
 beforeEach(() => {
   localStorage.clear();
@@ -15,6 +36,7 @@ beforeEach(() => {
 afterEach(() => {
   uninstall();
   resetPrefsForTests();
+  vi.restoreAllMocks();
 });
 
 /** Messages reach the window once its (lazily loaded) listener is up: send until it applied. */
@@ -61,4 +83,75 @@ describe("settings changed in another window", () => {
     expect(themeFromStorage(stored("light"))).toBe("light");
     expect(themeFromStorage(null)).toBeNull();
   });
+
+  it.each([
+    { arrival: "an older queued event", staleEvent: true },
+    { arrival: "the latest event", staleEvent: false },
+  ])(
+    "follows the shared theme on $arrival without writing receiver panels back",
+    ({ staleEvent }) => {
+      useUiStore.setState(receiverUi);
+      const latest = uiSnapshot(sharedUi);
+      const eventValue = staleEvent
+        ? JSON.stringify({ state: { ...receiverUi, themePref: "dark" }, version: 3 })
+        : latest;
+      localStorage.setItem(UI_STORAGE_KEY, latest);
+      const write = vi.spyOn(Storage.prototype, "setItem");
+      uninstall = installCrossWindowSync();
+
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: UI_STORAGE_KEY,
+          newValue: eventValue,
+          storageArea: localStorage,
+        }),
+      );
+
+      expect(useUiStore.getState()).toMatchObject({ ...receiverUi, themePref: sharedUi.themePref });
+      expect(localStorage.getItem(UI_STORAGE_KEY)).toBe(latest);
+      expect(write).not.toHaveBeenCalledWith(UI_STORAGE_KEY, expect.any(String));
+    },
+  );
+
+  it("keeps the newer shared theme and panels when changing the local view before its event arrives", () => {
+    useUiStore.setState({ ...receiverUi, view: "launcher" });
+    const latest = uiSnapshot(sharedUi);
+    localStorage.setItem(UI_STORAGE_KEY, latest);
+    const write = vi.spyOn(Storage.prototype, "setItem");
+
+    useUiStore.getState().setView("workspace");
+
+    expect(useUiStore.getState().view).toBe("workspace");
+    expect(localStorage.getItem(UI_STORAGE_KEY)).toBe(latest);
+    expect(write).not.toHaveBeenCalledWith(UI_STORAGE_KEY, expect.any(String));
+  });
+
+  it("publishes the local sidebar toggle without overwriting newer shared fields", () => {
+    useUiStore.setState({ ...receiverUi, sidebarOpen: false });
+    localStorage.setItem(UI_STORAGE_KEY, uiSnapshot(sharedUi));
+
+    useUiStore.getState().toggleSidebar();
+
+    expect(useUiStore.getState().sidebarOpen).toBe(true);
+    expect(JSON.parse(localStorage.getItem(UI_STORAGE_KEY)!)).toEqual({
+      state: { ...sharedUi, sidebarOpen: true },
+      version: 3,
+    });
+  });
+
+  it.each(["dark", receiverUi.themePref] as const)(
+    "publishes an intentional selection of %s without overwriting the latest shared panels",
+    (themePref) => {
+      useUiStore.setState(receiverUi);
+      localStorage.setItem(UI_STORAGE_KEY, uiSnapshot(sharedUi));
+
+      useUiStore.getState().setThemePref(themePref);
+
+      expect(useUiStore.getState().themePref).toBe(themePref);
+      expect(JSON.parse(localStorage.getItem(UI_STORAGE_KEY)!)).toEqual({
+        state: { ...sharedUi, themePref },
+        version: 3,
+      });
+    },
+  );
 });

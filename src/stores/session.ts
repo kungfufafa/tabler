@@ -1,8 +1,8 @@
 import { isFilterOp } from "@/features/table-tab/filters";
-import type { Conjunction, TableRef } from "@/lib/ipc";
+import type { Conjunction, SortSpec, TableRef } from "@/lib/ipc";
 import type { AutoSaveQueryTabs } from "./prefs";
-import type { FilterRowSpec } from "./tableTabs";
-import type { Tab, TableView } from "./tabs";
+import type { FilterRowSpec, TableTabState } from "./tableTabs";
+import type { Split, Tab, TableView } from "./tabs";
 
 /**
  * The saved session: the workspaces (connections) that were open, each with its database, schema
@@ -10,8 +10,8 @@ import type { Tab, TableView } from "./tabs";
  * SQL Query tabs keep their text (Editor ▸ "Auto Save SQL Query Tab"). Stored as JSON under the
  * `session` key of the app DB settings. Staged edits are never part of it.
  *
- * This module is pure (serialise, parse, filter); `sessionPersist.ts` / `sessionRestore.ts` wire it
- * to the stores.
+ * This module serializes, parses and filters session data. `sessionPersist.ts` and
+ * `sessionRestore.ts` wire it to the stores.
  */
 
 export const SESSION_KEY = "session";
@@ -21,15 +21,20 @@ export interface SessionTableTab {
   kind: "table";
   table: TableRef;
   view: TableView;
+  /** The Index segment of the structure view. Absent for the default section. */
+  section?: "indexes";
   title: string;
   /**
-   * The tab's filter bar, for a tab that travels to another window (a link's `windowMode=isolated`
-   * with a row filter, Move Tab to New Window): the new window shows the table with these rows.
-   * The saved session itself never carries it (`serializeWorkspace` leaves it out).
+   * The tab's filter bar, when it has been initialized or travels to another window.
+   * An empty list preserves a cleared bar rather than recalling another window's filters.
    */
   filters?: FilterRowSpec[];
   filtersVisible?: boolean;
   conjunction?: Conjunction;
+  /** Unapplied input for this tab, kept separately from the query's filters. */
+  filterDraft?: NonNullable<TableTabState["filterDraft"]>;
+  /** The tab's explicit sort columns, in priority order. */
+  sort?: SortSpec[];
 }
 
 export interface SessionQueryTab {
@@ -41,8 +46,14 @@ export interface SessionQueryTab {
    */
   sql: string | null;
   filePath: string | null;
+  /** Revision of the original file against which the draft was made. */
+  fileRevision?: string;
+  /** The original file protected from replacement when this draft is a preview copy. */
+  headOf?: string;
   /** Caret offset (UTF-16). */
   cursor: number;
+  /** The second editor pane when open, kept with the query's text. */
+  split?: { sql: string; cursor: number; focused: boolean };
 }
 
 /** A tool tab whose tool keeps it in the session (`persist` in `registerToolTab`). */
@@ -54,7 +65,14 @@ export interface SessionToolTab {
   params: unknown;
 }
 
-export type SessionTab = SessionTableTab | SessionQueryTab | SessionToolTab;
+type SessionTabPlacement = {
+  /** The right-hand tab group of a split workspace. */
+  group?: 1;
+  /** The tab that was visible in its group. */
+  shown?: true;
+};
+
+export type SessionTab = (SessionTableTab | SessionQueryTab | SessionToolTab) & SessionTabPlacement;
 
 export interface SessionWorkspace {
   profileId: string;
@@ -63,6 +81,8 @@ export interface SessionWorkspace {
    * open at the last quit but has not been reconnected since: its tabs come back on connect.
    */
   open: boolean;
+  /** When this workspace was last closed, if the stored snapshot recorded it. */
+  closedAt?: number;
   database: string | null;
   schema: string | null;
   tabs: SessionTab[];
@@ -96,11 +116,14 @@ export const EMPTY_SESSION: Readonly<Session> = Object.freeze({
 
 // --- serialise -------------------------------------------------------------------------------
 
-/** A query tab's live buffer (from its editor state) and file. */
+/** A query tab's live buffers (from its editor states) and file. */
 export interface LiveQueryTab {
   text: string;
   cursor: number;
   filePath: string | null;
+  fileRevision?: string | null;
+  headOf?: string | null;
+  split?: SessionQueryTab["split"];
 }
 
 export interface LiveWorkspace {
@@ -111,7 +134,13 @@ export interface LiveWorkspace {
   tabs: readonly Tab[];
   /** The tab it shows (or showed last). */
   activeTabId: string | null;
+  split?: Split;
   query: (tabId: string) => LiveQueryTab;
+  tableState?: (
+    tabId: string,
+  ) =>
+    | Pick<SessionTableTab, "filters" | "filtersVisible" | "conjunction" | "sort" | "filterDraft">
+    | undefined;
   /** Whether a tool tab is saved (its tool's `persist`, asked with the tab's params); none are without it. */
   keepsTool?: (tool: string, params: unknown) => boolean;
 }
@@ -123,54 +152,94 @@ export function keepsQueryText(mode: AutoSaveQueryTabs, index: number): boolean 
 
 /**
  * Applies the auto-save setting to a workspace's tabs (when saving and again when restoring, so a
- * changed setting counts): a query tab whose text is not kept loses it; one without a file then
- * has nothing to restore and is left out. Returns the kept tabs and where `active` went (null when
- * that tab was left out).
+ * changed setting counts): a query tab whose text is not kept loses both drafts; one without a file
+ * then has nothing to restore and is left out. Returns the kept tabs and where `active` went (null
+ * when that tab was left out).
  */
 export function applyAutoSave(
   tabs: readonly SessionTab[],
   mode: AutoSaveQueryTabs,
   active: number | null = null,
+  onKeep?: (tab: SessionTab, originalIndex: number) => void,
 ): { tabs: SessionTab[]; activeTab: number | null } {
   const out: SessionTab[] = [];
   let activeTab: number | null = null;
   let queryIndex = 0;
   tabs.forEach((tab, i) => {
     let kept: SessionTab | null = tab;
-    if (tab.kind === "query") {
-      if (!keepsQueryText(mode, queryIndex++) && tab.sql !== null)
-        kept = tab.filePath ? { ...tab, sql: null } : null;
+    if (tab.kind === "query" && !keepsQueryText(mode, queryIndex++)) {
+      const { split: _split, ...file } = tab;
+      kept = file.filePath ? { ...file, sql: null } : null;
     }
     if (!kept) return;
     if (i === active) activeTab = out.length;
     out.push(kept);
+    onKeep?.(kept, i);
   });
   return { tabs: out, activeTab };
 }
 
-/** One live workspace as saved. Preview tabs are saved as regular ones. */
-export function serializeWorkspace(ws: LiveWorkspace, mode: AutoSaveQueryTabs): SessionWorkspace {
+/**
+ * One live workspace as saved. Preview tabs are saved as regular ones. `tabIds` links the
+ * emitted tabs to their live IDs without putting those IDs in the stored session.
+ */
+export function serializeWorkspace(
+  ws: LiveWorkspace,
+  mode: AutoSaveQueryTabs,
+  tabIds?: Map<SessionTab, string>,
+): SessionWorkspace {
   const live = ws.tabs.filter(
     (t) => t.kind !== "tool" || (ws.keepsTool?.(t.tool, t.params ?? null) ?? false),
   );
   let active: number | null = null;
   const tabs = live.map((tab, i): SessionTab => {
     if (tab.id === ws.activeTabId) active = i;
+    const placement: SessionTabPlacement = {
+      ...(ws.split?.right.includes(tab.id) ? { group: 1 } : {}),
+      ...(ws.split?.shown.includes(tab.id) ? { shown: true } : {}),
+    };
     if (tab.kind === "tool")
-      return { kind: "tool", tool: tab.tool, title: tab.title, params: tab.params ?? null };
+      return {
+        kind: "tool",
+        tool: tab.tool,
+        title: tab.title,
+        params: tab.params ?? null,
+        ...placement,
+      };
     if (tab.kind !== "query")
-      return { kind: "table", table: { ...tab.table }, view: tab.kind, title: tab.title };
+      return {
+        kind: "table",
+        table: { ...tab.table },
+        view: tab.kind,
+        ...(tab.kind === "structure" && tab.section === "indexes" ? { section: tab.section } : {}),
+        title: tab.title,
+        ...ws.tableState?.(tab.id),
+        ...placement,
+      };
     const q = ws.query(tab.id);
     const keep = !q.filePath || tab.dirty === true;
-    return {
+    const split = q.split;
+    const query: SessionQueryTab & SessionTabPlacement = {
       kind: "query",
       title: tab.title,
       sql: keep ? q.text : null,
       filePath: q.filePath,
-      cursor: Math.max(0, Math.min(q.cursor, q.text.length)),
+      ...(q.filePath && q.fileRevision ? { fileRevision: q.fileRevision } : {}),
+      ...(q.headOf ? { headOf: q.headOf } : {}),
+      cursor: clampCursor(q.cursor, q.text.length),
+      ...placement,
+      ...(split
+        ? { split: { ...split, cursor: clampCursor(split.cursor, split.sql.length) } }
+        : {}),
     };
+    return query;
   });
-  const kept = applyAutoSave(tabs, mode, active);
+  const kept = applyAutoSave(
+    tabs,
+    mode,
+    active,
+    tabIds && ((tab, index) => tabIds.set(tab, live[index]!.id)),
+  );
   return {
     profileId: ws.profileId,
     open: true,
@@ -223,6 +292,8 @@ const isObject = (v: unknown): v is Json =>
   v !== null && typeof v === "object" && !Array.isArray(v);
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const nonEmpty = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
+const cursorOf = (v: unknown): number =>
+  typeof v === "number" && Number.isInteger(v) && v > 0 ? v : 0;
 
 /** Most filter rows a handed-over tab may carry. */
 const MAX_HANDOFF_FILTERS = 50;
@@ -232,12 +303,12 @@ const MAX_HANDOFF_FILTERS = 50;
  * value2 and a boolean enabled; one with an operator Tabler does not know is dropped, and a
  * repeated id gets a new one.
  */
-function parseFilterRows(raw: unknown): FilterRowSpec[] {
+function parseFilterRows(raw: unknown, limit: number): FilterRowSpec[] {
   if (!Array.isArray(raw)) return [];
   const rows: FilterRowSpec[] = [];
   const ids = new Set<string>();
   for (const r of raw) {
-    if (rows.length >= MAX_HANDOFF_FILTERS) break;
+    if (rows.length >= limit) break;
     if (!isObject(r)) continue;
     const { id, column, op, value, value2, enabled } = r;
     if (
@@ -257,13 +328,44 @@ function parseFilterRows(raw: unknown): FilterRowSpec[] {
   return rows;
 }
 
+function parseSort(raw: unknown): SortSpec[] {
+  if (!Array.isArray(raw)) return [];
+  const sort: SortSpec[] = [];
+  for (const term of raw) {
+    if (!isObject(term)) continue;
+    const { column, dir, nulls } = term;
+    if (
+      typeof column !== "string" ||
+      column.length === 0 ||
+      (dir !== "asc" && dir !== "desc") ||
+      (nulls !== null && nulls !== "first" && nulls !== "last")
+    )
+      continue;
+    sort.push({ column, dir, nulls });
+  }
+  return sort;
+}
+
 /** One saved tab (also the tab format of a window handoff); null when it cannot be read. */
-export function parseTab(raw: unknown): SessionTab | null {
+export function parseTab(
+  raw: unknown,
+  source: "handoff" | "session" = "handoff",
+): SessionTab | null {
   if (!isObject(raw)) return null;
+  const placement: SessionTabPlacement =
+    source === "session"
+      ? { ...(raw.group === 1 ? { group: 1 } : {}), ...(raw.shown === true ? { shown: true } : {}) }
+      : {};
   if (raw.kind === "tool") {
     const tool = nonEmpty(raw.tool);
     if (!tool) return null;
-    return { kind: "tool", tool, title: nonEmpty(raw.title) ?? tool, params: raw.params ?? null };
+    return {
+      kind: "tool",
+      tool,
+      title: nonEmpty(raw.title) ?? tool,
+      params: raw.params ?? null,
+      ...placement,
+    };
   }
   if (raw.kind === "table") {
     const table = raw.table;
@@ -271,13 +373,29 @@ export function parseTab(raw: unknown): SessionTab | null {
     const name = nonEmpty(table.name);
     if (!name) return null;
     const view: TableView = raw.view === "structure" ? "structure" : "table";
-    const filters = parseFilterRows(raw.filters);
+    const filterLimit = source === "session" ? Infinity : MAX_HANDOFF_FILTERS;
+    const filters = parseFilterRows(raw.filters, filterLimit);
+    const hasFilterState =
+      filters.length > 0 || (Array.isArray(raw.filters) && raw.filters.length === 0);
+    const draft = raw.filterDraft;
+    const filterDraft =
+      hasFilterState && isObject(draft) && Array.isArray(draft.rows)
+        ? {
+            rows: parseFilterRows(draft.rows, filterLimit),
+            conjunction: draft.conjunction === "or" ? ("or" as const) : ("and" as const),
+          }
+        : null;
+    const sort = parseSort(raw.sort);
     return {
       kind: "table",
       table: { schema: str(table.schema), name },
       view,
+      ...(view === "structure" && raw.section === "indexes" ? { section: raw.section } : {}),
       title: nonEmpty(raw.title) ?? name,
-      ...(filters.length > 0
+      ...placement,
+      ...(filterDraft ? { filterDraft } : {}),
+      ...(sort.length > 0 ? { sort } : {}),
+      ...(hasFilterState
         ? {
             filters,
             filtersVisible: typeof raw.filtersVisible === "boolean" ? raw.filtersVisible : true,
@@ -289,12 +407,29 @@ export function parseTab(raw: unknown): SessionTab | null {
   if (raw.kind === "query") {
     const sql = str(raw.sql);
     const filePath = nonEmpty(raw.filePath);
+    const fileRevision = nonEmpty(raw.fileRevision);
+    const headOf = nonEmpty(raw.headOf);
     if (sql === null && filePath === null) return null;
-    const cursor =
-      typeof raw.cursor === "number" && Number.isInteger(raw.cursor) && raw.cursor > 0
-        ? raw.cursor
-        : 0;
-    return { kind: "query", title: nonEmpty(raw.title) ?? "Query", sql, filePath, cursor };
+    const split = raw.split;
+    return {
+      kind: "query",
+      title: nonEmpty(raw.title) ?? "Query",
+      sql,
+      filePath,
+      ...(filePath && fileRevision ? { fileRevision } : {}),
+      ...(headOf ? { headOf } : {}),
+      cursor: cursorOf(raw.cursor),
+      ...placement,
+      ...(isObject(split) && typeof split.sql === "string"
+        ? {
+            split: {
+              sql: split.sql,
+              cursor: cursorOf(split.cursor),
+              focused: split.focused === true,
+            },
+          }
+        : {}),
+    };
   }
   return null;
 }
@@ -307,7 +442,7 @@ function parseWorkspace(raw: unknown): SessionWorkspace | null {
   const tabs: SessionTab[] = [];
   let activeTab: number | null = null;
   rawTabs.forEach((t, i) => {
-    const tab = parseTab(t);
+    const tab = parseTab(t, "session");
     if (!tab) return;
     if (i === raw.activeTab) activeTab = tabs.length;
     tabs.push(tab);
@@ -315,6 +450,9 @@ function parseWorkspace(raw: unknown): SessionWorkspace | null {
   return {
     profileId,
     open: raw.open === true,
+    ...(!raw.open && typeof raw.closedAt === "number" && Number.isFinite(raw.closedAt)
+      ? { closedAt: raw.closedAt }
+      : {}),
     database: str(raw.database),
     schema: str(raw.schema),
     tabs,

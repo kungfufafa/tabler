@@ -1,0 +1,133 @@
+SHA256 F3310CB3A7382E606ECB150E404B743EC299B0D012E984AA641C4BD7AC81BF3F
+METHOD DragWindow TOKEN 0x06006f41 LENGTH 24
+0001: callvirt 0x0a000665 get_ChangedButton
+0009: callvirt 0x0a0009ae get_LeftButton
+0012: call 0x0a001c41 DragMove
+METHOD ConnectionTagChanged TOKEN 0x0600663d LENGTH 110
+0017: callvirt 0x0a000a81 get_SelectedItem
+0026: callvirt 0x0a000b9c get_DataContext
+003d: call 0x0600663e RestoreSelectedConnectionTag
+0042: newobj 0x06006859 .ctor
+0049: callvirt 0x0a000ab7 set_Owner
+0050: ldftn 0x06006648 <ConnectionTagChanged>b__50_0
+0056: newobj 0x0a00047b .ctor
+005b: callvirt 0x06006857 add_TagsChanged
+0060: callvirt 0x0a001b6a ShowDialog
+0068: call 0x0600663e RestoreSelectedConnectionTag
+METHOD OpenInStickyQuicklook TOKEN 0x0600756e LENGTH 147
+0000: ldarg.0 
+0001: call 0x0a000ab6 GetWindow
+0006: callvirt 0x0a000aa2 Close
+000b: ldsfld 0x0400300b Quicklook
+0010: brtrue.s 41
+0012: ldarg.0 
+0013: ldfld 0x04002f44 Column
+0018: ldarg.0 
+0019: ldfld 0x04002f45 Row
+001e: ldarg.0 
+001f: ldfld 0x04002f46 Table
+0024: ldarg.0 
+0025: ldfld 0x04002f47 Type
+002a: ldarg.0 
+002b: ldfld 0x04002f49 DatabaseSv
+0030: ldarg.0 
+0031: ldfld 0x04002f3a Binary
+0036: ldarg.0 
+0037: ldfld 0x04002f38 Dismiss
+003c: ldarg.0 
+003d: ldfld 0x04002f48 Mode
+0042: newobj 0x06006f84 .ctor
+0047: dup 
+0048: callvirt 0x0a001bfe Show
+004d: stsfld 0x0400300b Quicklook
+0052: ret 
+0053: ldsfld 0x0400300b Quicklook
+0058: ldarg.0 
+0059: ldfld 0x04002f44 Column
+005e: ldarg.0 
+005f: ldfld 0x04002f45 Row
+0064: ldarg.0 
+0065: ldfld 0x04002f46 Table
+006a: ldarg.0 
+006b: ldfld 0x04002f47 Type
+0070: ldarg.0 
+0071: ldfld 0x04002f49 DatabaseSv
+0076: ldarg.0 
+0077: ldfld 0x04002f3a Binary
+007c: ldarg.0 
+007d: ldfld 0x04002f38 Dismiss
+0082: ldarg.0 
+0083: ldfld 0x04002f48 Mode
+0088: newobj 0x0a003282 .ctor
+008d: callvirt 0x06006f8f SetData
+0092: ret 
+METHOD .ctor TOKEN 0x06006f84 LENGTH 329
+0001: newobj 0x0a001f34 .ctor
+0013: call 0x0a000ab5 .ctor
+0030: callvirt 0x06008f4b IsGeometry
+0057: call 0x0a001f20 NewGuid
+0065: callvirt 0x0a000146 ToString
+006a: callvirt 0x0a0001e4 ToUpper
+0071: newobj 0x06007e5e .ctor
+0080: newobj 0x0a000829 .ctor
+0085: callvirt 0x0a0028d0 set_BorderThickness
+008c: call 0x06006fab InitializeComponent
+0091: ldarg.0 
+0092: ldfld 0x04002bc2 ContentContainer
+0097: callvirt 0x0a000b68 get_Children
+009c: ldloc.0 
+009d: callvirt 0x0a0005c6 Add
+00a2: pop 
+00a3: ldarg.0 
+00a4: ldloc.0 
+00a5: stfld 0x04002ba2 ContentTab
+00aa: ldarg.0 
+00ab: ldarg.1 
+00ac: ldarg.2 
+00ad: ldarg.3 
+00ae: ldarg.s 04
+00b0: ldarg.s 05
+00b2: ldarg.s 06
+00b4: ldarg.s 07
+00b6: ldarg.s 08
+00b8: newobj 0x0a003282 .ctor
+00bd: call 0x06006f8f SetData
+00c2: ldsfld 0x0400225e AppSetting
+00c7: callvirt 0x0600561d StickyQuicklookRestorable
+00cc: brfalse.s 42
+00ce: ldarg.0 
+00cf: ldsfld 0x0400225e AppSetting
+00d4: ldfld 0x04001e2b StickyQuicklookTop
+00d9: call 0x0a000ac9 set_Top
+00de: ldarg.0 
+00df: ldsfld 0x0400225e AppSetting
+00e4: ldfld 0x04001e2c StickyQuicklookLeft
+00e9: call 0x0a000ac8 set_Left
+00ee: ldarg.0 
+00ef: ldsfld 0x0400225e AppSetting
+00f4: ldfld 0x04001e2e StickyQuicklookHeight
+00f9: call 0x0a000bb9 set_Height
+00fe: ldarg.0 
+00ff: ldsfld 0x0400225e AppSetting
+0104: ldfld 0x04001e2d StickyQuicklookWidth
+0109: call 0x0a0002a7 set_Width
+010e: br.s 07
+0110: ldarg.0 
+0111: ldc.i4.1 
+0112: call 0x0a001b71 set_WindowStartupLocation
+0117: ldsfld 0x0400225e AppSetting
+011c: ldfld 0x04001e2f StickyQuicklookState
+0126: ldftn 0x06006fae <.ctor>b__11_0
+012c: newobj 0x0a0009bd .ctor
+0131: call 0x0a000bb3 add_Loaded
+0138: ldftn 0x06006faf <.ctor>b__11_1
+013e: newobj 0x0a0009bd .ctor
+0143: call 0x0a000bb3 add_Loaded
+METHOD ImportThemeFromGit TOKEN 0x060072b5 LENGTH 50
+0000: newobj 0x060073be .ctor
+0007: callvirt 0x0a000ab7 set_Owner
+000e: callvirt 0x0a001b6a ShowDialog
+0016: call 0x0a0006e1 GetValueOrDefault
+001e: callvirt 0x060073bb get_ImportedThemes
+0027: callvirt 0x060073bb get_ImportedThemes
+002c: call 0x060072b6 InstallImportedThemes

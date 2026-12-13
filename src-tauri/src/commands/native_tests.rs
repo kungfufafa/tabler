@@ -103,6 +103,7 @@ async fn open_with(
     let conn = Arc::new(Connection {
         id,
         profile: profile.clone(),
+        source_profile: None,
         info: RwLock::new(ConnectionInfo {
             connection_id: id,
             profile_id: profile.id,
@@ -116,6 +117,7 @@ async fn open_with(
             read_only: profile.options.read_only,
             capabilities: Some(session.capabilities()),
         }),
+        session_change: Default::default(),
         session: RwLock::new(session),
         schema_cache: RwLock::new(HashMap::new()),
         status: watch::channel(ConnStatus::Connected).0,
@@ -135,6 +137,117 @@ fn sink<T>() -> Channel<T> {
 
 fn users() -> TableRef {
     TableRef::new(None, "users")
+}
+
+#[tokio::test]
+async fn early_export_cancel_preserves_windows_destinations_and_allows_another_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let mut profile = redis_profile();
+    profile.driver = Driver::Sqlite;
+    profile.host = None;
+    profile.port = None;
+    profile.database = None;
+    profile.sqlite_path = Some(path("data.sqlite").to_string_lossy().into_owned());
+    let session = Arc::new(
+        crate::drivers::sqlite::LiteSession::open(&profile)
+            .await
+            .unwrap(),
+    );
+    session
+        .execute("CREATE TABLE users (id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("INSERT INTO users VALUES (7)", &[])
+        .await
+        .unwrap();
+    let result = session.query("SELECT id FROM users", &[]).await.unwrap();
+    let (state, conn) = open_with(profile, Session::Sql(session)).await;
+    std::fs::write(path("existing.csv"), b"previous export\n").unwrap();
+
+    let single_id = Uuid::new_v4().to_string();
+    let tables_id = Uuid::new_v4().to_string();
+    let results_id = Uuid::new_v4().to_string();
+    let csv = json!({ "format": "csv", "delimiter": ",", "header": true, "nullAs": "" });
+    let single: crate::types::export::ExportRequest = from(json!({
+        "exportId": single_id, "source": { "kind": "table", "table": users() },
+        "path": path("existing.csv"), "format": csv,
+    }));
+    let tables: crate::types::export::ExportTablesRequest = from(json!({
+        "exportId": tables_id, "tables": [users()], "layout": "filePerTable",
+        "target": path("tables"), "createFolder": true, "format": csv,
+    }));
+    let results: crate::types::export::ExportResultsRequest = from(json!({
+        "exportId": results_id, "layout": "singleFile", "target": path("results.html"),
+        "format": { "format": "html" },
+        "results": [{ "label": "Result 1", "columns": result.columns, "rows": result.rows }],
+    }));
+
+    for id in [&single_id, &tables_id, &results_id] {
+        export::cancel_export_on(&state, id, true).unwrap();
+    }
+    assert!(matches!(
+        export::export_data_on(&state, conn.id, single.clone(), sink()).await,
+        Err(AppError::Cancelled)
+    ));
+    assert!(matches!(
+        export::export_tables_on(&state, conn.id, tables.clone(), sink()).await,
+        Err(AppError::Cancelled)
+    ));
+    assert!(matches!(
+        export::export_results_on(&state, conn.id, results.clone(), sink()).await,
+        Err(AppError::Cancelled)
+    ));
+    assert_eq!(
+        std::fs::read(path("existing.csv")).unwrap(),
+        b"previous export\n"
+    );
+    assert!(!path("tables").exists());
+    assert!(!path("results.html").exists());
+
+    // This time the first job is registered but still waiting for its connection.
+    let connections = state.connections.write().await;
+    let pending = export::export_data_on(&state, conn.id, single.clone(), sink());
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("expected export to wait for its connection, got {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    export::cancel_export_on(&state, &single_id, true).unwrap();
+    drop(connections);
+    assert!(matches!(pending.await, Err(AppError::Cancelled)));
+    assert_eq!(
+        std::fs::read(path("existing.csv")).unwrap(),
+        b"previous export\n"
+    );
+
+    // A legacy cancel for an unknown id leaves the subsequent export free to run.
+    export::cancel_export_on(&state, &single_id, false).unwrap();
+    assert_eq!(
+        export::export_data_on(&state, conn.id, single, sink())
+            .await
+            .unwrap()
+            .rows,
+        1
+    );
+    assert_eq!(
+        export::export_tables_on(&state, conn.id, tables, sink())
+            .await
+            .unwrap()
+            .rows,
+        1
+    );
+    assert_eq!(
+        export::export_results_on(&state, conn.id, results, sink())
+            .await
+            .unwrap()
+            .rows,
+        1
+    );
+    assert!(path("tables").exists());
+    assert!(path("results.html").exists());
 }
 
 const NOT_SQL: &str = "unsupported: Redis is not a SQL database: it has no SQL session";
@@ -188,10 +301,11 @@ async fn sql_only_commands_refuse_a_native_connection_before_sending_anything() 
             vec![
             (
                 "ddl",
-                ddl::plan_for(
+                ddl::preview_ddl_on(
                     conn,
                     Some(&t),
                     &[from(json!({ "op": "rawSql", "sql": "ALTER TABLE t ADD c int" }))],
+                    None,
                 )
                 .await
                 .map(drop),
@@ -204,6 +318,8 @@ async fn sql_only_commands_refuse_a_native_connection_before_sending_anything() 
                         "op": "dropTables", "tables": [{ "table": t, "kind": "table" }],
                         "cascade": false, "ignoreForeignKeys": false,
                     })),
+                    None,
+                    None,
                 )
                 .await
                 .map(drop),
@@ -216,7 +332,7 @@ async fn sql_only_commands_refuse_a_native_connection_before_sending_anything() 
             ),
             (
                 "apply workspace",
-                workspace_commit::apply_workspace_on(conn, &[])
+                workspace_commit::apply_workspace_on(conn, &[], None)
                     .await
                     .map(drop),
             ),
@@ -306,7 +422,7 @@ async fn sql_only_commands_refuse_a_native_connection_before_sending_anything() 
             ),
             (
                 "backup",
-                backup::backup_inspect_target_on(state, conn.profile.id)
+                backup::backup_inspect_target_on(state, conn.profile.id, None)
                     .await
                     .map(drop),
             ),
@@ -585,7 +701,15 @@ async fn staged_changes_preview_and_apply_with_an_outcome_per_change() {
         preview,
         ["update users a", "delete users b", "insert users c"]
     );
-    let result = mutate::apply_changes_on(state, id, changes())
+    let mut stale = preview.clone();
+    stale.swap(0, 1);
+    let rejected = mutate::apply_changes_on(state, id, changes(), Some(&stale))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), "WORKSPACE_PLAN_CHANGED");
+    assert_eq!(f.store.calls(), ["table_meta users"]);
+
+    let result = mutate::apply_changes_on(state, id, changes(), Some(&preview))
         .await
         .unwrap();
     assert!(!result.success);
@@ -629,7 +753,7 @@ async fn staged_changes_preview_and_apply_with_an_outcome_per_change() {
     for g in [&ro, &none] {
         let (state, id) = (g.state.as_ref(), g.conn.id);
         let preview = mutate::preview_changes_on(state, id, &changes()).await;
-        let applied = mutate::apply_changes_on(state, id, changes()).await;
+        let applied = mutate::apply_changes_on(state, id, changes(), None).await;
         for err in [preview.unwrap_err(), applied.unwrap_err()] {
             assert_eq!(err.code(), "UNSUPPORTED", "{err}");
         }
@@ -649,13 +773,13 @@ async fn a_sql_session_without_transactions_reports_what_it_applied() {
         let mut caps = SessionCaps::core(Driver::Postgres, Dialect::Postgres, None);
         caps.data.transactions = mode;
         // Run in order delete, update, insert: the update fails.
-        let fake = Arc::new(FakeSession::new(caps).failing("UPDATE"));
+        let fake = Arc::new(
+            FakeSession::new(caps)
+                .with_table_meta(meta.clone())
+                .failing("UPDATE"),
+        );
         let (state, conn) = open_with(profile.clone(), Session::Sql(fake.clone())).await;
-        conn.schema_cache
-            .write()
-            .await
-            .insert(users(), Arc::new(meta.clone()));
-        let result = mutate::apply_changes_on(&state, conn.id, changes())
+        let result = mutate::apply_changes_on(&state, conn.id, changes(), None)
             .await
             .unwrap();
         assert!(!result.success);
@@ -674,7 +798,11 @@ async fn a_sql_session_without_transactions_reports_what_it_applied() {
             let message = &result.results[2].error.as_ref().unwrap().message;
             assert_eq!(message, "not applied: an earlier change failed");
         }
-        assert_eq!(fake.calls().len(), 2, "the insert was never sent");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 3, "the insert was never sent");
+        assert_eq!(calls[0], "table_meta users");
+        assert!(calls[1].starts_with("DELETE FROM "));
+        assert!(calls[2].starts_with("UPDATE "));
     }
 }
 
@@ -803,6 +931,7 @@ async fn stop_cancels_a_console_command() {
             .active_queries
             .lock()
             .unwrap()
+            .running
             .get(&(id, "q".to_string()))
             .is_some_and(CancelSlot::is_armed)
     };
@@ -813,17 +942,115 @@ async fn stop_cancels_a_console_command() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(armed(), "the command runs");
-    query::cancel_query_on(&f.state, id, "q".into())
+    query::cancel_query_on(&f.state, id, "q".into(), false)
         .await
         .unwrap();
     let results = run.await.unwrap().unwrap();
     assert_eq!(results[0].error.as_ref().unwrap().code, "CANCELLED");
     assert_eq!(f.store.cancels_fired(), 1);
     // Nothing runs under the id any more: nothing to cancel.
-    query::cancel_query_on(&f.state, id, "q".into())
+    query::cancel_query_on(&f.state, id, "q".into(), false)
         .await
         .unwrap();
     assert_eq!(f.store.cancels_fired(), 1);
+}
+
+#[tokio::test]
+async fn cancel_before_or_during_registration_prevents_editor_and_metrics_sqlite_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = redis_profile();
+    profile.driver = Driver::Sqlite;
+    profile.host = None;
+    profile.port = None;
+    profile.database = None;
+    profile.sqlite_path = Some(
+        dir.path()
+            .join("cancel.sqlite")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let session = Arc::new(
+        crate::drivers::sqlite::LiteSession::open(&profile)
+            .await
+            .unwrap(),
+    );
+    session
+        .execute("CREATE TABLE cancelled_write (id INTEGER)", &[])
+        .await
+        .unwrap();
+    let (state, conn) = open_with(profile, Session::Sql(session.clone())).await;
+    let write = "INSERT INTO cancelled_write VALUES (1)";
+    let early = Uuid::new_v4().to_string();
+
+    query::cancel_query_on(&state, conn.id, early.clone(), true)
+        .await
+        .unwrap();
+    let before_dispatch =
+        query::run_sql_on(&state, conn.id, early.clone(), write.into(), None, sink()).await;
+    assert!(matches!(before_dispatch, Err(AppError::Cancelled)));
+
+    let connections = state.connections.write().await;
+    let registered = Uuid::new_v4().to_string();
+    let run = query::run_sql_on(
+        &state,
+        conn.id,
+        registered.clone(),
+        write.into(),
+        None,
+        sink(),
+    );
+    tokio::pin!(run);
+    tokio::select! {
+        biased;
+        result = &mut run => panic!("expected the connection lookup to wait, got {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    query::cancel_query_on(&state, conn.id, registered, false)
+        .await
+        .unwrap();
+    drop(connections);
+    let result = run.await.unwrap();
+    assert_eq!(result[0].error.as_ref().unwrap().code, "CANCELLED");
+
+    let count = || session.query("SELECT count(*) FROM cancelled_write", &[]);
+    assert_eq!(count().await.unwrap().rows[0][0], Value::Int(0));
+    let result = query::run_sql_on(&state, conn.id, early, write.into(), None, sink())
+        .await
+        .unwrap();
+    assert_eq!(result[0].affected, Some(1));
+    assert_eq!(count().await.unwrap().rows[0][0], Value::Int(1));
+
+    let metrics_write =
+        || from(json!({ "parts": [write], "values": [], "allowWrites": true, "maxRows": 10 }));
+    let early = Uuid::new_v4().to_string();
+    query::cancel_query_on(&state, conn.id, early.clone(), true)
+        .await
+        .unwrap();
+    let before_dispatch =
+        metrics::metrics_run_on(&state, conn.id, early.clone(), metrics_write()).await;
+    assert!(matches!(before_dispatch, Err(AppError::Cancelled)));
+
+    let connections = state.connections.write().await;
+    let registered = Uuid::new_v4().to_string();
+    let run = metrics::metrics_run_on(&state, conn.id, registered.clone(), metrics_write());
+    tokio::pin!(run);
+    tokio::select! {
+        biased;
+        result = &mut run => panic!("expected the connection lookup to wait, got {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    query::cancel_query_on(&state, conn.id, registered, false)
+        .await
+        .unwrap();
+    drop(connections);
+    assert!(matches!(run.await, Err(AppError::Cancelled)));
+    assert_eq!(count().await.unwrap().rows[0][0], Value::Int(1));
+
+    let result = metrics::metrics_run_on(&state, conn.id, early, metrics_write())
+        .await
+        .unwrap();
+    assert_eq!(result.affected, Some(1));
+    assert_eq!(count().await.unwrap().rows[0][0], Value::Int(2));
 }
 
 /// On a read-only connection the console runs only commands the store says read, and the

@@ -3,7 +3,11 @@
 /**
  * What a check for updates found.
  */
-export type UpdateCheck = { "state": "unsupported", reason: string, } | { "state": "skipped" } | { "state": "upToDate", version: string, } | { "state": "available", version: string, currentVersion: string, 
+export type UpdateCheck = { "state": "unsupported", reason: string, } | { "state": "skipped" } | { "state": "upToDate", version: string, } | { "state": "available", version: string, 
+/**
+ * Identifies this signed package for the download and install requests.
+ */
+offerId: string, currentVersion: string, 
 /**
  * What changed, as plain text.
  */

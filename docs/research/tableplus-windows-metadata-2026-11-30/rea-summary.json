@@ -1,0 +1,78 @@
+{
+  "evidence_id": "ev_6391717a8a63f8d395f674b6ebb21091f94f613bf228a56ec8230bb6573969ba",
+  "operation": "inspect_managed_artifact",
+  "target_sha256": "f3310cb3a7382e606ecb150e404b743ec299b0d012e984aa641c4bd7ac81bf3f",
+  "target_bytes": 17769024,
+  "assembly": "TablePlus",
+  "version": "27.2.0.0",
+  "module_mvid": "527d933e-c9b1-4970-9cce-cfdf46f6d956",
+  "target_frameworks": [
+    ".NETFramework,Version=v4.8.1"
+  ],
+  "classification": {
+    "status": "managed",
+    "container": "pe",
+    "runtime_family": "dotnet-framework",
+    "implementation": "cil",
+    "managed_architecture": "x86_64",
+    "evidence": [
+      {
+        "code": "cli-header-observed",
+        "detail": "A file-backed PE CLI header and metadata root were admitted.",
+        "file_offset": 512
+      },
+      {
+        "code": "target-framework-observed",
+        "detail": "An assembly-level TargetFrameworkAttribute names .NET Framework.",
+        "file_offset": 6255248
+      },
+      {
+        "code": "managed-architecture-derived",
+        "detail": "Managed architecture x86_64 is derived from PE machine and CLI flags.",
+        "file_offset": 528
+      }
+    ]
+  },
+  "cli": {
+    "header_offset": 512,
+    "header_size": 72,
+    "runtime_version": "2.5",
+    "flags": 1,
+    "flag_names": [
+      "il-only"
+    ],
+    "entry_point": {
+      "kind": "metadata-token",
+      "value": "0x0600329e"
+    },
+    "metadata_rva": 4108648,
+    "metadata_size": 5225812,
+    "resources_rva": 9334460,
+    "resources_size": 8142232,
+    "strong_name_rva": 0,
+    "strong_name_size": 0,
+    "managed_native_header_rva": 0,
+    "managed_native_header_size": 0,
+    "ready_to_run_signature": false
+  },
+  "limitations": [
+    "Static inspection did not load the assembly, resolve dependencies through a CLR, decompile C#, or execute target code."
+  ],
+  "member_inspection": {
+    "coverage": {
+      "state": "unavailable",
+      "issues": [
+        {
+          "code": "resource-limit",
+          "scope": "metadata.representation",
+          "offset": null,
+          "detail": "Managed metadata exceeds the 67108864 byte representation budget"
+        }
+      ]
+    },
+    "evidence_id": "ev_258c90aa1eb15b356b1dd13a6d44bd3d5e04e45f9a44b104805a858d16d47c16",
+    "limitations": [
+      "The CLI metadata could not be admitted; managed member inspection is unavailable."
+    ]
+  }
+}

@@ -18,7 +18,12 @@ import {
   type LanguageConfig,
 } from "./cmExtensions";
 import { completionDefaultSchema, completionNamespace } from "./completion";
-import { registerView, stashEditorState, takeEditorState } from "./editorStates";
+import {
+  editorMountShouldFocus,
+  registerView,
+  stashEditorState,
+  takeEditorState,
+} from "./editorStates";
 import { coreLanguage, type EditorLanguage } from "./language";
 
 export function SqlEditor({
@@ -119,7 +124,7 @@ export function SqlEditor({
     });
     viewRef.current = view;
     const unregister = registerView(tabId, view);
-    if (autoFocus) view.focus();
+    if (autoFocus && editorMountShouldFocus(tabId)) view.focus();
     return () => {
       stashEditorState(tabId, view.state, view.scrollSnapshot());
       unregister();
@@ -138,5 +143,15 @@ export function SqlEditor({
     viewRef.current?.dispatch({ effects: prefsConf.reconfigure(prefsExtension(prefs)) });
   }, [prefs]);
 
-  return <div ref={hostRef} className="h-full min-h-0 overflow-hidden" data-testid="sql-editor" />;
+  return (
+    <div
+      ref={hostRef}
+      className="h-full min-h-0 overflow-hidden"
+      data-testid="sql-editor"
+      onKeyDownCapture={(event) => {
+        // Leave composing keys to the IME in both the editor and the Find panel.
+        if (event.nativeEvent.isComposing) event.stopPropagation();
+      }}
+    />
+  );
 }

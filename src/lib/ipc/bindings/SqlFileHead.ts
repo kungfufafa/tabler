@@ -21,4 +21,8 @@ truncated: boolean, compressed: boolean,
  * Set when the file was not UTF-8: the encoding it was read as ("Windows-1252", "UTF-16 LE",
  * "UTF-16 BE"). Saving the buffer writes UTF-8.
  */
-encoding: string | null, };
+encoding: string | null, 
+/**
+ * Opaque revision of the raw bytes that produced a complete read.
+ */
+revision?: string | null, };

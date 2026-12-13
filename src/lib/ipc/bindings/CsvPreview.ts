@@ -7,9 +7,17 @@ import type { TextEncoding } from "./TextEncoding";
  */
 export type CsvPreview = { path: string, fileName: string, size: number, 
 /**
+ * Opaque revision of the source sampled for the preview.
+ */
+sourceRevision?: string, 
+/**
  * The delimiter used (detected when the request left it open).
  */
-delimiter: string, encoding: TextEncoding, columns: Array<CsvColumn>, 
+delimiter: string, encoding: TextEncoding, 
+/**
+ * The decoded header in file order, including empty names and whitespace.
+ */
+sourceHeader?: Array<string>, columns: Array<CsvColumn>, 
 /**
  * Up to 100 data rows; `None` = an empty unquoted field (NULL with "Empty unquoted field
  * as NULL"). Rows may be shorter or longer than `columns`.

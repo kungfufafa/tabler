@@ -1,10 +1,28 @@
-import { useQuery } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { filterMemoryKey } from "@/features/table-tab/filterMemory";
 import { toFilterGroup } from "@/features/table-tab/filters";
+import {
+  recallDefaultOrder,
+  sortForColumns,
+  tableContentSort,
+  useDefaultOrder,
+  type DefaultOrder,
+} from "@/features/table-tab/tableViewMemory";
 import { rowKeys } from "@/features/table-tab/useTableRows";
-import { ipc, type RowCount, type SortSpec } from "@/lib/ipc";
+import { capsOf, connectionCaps } from "@/lib/caps";
+import {
+  ipc,
+  type RowCount,
+  type SessionCaps,
+  type SortSpec,
+  type TableMeta,
+  type TableRef,
+} from "@/lib/ipc";
+import { useConnectionsStore } from "@/stores/connections";
 import { getPrefs } from "@/stores/prefs";
-import { useTableTabsStore } from "@/stores/tableTabs";
+import { useTableTabsStore, type TableTabState } from "@/stores/tableTabs";
+import { isTableTab, sameTable, useTabsStore, type Tab } from "@/stores/tabs";
 import {
   columnChanges,
   currentPageSql,
@@ -16,7 +34,7 @@ import {
 import type { OpenExportArgs } from "./store";
 
 export interface ResolvedExportSource {
-  /** Null while the table's metadata loads (or when it failed). */
+  /** Null when the source is unavailable or its metadata is pending. */
   input: ExportInput | null;
   /** `schema.table`, "Query result", or a shown result's label ("Result 2"). */
   title: string;
@@ -24,7 +42,7 @@ export interface ResolvedExportSource {
   details: string[];
   /** The tab's filter narrows the rows. */
   filtered: boolean;
-  /** File name stem: the table name, or `query`. */
+  /** File name stem: the table name, the held result label, or `query`. */
   fileBase: string;
   /**
    * INSERT target used when the "Table name" field is left empty (null for SQL sources and for
@@ -48,16 +66,66 @@ export interface ResolvedExportSource {
   columns: { visible: number; total: number; hidden: boolean; reordered: boolean };
   /** Every field the source has, for "Fields" (null for a query, or while the table loads). */
   fieldNames: string[] | null;
+  /** Whether the exact source tab and its view are still available at submission time. */
+  isSourceAvailable?: () => boolean;
+  /** Recheck the visible source before using a destination returned by the system picker. */
+  isTableViewCurrent?: (usesGridColumns: boolean) => boolean;
+  /** Re-read table metadata after a failed lookup without reopening the form. */
+  retryDetails?: () => Promise<unknown>;
   loading: boolean;
   error: string | null;
 }
 
 /** Why a shown result is incomplete (see `ExportSourceSpec`'s `stopped`). */
 const STOPPED_LABEL = { cancelled: "canceled", error: "failed partway" } as const;
+const SOURCE_UNAVAILABLE =
+  "The source table view is unavailable. Cancel and start the export from the table tab again.";
+
+function hasSourceTab(
+  tabs: readonly Tab[],
+  tabId: string | null,
+  connectionId: string,
+  table: TableRef | null,
+): boolean {
+  if (tabId === null || table === null) return false;
+  const tab = tabs.find((tab) => tab.id === tabId);
+  return isTableTab(tab) && tab.connectionId === connectionId && sameTable(tab.table, table);
+}
 
 function sortText(sort: SortSpec[]): string | null {
   if (sort.length === 0) return null;
   return `sorted by ${sort.map((s) => `${s.column} ${s.dir === "asc" ? "↑" : "↓"}`).join(", ")}`;
+}
+
+function tableViewOf(
+  slice: TableTabState | undefined,
+  meta: TableMeta | undefined,
+  scope: RowScope,
+  defaultOrder: DefaultOrder,
+  caps: SessionCaps | null,
+) {
+  const userSort = sortForColumns(
+    slice?.sort ?? [],
+    caps?.dialect === null ? undefined : meta?.columns,
+  );
+  return {
+    filter: slice && meta ? toFilterGroup(slice.filters, meta.columns, slice.conjunction) : null,
+    sort: slice
+      ? tableContentSort(userSort, defaultOrder, meta?.primaryKey ?? [], caps?.data.sort ?? true)
+      : [],
+    visible: slice && meta ? visibleColumnNames(meta.columns, slice.columnState) : null,
+    scope: slice ? scope : ("all" as const),
+    page: { limit: slice?.limit ?? getPrefs().pageSize, offset: slice?.offset ?? 0 },
+  };
+}
+
+function tableViewKey(view: ReturnType<typeof tableViewOf>, usesGridColumns: boolean): string {
+  return JSON.stringify([
+    view.filter,
+    view.sort,
+    usesGridColumns ? view.visible : null,
+    view.scope === "page" ? view.page : null,
+  ]);
 }
 
 /** Resolves what the export dialog will export, from its source and the table tab's state. */
@@ -66,15 +134,57 @@ export function useExportSource(
   scope: RowScope,
   visibleOnly: boolean,
 ): ResolvedExportSource {
+  const { connectionId } = target;
   const table = target.source.kind === "table" ? target.source.table : null;
   const tabId = target.source.kind === "table" ? (target.source.tabId ?? null) : null;
-  const slice = useTableTabsStore((s) => (tabId ? s.slices[tabId] : undefined));
+  const requiresTab = tabId !== null || target.intent === "currentPage";
+  const [sourceLost, setSourceLost] = useState(false);
+  const sourceLostRef = useRef(false);
+  const hasTab = useTabsStore((s) => hasSourceTab(s.tabs, tabId, connectionId, table));
+  const slice = useTableTabsStore((s) =>
+    !sourceLost && hasTab && tabId !== null ? s.slices[tabId] : undefined,
+  );
+  const sourceUnavailable = requiresTab && slice === undefined;
+  const readCurrentSlice = useCallback(
+    () =>
+      tabId !== null && hasSourceTab(useTabsStore.getState().tabs, tabId, connectionId, table)
+        ? useTableTabsStore.getState().slices[tabId]
+        : undefined,
+    [tabId, connectionId, table],
+  );
+  useLayoutEffect(() => {
+    if (!requiresTab) return;
+    // Undo Close can reuse the tab id with a new view, even before React rerenders.
+    const checkSource = () => {
+      if (sourceLostRef.current || readCurrentSlice() !== undefined) return;
+      sourceLostRef.current = true;
+      setSourceLost(true);
+    };
+    const stopWatchingTabs = useTabsStore.subscribe(checkSource);
+    const stopWatchingViews = useTableTabsStore.subscribe(checkSource);
+    checkSource();
+    return () => {
+      stopWatchingTabs();
+      stopWatchingViews();
+    };
+  }, [requiresTab, readCurrentSlice]);
+  const info = useConnectionsStore((s) => s.byId[connectionId]?.info);
+  const memoryKey =
+    tabId && table && info ? filterMemoryKey(info.profileId, info.currentDatabase, table) : null;
+  const [defaultOrder] = useDefaultOrder(memoryKey);
+  const caps = info ? capsOf(info) : null;
+  const qc = useQueryClient();
+  const metaKey = useMemo(
+    () => (table ? rowKeys.meta(connectionId, table) : ["export", "no-table"]),
+    [connectionId, table],
+  );
   const meta = useQuery({
-    queryKey: table ? rowKeys.meta(target.connectionId, table) : ["export", "no-table"],
-    queryFn: () => ipc.schema.table(target.connectionId, table!),
-    enabled: table !== null,
+    queryKey: metaKey,
+    queryFn: () => ipc.schema.table(connectionId, table!),
+    enabled: table !== null && !sourceUnavailable,
     staleTime: 5 * 60_000,
   });
+  const { refetch: refetchMetadata } = meta;
   const sql = target.source.kind === "sql" ? target.source.sql : null;
   const held = target.source.kind === "rows" ? target.source : null;
 
@@ -92,7 +202,7 @@ export function useExportSource(
           ...(held.stopped ? [STOPPED_LABEL[held.stopped]] : []),
         ],
         filtered: false,
-        fileBase: held.table ?? "query",
+        fileBase: held.label.replace(/^Result\s+(\d+)$/i, "result_$1"),
         defaultTableName: held.table,
         fromTab: false,
         count: { count: held.rows.length, exact: true },
@@ -124,16 +234,12 @@ export function useExportSource(
     }
     const title = table.schema ? `${table.schema}.${table.name}` : table.name;
     const columns = meta.data?.columns ?? [];
-    const filter =
-      slice && meta.data ? toFilterGroup(slice.filters, columns, slice.conjunction) : null;
-    const sort = slice?.sort ?? [];
-    const visible = slice && meta.data ? visibleColumnNames(columns, slice.columnState) : null;
-    const limit = slice?.limit ?? getPrefs().pageSize;
-    const offset = slice?.offset ?? 0;
+    const view = tableViewOf(slice, meta.data, scope, defaultOrder, caps);
+    const { filter, sort, visible, page } = view;
+    const { limit, offset } = page;
     // `slice.page` still describes the previous page while the next one loads (or if it failed):
     // its row count is only the current page's when its statement is.
     const pageSql = currentPageSql({ limit, offset, sql: slice?.page?.sql ?? null });
-    const pageInfo = { limit, offset };
     const loadedPage = pageSql !== null ? slice?.page : undefined;
     const changes = slice && meta.data ? columnChanges(columns, slice.columnState) : null;
     const details: string[] = [];
@@ -141,19 +247,21 @@ export function useExportSource(
     if (n > 0) details.push(`${n} filter${n === 1 ? "" : "s"}`);
     const sorted = sortText(sort);
     if (sorted) details.push(sorted);
+    const fieldNames = meta.data ? columns.map((c) => c.name) : null;
     return {
-      input: meta.data
-        ? {
-            kind: "table",
-            table: meta.data.table,
-            filter,
-            sort,
-            columns: visibleOnly ? visible : null,
-            generated: columns.filter((c) => c.isGenerated).map((c) => c.name),
-            scope: slice ? scope : "all",
-            page: pageInfo,
-          }
-        : null,
+      input:
+        meta.data && !sourceUnavailable
+          ? {
+              kind: "table",
+              table: meta.data.table,
+              filter,
+              sort,
+              columns: visibleOnly ? visible : null,
+              generated: columns.filter((c) => c.isGenerated).map((c) => c.name),
+              scope: view.scope,
+              page,
+            }
+          : null,
       title,
       details,
       filtered: n > 0,
@@ -169,20 +277,46 @@ export function useExportSource(
         hidden: changes?.hidden ?? false,
         reordered: changes?.reordered ?? false,
       },
-      fieldNames: meta.data ? columns.map((c) => c.name) : null,
-      loading: meta.isPending && table !== null,
-      error: meta.isError ? meta.error.message : null,
+      fieldNames,
+      isSourceAvailable: () =>
+        !requiresTab || (!sourceLostRef.current && readCurrentSlice() !== undefined),
+      isTableViewCurrent: (usesGridColumns) => {
+        const currentView = tableViewOf(
+          readCurrentSlice(),
+          qc.getQueryData<TableMeta>(metaKey),
+          scope,
+          recallDefaultOrder(memoryKey),
+          connectionCaps(connectionId),
+        );
+        return tableViewKey(currentView, usesGridColumns) === tableViewKey(view, usesGridColumns);
+      },
+      retryDetails:
+        !sourceUnavailable && meta.isError
+          ? () => refetchMetadata({ cancelRefetch: false })
+          : undefined,
+      loading: !sourceUnavailable && meta.isPending,
+      error: sourceUnavailable ? SOURCE_UNAVAILABLE : meta.isError ? meta.error.message : null,
     };
   }, [
     held,
     sql,
     table,
+    requiresTab,
+    readCurrentSlice,
+    sourceUnavailable,
     slice,
     meta.data,
     meta.isPending,
     meta.isError,
     meta.error,
+    refetchMetadata,
     scope,
     visibleOnly,
+    defaultOrder,
+    caps,
+    qc,
+    metaKey,
+    memoryKey,
+    connectionId,
   ]);
 }

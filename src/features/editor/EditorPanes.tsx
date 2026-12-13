@@ -2,7 +2,8 @@ import { toggleLineComment } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { X } from "lucide-react";
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
+import { toast } from "sonner";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -16,13 +17,16 @@ import { readClipboardText, writeClipboard } from "@/features/datagrid/clipboard
 import type { ActionId } from "@/features/palette/actions";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { has, useCaps } from "@/lib/caps";
 import { cn } from "@/lib/utils";
+import { useTabsStore } from "@/stores/tabs";
 import { toggleBlockCommentSmart } from "./cmExtensions";
 import type { EditorBarHandlers } from "./EditorBar";
-import { dropEditor, getEditorView } from "./editorStates";
+import { applyToEditor, dropEditor, getEditorView } from "./editorStates";
 import { EditorMenuExtensions } from "./menuExtensions";
 import type { EditorLanguage } from "./language";
 import {
+  activeEditorKey,
   isSplitOpen,
   setFocusedPane,
   splitKey,
@@ -57,17 +61,24 @@ function selectionText(view: EditorView): string {
  */
 function EditorContextMenu({
   tabId,
+  connectionId,
   editorKey,
   split,
   handlers,
   children,
 }: {
   tabId: string;
+  connectionId: string;
   editorKey: string;
   split: boolean;
   handlers: EditorPaneHandlers;
   children: ReactNode;
 }) {
+  // Beautify / Uglify follow the same capability as the toolbar button.
+  const caps = useCaps(connectionId ?? null);
+  const canFormat = caps === null || has(caps, "format");
+  const menuOpen = useRef(false);
+  const openedFrom = useRef<{ view: EditorView; activeTabId: string | null } | null>(null);
   const withView = (fn: (view: EditorView) => void) => () => {
     const view = getEditorView(editorKey);
     if (view) fn(view);
@@ -77,31 +88,78 @@ function EditorContextMenu({
     if (text) void writeClipboard(text);
   });
   const cut = withView((view) => {
+    const original = view.state;
     const text = selectionText(view);
     if (!text) return;
-    void writeClipboard(text);
-    view.dispatch(view.state.replaceSelection(""), { userEvent: "delete.cut" });
+    void writeClipboard(text).then(
+      () => {
+        if (getEditorView(editorKey) !== view) return;
+        const applied = applyToEditor(editorKey, (state) => {
+          if (state.readOnly || state.doc !== original.doc) return null;
+          const changes = original.changes(
+            original.selection.ranges.filter((r) => !r.empty).map(({ from, to }) => ({ from, to })),
+          );
+          return { changes, selection: state.selection.map(changes), userEvent: "delete.cut" };
+        });
+        if (!applied) toast.message("Copied SQL because the editor changed before Cut finished.");
+      },
+      (error: unknown) =>
+        toast.error("Could not cut SQL", { description: (error as Error).message }),
+    );
   });
   const paste = withView((view) => {
+    const original = view.state;
     void readClipboardText().then(
       (text) => {
-        if (text) view.dispatch(view.state.replaceSelection(text), { userEvent: "input.paste" });
+        if (!text || getEditorView(editorKey) !== view) return;
+        const applied = applyToEditor(editorKey, (state) => {
+          if (state.readOnly || state.doc !== original.doc) return null;
+          const { changes, newSelection } = original.update(original.replaceSelection(text));
+          return {
+            changes,
+            selection: state.selection.eq(original.selection)
+              ? newSelection
+              : state.selection.map(changes),
+            userEvent: "input.paste",
+          };
+        });
+        if (!applied) toast.message("The editor changed before Paste finished. Paste again.");
       },
-      () => undefined,
+      (error: unknown) => {
+        if (getEditorView(editorKey) === view)
+          toast.error("Could not paste SQL", { description: (error as Error).message });
+      },
     );
   });
   const selectAll = withView((view) =>
     view.dispatch({ selection: EditorSelection.single(0, view.state.doc.length) }),
   );
   return (
-    <ContextMenu>
+    <ContextMenu
+      onOpenChange={(open) => {
+        menuOpen.current = open;
+        if (!open) return;
+        const view = getEditorView(editorKey);
+        openedFrom.current = view ? { view, activeTabId: useTabsStore.getState().activeId } : null;
+      }}
+    >
       <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
       <ContextMenuContent
         className="w-64"
-        // Back to the editor the menu was opened on.
+        // When focus is released by the menu, return it to the pane that opened it.
         onCloseAutoFocus={(e) => {
           e.preventDefault();
-          getEditorView(editorKey)?.focus();
+          if (menuOpen.current) return;
+          const origin = openedFrom.current;
+          openedFrom.current = null;
+          if (
+            origin &&
+            document.activeElement === document.body &&
+            useTabsStore.getState().activeId === origin.activeTabId &&
+            activeEditorKey(tabId) === editorKey &&
+            getEditorView(editorKey) === origin.view
+          )
+            origin.view.focus();
         }}
       >
         <ContextMenuItem onSelect={handlers.runCurrent}>
@@ -138,14 +196,18 @@ function EditorContextMenu({
           Toggle Block Comment
           <Shortcut action="query.comment-block" />
         </ContextMenuItem>
-        <ContextMenuItem onSelect={handlers.format}>
-          Beautify SQL
-          <Shortcut action="query.format" />
-        </ContextMenuItem>
-        <ContextMenuItem onSelect={handlers.minify}>
-          Uglify SQL
-          <Shortcut action="query.minify" />
-        </ContextMenuItem>
+        {canFormat && (
+          <>
+            <ContextMenuItem onSelect={handlers.format}>
+              Beautify SQL
+              <Shortcut action="query.format" />
+            </ContextMenuItem>
+            <ContextMenuItem onSelect={handlers.minify}>
+              Uglify SQL
+              <Shortcut action="query.minify" />
+            </ContextMenuItem>
+          </>
+        )}
         <ContextMenuSeparator />
         <ContextMenuItem onSelect={handlers.addToQueries}>
           Add to Queries…
@@ -192,7 +254,13 @@ function Pane({
     };
   }, [pane, tabId, editorKey]);
   return (
-    <EditorContextMenu tabId={tabId} editorKey={editorKey} split={split} handlers={handlers}>
+    <EditorContextMenu
+      tabId={tabId}
+      connectionId={props.connectionId}
+      editorKey={editorKey}
+      split={split}
+      handlers={handlers}
+    >
       <div
         className="relative h-full min-h-0"
         data-pane={pane}
@@ -215,6 +283,7 @@ function Pane({
           connectionId={props.connectionId}
           dialect={props.dialect}
           currentDatabase={props.currentDatabase}
+          autoFocus={active}
         />
         {pane === "split" && (
           <button

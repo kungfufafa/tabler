@@ -6,11 +6,25 @@ import type { CustomTheme } from "@/features/appearance/customTheme";
 import { closeConnectionTabs } from "@/features/connections/closeGuard";
 import { openConnectionDialog } from "@/features/connections/store";
 import { useConnect, useDisconnect } from "@/features/connections/useConnections";
+import { openPendingSqlFiles } from "@/features/deeplink/openSqlFiles";
+import {
+  claimPendingFileConnection,
+  releasePendingFileConnection,
+  type PendingFileConnectionChoice,
+} from "@/features/deeplink/store";
 import { openSettings } from "@/features/settings/store";
 import { openDatabaseWorkspace, switchDatabase } from "@/features/sidebar/switchDatabase";
 import { schemaKeys } from "@/features/sidebar/useSchemaTree";
+import {
+  isSelectableWorkspace,
+  showWorkspace as activateWorkspace,
+} from "@/features/tabs/workspaces";
 import { ipc, type ConnectionProfile, type TableRef } from "@/lib/ipc";
-import { useConnectionsStore } from "@/stores/connections";
+import {
+  sameConnectionTarget,
+  useConnectionsStore,
+  type OpenConnection,
+} from "@/stores/connections";
 import { useTabsStore, type OpenTableOptions, type Tab } from "@/stores/tabs";
 import { useUiStore, type ThemePref } from "@/stores/ui";
 import { actions, type ActionId } from "./actions";
@@ -20,12 +34,19 @@ import { themeCommandItems } from "./themeItems";
 
 /** Side effects the palette items trigger. Built once by the always-mounted palette shell. */
 export interface PaletteCommands {
-  /** Shows the table's rows: in the connection's preview tab with `preview`, else a tab of its own. */
-  openTable: (connectionId: string, table: TableRef, options?: OpenTableOptions) => void;
-  activateTab: (tab: Tab) => void;
+  /** Shows the table and returns false when a pending edit needs attention first. */
+  openTable: (connectionId: string, table: TableRef, options?: OpenTableOptions) => boolean;
+  activateTab: (tab: Tab) => boolean;
   /** Resolves once the connect settled (the hook reports failures itself). */
-  connect: (profile: ConnectionProfile) => Promise<void>;
-  switchConnection: (connectionId: string) => void;
+  connect: (
+    profile: ConnectionProfile,
+    choice?: PendingFileConnectionChoice | null,
+  ) => Promise<void>;
+  switchConnection: (
+    connectionId: string,
+    choice?: PendingFileConnectionChoice | null,
+    expected?: OpenConnection,
+  ) => boolean;
   /** Shows another schema (PostgreSQL) / attached database (SQLite) in the sidebar. */
   selectSchema: (connectionId: string, schema: string) => void;
   /**
@@ -43,7 +64,7 @@ export interface PaletteCommands {
   reloadSchema: (connectionId: string) => Promise<void>;
   setTheme: (pref: ThemePref) => void;
   /** Shows the connection manager with the New connection form open. */
-  newConnection: () => void;
+  newConnection: (choice?: PendingFileConnectionChoice | null) => void;
   openShortcuts: () => void;
   runAction: (id: ActionId) => Promise<unknown>;
 }
@@ -95,6 +116,16 @@ function showWorkspace() {
   useUiStore.getState().setView("workspace");
 }
 
+/** A displayed connection can change database without changing its connection ID. */
+export function isPaletteConnectionCurrent(expected: OpenConnection): boolean {
+  const { byId, disconnecting } = useConnectionsStore.getState();
+  const id = expected.info.connectionId;
+  const live = byId[id];
+  return (
+    isSelectableWorkspace(live, disconnecting.includes(id)) && sameConnectionTarget(expected, live)
+  );
+}
+
 export function usePaletteCommands(): PaletteCommands {
   const qc = useQueryClient();
   // mutateAsync, not mutate + per-call callbacks: a second mutate detaches the observer from the
@@ -104,46 +135,103 @@ export function usePaletteCommands(): PaletteCommands {
   return useMemo<PaletteCommands>(
     () => ({
       openTable: (connectionId, table, options) => {
-        useTabsStore
+        const opened = useTabsStore
           .getState()
-          .openTable(connectionId, { schema: table.schema, name: table.name }, "table", options);
+          .navigateTable(
+            connectionId,
+            { schema: table.schema, name: table.name },
+            "table",
+            options,
+          );
+        if (opened === null) return false;
         showWorkspace();
+        return true;
       },
       activateTab: (tab) => {
+        if (!useTabsStore.getState().navigate(tab.id)) return false;
         // Keep the sidebar in sync with the tab's connection.
         const conns = useConnectionsStore.getState();
         if (conns.byId[tab.connectionId] && conns.activeId !== tab.connectionId)
           conns.setActive(tab.connectionId);
-        useTabsStore.getState().activate(tab.id);
         showWorkspace();
+        return true;
       },
-      connect: async (profile) => {
+      connect: async (profile, choice = claimPendingFileConnection()) => {
         const palette = usePaletteStore.getState();
         // A connect for this profile is already on its way; another would open a second session.
-        if (!palette.beginConnect(profile.id)) return;
+        if (!palette.beginConnect(profile.id)) {
+          choice?.finish();
+          return;
+        }
         const id = toast.loading(`Connecting to ${profile.name}…`);
+        let connectionId: string | undefined;
         try {
-          await connect(profile.id);
+          connectionId = (await connect(profile.id)).connectionId;
         } catch {
+          choice?.finish();
           // useConnect's onError already shows what went wrong.
         } finally {
           toast.dismiss(id);
           palette.endConnect(profile.id);
         }
+        if (connectionId) await openPendingSqlFiles(connectionId, choice);
       },
-      switchConnection: (connectionId) => {
-        useConnectionsStore.getState().setActive(connectionId);
-        showWorkspace();
+      switchConnection: (connectionId, choice, expected) => {
+        if (
+          (expected && !isPaletteConnectionCurrent(expected)) ||
+          !activateWorkspace(connectionId)
+        ) {
+          if (choice) releasePendingFileConnection(choice);
+          return false;
+        }
+        void openPendingSqlFiles(
+          connectionId,
+          choice === undefined ? claimPendingFileConnection() : choice,
+        );
+        return true;
       },
       selectSchema: (connectionId, schema) => {
         useConnectionsStore.getState().setCurrentSchema(connectionId, schema);
         showWorkspace();
       },
       switchDatabase: async (connectionId, database) => {
-        if (await switchDatabase(qc, connectionId, database)) showWorkspace();
+        const startedInLauncher = useUiStore.getState().view === "launcher";
+        const { activeId, byId } = useConnectionsStore.getState();
+        const previousDatabase = byId[connectionId]?.info.currentDatabase;
+        const paletteSession = usePaletteStore.getState().session;
+        const switched = await switchDatabase(qc, connectionId, database);
+        if (!switched) return;
+        if (startedInLauncher) {
+          if (
+            useUiStore.getState().view === "launcher" &&
+            useConnectionsStore.getState().activeId === activeId
+          )
+            showWorkspace();
+          return;
+        }
+        if (activeId !== connectionId || previousDatabase === database) return;
+        // The switch unmounts the source tab. Give the keyboard a way back into the picker.
+        requestAnimationFrame(() => {
+          const palette = usePaletteStore.getState();
+          const connections = useConnectionsStore.getState();
+          if (
+            palette.open ||
+            palette.session !== paletteSession ||
+            useUiStore.getState().view !== "workspace" ||
+            connections.activeId !== connectionId ||
+            connections.byId[connectionId]?.info.currentDatabase !== database ||
+            document.activeElement !== document.body
+          )
+            return;
+          document
+            .querySelector<HTMLButtonElement>(
+              '[data-slot="toolbar"] button[data-action="palette.databases"]:enabled',
+            )
+            ?.focus({ preventScroll: true });
+        });
       },
       openDatabase: async (connectionId, database) => {
-        if (await openDatabaseWorkspace(qc, connectionId, database)) showWorkspace();
+        await openDatabaseWorkspace(qc, connectionId, database);
       },
       disconnect: (connectionId) => disconnectGuarded(connectionId, disconnect),
       reloadSchema: async (connectionId) => {
@@ -156,9 +244,10 @@ export function usePaletteCommands(): PaletteCommands {
         toast.success("Schema reloaded");
       },
       setTheme: (pref) => useUiStore.getState().setThemePref(pref),
-      newConnection: () => {
+      newConnection: (choice = claimPendingFileConnection()) => {
         useUiStore.getState().setView("launcher");
-        openConnectionDialog();
+        if (choice) openConnectionDialog(null, null, null, choice);
+        else openConnectionDialog();
       },
       openShortcuts: () => openSettings("shortcuts"),
       runAction: (id) => actions.run(id),
@@ -181,6 +270,10 @@ export const PALETTE_ONLY_ACTIONS = [
   "admin.drop-schema",
   "backup.open",
   "restore.open",
+  "sync.open",
+  "sync.schedules",
+  "sync.task-history",
+  "mcp.activity",
   "diagram.open",
   "import.csv",
   "import.json",
@@ -217,6 +310,22 @@ const ADMIN_COMMANDS: Record<
   },
   "backup.open": { label: "Backup…", keywords: "dump pg_dump mysqldump export database file" },
   "restore.open": { label: "Restore…", keywords: "load dump pg_restore psql mysql import file" },
+  "sync.open": {
+    label: "Sync Database…",
+    keywords: "compare copy replace transfer database tables connection",
+  },
+  "sync.schedules": {
+    label: "Scheduled Sync Tasks…",
+    keywords: "backups schedules scheduled jobs tasks database sync",
+  },
+  "sync.task-history": {
+    label: "Schedule Task History…",
+    keywords: "schedule task history sync database runs jobs recent",
+  },
+  "mcp.activity": {
+    label: "MCP Activity…",
+    keywords: "mcp model context protocol client agent sql queries history activity",
+  },
   "diagram.open": {
     label: "Generate Diagram…",
     keywords: "er erd diagram entity relationship foreign keys relations schema plugin",
@@ -254,7 +363,7 @@ export function paletteCommandItems(ctx: {
     "setTheme" | "newConnection" | "openShortcuts" | "disconnect" | "reloadSchema"
   > &
     Partial<Pick<PaletteCommands, "runAction">>;
-  /** Whether an action has a handler (lists `PALETTE_ONLY_ACTIONS`); none listed without it. */
+  /** Whether an action is available in this context; none are listed without this check. */
   has?: (id: ActionId) => boolean;
 }): PaletteItem[] {
   const { commands, active } = ctx;

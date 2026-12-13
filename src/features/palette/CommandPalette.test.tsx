@@ -7,15 +7,21 @@ import { useConnectionDialog } from "@/features/connections/store";
 import { emptyStaging, insertRow } from "@/features/staging/model";
 import { useStructureStore } from "@/features/structure/store";
 import { useDatabaseSwitchStore } from "@/features/sidebar/switchDatabase";
+import { BASE_CAPS } from "@/lib/caps";
 import { ipc, type ConnectionInfo, type DatabaseInfo, type TableSummary } from "@/lib/ipc";
 import { profile } from "@/lib/ipc/mock/fixtures";
 import { isMac } from "@/lib/keys/combo";
+import { applyKeymapOverrides } from "@/lib/keys/keymap";
+import { EMPTY_OVERRIDES } from "@/lib/keys/overrides";
+import { KeyboardProvider } from "@/lib/keys/useShortcuts";
+import { installActiveSync } from "@/stores/activeSync";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { actions } from "./actions";
 import { CommandPalette } from "./CommandPalette";
+import { useDefaultActions } from "./defaultActions";
 import { MRU_STORAGE_KEY } from "./mru";
 import { usePaletteStore, type PaletteMode } from "./store";
 import { cancelTabSurfaceFocus } from "./focus";
@@ -138,7 +144,7 @@ const cleanups: Array<() => void> = [];
 
 beforeEach(() => {
   localStorage.removeItem(MRU_STORAGE_KEY);
-  usePaletteStore.setState({ open: false, mode: "all", session: 0 });
+  usePaletteStore.setState({ open: false, mode: "all", session: 0, connecting: [] });
   useStructureStore.setState({ byTab: {} });
   useDatabaseSwitchStore.setState({ pending: {} });
   useTabsStore.setState({
@@ -149,7 +155,7 @@ beforeEach(() => {
     closeRequest: null,
   });
   useTableTabsStore.setState({ slices: {} });
-  useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+  useConnectionsStore.setState({ byId: {}, order: [], activeId: null, disconnecting: [] });
   useConnectionsStore.getState().add(info);
   useUiStore.setState({ view: "workspace", themePref: "system" });
 });
@@ -167,6 +173,11 @@ function FakeTabContent() {
   return activeId ? (
     <div key={activeId} data-scope="grid" tabIndex={0} data-testid={`grid-${activeId}`} />
   ) : null;
+}
+
+function DefaultActions() {
+  useDefaultActions();
+  return null;
 }
 
 /**
@@ -209,6 +220,72 @@ function stageEdits(tabId: string, n: number) {
 }
 
 describe("CommandPalette", () => {
+  it("offers export for a readable, ready session with the export capability", () => {
+    cleanups.push(actions.register("export.open", () => {}));
+    const connections = useConnectionsStore.getState();
+    const offered = () =>
+      screen.queryAllByRole("option").some((option) => option.textContent?.startsWith("Export…"));
+    connections.setInfo({ ...info, driver: "duckdb", capabilities: BASE_CAPS.duckdb });
+    renderPalette();
+    type(">Export");
+    expect(offered()).toBe(false);
+
+    act(() => connections.setInfo({ ...info, readOnly: true }));
+    expect(offered()).toBe(true);
+
+    act(() => connections.setSwitchingDatabase(info.connectionId, true));
+    expect(offered()).toBe(false);
+  });
+
+  it("lists only import commands the active connection offers", () => {
+    for (const id of ["import.csv", "import.json", "import.sql"] as const) {
+      cleanups.push(actions.register(id, () => {}));
+    }
+    const connections = useConnectionsStore.getState();
+    connections.add({
+      ...info,
+      connectionId: "duckdb-import-caps",
+      profileId: "p-duckdb-import-caps",
+      name: "Local DuckDB",
+      driver: "duckdb",
+      capabilities: BASE_CAPS.duckdb,
+    });
+    connections.setActive("duckdb-import-caps");
+    const csv = "Import from CSV…";
+    const json = "Import from JSON…";
+    const sql = "Import from SQL Dump…";
+    const offeredImports = () =>
+      [csv, json, sql].filter((title) =>
+        screen.queryAllByRole("option").some((option) => option.textContent?.startsWith(title)),
+      );
+
+    renderPalette();
+    type(">Import from");
+    expect(offeredImports()).toEqual([]);
+
+    act(() => connections.setActive(info.connectionId));
+    expect(offeredImports()).toEqual([csv, json, sql]);
+
+    act(() =>
+      connections.setInfo({
+        ...info,
+        capabilities: { ...BASE_CAPS.postgres, features: ["importJson"] },
+      }),
+    );
+    expect(offeredImports()).toEqual([json]);
+
+    act(() => connections.setInfo({ ...info, readOnly: true }));
+    expect(offeredImports()).toEqual([]);
+
+    act(() => {
+      connections.setInfo(info);
+      connections.setSwitchingDatabase(info.connectionId, true);
+    });
+    expect(offeredImports()).toEqual([]);
+    act(() => connections.setSwitchingDatabase(info.connectionId, false));
+    expect(offeredImports()).toEqual([csv, json, sql]);
+  });
+
   it("lists only the schema's tables for an empty query: flat, alphabetical, with their kind", () => {
     useTabsStore.getState().newQuery("c1");
     cleanups.push(actions.register("ui.toggle-sidebar", () => {}));
@@ -298,6 +375,46 @@ describe("CommandPalette", () => {
     expect(screen.getByRole("option", { name: /Theme: Dark/ })).toBeInTheDocument();
   });
 
+  it("updates Go Back while its only history destination changes availability", () => {
+    const previousConnection = "c2";
+    useConnectionsStore
+      .getState()
+      .add(
+        { ...info, connectionId: previousConnection, name: "Previous workspace" },
+        { activate: false },
+      );
+    const tabs = useTabsStore.getState();
+    tabs.newQuery(previousConnection);
+    tabs.newQuery(info.connectionId);
+    renderPalette(<DefaultActions />);
+
+    type(">Go Forward");
+    expect(screen.queryByRole("option", { name: /^Go Forward/ })).not.toBeInTheDocument();
+    type(">Go Back");
+    expect(screen.getByRole("option", { name: /^Go Back/ })).toBeVisible();
+
+    const setSwitching = (switching: boolean) =>
+      act(() => useConnectionsStore.getState().setSwitchingDatabase(previousConnection, switching));
+    setSwitching(true);
+    expect(screen.queryByRole("option", { name: /^Go Back/ })).not.toBeInTheDocument();
+    setSwitching(false);
+    expect(screen.getByRole("option", { name: /^Go Back/ })).toBeVisible();
+  });
+
+  it("can reopen a closed tab from the current workspace through Open Anything", async () => {
+    const tabs = useTabsStore.getState();
+    const id = tabs.newQuery(info.connectionId);
+    renderPalette(<DefaultActions />);
+    type(">Reopen Closed Tab");
+    const actionName = { name: /^Reopen Closed Tab/ };
+    expect(screen.queryByRole("option", actionName)).not.toBeInTheDocument();
+
+    act(() => tabs.close(id));
+    fireEvent.click(screen.getByRole("option", actionName));
+    await waitFor(() => expect(useTabsStore.getState().activeId).toBe(id));
+    expect(useTabsStore.getState().closed.some((tab) => tab.id === id)).toBe(false);
+  });
+
   it("matches strictly and highlights matched characters", () => {
     const input = renderPalette();
     fireEvent.change(input, { target: { value: "ord" } });
@@ -318,7 +435,7 @@ describe("CommandPalette", () => {
     expect(screen.getByText("No matches")).toBeInTheDocument();
   });
 
-  it("completes the selected name inline and accepts it with Tab or →", () => {
+  it("completes the selected name inline and accepts it with Tab or →", async () => {
     const input = renderPalette();
     type("aud");
     expect(screen.getByTestId("palette-completion")).toHaveTextContent("audit_log");
@@ -328,6 +445,16 @@ describe("CommandPalette", () => {
     expect(screen.queryByTestId("palette-completion")).toBeNull();
 
     type("us");
+    await waitFor(() =>
+      expect(option("User by id", "query")).toHaveAttribute("aria-selected", "true"),
+    );
+    fireEvent.keyDown(input, { key: "ArrowDown", code: "ArrowDown" });
+    expect(option("users", "table")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("palette-completion")).toHaveTextContent("users");
+
+    (input as HTMLInputElement).setSelectionRange(1, 1);
+    fireEvent.keyDown(input, { key: "ArrowRight", code: "ArrowRight" });
+    expect(input).toHaveValue("us");
     (input as HTMLInputElement).setSelectionRange(2, 2);
     fireEvent.keyDown(input, { key: "ArrowRight", code: "ArrowRight" });
     expect(input).toHaveValue("users");
@@ -492,6 +619,143 @@ describe("CommandPalette", () => {
       );
     });
 
+    it("keeps Switch Connection open while the matching profile is connecting", async () => {
+      const staging = profile({ id: "p2", name: "Staging MySQL", driver: "mysql" });
+      vi.spyOn(ipc.profiles, "get").mockResolvedValue(staging);
+      const connect = vi.spyOn(ipc.connections, "connect").mockResolvedValue({
+        ...info,
+        profileId: staging.id,
+        connectionId: "staging",
+        name: staging.name,
+        driver: "mysql",
+      });
+      usePaletteStore.getState().beginConnect(staging.id);
+      const input = renderPalette(undefined, { mode: "connections" });
+      type("Staging MySQL");
+      const row = screen.getByRole("option", { name: /^Staging MySQL.*Connecting/ });
+      doubleClick(row);
+      expect(usePaletteStore.getState().open).toBe(true);
+      expect(row).toHaveAttribute("aria-disabled", "true");
+      fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+      expect(usePaletteStore.getState().open).toBe(true);
+      expect(input).toHaveValue("Staging MySQL");
+      expect(connect).not.toHaveBeenCalled();
+      expect(localStorage.getItem(MRU_STORAGE_KEY)).toBeNull();
+
+      act(() => usePaletteStore.getState().endConnect(staging.id));
+      expect(screen.getByRole("option", { name: /^Staging MySQL/ })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+      await waitFor(() => expect(useConnectionsStore.getState().activeId).toBe("staging"));
+      expect(connect).toHaveBeenCalledOnce();
+    });
+
+    it.each(["switching databases", "disconnecting"] as const)(
+      "keeps the query and focus when the selected connection starts %s",
+      async (transition) => {
+        const connections = useConnectionsStore.getState();
+        connections.add(
+          {
+            ...info,
+            connectionId: "c2",
+            profileId: "p2",
+            name: "Staging MySQL",
+            driver: "mysql",
+          },
+          { activate: false },
+        );
+        const activeChanges: string[] = [];
+        cleanups.push(
+          useConnectionsStore.subscribe((next, previous) => {
+            if (next.activeId && next.activeId !== previous.activeId) {
+              activeChanges.push(next.activeId);
+            }
+          }),
+        );
+        const connect = vi.spyOn(ipc.connections, "connect");
+        const input = renderPalette(undefined, { mode: "connections" });
+        type("Staging MySQL");
+        const findRow = () => screen.getByRole("option", { name: /^Staging MySQL/ });
+        const row = findRow();
+        expect(input).toHaveFocus();
+        expect(row).toHaveAttribute("aria-selected", "true");
+
+        function setPending(pending: boolean) {
+          act(() => {
+            if (transition === "switching databases") {
+              connections.setSwitchingDatabase("c2", pending);
+            } else {
+              useConnectionsStore.setState({ disconnecting: pending ? ["c2"] : [] });
+            }
+          });
+        }
+
+        const enter = { key: "Enter", code: "Enter" };
+        setPending(true);
+        fireEvent.keyDown(input, enter);
+        expect(usePaletteStore.getState().open).toBe(true);
+        expect(screen.getByRole("combobox")).toBe(input);
+        expect(input).toHaveValue("Staging MySQL");
+        expect(input).toHaveFocus();
+        expect(findRow()).toBe(row);
+        expect(row).toHaveAttribute("aria-disabled", "true");
+        expect(useConnectionsStore.getState().activeId).toBe("c1");
+        expect(activeChanges).toEqual([]);
+        expect(localStorage.getItem(MRU_STORAGE_KEY)).toBeNull();
+
+        setPending(false);
+        expect(findRow()).toBe(row);
+        expect(row).not.toHaveAttribute("aria-disabled", "true");
+        expect(input).toHaveFocus();
+        fireEvent.keyDown(input, enter);
+        await waitFor(() => expect(useConnectionsStore.getState().activeId).toBe("c2"));
+        expect(usePaletteStore.getState().open).toBe(false);
+        expect(connect).not.toHaveBeenCalled();
+        expect(activeChanges).toEqual(["c2"]);
+        expect(localStorage.getItem(MRU_STORAGE_KEY)).toBe(JSON.stringify(["conn:p2"]));
+      },
+    );
+
+    it("switches to the ready workspace when the selected profile's usual database is switching", async () => {
+      const connections = useConnectionsStore.getState();
+      const stagingInfo = {
+        ...info,
+        profileId: "p2",
+        name: "Staging MySQL",
+        driver: "mysql" as const,
+      };
+      connections.add(
+        { ...stagingInfo, connectionId: "c2", currentDatabase: "staging" },
+        { activate: false },
+      );
+      connections.add(
+        { ...stagingInfo, connectionId: "c3", currentDatabase: "reports" },
+        { activate: false },
+      );
+      connections.setSwitchingDatabase("c2", true);
+      const connect = vi.spyOn(ipc.connections, "connect");
+      const input = renderPalette(undefined, {
+        mode: "connections",
+        setup: (qc) => {
+          qc.setQueryData(
+            ["profiles"],
+            [profile({ id: "p2", name: "Staging MySQL", driver: "mysql", database: "staging" })],
+          );
+        },
+      });
+      type("Staging MySQL");
+      expect(screen.getByRole("option", { name: /^Staging MySQL/ })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+      await waitFor(() => expect(useConnectionsStore.getState().activeId).toBe("c3"));
+      expect(usePaletteStore.getState().open).toBe(false);
+      expect(connect).not.toHaveBeenCalled();
+    });
+
     it("a command row opens on a double-click only", async () => {
       const run = vi.fn();
       cleanups.push(actions.register("ui.toggle-sidebar", run));
@@ -609,6 +873,21 @@ describe("CommandPalette", () => {
     expect(screen.getByRole("combobox")).toHaveValue("");
   });
 
+  it("keeps the palette and its query focused on composing Escape", () => {
+    const input = renderPalette();
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "注文" } });
+    fireEvent.keyDown(input, { key: "Escape", code: "Escape", isComposing: true });
+
+    expect(usePaletteStore.getState().open).toBe(true);
+    expect(input).toHaveValue("注文");
+    expect(input).toHaveFocus();
+
+    fireEvent.compositionEnd(input, { data: "注文" });
+    fireEvent.keyDown(input, { key: "Escape", code: "Escape" });
+    expect(usePaletteStore.getState().open).toBe(false);
+  });
+
   it("gives focus back to the element focused before opening", async () => {
     const grid = document.createElement("div");
     grid.tabIndex = 0;
@@ -632,6 +911,66 @@ describe("CommandPalette", () => {
     fireEvent.change(again, { target: { value: "> inspector" } });
     fireEvent.keyDown(again, { key: "Enter", code: "Enter" });
     await waitFor(() => expect(focusedWhenRun).toBe(grid));
+  });
+
+  it("returns focus to the original control after reopening between close and focus restoration", async () => {
+    const control = document.createElement("button");
+    control.textContent = "Workspace control";
+    document.body.appendChild(control);
+    cleanups.push(() => control.remove());
+    control.focus();
+    const first = renderPalette(
+      <KeyboardProvider>
+        <DefaultActions />
+      </KeyboardProvider>,
+    );
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Escape", code: "Escape" });
+    expect(first).not.toBeInTheDocument();
+    expect(document.body).toHaveFocus();
+
+    press(document.body, "p");
+    const reopened = screen.getByRole("combobox");
+    expect(reopened).toHaveFocus();
+    fireEvent.change(reopened, { target: { value: "orders" } });
+    fireEvent.keyDown(reopened, { key: "Escape", code: "Escape", repeat: true });
+    expect(usePaletteStore.getState().open).toBe(true);
+    expect(reopened).toHaveValue("orders");
+    expect(reopened).toHaveFocus();
+    fireEvent.keyDown(reopened, { key: "Escape", code: "Escape" });
+
+    await waitFor(() => expect(control).toHaveFocus());
+  });
+
+  it("focuses the live workspace surface after reopening with a superseded opener", async () => {
+    useConnectionsStore.getState().add({ ...info, connectionId: "c2", profileId: "p2" });
+    cleanups.push(installActiveSync());
+    const tabs = useTabsStore.getState();
+    const destination = tabs.newQuery("c2");
+    tabs.newQuery("c1");
+    const control = document.createElement("button");
+    control.textContent = "Previous workspace control";
+    document.body.appendChild(control);
+    cleanups.push(() => control.remove());
+    control.focus();
+    const first = renderPalette(
+      <KeyboardProvider>
+        <DefaultActions />
+        <FakeTabContent />
+      </KeyboardProvider>,
+    );
+    fireEvent.keyDown(first, { key: "Escape", code: "Escape" });
+    act(() => tabs.activate(destination));
+    expect(useConnectionsStore.getState().activeId).toBe("c2");
+    expect(document.body).toHaveFocus();
+
+    press(document.body, "p");
+    const reopened = screen.getByRole("combobox");
+    expect(reopened).toHaveFocus();
+    fireEvent.keyDown(reopened, { key: "Escape", code: "Escape" });
+
+    await waitFor(() => expect(screen.getByTestId(`grid-${destination}`)).toHaveFocus());
+    expect(control).not.toHaveFocus();
   });
 
   it("switches theme from the palette", async () => {
@@ -818,6 +1157,9 @@ describe("CommandPalette", () => {
 
     it("opens another database in a new workspace (TablePlus)", async () => {
       const tab = useTabsStore.getState().openTable("c1", { schema: "public", name: "orders" });
+      vi.spyOn(ipc.profiles, "get").mockResolvedValue(
+        profile({ id: "p1", name: "Local PG", driver: "postgres" }),
+      );
       const spy = vi
         .spyOn(ipc.connections, "connect")
         .mockResolvedValue({ ...info, connectionId: "c9", currentDatabase: "shop" });
@@ -888,6 +1230,39 @@ describe("CommandPalette", () => {
       expect(usePaletteStore.getState().open).toBe(false);
     });
 
+    it("uses remapped shortcuts inside an already-open palette", () => {
+      const input = renderPalette(undefined, { setup: withDatabases });
+      cleanups.push(() => applyKeymapOverrides(EMPTY_OVERRIDES));
+      act(() =>
+        applyKeymapOverrides({
+          "palette.open": ["Mod+Alt+P"],
+          "palette.databases": ["Mod+Alt+K"],
+        }),
+      );
+
+      press(input, "k");
+      expect(usePaletteStore.getState()).toMatchObject({ open: true, mode: "all" });
+      fireEvent.keyDown(input, { key: "k", code: "KeyK", ...mod, altKey: true });
+      expect(screen.getByRole("combobox")).toHaveAttribute("placeholder", "Search for database…");
+      fireEvent.keyDown(screen.getByRole("combobox"), {
+        key: "p",
+        code: "KeyP",
+        ...mod,
+        altKey: true,
+      });
+      expect(screen.getByRole("combobox")).toHaveAttribute(
+        "placeholder",
+        "Search tables, views, databases, connections and commands",
+      );
+      fireEvent.keyDown(screen.getByRole("combobox"), {
+        key: "p",
+        code: "KeyP",
+        ...mod,
+        altKey: true,
+      });
+      expect(usePaletteStore.getState().open).toBe(false);
+    });
+
     it("lists the connections on ⌘K without a connection", () => {
       const input = renderPalette();
       act(() => useConnectionsStore.getState().remove("c1"));
@@ -906,6 +1281,171 @@ describe("CommandPalette", () => {
   });
 
   describe("reopened during the close animation", () => {
+    it("does not run the new workspace's statement when a queued SQL action loses its tab", async () => {
+      const conns = useConnectionsStore.getState();
+      conns.add({ ...info, connectionId: "c2", profileId: "p2", name: "Staging PG" });
+      cleanups.push(installActiveSync());
+      const tabs = useTabsStore.getState();
+      const other = tabs.newQuery("c2");
+      const original = tabs.newQuery("c1");
+      const runOriginal = vi.fn();
+      const runOther = vi.fn();
+      cleanups.push(actions.register("query.run-current", runOriginal));
+
+      const endAnimations = simulateDialogAnimations();
+      try {
+        const input = renderPalette(<FakeTabContent />);
+        fireEvent.change(input, { target: { value: "> run current statement" } });
+        fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+        expect(usePaletteStore.getState().open).toBe(false);
+        expect(useTabsStore.getState().activeId).toBe(original);
+        expect(runOriginal).not.toHaveBeenCalled();
+
+        act(() => {
+          tabs.activate(other);
+          cleanups.push(actions.register("query.run-current", runOther));
+        });
+        expect(useConnectionsStore.getState().activeId).toBe("c2");
+        press(input, "p");
+        expect(usePaletteStore.getState().open).toBe(true);
+        expect(runOther).not.toHaveBeenCalled();
+        expect(runOriginal).not.toHaveBeenCalled();
+
+        const next = screen.getByRole("combobox");
+        fireEvent.change(next, { target: { value: "> run current statement" } });
+        fireEvent.keyDown(next, { key: "Enter", code: "Enter" });
+        endAnimations();
+        await waitFor(() => expect(runOther).toHaveBeenCalledTimes(1));
+        expect(useTabsStore.getState().activeId).toBe(other);
+      } finally {
+        endAnimations();
+      }
+    });
+
+    it("leaves the palette closed during exit if its opener is held", () => {
+      const endAnimations = simulateDialogAnimations();
+      try {
+        const input = renderPalette(
+          <KeyboardProvider>
+            <DefaultActions />
+          </KeyboardProvider>,
+        );
+        const heldOpener = { key: "p", code: "KeyP", ...mod, repeat: true };
+        fireEvent.keyDown(input, heldOpener);
+        expect(usePaletteStore.getState().open).toBe(true);
+
+        press(input, "p");
+        expect(usePaletteStore.getState().open).toBe(false);
+
+        fireEvent.keyDown(input, heldOpener);
+        expect(usePaletteStore.getState().open).toBe(false);
+
+        press(input, "p");
+        expect(usePaletteStore.getState().open).toBe(true);
+      } finally {
+        endAnimations();
+      }
+    });
+
+    it.each([
+      ["Enter", {}],
+      ["Mod+Enter", mod],
+    ])("requires a fresh %s press in a reopened palette", async (_shortcut, modifiers) => {
+      const firstChoice = vi.fn();
+      const nextChoice = vi.fn();
+      cleanups.push(actions.register("ui.toggle-inspector", firstChoice));
+      cleanups.push(actions.register("ui.toggle-sidebar", nextChoice));
+      const endAnimations = simulateDialogAnimations();
+      const enter = { key: "Enter", code: "Enter", ...modifiers };
+      try {
+        const input = renderPalette();
+        type("> inspector");
+        fireEvent.keyDown(input, enter);
+        expect(usePaletteStore.getState().open).toBe(false);
+
+        press(input, "p");
+        expect(firstChoice).toHaveBeenCalledTimes(1);
+        const reopened = screen.getByRole("combobox");
+        type("> sidebar");
+        fireEvent.keyDown(reopened, { ...enter, repeat: true });
+        expect(usePaletteStore.getState().open).toBe(true);
+        expect(reopened).toHaveValue("> sidebar");
+        expect(reopened).toHaveFocus();
+        expect(nextChoice).not.toHaveBeenCalled();
+
+        fireEvent.keyDown(reopened, enter);
+        endAnimations();
+        await waitFor(() => expect(nextChoice).toHaveBeenCalledTimes(1));
+        expect(usePaletteStore.getState().open).toBe(false);
+      } finally {
+        endAnimations();
+      }
+    });
+
+    it("keeps the current workspace if a queued Switch Connection target closed", () => {
+      const conns = useConnectionsStore.getState();
+      conns.add({
+        ...info,
+        connectionId: "c2",
+        profileId: "p2",
+        name: "Staging MySQL",
+        driver: "mysql",
+      });
+      cleanups.push(installActiveSync());
+      const original = useTabsStore.getState().newQuery("c1");
+
+      const endAnimations = simulateDialogAnimations();
+      const input = renderPalette(<FakeTabContent />, { mode: "connections" });
+      fireEvent.change(input, { target: { value: "Staging MySQL" } });
+      fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+      expect(usePaletteStore.getState().open).toBe(false);
+      expect(useConnectionsStore.getState().activeId).toBe("c1");
+
+      act(() => conns.remove("c2"));
+      // Reopening while the dialog fades flushes the queued command synchronously.
+      press(input, "p");
+      expect(usePaletteStore.getState().open).toBe(true);
+      expect(useConnectionsStore.getState().activeId).toBe("c1");
+      expect(useTabsStore.getState().activeId).toBe(original);
+      expect(screen.getByTestId(`grid-${original}`)).toBeInTheDocument();
+      expect(localStorage.getItem(MRU_STORAGE_KEY)).toBeNull();
+      endAnimations();
+    });
+
+    it("restores the query when a queued connection now points to another database", async () => {
+      const target = {
+        ...info,
+        connectionId: "c2",
+        profileId: "p2",
+        name: "Staging MySQL",
+        driver: "mysql" as const,
+        currentDatabase: "warehouse",
+      };
+      const connections = useConnectionsStore.getState();
+      connections.add(target, { activate: false });
+      const endAnimations = simulateDialogAnimations();
+      try {
+        const input = renderPalette(undefined, { mode: "connections" });
+        type("Staging MySQL");
+        fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+        expect(usePaletteStore.getState().open).toBe(false);
+
+        act(() => connections.setInfo({ ...target, currentDatabase: "archive" }));
+        endAnimations();
+
+        await waitFor(() => {
+          const reopened = screen.getByRole("combobox");
+          expect(reopened).toHaveValue("Staging MySQL");
+          expect(reopened).toHaveFocus();
+        });
+        expect(usePaletteStore.getState()).toMatchObject({ open: true, mode: "connections" });
+        expect(useConnectionsStore.getState().activeId).toBe("c1");
+        expect(localStorage.getItem(MRU_STORAGE_KEY)).toBeNull();
+      } finally {
+        endAnimations();
+      }
+    });
+
     it("runs the earlier choice at once instead of behind the reopened palette", async () => {
       const endAnimations = simulateDialogAnimations();
       const grid = document.createElement("div");

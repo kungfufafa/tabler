@@ -22,6 +22,7 @@ import {
 import {
   THEMES_KEY,
   THEMES_LOCAL_KEY,
+  THEMES_SAVE_DEBOUNCE_MS,
   flushThemes,
   loadThemes,
   resetThemesForTests,
@@ -57,6 +58,7 @@ afterEach(() => {
   setRowHeight(DEFAULT_ROW_H);
   resetPrefsForTests();
   resetThemesForTests();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -199,6 +201,92 @@ describe("the themes store", () => {
     expect(JSON.parse(localStorage.getItem(THEMES_LOCAL_KEY)!)).toEqual(stored);
   });
 
+  it("waits for a debounced theme write already in progress when Settings closes", async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const write = ipc.settings.set;
+    const save = vi.spyOn(ipc.settings, "set").mockImplementationOnce(async (key, value) => {
+      await held;
+      await write(key, value);
+    });
+    const theme = useThemes.getState().add(dusk)!;
+    await vi.advanceTimersByTimeAsync(THEMES_SAVE_DEBOUNCE_MS);
+    expect(save).toHaveBeenCalledExactlyOnceWith(THEMES_KEY, [theme]);
+
+    const finished = vi.fn();
+    const closing = flushThemes().then(finished);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(finished).not.toHaveBeenCalled();
+      useThemes.getState().update(theme.id, { name: "Dusk revised" });
+    } finally {
+      release();
+      await Promise.all([closing, save.mock.results[0]?.value]);
+    }
+
+    expect(finished).toHaveBeenCalledOnce();
+    expect((await ipc.settings.get())[THEMES_KEY]).toEqual([{ ...theme, name: "Dusk revised" }]);
+  });
+
+  it("queues later theme edits behind an earlier outstanding snapshot", async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const write = ipc.settings.set;
+    const save = vi.spyOn(ipc.settings, "set").mockImplementationOnce(async (key, value) => {
+      await held;
+      await write(key, value);
+    });
+    const theme = useThemes.getState().add(dusk)!;
+    const edited = { ...theme, name: "Dusk revised", tokens: { background: "#343434" } };
+
+    try {
+      await vi.advanceTimersByTimeAsync(THEMES_SAVE_DEBOUNCE_MS);
+      expect(save).toHaveBeenCalledExactlyOnceWith(THEMES_KEY, [theme]);
+
+      useThemes.getState().update(theme.id, { name: edited.name, tokens: edited.tokens });
+      await vi.advanceTimersByTimeAsync(THEMES_SAVE_DEBOUNCE_MS);
+      expect(save).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await Promise.all([flushThemes(), save.mock.results[0]?.value]);
+    }
+
+    expect(save.mock.calls).toEqual([
+      [THEMES_KEY, [theme]],
+      [THEMES_KEY, [edited]],
+    ]);
+    expect((await ipc.settings.get())[THEMES_KEY]).toEqual([edited]);
+  });
+
+  it("reports a failed write to closing callers and retries on a later flush", async () => {
+    await ipc.settings.set(THEMES_KEY, [dusk]);
+    await loadThemes();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let failWrite!: (reason: Error) => void;
+    const held = new Promise<void>((_resolve, reject) => (failWrite = reject));
+    const save = vi.spyOn(ipc.settings, "set").mockReturnValueOnce(held);
+    const edited = { ...dusk, name: "Dusk revised" };
+    useThemes.getState().update(dusk.id, { name: edited.name });
+
+    const closing = flushThemes();
+    const closingAgain = flushThemes();
+    await Promise.resolve();
+    expect(save).toHaveBeenCalledExactlyOnceWith(THEMES_KEY, [edited]);
+    failWrite(new Error("Disk full"));
+    expect(await Promise.all([closing, closingAgain])).toEqual([false, false]);
+    expect(save).toHaveBeenCalledOnce();
+    expect((await ipc.settings.get())[THEMES_KEY]).toEqual([dusk]);
+    expect(useThemes.getState().themes).toEqual([edited]);
+
+    expect(await Promise.all([flushThemes(), flushThemes()])).toEqual([true, true]);
+    expect(save).toHaveBeenCalledTimes(2);
+    expect((await ipc.settings.get())[THEMES_KEY]).toEqual([edited]);
+    expect(await flushThemes()).toBe(true);
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
   it("loads the app DB copy, dropping invalid entries", async () => {
     await ipc.settings.set(THEMES_KEY, [dusk, { id: "bad", name: "", base: "x", tokens: {} }]);
     await loadThemes();
@@ -224,11 +312,15 @@ describe("the themes store", () => {
     expect(useThemes.getState().themes.map((t) => t.name)).toEqual(["Mine"]);
   });
 
-  it("applies another window's list without saving it again", async () => {
+  it("applies another window's list without writing to the mirror or AppDb", async () => {
+    const mirror = JSON.stringify([]);
+    localStorage.setItem(THEMES_LOCAL_KEY, mirror);
+    const save = vi.spyOn(ipc.settings, "set");
     useThemes.getState().applyExternal([dusk, { nonsense: true }]);
     expect(useThemes.getState().themes).toEqual([dusk]);
-    expect(JSON.parse(localStorage.getItem(THEMES_LOCAL_KEY)!)).toEqual([dusk]);
+    expect(localStorage.getItem(THEMES_LOCAL_KEY)).toBe(mirror);
     await flushThemes();
+    expect(save).not.toHaveBeenCalled();
     expect((await ipc.settings.get())[THEMES_KEY]).toBeUndefined();
   });
 });
@@ -412,6 +504,142 @@ describe("AppearanceHost", () => {
       );
     });
     expect(document.getElementById("tabler-custom-theme")?.textContent).toContain("#202428");
+  });
+
+  it.each([
+    { arrival: "with its storage event", deliverEvent: true },
+    { arrival: "before its storage event", deliverEvent: false },
+  ])(
+    "keeps a newer theme catalog received $arrival while AppDb is loading",
+    async ({ deliverEvent }) => {
+      const stored = [dusk];
+      const changed = [
+        { ...dusk, name: "Dusk revised", tokens: { ...dusk.tokens, background: "#202428" } },
+      ];
+      const oldMirror = JSON.stringify(stored);
+      const newMirror = JSON.stringify(changed);
+      localStorage.setItem(THEMES_LOCAL_KEY, oldMirror);
+      useThemes.setState({ themes: stored });
+      useUiStore.setState({ themePref: "custom:tdusk" });
+
+      let answer!: (settings: Record<string, unknown>) => void;
+      const response = new Promise<Record<string, unknown>>((resolve) => (answer = resolve));
+      const read = vi.spyOn(ipc.settings, "get").mockReturnValueOnce(response);
+      const save = vi.spyOn(ipc.settings, "set");
+      const host = render(<AppearanceHost />);
+      const ready = loadThemes();
+      try {
+        expect(read).toHaveBeenCalledOnce();
+        expect(html.dataset.themeName).toBe("custom");
+        expect(document.getElementById("tabler-custom-theme")?.textContent).toContain("#101418");
+        act(() => {
+          localStorage.setItem(THEMES_LOCAL_KEY, newMirror);
+          if (deliverEvent) {
+            window.dispatchEvent(
+              new StorageEvent("storage", {
+                key: THEMES_LOCAL_KEY,
+                oldValue: oldMirror,
+                newValue: newMirror,
+                storageArea: localStorage,
+              }),
+            );
+          }
+        });
+        if (deliverEvent) expect(useThemes.getState().themes).toEqual(changed);
+        const writeMirror = vi.spyOn(Storage.prototype, "setItem");
+
+        await act(async () => {
+          answer({ [THEMES_KEY]: stored });
+          await ready;
+          await flushThemes();
+        });
+
+        expect(useThemes.getState()).toMatchObject({ themes: changed, loaded: true });
+        expect(html.dataset.themeName).toBe("custom");
+        expect(document.getElementById("tabler-custom-theme")?.textContent).toContain("#202428");
+        expect(localStorage.getItem(THEMES_LOCAL_KEY)).toBe(newMirror);
+        expect(writeMirror).not.toHaveBeenCalledWith(THEMES_LOCAL_KEY, oldMirror);
+        expect(save).not.toHaveBeenCalled();
+      } finally {
+        answer({ [THEMES_KEY]: stored });
+        await act(async () => await ready);
+        host.unmount();
+      }
+    },
+  );
+
+  it.each([
+    { origin: "the same process", mirrorScope: "qa-current", reuseMirror: true },
+    { origin: "a previous process", mirrorScope: "qa-previous", reuseMirror: false },
+    { origin: "a legacy browser mirror", mirrorScope: null, reuseMirror: false },
+  ])(
+    "loads the newest authoritative themes from $origin on native startup",
+    async ({ mirrorScope, reuseMirror }) => {
+      const scope = "qa-current";
+      vi.stubGlobal("__TABLER_SETTINGS_SESSION__", scope);
+      const mirrored = [
+        { ...dusk, name: "Dusk edited", tokens: { ...dusk.tokens, background: "#202428" } },
+      ];
+      const stored = [dusk];
+      const expected = reuseMirror ? mirrored : stored;
+      localStorage.setItem(
+        THEMES_LOCAL_KEY,
+        JSON.stringify(mirrorScope ? { scope: mirrorScope, themes: mirrored } : mirrored),
+      );
+      useThemes.setState({ themes: mirrored });
+      useUiStore.setState({ themePref: "custom:tdusk" });
+      const read = vi.spyOn(ipc.settings, "get").mockResolvedValueOnce({ [THEMES_KEY]: stored });
+      const save = vi.spyOn(ipc.settings, "set");
+      const host = render(<AppearanceHost />);
+      try {
+        await act(async () => {
+          await loadThemes();
+          await flushThemes();
+        });
+
+        expect(read).toHaveBeenCalledOnce();
+        expect(useThemes.getState()).toMatchObject({ themes: expected, loaded: true });
+        expect(html.dataset.themeName).toBe("custom");
+        expect(document.getElementById("tabler-custom-theme")?.textContent).toContain(
+          expected[0]?.tokens.background,
+        );
+        expect(JSON.parse(localStorage.getItem(THEMES_LOCAL_KEY)!)).toEqual({
+          scope,
+          themes: expected,
+        });
+        expect(save).not.toHaveBeenCalled();
+      } finally {
+        host.unmount();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it("follows the current mirror when a stale storage event arrives later", async () => {
+    await ipc.settings.set(THEMES_KEY, [dusk]);
+    useUiStore.setState({ themePref: "custom:tdusk" });
+    render(<AppearanceHost />);
+    await act(async () => await loadThemes());
+    const save = vi.spyOn(ipc.settings, "set");
+    const stale = [{ ...dusk, tokens: { ...dusk.tokens, background: "#202428" } }];
+    const latest = [{ ...dusk, tokens: { ...dusk.tokens, background: "#304050" } }];
+    const newMirror = JSON.stringify(latest);
+    act(() => {
+      localStorage.setItem(THEMES_LOCAL_KEY, newMirror);
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: THEMES_LOCAL_KEY,
+          newValue: JSON.stringify(stale),
+          storageArea: localStorage,
+        }),
+      );
+    });
+    await flushThemes();
+
+    expect(useThemes.getState().themes).toEqual(latest);
+    expect(document.getElementById("tabler-custom-theme")?.textContent).toContain("#304050");
+    expect(localStorage.getItem(THEMES_LOCAL_KEY)).toBe(newMirror);
+    expect(save).not.toHaveBeenCalled();
   });
 
   it("ignores unrelated or unreadable storage events", () => {

@@ -1122,8 +1122,8 @@ fn update_command(
 /// over a string the string "7"), and refused otherwise (7.5 or 3000000000 over an Int32, a
 /// number over an ObjectId), never written as another type without a word. A binary keeps its
 /// subtype as well (a legacy subtype-3 UUID is not a subtype-4 one): raw bytes typed over it
-/// take it, a binary of another subtype is refused. NULL is the one value every field takes; a
-/// type change is a whole-document edit.
+/// take it, a binary of another subtype is refused. NULL is accepted for any field. An explicit
+/// `$numberInt` or `$numberLong` from Extended JSON opts into writing that BSON integer type.
 ///
 /// Text typed into an `Other` cell keeps that cell's type: into a missing field it comes as
 /// `missing` with text, into a null or a string as `other`, and is read as the field's type
@@ -1136,6 +1136,14 @@ fn cell_bson(
 ) -> Result<Option<Bson>, AppError> {
     let label = loaded.map(|t| t.label);
     let staged = match v {
+        Value::Other(o)
+            if matches!(
+                o.ty.as_str(),
+                values::TY_NUMBER_INT | values::TY_NUMBER_LONG
+            ) =>
+        {
+            return values::to_bson(v, None).map(Some);
+        }
         Value::Other(o) if o.ty == values::TY_MISSING && o.text.trim().is_empty() => {
             return Ok(None);
         }
@@ -2431,6 +2439,44 @@ mod tests {
             plan.ops[0].command,
             doc! { "insert": "c", "documents": [{ "_id": 7, "owner": oid }], "ordered": true }
         );
+    }
+
+    #[test]
+    fn explicit_integer_width_overrides_loaded_type_and_column_hint() {
+        let loaded_long = Some(FieldType {
+            label: "long",
+            subtype: None,
+        });
+        let explicit_int = Value::other(values::TY_NUMBER_INT, "41");
+        assert_eq!(
+            cell_bson("count", &explicit_int, loaded_long, Some("long")).unwrap(),
+            Some(Bson::Int32(41))
+        );
+        assert_eq!(
+            cell_bson("count", &Value::Int(41), loaded_long, Some("long")).unwrap(),
+            Some(Bson::Int64(41))
+        );
+
+        let explicit_long = Value::other(values::TY_NUMBER_LONG, "12");
+        for hint in [None, Some("int"), Some("decimal"), Some("double")] {
+            assert_eq!(
+                cell_bson("count", &explicit_long, None, hint).unwrap(),
+                Some(Bson::Int64(12))
+            );
+        }
+        assert_eq!(
+            cell_bson("count", &Value::Int(12), None, Some("double")).unwrap(),
+            Some(Bson::Double(12.0))
+        );
+        for (kind, overflow) in [
+            (values::TY_NUMBER_INT, "2147483648"),
+            (values::TY_NUMBER_LONG, "9223372036854775808"),
+        ] {
+            assert!(matches!(
+                cell_bson("count", &Value::other(kind, overflow), None, Some("decimal")),
+                Err(AppError::InvalidInput(message)) if message.contains(kind)
+            ));
+        }
     }
 
     /// The editor stages a cell by its column's dominant kind: in a column that mixes types the

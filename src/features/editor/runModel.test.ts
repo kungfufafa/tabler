@@ -185,22 +185,32 @@ describe("applyEvent", () => {
 
 describe("failRun / finalizeRun", () => {
   it("marks a rejected command and its running statement", () => {
-    const started = fold(newRun("q", "select 1", 0, 0), [
+    const { run: started, sink } = fold(newRun("q", "select 1", 0, 0), [
       {
         event: "started",
         data: { index: 0, sql: "select 1", span: { start: 0, end: 8, line: 1 } },
       },
-    ]).run;
-    const run = failRun(started, error({ code: "NOT_CONNECTED", message: "not connected" }), 50);
+    ]);
+    const run = failRun(
+      started,
+      error({ code: "NOT_CONNECTED", message: "not connected" }),
+      sink,
+      50,
+    );
     expect(run.status).toBe("error");
     expect(run.statements[0]?.status).toBe("error");
     expect(run.error?.code).toBe("NOT_CONNECTED");
     expect(run.totalMs).toBe(50);
-    expect(failRun(run, error(), 60)).toBe(run);
+    expect(failRun(run, error(), sink, 60)).toBe(run);
   });
 
   it("treats a CANCELLED rejection as a cancellation", () => {
-    const run = failRun(newRun("q", "x", 0, 0), error({ code: "CANCELLED", message: "c" }), 5);
+    const run = failRun(
+      newRun("q", "x", 0, 0),
+      error({ code: "CANCELLED", message: "c" }),
+      new ResultStore(),
+      5,
+    );
     expect(run.status).toBe("cancelled");
     expect(firstError(run)).toBeNull();
   });
@@ -217,6 +227,89 @@ describe("failRun / finalizeRun", () => {
     expect(run.statements.map((s) => s.status)).toEqual(["ok", "ok"]);
     expect(run.results.map((r) => r.id)).toEqual(["q:0:0"]);
     expect(run.totalMs).toBe(40);
+  });
+});
+
+describe("unfinished result sets after cancellation", () => {
+  const started = (index: number): QueryEvent => ({
+    event: "started",
+    data: { index, sql: `select ${index}`, span: { start: 0, end: 8, line: 1 } },
+  });
+  const columns = (index: number, set: number): QueryEvent => ({
+    event: "columns",
+    data: { index, set, columns: [col("a")] },
+  });
+  const cancelled = error({ code: "CANCELLED", message: "Canceled by user" });
+
+  it.each(["failed event", "command summary", "done after Cancel", "command rejection"] as const)(
+    "drops only the canceled statement's final empty set on %s",
+    (outcome) => {
+      const { run, sink } = fold(newRun("q", "select 0; select 1", 0), [
+        started(0),
+        columns(0, 0),
+        { event: "finished", data: { index: 0, result: result(0) } },
+        started(1),
+        columns(1, 0),
+        columns(1, 1),
+      ]);
+      const stopping = { ...run, cancelling: true };
+      let settled: RunState;
+      if (outcome === "command summary") {
+        settled = finalizeRun(stopping, [result(1, { error: cancelled, resultSets: 2 })], sink);
+      } else if (outcome === "command rejection") {
+        settled = failRun(stopping, cancelled, sink);
+      } else {
+        const beforeDone =
+          outcome === "failed event"
+            ? applyEvent(stopping, { event: "failed", data: { index: 1, error: cancelled } }, sink)
+            : stopping;
+        settled = applyEvent(beforeDone, { event: "done", data: { totalMs: 10 } }, sink);
+      }
+
+      expect(settled.status).toBe("cancelled");
+      expect(settled.results.map(({ id, done }) => [id, done])).toEqual([
+        ["q:0:0", true],
+        ["q:1:0", true],
+      ]);
+      expect(sink.ids()).toEqual(["q:0:0", "q:1:0"]);
+    },
+  );
+
+  it("retains streamed rows in the canceled final set", () => {
+    const { run, sink } = fold(newRun("q", "select 0", 0), [
+      started(0),
+      columns(0, 0),
+      { event: "rows", data: { index: 0, set: 0, rows: rows(2) } },
+      { event: "failed", data: { index: 0, error: cancelled } },
+      { event: "done", data: { totalMs: 10 } },
+    ]);
+    expect(run.status).toBe("cancelled");
+    expect(run.results).toMatchObject([{ id: "q:0:0", done: true }]);
+    expect(sink.get("q:0:0")?.rows).toEqual(rows(2));
+  });
+
+  it("preserves a canceled result when its summary arrives ahead of the delivered rows", () => {
+    const { run, sink } = fold(newRun("q", "select 0", 0), [started(0), columns(0, 0)]);
+    const settled = finalizeRun(run, [result(0, { error: cancelled, rowCount: 2 })], sink);
+    expect(settled.status).toBe("cancelled");
+    expect(settled.results).toMatchObject([{ id: "q:0:0", done: true }]);
+    expect(sink.has("q:0:0")).toBe(true);
+  });
+
+  it("does not treat an unrelated rejection after Stop as cancellation", () => {
+    const { run, sink } = fold(newRun("q", "select 0", 0), [started(0), columns(0, 0)]);
+    const settled = failRun({ ...run, cancelling: true }, error(), sink);
+    expect(settled.status).toBe("error");
+    expect(settled.results).toMatchObject([{ id: "q:0:0", done: true }]);
+    expect(sink.has("q:0:0")).toBe(true);
+  });
+
+  it("keeps a successful zero-row result even when Stop was requested", () => {
+    const { run, sink } = fold(newRun("q", "select 0 where false", 0), [started(0), columns(0, 0)]);
+    const settled = finalizeRun({ ...run, cancelling: true }, [result(0)], sink);
+    expect(settled.status).toBe("done");
+    expect(settled.results).toMatchObject([{ id: "q:0:0", done: true }]);
+    expect(sink.rowCount("q:0:0")).toBe(0);
   });
 });
 
@@ -238,6 +331,29 @@ describe("resultData", () => {
     dropResults((id) => id.startsWith("x:"));
     expect(resultData.has("x:0:0")).toBe(false);
     expect(useResultVersions.getState().versions["x:0:0"]).toBeUndefined();
+  });
+
+  it("removes only the canceled result's buffer and version updates", () => {
+    const { run } = fold(
+      newRun("q", "select 0; select 1", 0),
+      [
+        { event: "finished", data: { index: 0, result: result(0) } },
+        { event: "columns", data: { index: 1, set: 0, columns: [col("a")] } },
+      ],
+      resultData,
+    );
+    flushResultVersions();
+    expect(useResultVersions.getState().versions).toMatchObject({ "q:0:0": 1, "q:1:0": 1 });
+    resultData.setColumns("q:1:0", [col("updated")]);
+    applyEvent(
+      run,
+      { event: "failed", data: { index: 1, error: error({ code: "CANCELLED" }) } },
+      resultData,
+    );
+    flushResultVersions();
+    expect(resultData.ids()).toEqual(["q:0:0"]);
+    expect(useResultVersions.getState().versions["q:0:0"]).toBe(1);
+    expect(useResultVersions.getState().versions["q:1:0"]).toBeUndefined();
   });
 });
 

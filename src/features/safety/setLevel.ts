@@ -19,12 +19,13 @@ import {
   passwordSecret,
   passwordTitle,
   promptTarget,
-  rememberSafeModeLevel,
+  reportUnverifiedSafeMode,
 } from "./guard";
 import { effectiveLevel, isPasswordLevel, lowersSafeLevel, SAFE_MODE_LABEL } from "./levels";
 import { requestSafetyPrompt } from "./store";
 
-type PromptInfo = Pick<ConnectionInfo, "profileId" | "name" | "driver">;
+type PromptInfo = Pick<ConnectionInfo, "profileId" | "name" | "driver"> &
+  Partial<Pick<ConnectionInfo, "currentDatabase">>;
 
 const profileInfo = (profile: ConnectionProfile): PromptInfo => ({
   profileId: profile.id,
@@ -46,12 +47,13 @@ export async function confirmProtectedChange(
 ): Promise<boolean> {
   if (!isPasswordLevel(effectiveLevel(profile.options.safeMode))) return true;
   const secret = await passwordSecret(profile);
+  if (!secret) return reportUnverifiedSafeMode(info.profileId, "credential");
   const target = promptTarget(info, profile);
   return requestSafetyPrompt({
     kind: "password",
     secret,
     target,
-    title: passwordTitle(secret, target.name),
+    title: passwordTitle(secret, target.name, target.database),
     description: lines(description, nameReason(secret, profile)),
     statements: [],
     confirmLabel: "Continue",
@@ -123,13 +125,5 @@ export async function changeSafeModeLevel(
   const current = effectiveLevel(profile.options.safeMode);
   if (current === level && profile.options.safeMode !== null) return profile;
   if (!(await confirmSafeModeChange(profile, level, info))) return null;
-  const saved = await ipc.profiles.save({
-    profile: { ...profile, options: { ...profile.options, safeMode: level } },
-    password: null,
-    sshPassword: null,
-    sshPassphrase: null,
-    clearPassword: false,
-  });
-  rememberSafeModeLevel(saved.id, saved.options.safeMode);
-  return saved;
+  return ipc.profiles.setSafeMode(profile, level);
 }

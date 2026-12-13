@@ -230,6 +230,50 @@ describe("the mock Elasticsearch driver", () => {
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
   });
 
+  it("shows array projections and stages only edits with a complete array", async () => {
+    const { connectionId } = await connect("p-mock-elasticsearch");
+    const seeded = await apply(connectionId, [
+      {
+        op: "update",
+        rowId: "array",
+        key: key("log-0001", 0),
+        changes: { user: { t: "json", v: '[{"name":"Ada","id":1},{"id":2}]' } },
+      },
+    ]);
+    expect(seeded.success).toBe(true);
+    const first = await page(connectionId);
+    const col = (name: string) => first.columns.findIndex((c) => c.name === name);
+    const projected = first.rows[0]?.[col("user.name")];
+    const whole = first.rows[0]?.[col("user")];
+    expect(projected).toEqual({ t: "other", v: { ty: "esArrayProjection", text: '["Ada"]' } });
+    expect(whole).toEqual({ t: "json", v: '[{"name":"Ada","id":1},{"id":2}]' });
+    expect(first.rows[1]?.[col("user")]).toEqual({ t: "other", v: { ty: "missing", text: "" } });
+
+    const update = (changes: Record<string, Value>) => ({
+      op: "update",
+      rowId: "array",
+      key: key("log-0001", 120),
+      changes,
+    });
+    const unsafe = await apply(connectionId, [update({ "user.name": text("Bea") })]);
+    expect(unsafe.success).toBe(false);
+    expect(unsafe.error?.message).toContain("edit the complete array");
+    const safe = await apply(connectionId, [
+      update({ user: { t: "json", v: '[{"name":"Bea","id":1},{"id":2}]' } }),
+      {
+        op: "insert",
+        rowId: "copy",
+        values: { _id: text("copy"), user: whole, "user.name": projected },
+      },
+    ]);
+    expect(safe.success).toBe(true);
+    const refreshed = await page(connectionId);
+    expect(refreshed.rows[0]?.[col("user")]).toEqual({
+      t: "json",
+      v: '[{"name":"Bea","id":1},{"id":2}]',
+    });
+  });
+
   it("previews one guarded _bulk action per change, and applies each on its own", async () => {
     const { connectionId } = await connect("p-mock-elasticsearch");
     const changes = [

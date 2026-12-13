@@ -26,6 +26,7 @@ import {
   type PrefixLengths,
 } from "./parts";
 import {
+  foreignKeyTableLabel,
   indexMethods,
   supportsIncludeColumns,
   supportsIndexComment,
@@ -156,6 +157,7 @@ const DEFAULT_METHOD = "(default)";
 export function IndexesSection({
   rows,
   dialect,
+  mariadb = false,
   editable,
   columns,
   columnTypes,
@@ -166,6 +168,7 @@ export function IndexesSection({
 }: {
   rows: IndexRow[];
   dialect: Dialect;
+  mariadb?: boolean;
   editable: boolean;
   /** Live column names (for column_name). */
   columns: readonly string[];
@@ -193,9 +196,15 @@ export function IndexesSection({
     if (!mysql) return undefined;
     const whole = ["FULLTEXT", "SPATIAL"].includes((r.method ?? "").toUpperCase());
     const type = (c: string) => columnTypes?.get(c) ?? "";
+    const mariaDefault = mariadb && !r.method?.trim();
     return {
       eligible: (c) => !whole && supportsIndexPrefix(type(c)),
-      required: (c) => !whole && requiresIndexPrefix(type(c)),
+      required: (c, count) => !whole && requiresIndexPrefix(type(c), mariaDefault && count === 1),
+      serverDefault: (c, count) =>
+        mariaDefault &&
+        count === 1 &&
+        requiresIndexPrefix(type(c)) &&
+        !requiresIndexPrefix(type(c), true),
     };
   };
   // (an entry `name(10)` is the chip of its column, not a chip of its own)
@@ -508,6 +517,7 @@ export function ChecksSection({
 
 export function ForeignKeysSection({
   rows,
+  sourceSchema,
   editable,
   onAdd,
   onEdit,
@@ -516,6 +526,7 @@ export function ForeignKeysSection({
   onOpenTable,
 }: {
   rows: FkRow[];
+  sourceSchema: string | null;
   editable: boolean;
   onAdd: () => void;
   /** Opens the key in the foreign key dialog (double-click or Enter on its row). */
@@ -605,7 +616,7 @@ export function ForeignKeysSection({
                         onClick={() => onOpenTable(r.refTable)}
                         title="Open structure"
                       >
-                        {r.refTable.name}
+                        {foreignKeyTableLabel(r.refTable, sourceSchema)}
                       </button>
                       <span className="text-muted-foreground">({r.refColumns.join(", ")})</span>
                     </td>
@@ -712,6 +723,7 @@ export function TriggersSection({
                 what="Trigger"
                 name={r.name}
                 status={r.status}
+                addKeys={shortcutFor("grid.new-row")}
                 onAdd={editable ? onAdd : undefined}
                 onEdit={() => onOpen(r.key)}
                 editLabel={editable ? "Edit Trigger…" : "Show Trigger"}
@@ -728,9 +740,14 @@ export function TriggersSection({
                   onMouseDown={focusRowOnMouseDown}
                   onDoubleClick={() => r.status !== "dropped" && onOpen(r.key)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && e.target === e.currentTarget && r.status !== "dropped")
+                    if (
+                      e.key === "Enter" &&
+                      e.target === e.currentTarget &&
+                      r.status !== "dropped"
+                    ) {
+                      e.preventDefault();
                       onOpen(r.key);
-                    else if (editable)
+                    } else if (editable)
                       rowDeleteKey(e, () =>
                         r.status === "dropped" ? onRestore(r.key) : onDrop(r.key),
                       );

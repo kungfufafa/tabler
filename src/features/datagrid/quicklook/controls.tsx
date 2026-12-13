@@ -8,11 +8,13 @@ export function Seg<T extends string>({
   value,
   options,
   onChange,
+  disabled,
 }: {
   label: string;
   value: T;
   options: ReadonlyArray<{ value: T; label: string }>;
   onChange: (value: T) => void;
+  disabled?: boolean;
 }) {
   return (
     <div
@@ -26,9 +28,10 @@ export function Seg<T extends string>({
           type="button"
           role="radio"
           aria-checked={o.value === value}
+          disabled={disabled}
           onClick={() => onChange(o.value)}
           className={cn(
-            "focus-visible:ring-ring/50 h-full rounded-[5px] px-2 text-xs leading-none font-medium transition-colors outline-none focus-visible:ring-2",
+            "focus-visible:ring-ring/50 h-full rounded-[5px] px-2 text-xs leading-none font-medium transition-colors outline-none focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50",
             o.value === value
               ? "bg-surface text-foreground dark:bg-accent shadow-xs"
               : "text-muted-foreground hover:text-foreground",
@@ -47,11 +50,13 @@ export function Toggle({
   onChange,
   children,
   title,
+  disabled,
 }: {
   pressed: boolean;
   onChange: (pressed: boolean) => void;
   children: ReactNode;
   title?: string;
+  disabled?: boolean;
 }) {
   return (
     <Button
@@ -59,6 +64,7 @@ export function Toggle({
       variant="ghost"
       size="xs"
       aria-pressed={pressed}
+      disabled={disabled}
       title={title}
       onClick={() => onChange(!pressed)}
       className={cn(

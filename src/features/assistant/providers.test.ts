@@ -27,6 +27,8 @@ const SETTINGS: AssistantSettings = {
   assistantCodexModel: "gpt-5.5",
   assistantCodexPath: "",
   assistantCodexEffort: "high",
+  assistantCopilotModel: "default",
+  assistantCopilotPath: "",
 };
 
 describe("assistant settings validation", () => {

@@ -49,6 +49,37 @@ describe("file name patterns", () => {
     expect(sanitizeValue(" a\u0000b\\c ")).toBe("a_b_c");
   });
 
+  it("replaces Windows-invalid punctuation in both tokens and literal segments", () => {
+    expect(
+      backupFileName(
+        "{connection}/audit<live>|*/{database}",
+        ctx({ connection: "EU?Ops", database: 'reports:"daily"/2026\\03' }),
+        ".sql.gz",
+      ),
+    ).toBe("EU_Ops/audit_live___/reports__daily__2026_03.sql.gz");
+    expect(sanitizeValue("QA?reports")).toBe("QA_reports");
+  });
+
+  it("makes Windows device names and trailing folder periods portable", () => {
+    expect(
+      backupFileName(
+        "/../{connection}. ./.../{database}/./NUL .bak",
+        ctx({ connection: "Archive", database: "CoM²" }),
+        ".dump",
+      ),
+    ).toBe("Archive/_CoM²/_NUL .bak.dump");
+    expect(backupFileName("con", ctx(), ".sql")).toBe("_con.sql");
+    expect(sanitizeValue("NUL.report")).toBe("_NUL.report");
+  });
+
+  it("preserves portable names once the suffix and extension are applied", () => {
+    expect(backupFileName("daily report.", ctx(), ".sql.gz")).toBe("daily report..sql.gz");
+    expect(backupFileName("{database}_daily", ctx({ database: "NUL" }), ".sql")).toBe(
+      "NUL_daily.sql",
+    );
+    expect(sanitizeValue("NUL")).toBe("NUL");
+  });
+
   it("drops the separator next to an empty token", () => {
     expect(renderPattern("{tag}_{database}", ctx({ tag: null }))).toBe("tabler_dev");
     expect(renderPattern("{database}_{tag}", ctx({ tag: null }))).toBe("tabler_dev");

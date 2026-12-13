@@ -22,12 +22,13 @@ import type { ValueKind } from "../../../bindings/ValueKind";
 import { mockError } from "../../transport";
 import type { MockSession } from "../types";
 import { runConsole } from "./console";
-import { databases, MISSING, typeLabel, type Collection, type Doc } from "./data";
+import { databases, fieldValue, MISSING, typeLabel, type Collection, type Doc } from "./data";
 import { Lexer, ParseError, parseLiteral, type Lit } from "@/features/drivers/mongodb/shell";
 import {
   docJson,
   filterMatches,
   litValue,
+  numberOf,
   queryMatches,
   sameValue,
   sortDocs,
@@ -322,14 +323,9 @@ const idOf = (key: RowKey): Value =>
 function validates(c: Collection, d: Doc): boolean {
   if (!c.validator) return true;
   const total = d.total;
-  if (total === undefined || (total.t === "other" && total.v.ty === "missing")) return false;
-  const n =
-    total.t === "int" || total.t === "float"
-      ? total.v
-      : total.t === "decimal"
-        ? Number(total.v)
-        : NaN;
-  return !Number.isNaN(n) && n >= 0;
+  if (total === undefined || !["int", "double", "decimal"].includes(typeLabel(total))) return false;
+  const n = numberOf(total);
+  return n !== null && n >= 0;
 }
 
 export interface MockMongoOptions {
@@ -487,19 +483,24 @@ export function mongoSession(profile: ConnectionProfile): MockSession {
       );
     const now = new Date().toISOString();
     const exprs = ch.op === "delete" ? {} : (ch.exprs ?? {});
-    const withDates = (d: Doc): Doc => {
-      for (const k of Object.keys(exprs)) d[k] = { t: "timestampTz", v: now };
-      return d;
+    const setDates = (d: Doc) => {
+      for (const k of Object.keys(exprs))
+        Object.defineProperty(d, k, {
+          value: { t: "timestampTz", v: now } satisfies Value,
+          configurable: true,
+          enumerable: true,
+          writable: true,
+        });
     };
     if (ch.op === "insert") {
-      const doc: Doc = {};
-      for (const [k, v] of Object.entries(ch.values))
-        if (!(v.t === "other" && v.v.ty === "missing")) doc[k] = v;
+      const doc = Object.fromEntries(
+        Object.entries(ch.values).filter(([, v]) => v.t !== "other" || v.v.ty !== "missing"),
+      );
       doc._id ??= {
         t: "other",
         v: { ty: "objectId", text: crypto.randomUUID().replaceAll("-", "").slice(0, 24) },
       };
-      withDates(doc);
+      setDates(doc);
       if (docs.some((d) => sameValue(d._id ?? MISSING, doc._id!)))
         return failure("E11000 duplicate key error collection: _id_ dup key", 11000);
       if (!validates(c, doc)) return failure("Document failed validation", 121);
@@ -516,11 +517,10 @@ export function mongoSession(profile: ConnectionProfile): MockSession {
       docs.splice(at, 1);
       return null;
     }
-    const next: Doc = { ...docs[at]! };
+    const next: Doc = { ...docs[at]!, ...ch.changes };
     for (const [k, v] of Object.entries(ch.changes))
       if (v.t === "other" && v.v.ty === "missing") delete next[k];
-      else next[k] = v;
-    withDates(next);
+    setDates(next);
     if (!validates(c, next)) return failure("Document failed validation", 121);
     docs[at] = next;
     return null;
@@ -580,7 +580,7 @@ export function mongoSession(profile: ConnectionProfile): MockSession {
       find.push(["limit", String(req.limit)]);
       return {
         columns,
-        rows: page.map((d) => columns.map((c) => d[c.name] ?? MISSING)),
+        rows: page.map((d) => columns.map((c) => fieldValue(d, c.name))),
         pkColumns: meta.primaryKey,
         identity: meta.primaryKey.length > 0 ? "pk" : "none",
         rowIds: null,
@@ -600,7 +600,7 @@ export function mongoSession(profile: ConnectionProfile): MockSession {
     fetchCell: (table, key, column) => {
       const doc = docsOf(table).find((d) => sameValue(d._id ?? MISSING, idOf(key)));
       if (!doc) mockError("NOT_FOUND", "not found: no document with this _id");
-      return doc[column] ?? MISSING;
+      return fieldValue(doc, column);
     },
     preview,
     apply: (req): ApplyResult => {

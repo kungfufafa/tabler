@@ -38,12 +38,17 @@ import {
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 import { setPref, usePrefs } from "@/stores/prefs";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import type { NativePromptFieldValue, NativePromptSpec } from "@/features/dialogs/nativePrompt";
 import { TOOLBAR_ITEM_ICON } from "./toolbarIcons";
 import {
   DEFAULT_TOOLBAR_ITEMS,
   insertItem,
+  isToolbarItems,
+  MAX_TOOLBAR_ITEMS,
   moveItem,
   paletteItems,
+  REPEATABLE_ITEMS,
   removeItemAt,
   TOOLBAR_DISPLAY_LABEL,
   TOOLBAR_DISPLAYS,
@@ -241,6 +246,8 @@ export function CustomizeToolbarDialog({
   const items = usePrefs((p) => p.toolbarItems);
   const display = usePrefs((p) => p.toolbarDisplay);
   const [dragging, setDragging] = useState<ToolbarItemId | null>(null);
+  const [repeatItem, setRepeatItem] = useState<ToolbarItemId>("space");
+  const [repeatPosition, setRepeatPosition] = useState("1");
   const setItems = (next: ToolbarItemId[]) => setPref("toolbarItems", next);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -277,79 +284,202 @@ export function CustomizeToolbarDialog({
     }
   };
 
+  const nativeSpec: NativePromptSpec | null = open
+    ? {
+        title: "Customize Toolbar",
+        message:
+          "Select toolbar items, then move or remove them in order. Changes apply immediately. Space items can appear more than once.",
+        fields: [
+          {
+            id: "items",
+            label: "Toolbar items, in order",
+            type: "ordered",
+            value: JSON.stringify(items),
+            options: Object.entries(TOOLBAR_ITEM_LABEL).map(([value, label]) => ({
+              value,
+              label,
+            })),
+          },
+          {
+            id: "display",
+            label: "Show",
+            type: "select",
+            value: display,
+            options: TOOLBAR_DISPLAYS.map((value) => ({
+              value,
+              label: TOOLBAR_DISPLAY_LABEL[value],
+            })),
+          },
+          {
+            id: "repeatItem",
+            label: "Repeatable item",
+            type: "select",
+            value: repeatItem,
+            options: [...REPEATABLE_ITEMS].map((value) => ({
+              value,
+              label: TOOLBAR_ITEM_LABEL[value],
+            })),
+          },
+          {
+            id: "repeatPosition",
+            label: "Insert at position",
+            type: "number",
+            value: repeatPosition,
+            min: "1",
+            max: String(MAX_TOOLBAR_ITEMS),
+            step: "1",
+            placeholder: String(items.length + 1),
+          },
+        ],
+        buttons: [
+          { id: "addRepeat", label: "Add item", variant: "outline", stayOpen: true },
+          {
+            id: "restore",
+            label: "Restore Default Set",
+            variant: "outline",
+            stayOpen: true,
+          },
+          { id: "done", label: "Done" },
+        ],
+        defaultButtonId: "done",
+        width: 560,
+        height: 620,
+        minWidth: 460,
+        minHeight: 360,
+        resizable: true,
+      }
+    : null;
+
+  const handleNativeValuesChange = (values: Record<string, NativePromptFieldValue>) => {
+    if (typeof values.items === "string") {
+      try {
+        const parsed: unknown = JSON.parse(values.items);
+        if (isToolbarItems(parsed)) setItems(parsed);
+      } catch {
+        // Ignore an incomplete ordered-field update and keep the last valid toolbar layout.
+      }
+    }
+    if (
+      typeof values.display === "string" &&
+      TOOLBAR_DISPLAYS.includes(values.display as ToolbarDisplay)
+    ) {
+      setPref("toolbarDisplay", values.display as ToolbarDisplay);
+    }
+    if (values.repeatItem === "space" || values.repeatItem === "flexibleSpace") {
+      setRepeatItem(values.repeatItem);
+    }
+    if (typeof values.repeatPosition === "string") setRepeatPosition(values.repeatPosition);
+  };
+
+  const handleNativeAction = (buttonId: string, values: Record<string, NativePromptFieldValue>) => {
+    if (buttonId === "restore") {
+      setItems([...DEFAULT_TOOLBAR_ITEMS]);
+      return;
+    }
+    if (buttonId !== "addRepeat") return;
+    const id = values.repeatItem;
+    if (id !== "space" && id !== "flexibleSpace") return;
+    let base = items;
+    if (typeof values.items === "string") {
+      try {
+        const parsed: unknown = JSON.parse(values.items);
+        if (isToolbarItems(parsed)) base = parsed;
+      } catch {
+        // Use the last valid layout.
+      }
+    }
+    const numericPosition = Number(values.repeatPosition);
+    const position = Number.isFinite(numericPosition)
+      ? Math.max(0, Math.min(base.length, Math.floor(numericPosition) - 1))
+      : base.length;
+    const next = insertItem(base, id, position);
+    setItems(next);
+    setRepeatPosition(String(Math.min(MAX_TOOLBAR_ITEMS, next.length + 1)));
+  };
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        data-slot="customize-toolbar"
-        data-scope="dialog"
-        // Hangs from under the toolbar (top-14), so it may use the window less that and a margin.
-        className="top-14 max-h-[calc(100dvh-4.5rem)] translate-y-0 overflow-y-auto sm:max-w-[min(48rem,calc(100%-2rem))]"
-      >
-        <DialogHeader>
-          <DialogTitle className="text-sm">Customize Toolbar</DialogTitle>
-          <DialogDescription className="text-xs">
-            Drag items into the toolbar, or out of it to remove them. Double-click an item to add it
-            at the end.
-          </DialogDescription>
-        </DialogHeader>
-        <DndContext
-          sensors={sensors}
-          collisionDetection={pointerWithin}
-          onDragStart={onDragStart}
-          onDragEnd={onDragEnd}
-          onDragCancel={() => setDragging(null)}
+    <NativePromptGate
+      requestId={open ? "customize-toolbar" : null}
+      spec={nativeSpec}
+      onValuesChange={handleNativeValuesChange}
+      onAction={handleNativeAction}
+      onResult={(result) => {
+        if (result === null || result.buttonId === "done") onOpenChange(false);
+      }}
+    >
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent
+          data-slot="customize-toolbar"
+          data-scope="dialog"
+          // Hangs from under the toolbar (top-14), so it may use the window less that and a margin.
+          className="top-14 max-h-[calc(100dvh-4.5rem)] translate-y-0 overflow-y-auto sm:max-w-[min(48rem,calc(100%-2rem))]"
         >
-          <div className="flex min-w-0 flex-col gap-3">
-            <Strip items={items} setItems={setItems} />
-            <Palette
-              items={paletteItems(items)}
-              onAdd={(id) => setItems(insertItem(items, id, items.length))}
-            />
-            <div className="flex items-start gap-3">
-              <span className="text-muted-foreground shrink-0 pt-1 text-xs">
-                …or the default set:
-              </span>
-              {/* Wraps: the whole set shows, never four items and a hard edge. */}
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 opacity-70">
-                {DEFAULT_TOOLBAR_ITEMS.map((id) => (
-                  <Chip key={id} id={id} className="h-6 px-1.5 text-[10px] shadow-none" />
-                ))}
+          <DialogHeader>
+            <DialogTitle className="text-sm">Customize Toolbar</DialogTitle>
+            <DialogDescription className="text-xs">
+              Drag items into the toolbar, or out of it to remove them. Double-click an item to add
+              it at the end.
+            </DialogDescription>
+          </DialogHeader>
+          <DndContext
+            sensors={sensors}
+            collisionDetection={pointerWithin}
+            onDragStart={onDragStart}
+            onDragEnd={onDragEnd}
+            onDragCancel={() => setDragging(null)}
+          >
+            <div className="flex min-w-0 flex-col gap-3">
+              <Strip items={items} setItems={setItems} />
+              <Palette
+                items={paletteItems(items)}
+                onAdd={(id) => setItems(insertItem(items, id, items.length))}
+              />
+              <div className="flex items-start gap-3">
+                <span className="text-muted-foreground shrink-0 pt-1 text-xs">
+                  …or the default set:
+                </span>
+                {/* Wraps: the whole set shows, never four items and a hard edge. */}
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 opacity-70">
+                  {DEFAULT_TOOLBAR_ITEMS.map((id) => (
+                    <Chip key={id} id={id} className="h-6 px-1.5 text-[10px] shadow-none" />
+                  ))}
+                </div>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setItems([...DEFAULT_TOOLBAR_ITEMS])}
+                >
+                  Restore Default Set
+                </Button>
               </div>
-              <Button
-                variant="outline"
-                size="xs"
-                onClick={() => setItems([...DEFAULT_TOOLBAR_ITEMS])}
-              >
-                Restore Default Set
-              </Button>
             </div>
-          </div>
-          <DragOverlay dropAnimation={null}>{dragging && <Chip id={dragging} />}</DragOverlay>
-        </DndContext>
-        <DialogFooter className="items-center sm:justify-between">
-          <label className="text-muted-foreground flex items-center gap-2 text-xs">
-            Show
-            <Select
-              value={display}
-              onValueChange={(v) => setPref("toolbarDisplay", v as ToolbarDisplay)}
-            >
-              <SelectTrigger size="sm" aria-label="Show" className="text-foreground w-36 text-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent data-scope="dialog">
-                {TOOLBAR_DISPLAYS.map((d) => (
-                  <SelectItem key={d} value={d} className="text-xs">
-                    {TOOLBAR_DISPLAY_LABEL[d]}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </label>
-          <Button size="sm" onClick={() => onOpenChange(false)}>
-            Done
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+            <DragOverlay dropAnimation={null}>{dragging && <Chip id={dragging} />}</DragOverlay>
+          </DndContext>
+          <DialogFooter className="items-center sm:justify-between">
+            <label className="text-muted-foreground flex items-center gap-2 text-xs">
+              Show
+              <Select
+                value={display}
+                onValueChange={(v) => setPref("toolbarDisplay", v as ToolbarDisplay)}
+              >
+                <SelectTrigger size="sm" aria-label="Show" className="text-foreground w-36 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent data-scope="dialog">
+                  {TOOLBAR_DISPLAYS.map((d) => (
+                    <SelectItem key={d} value={d} className="text-xs">
+                      {TOOLBAR_DISPLAY_LABEL[d]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </label>
+            <Button size="sm" onClick={() => onOpenChange(false)}>
+              Done
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </NativePromptGate>
   );
 }

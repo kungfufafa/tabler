@@ -26,25 +26,39 @@ const EMPTY: SavedQueriesState = { folders: [], queries: [], loaded: false, erro
 export const useSavedQueriesStore = create<SavedQueriesState>()(() => ({ ...EMPTY }));
 
 let inflight: Promise<void> | null = null;
+const pendingSaves = new Map<string, Promise<SavedQuery>>();
 
-/** Reads the library from the app DB (again). Concurrent calls share one request. */
+/** Reads the library from disk. Concurrent calls share the current request. */
 export function refreshSavedQueries(): Promise<void> {
-  inflight ??= (async () => {
-    try {
-      const lib = await ipc.savedQueries.list();
-      useSavedQueriesStore.setState({
-        folders: lib.folders,
-        queries: lib.queries,
-        loaded: true,
-        error: null,
-      });
-    } catch (e) {
-      useSavedQueriesStore.setState({ loaded: true, error: toIpcError(e).message });
-    } finally {
-      inflight = null;
-    }
-  })();
-  return inflight;
+  if (inflight) return inflight;
+  const request: Promise<void> = ipc.savedQueries
+    .list()
+    .then(
+      (lib) => {
+        if (inflight !== request) return inflight ?? undefined;
+        useSavedQueriesStore.setState({
+          folders: lib.folders,
+          queries: lib.queries,
+          loaded: true,
+          error: null,
+        });
+      },
+      (error: unknown) => {
+        if (inflight !== request) return inflight ?? undefined;
+        useSavedQueriesStore.setState({ loaded: true, error: toIpcError(error).message });
+      },
+    )
+    .finally(() => {
+      if (inflight === request) inflight = null;
+    });
+  inflight = request;
+  return request;
+}
+
+/** A read that started before a library change may describe the old files. */
+function refreshAfterMutation(): Promise<void> {
+  inflight = null;
+  return refreshSavedQueries();
 }
 
 /** Loads the library once (the Queries pane and the editor's completion ask for it). */
@@ -60,18 +74,39 @@ function upsert<T extends { id: string }>(list: readonly T[], item: T): T[] {
     : [...list, item];
 }
 
+async function saveQuery(
+  id: string | null,
+  input: (latest: SavedQuery | undefined) => SavedQueryInput,
+): Promise<SavedQuery> {
+  const persist = async (latest?: SavedQuery) => {
+    const saved = await ipc.savedQueries.save(input(latest));
+    useSavedQueriesStore.setState((s) => ({ queries: upsert(s.queries, saved) }));
+    void refreshAfterMutation();
+    return saved;
+  };
+  if (id === null) return persist();
+
+  // Partial edits build their input after the previous save, so a move or rename keeps its result.
+  const current = () => useSavedQueriesStore.getState().queries.find((q) => q.id === id);
+  const previous = pendingSaves.get(id);
+  const pending = previous ? previous.then(persist, () => persist(current())) : persist(current());
+  pendingSaves.set(id, pending);
+  try {
+    return await pending;
+  } finally {
+    if (pendingSaves.get(id) === pending) pendingSaves.delete(id);
+  }
+}
+
 /** Creates or replaces a saved query; the store follows at once. */
-export async function putSavedQuery(input: SavedQueryInput): Promise<SavedQuery> {
-  const saved = await ipc.savedQueries.save(input);
-  useSavedQueriesStore.setState((s) => ({ queries: upsert(s.queries, saved) }));
-  void refreshSavedQueries();
-  return saved;
+export function putSavedQuery(input: SavedQueryInput): Promise<SavedQuery> {
+  return saveQuery(input.id, () => input);
 }
 
 export async function deleteSavedQuery(id: string): Promise<void> {
   await ipc.savedQueries.delete(id);
   useSavedQueriesStore.setState((s) => ({ queries: s.queries.filter((q) => q.id !== id) }));
-  void refreshSavedQueries();
+  void refreshAfterMutation();
 }
 
 /**
@@ -80,12 +115,16 @@ export async function deleteSavedQuery(id: string): Promise<void> {
  * that is not UTF-8).
  */
 export function renameSavedQuery(query: SavedQuery, name: string): Promise<SavedQuery> {
-  return putSavedQuery({ ...inputOf(query), name, keepSql: true });
+  return saveQuery(query.id, (latest) => ({ ...inputOf(latest ?? query), name, keepSql: true }));
 }
 
 /** Moves a query into `folderId` (null: the top level); its SQL is left as the file has it. */
 export function moveSavedQuery(query: SavedQuery, folderId: string | null): Promise<SavedQuery> {
-  return putSavedQuery({ ...inputOf(query), folderId, keepSql: true });
+  return saveQuery(query.id, (latest) => ({
+    ...inputOf(latest ?? query),
+    folderId,
+    keepSql: true,
+  }));
 }
 
 export async function putQueryFolder(input: QueryFolderInput): Promise<QueryFolder> {
@@ -97,7 +136,7 @@ export async function putQueryFolder(input: QueryFolderInput): Promise<QueryFold
       saved,
     ),
   }));
-  void refreshSavedQueries();
+  void refreshAfterMutation();
   return saved;
 }
 
@@ -107,7 +146,7 @@ export async function importSavedQueryFiles(
   folderId: string | null = null,
 ): Promise<SavedQuery[]> {
   const added = await ipc.savedQueries.importFiles(paths, folderId);
-  await refreshSavedQueries();
+  await refreshAfterMutation();
   return added;
 }
 
@@ -117,7 +156,7 @@ export async function addQueryFolderFromDisk(
   parentId: string | null = null,
 ): Promise<QueryFolder> {
   const folder = await ipc.savedQueries.addFolderFromDisk(path, parentId);
-  await refreshSavedQueries();
+  await refreshAfterMutation();
   return folder;
 }
 
@@ -131,7 +170,7 @@ export function revealSavedQuery(
 /** Deletes a folder with everything inside it. */
 export async function deleteQueryFolder(id: string): Promise<void> {
   await ipc.savedQueries.deleteFolder(id);
-  await refreshSavedQueries();
+  await refreshAfterMutation();
 }
 
 /** The input that saves `query` unchanged. */
@@ -164,5 +203,6 @@ export function uniqueName(base: string, taken: Iterable<string>): string {
 /** Test helper: an empty, unloaded store. */
 export function resetSavedQueriesStore(): void {
   inflight = null;
+  pendingSaves.clear();
   useSavedQueriesStore.setState({ ...EMPTY });
 }

@@ -2,6 +2,7 @@ import type { AdminDdl } from "../bindings/AdminDdl";
 import type { AdminResult } from "../bindings/AdminResult";
 import type { ConnectionInfo } from "../bindings/ConnectionInfo";
 import type { DatabaseOptions } from "../bindings/DatabaseOptions";
+import type { DatabaseTarget } from "../bindings/DatabaseTarget";
 import type { Driver } from "../bindings/Driver";
 import type { KillOutcome } from "../bindings/KillOutcome";
 import type { KillScope } from "../bindings/KillScope";
@@ -15,7 +16,12 @@ import type { UserDetail } from "../bindings/UserDetail";
 import type { UserRef } from "../bindings/UserRef";
 import type { UserState } from "../bindings/UserState";
 import type { UserSummary } from "../bindings/UserSummary";
-import { mockLaneSession } from "./handlers";
+import { mockConnectedProfile, mockLaneSession, mockProfiles } from "./handlers";
+import {
+  beginMockRestore,
+  mockRestoreTarget,
+  verifyMockRestoreConnection,
+} from "./restoreReservations";
 import { mockError, mockInvoke, registerMock } from "./transport";
 
 /**
@@ -27,10 +33,16 @@ import { mockError, mockInvoke, registerMock } from "./transport";
 
 const MASK = "'********'";
 
-async function connection(connectionId: unknown): Promise<ConnectionInfo> {
+async function connection(connectionId: unknown, target?: DatabaseTarget): Promise<ConnectionInfo> {
   const all = await mockInvoke<ConnectionInfo[]>("list_connections", {});
   const c = all.find((x) => x.connectionId === connectionId);
   if (!c) mockError("NOT_CONNECTED", "not connected");
+  if (target != null && c.currentDatabase !== target.database) {
+    mockError(
+      "INVALID_INPUT",
+      "The database changed. Reopen the dialog in the database you want to change.",
+    );
+  }
   return c;
 }
 
@@ -237,17 +249,51 @@ registerMock("admin_preview_ddl", async ({ connectionId, op }) => {
   return [ddlSql(c.driver, op as AdminDdl)];
 });
 
-registerMock("admin_apply_ddl", async ({ connectionId, op: raw }) => {
-  const t0 = performance.now();
-  const c = await connection(connectionId);
-  const op = raw as AdminDdl;
-  const sql = ddlSql(c.driver, op);
-  if (c.readOnly) mockError("UNSUPPORTED", "unsupported: this connection is read-only");
-  if ((op.op === "renameDatabase" || op.op === "dropDatabase") && op.name === c.currentDatabase)
-    mockError(
-      "INVALID_INPUT",
-      `${op.name} is the database this connection is using: switch to another database first`,
-    );
+registerMock(
+  "admin_apply_ddl",
+  async ({ connectionId, op: raw, reservationId, expectedDatabase }) => {
+    const t0 = performance.now();
+    const c = await connection(connectionId);
+    const op = raw as AdminDdl;
+    const sql = ddlSql(c.driver, op);
+    if (c.readOnly) mockError("UNSUPPORTED", "unsupported: this connection is read-only");
+    if (expectedDatabase != null && c.currentDatabase !== expectedDatabase)
+      mockError(
+        "INVALID_INPUT",
+        "The database changed. Reopen the dialog in the database you want to change.",
+      );
+    if ((op.op === "renameDatabase" || op.op === "dropDatabase") && op.name === c.currentDatabase)
+      mockError(
+        "INVALID_INPUT",
+        `${op.name} is the database this connection is using: switch to another database first`,
+      );
+    if (op.op !== "createDatabase" && reservationId != null)
+      mockError(
+        "INVALID_INPUT",
+        "This Restore reservation can only be used to create its target database.",
+      );
+    let finish: (() => void) | undefined;
+    if (op.op === "createDatabase") {
+      const live = mockConnectedProfile(c.connectionId);
+      let profile = live;
+      if (reservationId != null) {
+        if (op.name !== op.name.trim())
+          mockError("INVALID_INPUT", "Use the database name shown in the Sync or Restore plan.");
+        const saved = mockProfiles.get(c.profileId);
+        verifyMockRestoreConnection(live, saved);
+        profile = saved;
+      }
+      finish = await beginMockRestore(mockRestoreTarget(profile, op.name), reservationId, profile);
+    }
+    try {
+      return await applyDdl(c, op, sql, t0);
+    } finally {
+      finish?.();
+    }
+  },
+);
+
+async function applyDdl(c: ConnectionInfo, op: AdminDdl, sql: string, t0: number) {
   const isDb = op.op === "createDatabase" || op.op === "renameDatabase" || op.op === "dropDatabase";
   const existing = isDb ? await currentDatabases(c) : await currentSchemas(c);
   const what = isDb ? "database" : "schema";
@@ -290,7 +336,7 @@ registerMock("admin_apply_ddl", async ({ connectionId, op: raw }) => {
       break;
   }
   return result([sql], t0);
-});
+}
 
 // --- process list ----------------------------------------------------------------------------
 
@@ -749,8 +795,8 @@ registerMock("admin_list_users", async ({ connectionId, includeNologin }) => {
     .sort((a, b) => a.name.localeCompare(b.name) || (a.host ?? "").localeCompare(b.host ?? ""));
 });
 
-registerMock("admin_get_user", async ({ connectionId, user }) => {
-  const c = await connection(connectionId);
+registerMock("admin_get_user", async ({ connectionId, user, databaseTarget }) => {
+  const c = await connection(connectionId, databaseTarget as DatabaseTarget | undefined);
   const ref = user as UserRef;
   const lane = mockLaneSession(c.connectionId);
   if (lane) return lane.loadUser?.(ref) ?? mockError("UNSUPPORTED", "unsupported: users");
@@ -961,15 +1007,15 @@ function userStatements(
   return out;
 }
 
-registerMock("admin_preview_user", async ({ connectionId, change }) => {
-  const c = await connection(connectionId);
+registerMock("admin_preview_user", async ({ connectionId, change, databaseTarget }) => {
+  const c = await connection(connectionId, databaseTarget as DatabaseTarget | undefined);
   accounts(c.driver);
   return userStatements(c.driver, change as UserChange).map((s) => s.display);
 });
 
-registerMock("admin_apply_user", async ({ connectionId, change: raw }) => {
+registerMock("admin_apply_user", async ({ connectionId, change: raw, databaseTarget }) => {
   const t0 = performance.now();
-  const c = await connection(connectionId);
+  const c = await connection(connectionId, databaseTarget as DatabaseTarget | undefined);
   if (c.readOnly) mockError("UNSUPPORTED", "unsupported: this connection is read-only");
   const list = accounts(c.driver);
   const change = raw as UserChange;

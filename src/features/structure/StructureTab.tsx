@@ -37,7 +37,15 @@ import { NotAvailable } from "@/features/drivers/NotAvailable";
 import { isCoreDriver, sessionKind } from "@/features/drivers/catalog";
 import { laneBuiltFor, useDriverUi } from "@/features/drivers/registry";
 import { openSqlInNewQueryTab } from "@/features/editor/openSql";
-import { bumpGeneration, openWorkspaceSheet, useCommitGeneration } from "@/features/commit/store";
+import {
+  blockWhileCommitting,
+  bumpGeneration,
+  COMMIT_BUSY_REASON,
+  openWorkspaceSheet,
+  useCommitGeneration,
+  useWorkspaceBusyReason,
+  workspaceBusyReason,
+} from "@/features/commit/store";
 import { commitWorkspace, workspacePendingCount } from "@/features/commit/workspace";
 import { actions, useAction } from "@/features/palette/actions";
 import { schemaKeys } from "@/features/sidebar/useSchemaTree";
@@ -61,10 +69,11 @@ import {
 import { capsOf, has, sessionDialect } from "@/lib/caps";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { capturePickerFocus } from "@/lib/pickerFocus";
 import { cn } from "@/lib/utils";
 import { useConnectionsStore } from "@/stores/connections";
 import { setPref, usePrefs, type StructureColumnOrder } from "@/stores/prefs";
-import { useTabsStore, type Tab } from "@/stores/tabs";
+import { sameTable, useTabsStore, type Tab } from "@/stores/tabs";
 import {
   columnEditError,
   parseColumnInput,
@@ -233,16 +242,25 @@ export function StructureTab({ tab }: { tab: Extract<Tab, { kind: "structure" }>
         indexesOnly={tab.section === "indexes"}
       />
     );
-  return <StructureTabView tab={tab} dialect={dialect} canEdit={has(caps, "structureEdit")} />;
+  return (
+    <StructureTabView
+      tab={tab}
+      dialect={dialect}
+      mariadb={caps.flavor === "mariadb"}
+      canEdit={has(caps, "structureEdit")}
+    />
+  );
 }
 
 function StructureTabView({
   tab,
   dialect,
+  mariadb,
   canEdit,
 }: {
   tab: Extract<Tab, { kind: "structure" }>;
   dialect: Dialect;
+  mariadb: boolean;
   /** The session offers editing the structure (`Feature::StructureEdit`). */
   canEdit: boolean;
 }) {
@@ -254,18 +272,20 @@ function StructureTabView({
   const readOnlyConnection =
     useConnectionsStore((s) => s.byId[connectionId]?.info.readOnly ?? false) || !canEdit;
   const isActive = useTabsStore((s) => s.activeId === tab.id);
-  const openTable = useTabsStore((s) => s.openTable);
+  const navigateTable = useTabsStore((s) => s.navigateTable);
   const setView = useTabsStore((s) => s.setView);
   const pin = useTabsStore((s) => s.pin);
-  const stage = useStructureStore((s) => s.stage);
+  const stageOps = useStructureStore((s) => s.stage);
   const replaceStaged = useStructureStore((s) => s.replace);
   const undoStaged = useStructureStore((s) => s.undo);
   const redoStaged = useStructureStore((s) => s.redo);
   const ops = useStagedOps(tab.id);
-  const canUndo = useCanUndo(tab.id);
-  const canRedo = useCanRedo(tab.id);
   const partialRan = usePartialApply(tab.id);
+  const needsRefresh = partialRan > 0;
+  const canUndo = useCanUndo(tab.id) && !needsRefresh;
+  const canRedo = useCanRedo(tab.id) && !needsRefresh;
   const reverted = useRevertedApply(tab.id);
+  const recovering = useStructureStore((s) => s.reloadingAfterDiscard.has(tab.id));
   const rootRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const pendingFocus = useRef<string | null>(null);
@@ -274,6 +294,22 @@ function StructureTabView({
   const [filter, setFilter] = useState("");
   // Bumped when the staged work was committed or discarded (the view drops its local edits).
   const viewReset = useCommitGeneration(tab.id);
+  const busyReason = useWorkspaceBusyReason(connectionId);
+  const committing = busyReason !== null;
+  const stage = useCallback(
+    (...args: Parameters<typeof stageOps>): boolean => {
+      const structure = useStructureStore.getState();
+      if (
+        structure.reloadingAfterDiscard.has(tab.id) ||
+        structure.byTab[tab.id]?.partial ||
+        blockWhileCommitting(connectionId)
+      )
+        return false;
+      stageOps(...args);
+      return true;
+    },
+    [connectionId, stageOps, tab.id],
+  );
 
   const metaKey = useMemo(
     () => schemaKeys.table(connectionId, table.schema, table.name),
@@ -293,8 +329,10 @@ function StructureTabView({
   const view = useMemo(() => (meta.data ? foldStructure(meta.data, ops) : null), [meta.data, ops]);
   const kind = meta.data?.kind ?? "table";
   const isView = isViewKind(kind);
-  const editable = !!meta.data && isAlterable(kind) && !readOnlyConnection;
-  const viewEditable = !!meta.data && isView && !readOnlyConnection;
+  const canEditStructure =
+    !!meta.data && !readOnlyConnection && !committing && !recovering && !needsRefresh;
+  const editable = canEditStructure && isAlterable(kind);
+  const viewEditable = canEditStructure && isView;
   const canStage = editable || viewEditable;
 
   // Forget the staged ops of tabs that are gone for good. Recently closed tabs keep theirs, so
@@ -320,9 +358,9 @@ function StructureTabView({
   const apply = useCallback(
     (fn: Reducer) => {
       const m = meta.data;
-      if (!m || !editable) return;
+      if (!m || !editable) return false;
       // The rename (Name field) runs last: every other op names the table as it is now.
-      stage(tab.id, (current) => withRenameLast(fn(m, current), m.table));
+      return stage(tab.id, (current) => withRenameLast(fn(m, current), m.table));
     },
     [meta.data, editable, stage, tab.id],
   );
@@ -397,8 +435,7 @@ function StructureTabView({
     (key: string, field: ColumnField, raw: string | boolean): boolean => {
       const parsed = checked(key, field, raw);
       if (!parsed) return false;
-      apply((m, current) => editColumn(m, current, dialect, key, field, parsed.value));
-      return true;
+      return apply((m, current) => editColumn(m, current, dialect, key, field, parsed.value));
     },
     [apply, dialect, checked],
   );
@@ -568,9 +605,9 @@ function StructureTabView({
       onRestoreMany: (keys: string[]) => apply((m, current) => restoreColumns(m, current, keys)),
       onAdd: onAddColumn,
       onSelect: onSelectColumn,
-      onOpenTable: (ref: TableRef) => openTable(connectionId, ref, "structure"),
+      onOpenTable: (ref: TableRef) => navigateTable(connectionId, ref, "structure"),
     }),
-    [onEdit, onPreset, onSetCheck, apply, onAddColumn, onSelectColumn, openTable, connectionId],
+    [onEdit, onPreset, onSetCheck, apply, onAddColumn, onSelectColumn, navigateTable, connectionId],
   );
 
   // ---- indexes, checks, table -------------------------------------------------
@@ -672,55 +709,78 @@ function StructureTabView({
 
   // ---- triggers ------------------------------------------------------------------
   const [triggerEditing, setTriggerEditing] = useState<TriggerEditing>(null);
+  const captureTriggerFocus = useCallback(() => {
+    const root = rootRef.current;
+    const restore = capturePickerFocus(root);
+    return () => {
+      if (rootRef.current === root && useTabsStore.getState().activeId === tab.id) restore();
+    };
+  }, [tab.id]);
   const onAddTrigger = useCallback(() => {
     const m = meta.data;
     if (!m || !editable || !view) return;
     setTriggerEditing({
       key: null,
       sql: triggerTemplate(dialect, m.table, suggestTriggerName(view, m.table.name)),
+      returnFocus: captureTriggerFocus(),
     });
-  }, [meta.data, editable, view, dialect]);
+  }, [meta.data, editable, view, dialect, captureTriggerFocus]);
   const onOpenTrigger = useCallback(
     (key: string) => {
       const row = view?.triggers.find((t) => t.key === key);
       const m = meta.data;
       if (!row || !m) return;
-      setTriggerEditing({ key, sql: triggerSource(dialect, m.table, row), readOnly: !editable });
+      setTriggerEditing({
+        key,
+        sql: triggerSource(dialect, m.table, row),
+        readOnly: !editable,
+        returnFocus: captureTriggerFocus(),
+      });
     },
-    [view, meta.data, dialect, editable],
+    [view, meta.data, dialect, editable, captureTriggerFocus],
   );
   const onStageTrigger = useCallback(
     (key: string | null, sql: string): string | null => {
       const m = meta.data;
+      const busy = workspaceBusyReason(connectionId);
+      if (busy) return busy;
       if (!m || !editable) return "The structure cannot be changed";
       const current = stagedOps(tab.id);
       const r =
         key === null ? addTrigger(m, current, sql) : editTrigger(m, current, dialect, key, sql);
       if (!r.ok) return r.error;
-      stage(tab.id, () => withRenameLast(r.ops, m.table));
-      return null;
+      return stage(tab.id, () => withRenameLast(r.ops, m.table))
+        ? null
+        : (workspaceBusyReason(connectionId) ?? COMMIT_BUSY_REASON);
     },
-    [meta.data, editable, tab.id, dialect, stage],
+    [meta.data, connectionId, editable, tab.id, dialect, stage],
   );
 
   // ---- review / apply -------------------------------------------------------
   // Staged structure is part of the workspace commit: ⌘S commits every pending change of the
   // connection, ⇧⌘P previews them all in one sheet, ⇧⌘⌫ discards them (`features/commit`).
   const openPreview = useCallback(() => {
+    if (useStructureStore.getState().reloadingAfterDiscard.has(tab.id)) return;
     if (workspacePendingCount(connectionId) === 0) {
       toast.message("No changes to apply");
       return;
     }
     openWorkspaceSheet(connectionId);
-  }, [connectionId]);
+  }, [connectionId, tab.id]);
 
   /** A plan that stopped partway left the table changed: reload it, dropping the staged ops. */
   const discardAndRefresh = useCallback(() => {
+    if (
+      useStructureStore.getState().reloadingAfterDiscard.has(tab.id) ||
+      blockWhileCommitting(connectionId)
+    )
+      return;
     void reloadStructure(qc, connectionId, tab.id, table, true);
     bumpGeneration(tab.id);
   }, [qc, connectionId, tab.id, table]);
 
   const refresh = useCallback(async () => {
+    if (useStructureStore.getState().reloadingAfterDiscard.has(tab.id)) return;
     try {
       await ipc.schema.invalidate(connectionId, table);
     } catch {
@@ -729,20 +789,26 @@ function StructureTabView({
     await qc.invalidateQueries({ queryKey: metaKey });
     void qc.invalidateQueries({ queryKey: ddlKey(connectionId, table) });
     void qc.invalidateQueries({ queryKey: ["structureChoices", connectionId] });
-  }, [connectionId, table, qc, metaKey]);
+  }, [connectionId, table, qc, metaKey, tab.id]);
 
-  const undo = useCallback(() => undoStaged(tab.id), [undoStaged, tab.id]);
-  const redo = useCallback(() => redoStaged(tab.id), [redoStaged, tab.id]);
+  const undo = useCallback(() => {
+    if (!blockWhileCommitting(connectionId)) undoStaged(tab.id);
+  }, [connectionId, undoStaged, tab.id]);
+  const redo = useCallback(() => {
+    if (!blockWhileCommitting(connectionId)) redoStaged(tab.id);
+  }, [connectionId, redoStaged, tab.id]);
   /** ⌘I: a column, or an index while the index grid has focus, or a trigger in that view. */
   const newRow = useCallback(() => {
     const active = document.activeElement;
     if (active?.closest("[data-grid='indexes']")) onAddIndex();
     else if (active?.closest("[data-grid='checks']")) onAddCheck();
     else if (showTriggers) onAddTrigger();
+    // The Index segment shows no column grid: a new column there would be invisible.
+    else if (indexesOnly) onAddIndex();
     else onAddColumn();
-  }, [onAddIndex, onAddCheck, onAddTrigger, onAddColumn, showTriggers]);
+  }, [onAddIndex, onAddCheck, onAddTrigger, onAddColumn, showTriggers, indexesOnly]);
   /**
-   * ⌘⌫: drops the row holding the focus (column, index, check, foreign key or trigger). A column
+   * Backspace or Delete: drops the row holding the focus (column, index, check, foreign key or trigger). A column
    * of a selection of several takes the whole selection with it, in one step.
    */
   const dropFocused = useCallback(() => {
@@ -814,14 +880,23 @@ function StructureTabView({
   // Registered while the view can stage, not only once it has staged: a cell's ⌘S stages its edit
   // and dispatches in the same tick, before any re-render (the host's own handlers register once
   // the workspace holds changes).
-  const commitStaged = useCallback(() => void commitWorkspace(connectionId), [connectionId]);
-  useAction("grid.commit", isActive && canStage ? commitStaged : null);
-  useAction("grid.preview", isActive && canStage ? openPreview : null);
-  useAction("grid.undo", isActive && canUndo ? undo : null);
-  useAction("grid.redo", isActive && canRedo ? redo : null);
+  const commitStaged = useCallback(() => {
+    if (!useStructureStore.getState().reloadingAfterDiscard.has(tab.id))
+      void commitWorkspace(connectionId);
+  }, [connectionId, tab.id]);
+  useAction("grid.commit", isActive && (canStage || recovering) ? commitStaged : null);
+  useAction("grid.preview", isActive && (canStage || recovering) ? openPreview : null);
+  useAction("grid.undo", isActive && canUndo && !committing ? undo : null);
+  useAction("grid.redo", isActive && canRedo && !committing ? redo : null);
   useAction("grid.new-row", isActive && editable ? newRow : null);
   useAction("grid.delete-rows", isActive && editable ? dropFocused : null);
-  useAction("grid.filter", isActive && !!meta.data && !isView ? focusSearch : null);
+  // The search field is not shown in the Index segment or the Triggers view.
+  useAction(
+    "grid.filter",
+    isActive && !!meta.data && !isView && !indexesOnly && !showTriggers ? focusSearch : null,
+  );
+  // Space opens / closes the right sidebar, where the selected columns are bulk-edited.
+  useAction("grid.toggle-detail", isActive ? () => void actions.run("ui.toggle-inspector") : null);
   useAction("view.refresh", isActive ? refresh : null);
   useAction("view.data", isActive ? showData : null);
   // ⌘↩ resolves to Quick Look in this grid scope, which a structure has nothing to show for: it
@@ -831,21 +906,50 @@ function StructureTabView({
 
   // ---- dialogs ---------------------------------------------------------------
   const [showDdl, setShowDdl] = useState(false);
+  const pendingDdl = useRef<{ root: HTMLDivElement; table: TableRef } | null>(null);
 
   /** Opens the table's current CREATE statement in a new SQL editor tab. */
   const openDdlInEditor = useCallback(async () => {
-    let sql: string;
+    const root = rootRef.current;
+    const opening = useConnectionsStore.getState().byId[connectionId];
+    if (!root || !opening) return;
+    const pending = pendingDdl.current;
+    if (pending?.root === root && sameTable(pending.table, table)) return;
+    const stillCurrent = () => {
+      const { tabs, activeId } = useTabsStore.getState();
+      const source = tabs.find((item) => item.id === tab.id);
+      const connections = useConnectionsStore.getState();
+      const live = connections.byId[connectionId];
+      return (
+        rootRef.current === root &&
+        activeId === tab.id &&
+        connections.activeId === connectionId &&
+        source?.kind === "structure" &&
+        source.connectionId === connectionId &&
+        sameTable(source.table, table) &&
+        live &&
+        !live.switchingDatabase &&
+        live.info.profileId === opening.info.profileId &&
+        live.info.currentDatabase === opening.info.currentDatabase
+      );
+    };
+    if (!stillCurrent()) return;
+    const request = { root, table };
+    pendingDdl.current = request;
     try {
-      sql = await qc.fetchQuery({
+      const sql = await qc.fetchQuery({
         queryKey: ddlKey(connectionId, table),
         queryFn: () => ipc.ddl.tableDdl(connectionId, table),
       });
+      if (pendingDdl.current === request && stillCurrent())
+        openSqlInNewQueryTab(connectionId, sql, dialect, `${table.name}.sql`);
     } catch (e) {
-      toast.error("Could not load the CREATE statement", { description: toIpcError(e).message });
-      return;
+      if (pendingDdl.current === request && stillCurrent())
+        toast.error("Could not load the CREATE statement", { description: toIpcError(e).message });
+    } finally {
+      if (pendingDdl.current === request) pendingDdl.current = null;
     }
-    openSqlInNewQueryTab(connectionId, sql, dialect, `${table.name}.sql`);
-  }, [qc, connectionId, table, dialect]);
+  }, [qc, connectionId, tab.id, table, dialect]);
   // The foreign key dialog: a new key (`replaces` null) or the key of a row opened for editing.
   // Closing keeps the rest, so the dialog stays the same instance while it fades out (its title
   // does not flip, and focus still returns to the grid); its form remounts on the next open.
@@ -888,12 +992,35 @@ function StructureTabView({
     () => choices.data?.charsets.flatMap((c) => c.collations) ?? [],
     [choices.data],
   );
-  const openStructure = (ref: TableRef) => openTable(connectionId, ref, "structure");
+  const openStructure = (ref: TableRef) => navigateTable(connectionId, ref, "structure");
+
+  const partialWarning = needsRefresh && (
+    <div
+      role="alert"
+      className="border-warning/40 bg-warning/10 text-warning flex min-h-6 shrink-0 items-center gap-2 border-b px-3 py-1 text-xs"
+    >
+      <AlertTriangle className="size-3.5 shrink-0" />
+      <span className="min-w-0 flex-1">
+        The last apply stopped partway: {partialRan} statement{partialRan === 1 ? "" : "s"} already
+        ran, so the table no longer matches the staged changes.
+      </span>
+      <Button
+        variant="outline"
+        size="xs"
+        onClick={discardAndRefresh}
+        disabled={committing || recovering}
+        className="shrink-0"
+      >
+        {recovering ? "Refreshing…" : "Discard and Refresh"}
+      </Button>
+    </div>
+  );
 
   // The view switch stays reachable while the metadata loads or failed to.
   if (meta.isPending) {
     return (
       <div className="flex h-full min-h-0 flex-col">
+        {partialWarning}
         <QuietLoading header className="h-auto flex-1" />
         <BottomBar tabId={tab.id} />
       </div>
@@ -902,6 +1029,7 @@ function StructureTabView({
   if (meta.isError) {
     return (
       <div className="flex h-full min-h-0 flex-col">
+        {partialWarning}
         <div className="min-h-0 flex-1">
           <EmptyState title="Could not load the table" description={meta.error.message} />
         </div>
@@ -923,11 +1051,13 @@ function StructureTabView({
     ...(v.foreignKeys.length > 0 ? [plural(live(v.foreignKeys), "foreign key")] : []),
     ...(v.checks.length > 0 ? [plural(live(v.checks), "check")] : []),
   ].join(" · ");
-  const readOnlyNote = readOnlyConnection
-    ? "Read-only connection: the structure cannot be changed."
-    : !editable && !viewEditable
-      ? `${KIND_LABEL[m.kind]}s are shown read-only.`
-      : null;
+  const readOnlyNote =
+    busyReason ??
+    (readOnlyConnection
+      ? "Read-only connection: the structure cannot be changed."
+      : !recovering && !needsRefresh && !editable && !viewEditable
+        ? `${KIND_LABEL[m.kind]}s are shown read-only.`
+        : null);
 
   return (
     <div
@@ -954,21 +1084,7 @@ function StructureTabView({
           </span>
         </div>
       )}
-      {partialRan > 0 && (
-        <div
-          role="alert"
-          className="border-warning/40 bg-warning/10 text-warning flex min-h-6 shrink-0 items-center gap-2 border-b px-3 py-1 text-xs"
-        >
-          <AlertTriangle className="size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1">
-            The last apply stopped partway: {partialRan} statement{partialRan === 1 ? "" : "s"}{" "}
-            already ran, so the table no longer matches the staged changes.
-          </span>
-          <Button variant="outline" size="xs" onClick={discardAndRefresh} className="shrink-0">
-            Discard and Refresh
-          </Button>
-        </div>
-      )}
+      {partialWarning}
       {!isView && (
         <StructureHeader
           view={v}
@@ -997,8 +1113,11 @@ function StructureTabView({
               kind={m.kind}
               dialect={dialect}
               editable={viewEditable}
+              draft={ops.find((op) => op.op === "rawSql")?.sql}
               resetKey={viewReset}
-              onStage={(next) => replaceStaged(tab.id, next)}
+              onStage={(next) => {
+                if (!blockWhileCommitting(connectionId)) replaceStaged(tab.id, next);
+              }}
               onReview={openPreview}
             />
           </div>
@@ -1043,6 +1162,7 @@ function StructureTabView({
                 <IndexesSection
                   rows={v.indexes}
                   dialect={dialect}
+                  mariadb={mariadb}
                   editable={editable}
                   columns={liveColumns}
                   columnTypes={columnTypes}
@@ -1069,6 +1189,7 @@ function StructureTabView({
                   <IndexesSection
                     rows={v.indexes}
                     dialect={dialect}
+                    mariadb={mariadb}
                     editable={editable}
                     columns={liveColumns}
                     columnTypes={columnTypes}
@@ -1089,6 +1210,7 @@ function StructureTabView({
                   />
                   <ForeignKeysSection
                     rows={v.foreignKeys}
+                    sourceSchema={m.table.schema}
                     editable={editable}
                     onAdd={() => setFkDialog({ open: true, replaces: null })}
                     onEdit={onEditFk}
@@ -1212,7 +1334,7 @@ function StructureTabView({
               label="Undo last change"
               action="grid.undo"
               onClick={undo}
-              disabled={!canUndo}
+              disabled={!canUndo || committing}
             >
               <Undo2 />
             </BarIconButton>
@@ -1220,7 +1342,7 @@ function StructureTabView({
               label="Redo change"
               action="grid.redo"
               onClick={redo}
-              disabled={!canRedo}
+              disabled={!canRedo || committing}
             >
               <Redo2 />
             </BarIconButton>
@@ -1229,6 +1351,7 @@ function StructureTabView({
                 <BarIconButton
                   label="Discard all changes"
                   action="grid.discard"
+                  disabled={recovering}
                   // Same as ⇧⌘⌫ (what the tooltip shows): its observers see the discard too.
                   onClick={() => void actions.run("grid.discard")}
                 >
@@ -1238,6 +1361,7 @@ function StructureTabView({
                   <Button
                     size="xs"
                     onClick={openPreview}
+                    disabled={recovering}
                     aria-label="Review and apply"
                     className="shrink-0 px-2"
                   >
@@ -1275,7 +1399,7 @@ function StructureTabView({
           label="Refresh"
           action="view.refresh"
           onClick={() => void refresh()}
-          disabled={meta.isFetching}
+          disabled={meta.isFetching || recovering}
         >
           <RefreshCw />
         </BarIconButton>
@@ -1296,7 +1420,7 @@ function StructureTabView({
         onClose={() => setTriggerEditing(null)}
         onStage={onStageTrigger}
       />
-      {editable && (
+      {(editable || fkDialog.open) && (
         <AddForeignKeyDialog
           open={fkDialog.open}
           onOpenChange={(o) => !o && setFkDialog((d) => ({ ...d, open: false }))}
@@ -1306,7 +1430,7 @@ function StructureTabView({
           initial={fkDialog.initial}
           onAdd={(fk) => {
             const replaces = fkDialog.replaces;
-            apply((mm, current) =>
+            return apply((mm, current) =>
               replaces === null
                 ? addForeignKey(mm, current, fk)
                 : replaceForeignKey(mm, current, replaces, fk),

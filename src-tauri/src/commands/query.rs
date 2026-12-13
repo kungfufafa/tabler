@@ -15,11 +15,12 @@ use uuid::Uuid;
 use crate::commands::console;
 use crate::drivers::{
     CancelHandle, CancelSlot, CollectSink, DbSession, RowSink, Session, StatementOutcome,
-    cancel_requested, contains_word, is_dml, lock_editor_runs, request_cancel,
+    cancel_requested, contains_word, is_dml, lock_editor_runs, request_cancel, wait_for_cancel,
 };
 use crate::error::{AppError, ErrorPayload, ErrorPos};
 use crate::sqlgen::classify::StatementClass;
 use crate::sqlgen::dialect::DialectRef;
+use crate::sqlgen::search_path as schema_path;
 use crate::sqlgen::split::{SplitStatement, is_meta_command, leading_keywords};
 use crate::sqlgen::sql::{
     analyze_wrapper, code_only, explain_offset, is_single_statement, split_statements,
@@ -30,9 +31,10 @@ use crate::state::{AppState, Connection};
 use crate::types::caps::Feature;
 use crate::types::history::NewHistoryEntry;
 use crate::types::query::{
-    DEFAULT_MAX_ROWS, ExplainMode, ExplainResult, QueryEvent, ResultColumn, ResultSet, RunOptions,
-    RunOrigin, ServerNotice, StatementKind, StatementResult, StatementSpan,
+    DEFAULT_MAX_ROWS, ExplainMode, ExplainResult, PostgresReplayPath, QueryEvent, ResultColumn,
+    ResultSet, RunOptions, RunOrigin, ServerNotice, StatementKind, StatementResult, StatementSpan,
 };
+use crate::types::schema::DatabaseTarget;
 use crate::types::value::Value;
 
 /// Upper bound for `RunOptions::max_rows`.
@@ -41,6 +43,10 @@ pub const MAX_ROWS_LIMIT: u32 = 1_000_000;
 const EXPLAIN_MAX_ROWS: usize = 100_000;
 /// Longer statements are stored truncated in the history.
 const HISTORY_SQL_MAX_CHARS: usize = 100_000;
+/// An early cancel bridges dispatch of a query command. Bound records for which that command
+/// never arrives, for example when closing a tab before its webview sends the query.
+const EARLY_CANCEL_TTL: Duration = Duration::from_secs(60);
+const MAX_EARLY_CANCELS: usize = 256;
 
 pub(crate) fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -332,9 +338,9 @@ async fn run_around_explain(
 /// own tracking, checked against the server on MySQL / MariaDB. With `autocommit` switched off
 /// (`SET autocommit = 0`) a transaction is always open (started implicitly by the user's last
 /// statement), which the tracking does not see and `START TRANSACTION` would commit. MariaDB
-/// reports `@@in_transaction` as well, which also covers its `ANALYZE <statement>` (the tracking
-/// takes that for the implicitly committing `ANALYZE TABLE`). `None` when unknown.
-async fn transaction_state(session: &dyn DbSession, traced: bool) -> Option<bool> {
+/// reports `@@in_transaction` as well, so its live transaction state takes precedence over
+/// the heuristic. `None` when unknown.
+pub(super) async fn transaction_state(session: &dyn DbSession, traced: bool) -> Option<bool> {
     let tracked = session.in_transaction();
     if !matches!(
         session.dialect().resolve(),
@@ -498,13 +504,31 @@ pub async fn query_limited(
     params: &[Value],
     limit: Option<Duration>,
 ) -> Result<ResultSet, AppError> {
-    if limit.is_none() {
-        return session.query(sql, params).await;
-    }
-    let slot = CancelSlot::default();
+    query_limited_by(session, sql, params, limit, None).await
+}
+
+/// [`query_limited`] that can also be stopped by the user: `cancel` is the slot registered under
+/// the load's query id (`ActiveQuery`), which `cancel_query` fires; the statement then fails with
+/// `Cancelled`.
+pub async fn query_limited_by(
+    session: &dyn DbSession,
+    sql: &str,
+    params: &[Value],
+    limit: Option<Duration>,
+    cancel: Option<&CancelSlot>,
+) -> Result<ResultSet, AppError> {
+    let own;
+    let slot = match cancel {
+        Some(slot) => slot,
+        None if limit.is_none() => return session.query(sql, params).await,
+        None => {
+            own = CancelSlot::default();
+            &own
+        }
+    };
     let (result, expired) = with_timeout(
         session,
-        &slot,
+        slot,
         limit,
         session.query_cancellable(sql, params, slot.clone()),
     )
@@ -578,6 +602,86 @@ pub async fn run_sql_inner(
     .await
 }
 
+/// The first cell of what `sql` returns, as text (`None`: it failed or returned nothing).
+async fn read_setting(session: &dyn DbSession, sql: &str) -> Option<String> {
+    let mut sink = CollectSink::default();
+    match session
+        .run_statement(sql, 1, &mut sink, CancelSlot::default())
+        .await
+    {
+        Ok(_) => {
+            let cell = sink
+                .sets
+                .into_iter()
+                .next()?
+                .rows
+                .into_iter()
+                .next()?
+                .into_iter()
+                .next()?;
+            Some(match cell {
+                Value::Null => String::new(),
+                other => other.as_text().unwrap_or_default(),
+            })
+        }
+        Err(e) => {
+            log::debug!("run schema: `{sql}` failed: {e}");
+            None
+        }
+    }
+}
+
+/// Makes `schema` (selected in the workspace) the first the run resolves unqualified names
+/// against, on a PostgreSQL editor session: its `search_path` becomes `"schema", <the old path>`
+/// for the run. Returns the old path to put back (`restore_run_schema`), or `None` when nothing was
+/// changed or nothing has to be undone: another dialect, the schema is already what names resolve
+/// to, the script sets the path itself, or the session would not answer (an aborted transaction:
+/// the run's statements fail on their own then). Runs with the editor held, so no other tab's run
+/// sees the changed path. The statements are quick and not the user's: they run on a slot of
+/// their own, unlogged.
+async fn apply_run_schema(session: &dyn DbSession, schema: &str, sql: &str) -> Option<String> {
+    if !matches!(
+        session.dialect().resolve(),
+        DialectRef::Core(Dialect::Postgres)
+    ) || schema_path::script_sets_path(sql)
+    {
+        return None;
+    }
+    if read_setting(session, schema_path::CURRENT_SCHEMA).await? == schema {
+        return None;
+    }
+    let previous = read_setting(session, schema_path::SHOW_SEARCH_PATH).await?;
+    let set = match schema_path::apply(schema, &previous) {
+        Ok(set) => set,
+        Err(e) => {
+            log::debug!("run schema: {e}");
+            return None;
+        }
+    };
+    match session
+        .run_statement(&set, 1, &mut DiscardSink, CancelSlot::default())
+        .await
+    {
+        Ok(_) => Some(previous),
+        Err(e) => {
+            log::warn!("run schema: `{set}` failed: {e}");
+            None
+        }
+    }
+}
+
+/// Puts the `search_path` `apply_run_schema` replaced back, also after a cancelled run. A failure
+/// is logged only: the run's own results matter more.
+async fn restore_run_schema(session: &dyn DbSession, previous: &str) {
+    let sql = schema_path::restore(previous);
+    if let Err(e) = session
+        .run_statement(&sql, 1, &mut DiscardSink, CancelSlot::default())
+        .await
+    {
+        log::warn!("run schema: `{sql}` failed: {e}");
+    }
+}
+
 async fn run_statements(
     session: &dyn DbSession,
     sql: &str,
@@ -594,6 +698,12 @@ async fn run_statements(
     let mut results = Vec::with_capacity(statements.len());
     // Err: cancelled while waiting for another run; the first statement reports it.
     let editor = lock_editor_runs(session, cancel).await;
+    let run_schema = match (&options.schema, &editor) {
+        (Some(schema), Ok(_)) => apply_run_schema(session, schema, sql).await,
+        _ => None,
+    };
+    let capture_path = matches!(dialect.resolve(), DialectRef::Core(Dialect::Postgres))
+        && schema_path::script_sets_path(sql);
 
     for (index, st) in statements.iter().enumerate() {
         let span = StatementSpan {
@@ -601,10 +711,33 @@ async fn run_statements(
             end: st.end as u32,
             line: st.line,
         };
+        let postgres_replay_path = if capture_path
+            && (options.explain.is_some()
+                || leading_keywords(&st.sql, 1).first().is_some_and(|keyword| {
+                    matches!(
+                        keyword.as_str(),
+                        "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW" | "EXPLAIN"
+                    )
+                })) {
+            let path = if editor.is_ok() && !cancel_requested(cancel) {
+                read_setting(session, schema_path::RESOLVED_REPLAY_PATH)
+                    .await
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+            } else {
+                None
+            };
+            Some(path.map_or(
+                PostgresReplayPath::Unavailable,
+                PostgresReplayPath::Resolved,
+            ))
+        } else {
+            None
+        };
         emit(QueryEvent::Started {
             index,
             sql: st.sql.clone(),
             span,
+            postgres_replay_path,
         });
         let started_at = now_rfc3339();
         let started = Instant::now();
@@ -727,6 +860,9 @@ async fn run_statements(
             break;
         }
     }
+    if let Some(previous) = run_schema {
+        restore_run_schema(session, &previous).await;
+    }
     drop(editor);
     emit(QueryEvent::Done {
         total_ms: run_started.elapsed().as_millis() as u64,
@@ -823,6 +959,20 @@ pub async fn explain_limited(
     cancel: &CancelSlot,
     limit: Option<Duration>,
 ) -> Result<ExplainResult, AppError> {
+    explain_in_schema(session, sql, mode, cancel, limit, None).await
+}
+
+/// `explain_limited` that resolves unqualified names against `schema` the way a run does
+/// (`RunOptions::schema`): on a PostgreSQL editor session the `search_path` is changed for the
+/// EXPLAIN and put back afterwards, also when it fails or is cancelled (`apply_run_schema`).
+pub async fn explain_in_schema(
+    session: &dyn DbSession,
+    sql: &str,
+    mode: ExplainMode,
+    cancel: &CancelSlot,
+    limit: Option<Duration>,
+    schema: Option<&str>,
+) -> Result<ExplainResult, AppError> {
     session.require(explain_feature(mode))?;
     let dialect = session.dialect();
     let statements = split_statements(dialect, sql);
@@ -836,6 +986,10 @@ pub async fn explain_limited(
     let (exec_sql, shift) = explain_text(session, &st.sql, mode)?;
     let mut sink = CollectSink::default();
     let _editor = lock_editor_runs(session, cancel).await?;
+    let run_schema = match schema {
+        Some(schema) => apply_run_schema(session, schema, &st.sql).await,
+        None => None,
+    };
     let started = Instant::now();
     let (outcome, expired) = with_timeout(
         session,
@@ -853,6 +1007,9 @@ pub async fn explain_limited(
         ),
     )
     .await;
+    if let Some(previous) = run_schema {
+        restore_run_schema(session, &previous).await;
+    }
     // A MySQL `KILL` can end an EXPLAIN ANALYZE without an error, leaving a plan of a statement
     // that did not run to completion: past the limit that counts as timed out too.
     let outcome = match outcome {
@@ -872,30 +1029,57 @@ pub async fn explain_limited(
 }
 
 /// Registers a running query's cancel slot under (connection, query id); removed on drop.
-struct ActiveQuery<'a> {
+pub(crate) struct ActiveQuery<'a> {
     state: &'a AppState,
     key: (Uuid, String),
 }
 
 impl<'a> ActiveQuery<'a> {
-    fn register(
+    pub(crate) fn register(
         state: &'a AppState,
         connection_id: Uuid,
         query_id: String,
         slot: CancelSlot,
+    ) -> Result<ActiveQuery<'a>, AppError> {
+        Self::register_kind(state, connection_id, query_id, slot, false)
+    }
+
+    pub(crate) fn register_with_early_cancel(
+        state: &'a AppState,
+        connection_id: Uuid,
+        query_id: String,
+        slot: CancelSlot,
+    ) -> Result<ActiveQuery<'a>, AppError> {
+        Self::register_kind(state, connection_id, query_id, slot, true)
+    }
+
+    fn register_kind(
+        state: &'a AppState,
+        connection_id: Uuid,
+        query_id: String,
+        slot: CancelSlot,
+        consume_early_cancel: bool,
     ) -> Result<ActiveQuery<'a>, AppError> {
         let key = (connection_id, query_id);
         let mut active = state
             .active_queries
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if active.contains_key(&key) {
+        if active.running.contains_key(&key) {
             return Err(AppError::InvalidInput(format!(
                 "query \"{}\" is already running",
                 key.1
             )));
         }
-        active.insert(key.clone(), slot);
+        if consume_early_cancel
+            && active
+                .early_cancels
+                .remove(&key)
+                .is_some_and(|expires| Instant::now() < expires)
+        {
+            return Err(AppError::Cancelled);
+        }
+        active.running.insert(key.clone(), slot);
         Ok(ActiveQuery { state, key })
     }
 }
@@ -906,6 +1090,7 @@ impl Drop for ActiveQuery<'_> {
             .active_queries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .running
             .remove(&self.key);
     }
 }
@@ -917,29 +1102,53 @@ fn history_sql(sql: &str) -> String {
     }
 }
 
-/// One history row per executed statement; failures are logged, never returned.
-async fn record_history(state: &AppState, conn: &Connection, rows: Vec<NewHistoryEntry>) {
-    if rows.is_empty() {
-        return;
+/// Checks the database selected for the pinned session before taking its editor lock or running SQL.
+/// A console's own USE command can change its namespace without replacing the workspace session.
+async fn query_session(
+    conn: &Connection,
+    target: Option<&DatabaseTarget>,
+    slot: &CancelSlot,
+) -> Result<(Session, Option<String>), AppError> {
+    let Some(target) = target else {
+        // Legacy Run callers receive cancellation through their statement events.
+        let (session, info) = conn.query_snapshot().await;
+        return Ok((session, info.current_database));
+    };
+    let (session, info) = tokio::select! {
+        biased;
+        () = wait_for_cancel(slot) => return Err(AppError::Cancelled),
+        snapshot = conn.query_snapshot() => snapshot,
+    };
+    if cancel_requested(slot) {
+        return Err(AppError::Cancelled);
     }
-    let database = conn.info().await.current_database;
-    let rows: Vec<NewHistoryEntry> = rows
-        .into_iter()
-        .map(|mut r| {
-            r.database = database.clone();
-            r
-        })
-        .collect();
-    if let Err(e) = state.appdb.insert_history(&rows) {
+    if target.database != info.current_database {
+        return Err(AppError::InvalidInput(
+            "The database changed. Review the active database and try the operation again.".into(),
+        ));
+    }
+    Ok((session, info.current_database))
+}
+
+/// One history row per executed statement; failures are logged, never returned.
+fn record_history(state: &AppState, rows: &[NewHistoryEntry]) {
+    if !rows.is_empty()
+        && let Err(e) = state.appdb.insert_history(rows)
+    {
         log::warn!("could not record query history: {e}");
     }
 }
 
-fn history_entry(conn: &Connection, r: &StatementResult, source: &str) -> NewHistoryEntry {
+fn history_entry(
+    conn: &Connection,
+    r: &StatementResult,
+    source: &str,
+    database: Option<&str>,
+) -> NewHistoryEntry {
     NewHistoryEntry {
         profile_id: Some(conn.profile.id),
         connection_name: conn.profile.name.clone(),
-        database: None,
+        database: database.map(str::to_owned),
         sql: history_sql(&r.sql),
         started_at: r.started_at.clone(),
         duration_ms: Some(r.duration_ms),
@@ -963,11 +1172,22 @@ pub async fn run_sql(
     sql: String,
     options: Option<RunOptions>,
     on_event: Channel<QueryEvent>,
+    database_target: Option<DatabaseTarget>,
 ) -> Result<Vec<StatementResult>, AppError> {
-    run_sql_on(&state, connection_id, query_id, sql, options, on_event).await
+    run_sql_for_database(
+        &state,
+        connection_id,
+        query_id,
+        sql,
+        options,
+        on_event,
+        database_target.as_ref(),
+    )
+    .await
 }
 
-/// The body of [`run_sql`], callable without a Tauri runtime.
+/// A legacy call without a target, also used to exercise existing command callers in tests.
+#[cfg(test)]
 pub(crate) async fn run_sql_on(
     state: &AppState,
     connection_id: Uuid,
@@ -976,9 +1196,26 @@ pub(crate) async fn run_sql_on(
     options: Option<RunOptions>,
     on_event: Channel<QueryEvent>,
 ) -> Result<Vec<StatementResult>, AppError> {
+    run_sql_for_database(state, connection_id, query_id, sql, options, on_event, None).await
+}
+
+/// The body of [`run_sql`], callable without a Tauri runtime.
+async fn run_sql_for_database(
+    state: &AppState,
+    connection_id: Uuid,
+    query_id: String,
+    sql: String,
+    options: Option<RunOptions>,
+    on_event: Channel<QueryEvent>,
+    target: Option<&DatabaseTarget>,
+) -> Result<Vec<StatementResult>, AppError> {
+    let slot = CancelSlot::default();
+    let active =
+        ActiveQuery::register_with_early_cancel(state, connection_id, query_id, slot.clone())?;
     let options = options.unwrap_or_default();
     let conn = state.connection(connection_id).await?;
-    let session = conn.any_session().await;
+    let _editor_session = conn.hold_editor_session()?;
+    let (session, database) = query_session(&conn, target, &slot).await?;
     match &session {
         Session::Sql(session) => {
             require_run(session.as_ref(), options.explain)?;
@@ -995,9 +1232,7 @@ pub(crate) async fn run_sql_on(
         // A store that speaks no SQL runs the text in its console.
         Session::Native(store) => console::check_console(&conn, store.as_ref(), &sql, &options)?,
     }
-    let slot = CancelSlot::default();
     let results = {
-        let _active = ActiveQuery::register(state, connection_id, query_id, slot.clone())?;
         let mut emit = move |event: QueryEvent| {
             if let Err(e) = on_event.send(event) {
                 log::debug!("run_sql: event channel closed: {e}");
@@ -1012,6 +1247,7 @@ pub(crate) async fn run_sql_on(
             }
         }
     };
+    drop(active);
     // Browsing, counts and cell fetches read the cached metadata: DDL from the editor makes it
     // stale (also when it failed partway; dropping the cache only costs a re-read). A console
     // write may have made or dropped a collection.
@@ -1029,23 +1265,29 @@ pub(crate) async fn run_sql_on(
     } else {
         "editor"
     };
-    let rows = results
+    let rows: Vec<_> = results
         .iter()
-        .map(|r| history_entry(&conn, r, source))
+        .map(|r| history_entry(&conn, r, source, database.as_deref()))
         .collect();
-    record_history(state, &conn, rows).await;
+    record_history(state, &rows);
     Ok(results)
 }
 
-/// Cancels a running `run_sql` (or `explain` started with a query id). Succeeds when nothing
-/// is running under that id.
+/// Cancels a running command. A caller may also cancel its UUID before the command arrives.
 #[tauri::command]
 pub async fn cancel_query(
     state: State<'_, AppState>,
     connection_id: Uuid,
     query_id: String,
+    before_start: Option<bool>,
 ) -> Result<(), AppError> {
-    cancel_query_on(&state, connection_id, query_id).await
+    cancel_query_on(
+        &state,
+        connection_id,
+        query_id,
+        before_start.unwrap_or(false),
+    )
+    .await
 }
 
 /// The body of [`cancel_query`], callable without a Tauri runtime.
@@ -1053,13 +1295,32 @@ pub(crate) async fn cancel_query_on(
     state: &AppState,
     connection_id: Uuid,
     query_id: String,
+    before_start: bool,
 ) -> Result<(), AppError> {
-    let slot = state
-        .active_queries
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&(connection_id, query_id))
-        .cloned();
+    let slot = {
+        let key = (connection_id, query_id);
+        let mut active = state
+            .active_queries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let slot = active.running.get(&key).cloned();
+        if slot.is_none() && before_start && Uuid::parse_str(&key.1).is_ok() {
+            let now = Instant::now();
+            active.early_cancels.retain(|_, expires| now < *expires);
+            if active.early_cancels.len() >= MAX_EARLY_CANCELS
+                && !active.early_cancels.contains_key(&key)
+            {
+                return Err(AppError::InvalidInput(
+                    "Too many pending cancellations. Try again.".into(),
+                ));
+            }
+            active
+                .early_cancels
+                .entry(key)
+                .or_insert(now + EARLY_CANCEL_TTL);
+        }
+        slot
+    };
     let Some(slot) = slot else {
         return Ok(());
     };
@@ -1080,6 +1341,7 @@ pub(crate) async fn cancel_query_on(
 /// EXPLAINs (or EXPLAIN ANALYZEs) the first statement of `sql`. Pass `queryId` to make it
 /// cancellable through `cancel_query`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // arguments of the existing IPC command
 pub async fn explain(
     state: State<'_, AppState>,
     connection_id: Uuid,
@@ -1087,25 +1349,55 @@ pub async fn explain(
     mode: ExplainMode,
     query_id: Option<String>,
     timeout_secs: Option<u32>,
+    schema: Option<String>,
+    database_target: Option<DatabaseTarget>,
 ) -> Result<ExplainResult, AppError> {
-    let conn = state.connection(connection_id).await?;
-    let session = conn.session_for(explain_feature(mode)).await?;
-    crate::commands::safety::refuse_read_only_explain(&conn, &sql, session.dialect(), mode)?;
+    explain_on(
+        &state,
+        connection_id,
+        sql,
+        mode,
+        query_id,
+        timeout_secs,
+        schema,
+        database_target.as_ref(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // the command body shared with tests
+async fn explain_on(
+    state: &AppState,
+    connection_id: Uuid,
+    sql: String,
+    mode: ExplainMode,
+    query_id: Option<String>,
+    timeout_secs: Option<u32>,
+    schema: Option<String>,
+    target: Option<&DatabaseTarget>,
+) -> Result<ExplainResult, AppError> {
     let slot = CancelSlot::default();
+    let active = query_id
+        .map(|id| ActiveQuery::register_with_early_cancel(state, connection_id, id, slot.clone()))
+        .transpose()?;
+    let conn = state.connection(connection_id).await?;
+    let _editor_session = conn.hold_editor_session()?;
+    let (pinned, database) = query_session(&conn, target, &slot).await?;
+    pinned.capabilities().require(explain_feature(mode))?;
+    let session = pinned.sql()?;
+    crate::commands::safety::refuse_read_only_explain(&conn, &sql, session.dialect(), mode)?;
     let started_at = now_rfc3339();
-    let result = {
-        let _active = match query_id {
-            Some(id) => Some(ActiveQuery::register(
-                &state,
-                connection_id,
-                id,
-                slot.clone(),
-            )?),
-            None => None,
-        };
-        let limit = query_time_limit(&state.appdb, timeout_secs);
-        explain_limited(session.as_ref(), &sql, mode, &slot, limit).await
-    };
+    let limit = query_time_limit(&state.appdb, timeout_secs);
+    let result = explain_in_schema(
+        session.as_ref(),
+        &sql,
+        mode,
+        &slot,
+        limit,
+        schema.as_deref(),
+    )
+    .await;
+    drop(active);
     let statement = split_statements(session.dialect(), &sql)
         .into_iter()
         .next()
@@ -1115,7 +1407,7 @@ pub async fn explain(
         let entry = NewHistoryEntry {
             profile_id: Some(conn.profile.id),
             connection_name: conn.profile.name.clone(),
-            database: None,
+            database,
             sql: history_sql(&statement),
             started_at,
             duration_ms: result.as_ref().ok().map(|r| r.duration_ms),
@@ -1125,20 +1417,685 @@ pub async fn explain(
             error: result.as_ref().err().map(|e| e.to_string()),
             source: "explain".into(),
         };
-        record_history(&state, &conn, vec![entry]).await;
+        record_history(state, &[entry]);
     }
     result
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::drivers::sqlite::LiteSession;
-    use crate::types::profile::{ConnectionProfile, Driver, ProfileOptions, SslMode};
+    use crate::types::history::HistoryFilter;
+    use crate::types::profile::{
+        ConnStatus, ConnectionInfo, ConnectionProfile, Driver, ProfileOptions, SslMode,
+    };
     use crate::types::query::ExecOutcome;
     use crate::types::schema::{
         CompletionMetadata, DatabaseInfo, SchemaInfo, TableMeta, TableRef, TableSummary,
     };
+
+    fn query_state() -> AppState {
+        let db = crate::appdb::AppDb::open_in_memory().unwrap();
+        AppState::new(
+            db.clone(),
+            crate::secrets::Secrets::new(crate::secrets::Backend::File, db),
+        )
+    }
+
+    fn postgres_query_profile(port: u16, database: &str) -> ConnectionProfile {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "name": "Query target fixture", "driver": "postgres",
+            "host": "127.0.0.1", "port": port, "user": "postgres", "ssl": "disable",
+            "database": database,
+        }))
+        .unwrap()
+    }
+
+    async fn query_connection(
+        state: &AppState,
+        profile: ConnectionProfile,
+        session: Arc<dyn DbSession>,
+    ) -> Arc<Connection> {
+        let id = Uuid::new_v4();
+        let conn = Arc::new(Connection {
+            id,
+            info: tokio::sync::RwLock::new(ConnectionInfo {
+                connection_id: id,
+                profile_id: profile.id,
+                name: profile.name.clone(),
+                color: None,
+                driver: profile.driver,
+                server_version: String::new(),
+                current_database: profile.database.clone(),
+                current_user: None,
+                tunnel: None,
+                read_only: false,
+                capabilities: Some(session.capabilities()),
+            }),
+            profile,
+            source_profile: None,
+            session_change: Default::default(),
+            session: tokio::sync::RwLock::new(session.into()),
+            schema_cache: tokio::sync::RwLock::default(),
+            status: tokio::sync::watch::channel(ConnStatus::Connected).0,
+            tunnel: None,
+        });
+        state.insert_connection(conn.clone(), None).await;
+        conn
+    }
+
+    #[tokio::test]
+    async fn overlapping_postgres_session_changes_keep_the_database_and_encoding() {
+        use crate::commands::conn_extras::{connection_encoding_on, set_connection_encoding_on};
+        use crate::commands::connections::switch_database_on;
+        use crate::drivers::{ConnectTarget, connect};
+
+        let Ok(port) = std::env::var("TABLER_QA_PG_QUERY_TARGET_PORT") else {
+            println!("skipped: TABLER_QA_PG_QUERY_TARGET_PORT unset");
+            return;
+        };
+        let profile = postgres_query_profile(port.parse().unwrap(), "postgres");
+        let session = connect(ConnectTarget {
+            profile: &profile,
+            password: None,
+            host_override: None,
+        })
+        .await
+        .unwrap();
+        let state = query_state();
+        let conn = query_connection(&state, profile, session).await;
+
+        let change = set_connection_encoding_on(&state, conn.id, Some("LATIN1".into()));
+        tokio::pin!(change);
+        assert!(futures::poll!(&mut change).is_pending());
+        let sending = run_sql_on(
+            &state,
+            conn.id,
+            Uuid::new_v4().to_string(),
+            "BEGIN".into(),
+            None,
+            Channel::new(|_| panic!("a blocked query emitted an event")),
+        )
+        .await;
+        assert!(
+            matches!(sending, Err(AppError::InvalidInput(message)) if message.contains("connection change"))
+        );
+
+        // Park the encoding change at the first network await. While it is parked, drive the
+        // switch long enough to finish if it can read the old session and connect independently.
+        let switch = switch_database_on(&state, conn.id, "template1".into());
+        tokio::pin!(switch);
+        let early_switch = tokio::time::timeout(Duration::from_secs(1), &mut switch).await;
+        change.await.unwrap();
+        match early_switch {
+            Ok(result) => result,
+            Err(_) => switch.await,
+        }
+        .unwrap();
+
+        let (session, info) = conn.query_snapshot().await;
+        let encoding = connection_encoding_on(&state, conn.id).await.unwrap();
+        let live_database = session.server_info().await.unwrap().current_database;
+        state.close_all_sessions().await;
+        assert_eq!(info.current_database.as_deref(), Some("template1"));
+        assert_eq!(live_database.as_deref(), Some("template1"));
+        assert_eq!(encoding, "LATIN1");
+        assert!(info.read_only);
+    }
+
+    #[tokio::test]
+    async fn postgres_session_changes_preserve_the_open_editor_transaction() {
+        use crate::commands::conn_extras::set_connection_encoding_on;
+        use crate::commands::connections::switch_database_on;
+        use crate::drivers::{ConnectTarget, connect};
+
+        let Ok(port) = std::env::var("TABLER_QA_PG_QUERY_TARGET_PORT") else {
+            println!("skipped: TABLER_QA_PG_QUERY_TARGET_PORT unset");
+            return;
+        };
+        let profile = postgres_query_profile(port.parse().unwrap(), "postgres");
+        let session = connect(ConnectTarget {
+            profile: &profile,
+            password: None,
+            host_override: None,
+        })
+        .await
+        .unwrap();
+        let state = query_state();
+        let conn = query_connection(&state, profile, session.clone()).await;
+        let run = |sql: &str| {
+            run_sql_on(
+                &state,
+                conn.id,
+                Uuid::new_v4().to_string(),
+                sql.into(),
+                None,
+                Channel::new(|_| Ok(())),
+            )
+        };
+
+        let begun = run("BEGIN; CREATE TEMP TABLE tabler_qa_preserved_tx (id integer);")
+            .await
+            .unwrap();
+        assert!(begun.iter().all(|statement| statement.error.is_none()));
+        for result in [
+            switch_database_on(&state, conn.id, "template1".into()).await,
+            set_connection_encoding_on(&state, conn.id, Some("LATIN1".into())).await,
+        ] {
+            assert!(
+                matches!(result, Err(AppError::InvalidInput(message)) if message.contains("open transaction")),
+                "must preserve the editor transaction: {:?}",
+                conn.info().await.current_database
+            );
+        }
+        assert_eq!(
+            conn.info().await.current_database.as_deref(),
+            Some("postgres")
+        );
+        assert_eq!(session.in_transaction(), Some(true));
+        let rolled_back = run("ROLLBACK").await.unwrap();
+        assert!(rolled_back[0].error.is_none());
+
+        let running = session.editor_run_lock().unwrap().lock().await;
+        for result in [
+            switch_database_on(&state, conn.id, "template1".into()).await,
+            set_connection_encoding_on(&state, conn.id, Some("LATIN1".into())).await,
+        ] {
+            assert!(
+                matches!(result, Err(AppError::InvalidInput(message)) if message.contains("still running"))
+            );
+        }
+        drop(running);
+
+        let switched = switch_database_on(&state, conn.id, "template1".into())
+            .await
+            .unwrap();
+        assert_eq!(switched.current_database.as_deref(), Some("template1"));
+        state.close_all_sessions().await;
+    }
+
+    #[tokio::test]
+    async fn mysql_session_changes_preserve_an_implicit_editor_transaction() {
+        use crate::commands::conn_extras::set_connection_encoding_on;
+        use crate::commands::connections::switch_database_on;
+        use crate::drivers::{ConnectTarget, connect};
+
+        let Ok(port) = std::env::var("TABLER_QA_MYSQL_EDITOR_PORT") else {
+            println!("skipped: TABLER_QA_MYSQL_EDITOR_PORT unset");
+            return;
+        };
+        let mut profile = postgres_query_profile(port.parse().unwrap(), "mysql");
+        profile.driver = Driver::Mysql;
+        profile.user = Some("root".into());
+        let session = connect(ConnectTarget {
+            profile: &profile,
+            password: None,
+            host_override: None,
+        })
+        .await
+        .unwrap();
+        let state = query_state();
+        let conn = query_connection(&state, profile, session).await;
+        let run = |sql: &str| {
+            run_sql_on(
+                &state,
+                conn.id,
+                Uuid::new_v4().to_string(),
+                sql.into(),
+                None,
+                Channel::new(|_| Ok(())),
+            )
+        };
+
+        let begun = run("CREATE TEMPORARY TABLE tabler_qa_preserved_tx (id int) ENGINE=InnoDB; SET autocommit = 0; INSERT INTO tabler_qa_preserved_tx VALUES (1);").await.unwrap();
+        assert!(
+            begun.iter().all(|statement| statement.error.is_none()),
+            "{begun:?}"
+        );
+        for result in [
+            switch_database_on(&state, conn.id, "sys".into()).await,
+            set_connection_encoding_on(&state, conn.id, Some("latin1".into())).await,
+        ] {
+            assert!(
+                matches!(result, Err(AppError::InvalidInput(message)) if message.contains("open transaction"))
+            );
+        }
+        assert_eq!(conn.info().await.current_database.as_deref(), Some("mysql"));
+        let finished = run("ROLLBACK; SET autocommit = 1;").await.unwrap();
+        assert!(finished.iter().all(|statement| statement.error.is_none()));
+        let switched = switch_database_on(&state, conn.id, "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(switched.current_database.as_deref(), Some("sys"));
+        state.close_all_sessions().await;
+    }
+
+    #[tokio::test]
+    async fn stale_query_target_never_runs_sql_or_logs_the_replaced_database() {
+        let state = query_state();
+        let previous = Arc::new(Recorder::new(Dialect::Postgres, Some(false)));
+        let active = Arc::new(Recorder::new(Dialect::Postgres, Some(false)));
+        let conn = query_connection(
+            &state,
+            postgres_query_profile(5432, "app"),
+            previous.clone(),
+        )
+        .await;
+        conn.replace_session(
+            Session::Sql(active.clone()),
+            crate::drivers::ServerInfo {
+                current_database: Some("shop".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        let old = DatabaseTarget {
+            database: Some("app".into()),
+        };
+        let new = DatabaseTarget {
+            database: Some("shop".into()),
+        };
+        let id = Uuid::new_v4().to_string();
+        let write = "DELETE FROM example";
+        let run = run_sql_for_database(
+            &state,
+            conn.id,
+            id.clone(),
+            write.into(),
+            None,
+            Channel::new(|_| panic!("a refused run emitted a statement event")),
+            Some(&old),
+        )
+        .await;
+        let explain = explain_on(
+            &state,
+            conn.id,
+            write.into(),
+            ExplainMode::Analyze,
+            Some(id.clone()),
+            None,
+            Some("sales".into()),
+            Some(&old),
+        )
+        .await;
+        for error in [run.unwrap_err(), explain.unwrap_err()] {
+            assert_eq!(error.code(), "INVALID_INPUT");
+            assert!(error.to_string().contains("database changed"));
+        }
+        assert!(active.log().is_empty());
+        assert!(previous.log().is_empty());
+        let history = || state.appdb.list_history(&HistoryFilter::default()).unwrap();
+        assert!(history().is_empty());
+
+        let done = run_sql_for_database(
+            &state,
+            conn.id,
+            id.clone(),
+            "SELECT 1".into(),
+            None,
+            Channel::new(|_| Ok(())),
+            Some(&new),
+        )
+        .await
+        .unwrap();
+        assert!(done[0].error.is_none());
+        explain_on(
+            &state,
+            conn.id,
+            "SELECT 1".into(),
+            ExplainMode::Plan,
+            Some(id),
+            None,
+            None,
+            Some(&new),
+        )
+        .await
+        .unwrap();
+        let rows = history();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row.database.as_deref() == Some("shop"))
+        );
+        assert!(rows.iter().any(|row| row.source == "editor"));
+        assert!(rows.iter().any(|row| row.source == "explain"));
+    }
+
+    #[tokio::test]
+    async fn query_keeps_its_workspace_target_after_cassandra_changes_keyspace() {
+        let state = query_state();
+        let session = Arc::new(Recorder {
+            driver: Driver::Cassandra,
+            dialect: SqlDialect::Cql,
+            // Cassandra's USE changes the wire session keyspace without rebinding the workspace.
+            database: Some("archive"),
+            ..Recorder::new(Dialect::Postgres, None)
+        });
+        let mut profile = postgres_query_profile(5432, "app");
+        profile.driver = Driver::Cassandra;
+        let conn = query_connection(&state, profile, session.clone()).await;
+        let target = DatabaseTarget {
+            database: Some("app".into()),
+        };
+        for sql in ["SELECT * FROM marks", "USE app"] {
+            let results = run_sql_for_database(
+                &state,
+                conn.id,
+                Uuid::new_v4().to_string(),
+                sql.into(),
+                None,
+                Channel::new(|_| Ok(())),
+                Some(&target),
+            )
+            .await
+            .unwrap();
+            assert!(results[0].error.is_none());
+        }
+        assert_eq!(session.log(), ["SELECT * FROM marks", "USE app"]);
+    }
+
+    #[tokio::test]
+    async fn editor_runs_share_the_session_while_replacement_waits_for_them_to_finish() {
+        let state = query_state();
+        let session = Arc::new(Recorder::new(Dialect::Postgres, Some(false)));
+        let conn = query_connection(&state, postgres_query_profile(5432, "app"), session).await;
+        let _first_run = conn.hold_editor_session().unwrap();
+        let _second_run = conn.hold_editor_session().unwrap();
+        assert!(matches!(
+            state.lock_session_change(&conn).await,
+            Err(AppError::InvalidInput(message)) if message.contains("still running")
+        ));
+        let target = DatabaseTarget {
+            database: Some("app".into()),
+        };
+        let (_, database) = query_session(&conn, Some(&target), &CancelSlot::default())
+            .await
+            .unwrap();
+        assert_eq!(database.as_deref(), Some("app"));
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_waiting_for_the_query_session_before_any_sql() {
+        let state = query_state();
+        let session = Arc::new(Recorder::new(Dialect::Postgres, Some(false)));
+        let conn =
+            query_connection(&state, postgres_query_profile(5432, "app"), session.clone()).await;
+        let _switch_in_progress = conn.session.write().await;
+        let id = Uuid::new_v4().to_string();
+        let target = DatabaseTarget {
+            database: Some("app".into()),
+        };
+        let run = run_sql_for_database(
+            &state,
+            conn.id,
+            id.clone(),
+            "SELECT 1".into(),
+            None,
+            Channel::new(|_| panic!("a cancelled preflight emitted an event")),
+            Some(&target),
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            result = &mut run => panic!("expected to wait for the session, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(session.log().is_empty());
+        cancel_query_on(&state, conn.id, id, false).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert!(session.log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn postgres_query_target_stays_on_its_scratch_database() {
+        use crate::drivers::{ConnectTarget, connect};
+        use crate::types::admin::AdminDdl;
+
+        let Ok(port) = std::env::var("TABLER_QA_PG_QUERY_TARGET_PORT") else {
+            println!("skipped: TABLER_QA_PG_QUERY_TARGET_PORT unset");
+            return;
+        };
+        let port = port.parse::<u16>().unwrap();
+        let open = |profile: ConnectionProfile| async move {
+            connect(ConnectTarget {
+                profile: &profile,
+                password: None,
+                host_override: None,
+            })
+            .await
+            .unwrap()
+        };
+        let maintenance = open(postgres_query_profile(port, "postgres")).await;
+        let suffix = Uuid::new_v4().simple().to_string();
+        let source_db = format!("tabler_query_a_{suffix}");
+        let other_db = format!("tabler_query_b_{suffix}");
+        for name in [&source_db, &other_db] {
+            let op = AdminDdl::CreateDatabase {
+                name: name.clone(),
+                encoding: None,
+                collation: None,
+                template: None,
+            };
+            let result = crate::admin::apply_ddl(maintenance.as_ref(), &op)
+                .await
+                .unwrap();
+            assert!(result.error.is_none(), "{result:?}");
+        }
+
+        let state = query_state();
+        let profile = postgres_query_profile(port, &source_db);
+        let source = open(profile.clone()).await;
+        source
+            .execute("CREATE TABLE marks (id integer)", &[])
+            .await
+            .unwrap();
+        source
+            .execute("INSERT INTO marks VALUES (1)", &[])
+            .await
+            .unwrap();
+        let conn = query_connection(&state, profile, source).await;
+        let source_target = DatabaseTarget {
+            database: Some(source_db.clone()),
+        };
+        let other_target = DatabaseTarget {
+            database: Some(other_db.clone()),
+        };
+        let run = |sql: &str, target| {
+            run_sql_for_database(
+                &state,
+                conn.id,
+                Uuid::new_v4().to_string(),
+                sql.into(),
+                None,
+                Channel::new(|_| Ok(())),
+                Some(target),
+            )
+        };
+        let analyze = |target| {
+            explain_on(
+                &state,
+                conn.id,
+                "DELETE FROM marks".into(),
+                ExplainMode::Analyze,
+                None,
+                None,
+                None,
+                Some(target),
+            )
+        };
+        assert!(
+            run("SELECT id FROM marks", &source_target).await.unwrap()[0]
+                .error
+                .is_none()
+        );
+
+        let switched =
+            crate::commands::connections::switch_database_on(&state, conn.id, other_db.clone())
+                .await
+                .unwrap();
+        assert_eq!(
+            switched.current_database.as_deref(),
+            Some(other_db.as_str())
+        );
+        let other = conn.session().await.unwrap();
+        other
+            .execute("CREATE TABLE marks (id integer)", &[])
+            .await
+            .unwrap();
+        other
+            .execute("INSERT INTO marks VALUES (2)", &[])
+            .await
+            .unwrap();
+        for error in [
+            run("DELETE FROM marks", &source_target).await.unwrap_err(),
+            analyze(&source_target).await.unwrap_err(),
+        ] {
+            assert!(matches!(error, AppError::InvalidInput(_)));
+            assert!(error.to_string().contains("database changed"));
+        }
+        assert!(
+            run("INSERT INTO marks VALUES (3)", &other_target)
+                .await
+                .unwrap()[0]
+                .error
+                .is_none()
+        );
+        analyze(&other_target).await.unwrap();
+        let rows = other
+            .query("SELECT id FROM marks ORDER BY id", &[])
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(rows, vec![vec![Value::Int(2)], vec![Value::Int(3)]]);
+        let history = state.appdb.list_history(&HistoryFilter::default()).unwrap();
+        assert_eq!(history.len(), 3);
+        assert!(history.iter().any(|row| row.sql == "SELECT id FROM marks"
+            && row.database.as_deref() == Some(source_db.as_str())));
+        assert!(
+            history
+                .iter()
+                .filter(|row| row.database.as_deref() == Some(other_db.as_str()) && row.success)
+                .count()
+                == 2
+        );
+
+        other.close().await;
+        for name in [source_db, other_db] {
+            let result =
+                crate::admin::apply_ddl(maintenance.as_ref(), &AdminDdl::DropDatabase { name })
+                    .await
+                    .unwrap();
+            assert!(result.error.is_none(), "{result:?}");
+        }
+        maintenance.close().await;
+    }
+
+    #[tokio::test]
+    async fn early_explain_cancel_is_consumed_only_by_the_matching_editor_run() {
+        let state = query_state();
+        let connection = Uuid::new_v4();
+        let id = Uuid::new_v4().to_string();
+        let explain = |connection_id, id| {
+            explain_on(
+                &state,
+                connection_id,
+                "SELECT 1".into(),
+                ExplainMode::Plan,
+                Some(id),
+                None,
+                None,
+                None,
+            )
+        };
+
+        cancel_query_on(&state, connection, id.clone(), false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            explain(connection, id.clone()).await,
+            Err(AppError::NotConnected)
+        ));
+
+        cancel_query_on(&state, connection, id.clone(), true)
+            .await
+            .unwrap();
+        let browse =
+            ActiveQuery::register(&state, connection, id.clone(), CancelSlot::default()).unwrap();
+        drop(browse);
+        assert!(matches!(
+            explain(Uuid::new_v4(), id.clone()).await,
+            Err(AppError::NotConnected)
+        ));
+        assert!(matches!(
+            explain(connection, id.clone()).await,
+            Err(AppError::Cancelled)
+        ));
+        assert!(matches!(
+            explain(connection, id).await,
+            Err(AppError::NotConnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn early_cancel_storage_expires_and_does_not_displace_existing_cancels() {
+        let state = query_state();
+        let connection = Uuid::new_v4();
+        let ids: Vec<String> = (0..=MAX_EARLY_CANCELS)
+            .map(|_| Uuid::new_v4().to_string())
+            .collect();
+        let expiry = Instant::now() + EARLY_CANCEL_TTL;
+        {
+            let mut active = state.active_queries.lock().unwrap();
+            active.early_cancels.extend(
+                ids[..MAX_EARLY_CANCELS]
+                    .iter()
+                    .map(|id| ((connection, id.clone()), expiry)),
+            );
+        }
+        cancel_query_on(&state, connection, ids[0].clone(), true)
+            .await
+            .unwrap();
+        let new_cancel =
+            cancel_query_on(&state, connection, ids[MAX_EARLY_CANCELS].clone(), true).await;
+        assert!(matches!(new_cancel, Err(AppError::InvalidInput(_))));
+        {
+            let mut active = state.active_queries.lock().unwrap();
+            let oldest = active
+                .early_cancels
+                .get_mut(&(connection, ids[0].clone()))
+                .unwrap();
+            assert_eq!(*oldest, expiry);
+            *oldest = Instant::now();
+        }
+        cancel_query_on(&state, connection, ids[MAX_EARLY_CANCELS].clone(), true)
+            .await
+            .unwrap();
+        assert!(
+            ActiveQuery::register_with_early_cancel(
+                &state,
+                connection,
+                ids[0].clone(),
+                CancelSlot::default()
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            ActiveQuery::register_with_early_cancel(
+                &state,
+                connection,
+                ids[MAX_EARLY_CANCELS].clone(),
+                CancelSlot::default()
+            ),
+            Err(AppError::Cancelled)
+        ));
+    }
 
     async fn sqlite_session() -> (LiteSession, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1603,6 +2560,12 @@ mod tests {
         autocommit: i64,
         /// MariaDB, whose `@@in_transaction` reports this.
         mariadb_in_tx: Option<i64>,
+        /// What `SHOW search_path` and `SELECT current_schema()` return.
+        search_path: &'static str,
+        current_schema: &'static str,
+        /// JSON returned by the replay probe, or nothing for an unavailable editor namespace.
+        replay_path: Option<&'static str>,
+        database: Option<&'static str>,
         log: std::sync::Mutex<Vec<String>>,
     }
 
@@ -1620,6 +2583,10 @@ mod tests {
                 cancel_during: None,
                 autocommit: 1,
                 mariadb_in_tx: None,
+                search_path: "\"$user\", public",
+                current_schema: "public",
+                replay_path: None,
+                database: None,
                 log: Default::default(),
             }
         }
@@ -1644,7 +2611,11 @@ mod tests {
                 .with(&Feature::ALL)
         }
         async fn server_info(&self) -> Result<crate::drivers::ServerInfo, AppError> {
-            Ok(Default::default())
+            self.log.lock().unwrap().push("server_info".into());
+            Ok(crate::drivers::ServerInfo {
+                current_database: self.database.map(str::to_owned),
+                ..Default::default()
+            })
         }
         async fn ping(&self) -> Result<(), AppError> {
             Ok(())
@@ -1696,6 +2667,23 @@ mod tests {
             if self.cancel_during.is_some_and(|f| sql.contains(f)) {
                 request_cancel(&cancel);
                 return Err(AppError::Cancelled);
+            }
+            let one_text = match sql {
+                "SHOW search_path" => Some(self.search_path),
+                "SELECT current_schema()" => Some(self.current_schema),
+                schema_path::RESOLVED_REPLAY_PATH => self.replay_path,
+                _ => None,
+            };
+            if let Some(text) = one_text {
+                sink.begin_set(vec![ResultColumn {
+                    name: "setting".into(),
+                    data_type: "text".into(),
+                    kind: crate::types::schema::ValueKind::Text,
+                    nullable: None,
+                    table: None,
+                    origin: None,
+                }]);
+                let _ = sink.rows(vec![vec![Value::Text(text.into())]]);
             }
             if let Some(vars) = sql.strip_prefix("SELECT @@") {
                 let row: Vec<Value> = vars
@@ -1750,6 +2738,202 @@ mod tests {
         fn is_mariadb(&self) -> bool {
             self.mariadb_in_tx.is_some()
         }
+    }
+
+    fn schema_options(schema: &str) -> RunOptions {
+        RunOptions {
+            schema: Some(schema.into()),
+            ..RunOptions::default()
+        }
+    }
+
+    /// The selected schema is the run's first search_path entry, and the session's own path is
+    /// back once the run is over.
+    #[tokio::test]
+    async fn a_postgres_run_resolves_names_in_the_selected_schema() {
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        let (results, _) = run(&session, "SELECT * FROM t", schema_options("sales")).await;
+        assert!(results[0].error.is_none());
+        assert_eq!(
+            session.log(),
+            [
+                "SELECT current_schema()",
+                "SHOW search_path",
+                "SET search_path TO \"sales\", \"$user\", public",
+                "SELECT * FROM t",
+                "SET search_path TO \"$user\", public",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_schema_name_is_quoted_and_the_path_restored_after_an_error() {
+        let mut session = Recorder::new(Dialect::Postgres, Some(false));
+        session.fail = Some("boom");
+        let (results, _) = run(
+            &session,
+            "SELECT boom",
+            schema_options("a\"; DROP TABLE t; --"),
+        )
+        .await;
+        assert!(results[0].error.is_some());
+        let log = session.log();
+        assert_eq!(
+            log[2],
+            "SET search_path TO \"a\"\"; DROP TABLE t; --\", \"$user\", public"
+        );
+        assert_eq!(log.last().unwrap(), "SET search_path TO \"$user\", public");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_postgres_path_is_captured_before_the_result_statement() {
+        for path in [Some(r#"["reporting","fallback"]"#), Some("[]"), None] {
+            let mut session = Recorder::new(Dialect::Postgres, Some(false));
+            session.replay_path = path;
+            let (_, events) = run(
+                &session,
+                "SET search_path TO reporting; SELECT * FROM events",
+                schema_options("sidebar"),
+            )
+            .await;
+            let expected = path.map_or(PostgresReplayPath::Unavailable, |json| {
+                PostgresReplayPath::Resolved(serde_json::from_str(json).unwrap())
+            });
+            assert!(events.iter().any(|e| matches!(e,
+                QueryEvent::Started { index: 1, postgres_replay_path: Some(path), .. } if *path == expected
+            )), "{events:?}");
+            assert_eq!(
+                session.log(),
+                [
+                    "SET search_path TO reporting",
+                    schema_path::RESOLVED_REPLAY_PATH,
+                    "SELECT * FROM events",
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_path_is_left_alone_when_nothing_needs_changing() {
+        // No schema selected.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        run(&session, "SELECT 1", RunOptions::default()).await;
+        assert_eq!(session.log(), ["SELECT 1"]);
+        // The selected schema is already where names resolve.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        run(&session, "SELECT 1", schema_options("public")).await;
+        assert_eq!(session.log(), ["SELECT current_schema()", "SELECT 1"]);
+        // The script sets the path itself.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        run(&session, "SET search_path = x", schema_options("sales")).await;
+        assert_eq!(session.log(), ["SET search_path = x"]);
+        // Another dialect has no such path.
+        let session = Recorder::new(Dialect::Mysql, Some(false));
+        run(&session, "SELECT 1", schema_options("sales")).await;
+        assert_eq!(session.log(), ["SELECT 1"]);
+    }
+
+    async fn explain_in(
+        session: &Recorder,
+        sql: &str,
+        mode: ExplainMode,
+        schema: Option<&str>,
+    ) -> Result<ExplainResult, AppError> {
+        explain_in_schema(session, sql, mode, &CancelSlot::default(), None, schema).await
+    }
+
+    /// Explain resolves names in the selected schema like a run, and puts the path back.
+    #[tokio::test]
+    async fn a_postgres_explain_resolves_names_in_the_selected_schema() {
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        explain_in(
+            &session,
+            "SELECT * FROM t",
+            ExplainMode::Plan,
+            Some("sales"),
+        )
+        .await
+        .unwrap();
+        let log = session.log();
+        assert_eq!(log.len(), 5, "{log:?}");
+        assert_eq!(log[0], "SELECT current_schema()");
+        assert_eq!(log[1], "SHOW search_path");
+        assert_eq!(log[2], "SET search_path TO \"sales\", \"$user\", public");
+        assert!(log[3].starts_with("EXPLAIN"), "{log:?}");
+        assert_eq!(log[4], "SET search_path TO \"$user\", public");
+    }
+
+    #[tokio::test]
+    async fn an_explain_restores_the_path_after_an_error() {
+        let mut session = Recorder::new(Dialect::Postgres, Some(false));
+        session.fail = Some("EXPLAIN");
+        let err = explain_in(
+            &session,
+            "SELECT * FROM t",
+            ExplainMode::Plan,
+            Some("sales"),
+        )
+        .await
+        .unwrap_err();
+        assert!(!matches!(err, AppError::Cancelled), "{err:?}");
+        let log = session.log();
+        assert_eq!(log[2], "SET search_path TO \"sales\", \"$user\", public");
+        assert_eq!(log.last().unwrap(), "SET search_path TO \"$user\", public");
+        // Cancelled while the EXPLAIN runs.
+        let mut session = Recorder::new(Dialect::Postgres, Some(false));
+        session.cancel_during = Some("EXPLAIN");
+        let err = explain_in(
+            &session,
+            "SELECT * FROM t",
+            ExplainMode::Plan,
+            Some("sales"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Cancelled), "{err:?}");
+        assert_eq!(
+            session.log().last().unwrap(),
+            "SET search_path TO \"$user\", public"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explain_leaves_the_path_alone_when_nothing_needs_changing() {
+        // No schema selected.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        explain_in(&session, "SELECT 1", ExplainMode::Plan, None)
+            .await
+            .unwrap();
+        assert_eq!(session.log().len(), 1);
+        // The selected schema is already where names resolve.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        explain_in(&session, "SELECT 1", ExplainMode::Plan, Some("public"))
+            .await
+            .unwrap();
+        let log = session.log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(log[0], "SELECT current_schema()");
+        // The statement sets the path itself.
+        let session = Recorder::new(Dialect::Postgres, Some(false));
+        let _ = explain_in(
+            &session,
+            "SELECT set_config('search_path', 'x', false)",
+            ExplainMode::Plan,
+            Some("sales"),
+        )
+        .await;
+        assert!(
+            session
+                .log()
+                .iter()
+                .all(|s| !s.contains("SHOW search_path"))
+        );
+        // Another dialect has no such path.
+        let session = Recorder::new(Dialect::Mysql, Some(false));
+        explain_in(&session, "SELECT 1", ExplainMode::Plan, Some("sales"))
+            .await
+            .unwrap();
+        assert_eq!(session.log().len(), 1);
     }
 
     const PG_ANALYZE: &str = "EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT TEXT) DELETE FROM t";
@@ -1826,8 +3010,7 @@ mod tests {
             ]
         );
 
-        // MariaDB: the server says whether a transaction is open (its `ANALYZE …` throws the
-        // session's own tracking off).
+        // MariaDB: the server says whether a transaction is open, even if tracking disagrees.
         let mut maria = Recorder::new(Dialect::Mysql, Some(false));
         maria.mariadb_in_tx = Some(1);
         explain_inner(&maria, "DELETE FROM t", ExplainMode::Analyze, &slot)
@@ -2128,6 +3311,53 @@ mod tests {
             .find(|t| t.sql.contains("with recursive"))
             .unwrap();
         assert!(cancelled.error.is_some(), "{trace:?}");
+    }
+
+    /// A table load stopped through its slot (what `cancel_query` fires for the load's query id)
+    /// fails with `Cancelled` — not a time out — also without any query time limit, and leaves
+    /// the connection usable.
+    #[tokio::test]
+    async fn query_limited_by_stops_a_load_through_its_slot() {
+        let (session, _dir) = sqlite_session().await;
+        let slot = CancelSlot::default();
+        let started = Instant::now();
+        let stop = {
+            let slot = slot.clone();
+            let session = &session;
+            async move {
+                while !slot.is_armed() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let handle = crate::drivers::request_cancel(&slot).expect("armed");
+                session.cancel(handle).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(
+            query_limited_by(&session, ENDLESS, &[], None, Some(&slot)),
+            stop
+        );
+        assert!(
+            matches!(result, Err(AppError::Cancelled)),
+            "stopped: {result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let rs = session.query("select 41 + 1", &[]).await.unwrap();
+        assert_eq!(rs.rows, vec![vec![Value::Int(42)]]);
+    }
+
+    /// A Stop that arrives before the statement starts (the load is still reading metadata) is not
+    /// lost: the statement does not run.
+    #[tokio::test]
+    async fn query_limited_by_honours_a_stop_that_came_first() {
+        let (session, _dir) = sqlite_session().await;
+        let slot = CancelSlot::default();
+        assert!(crate::drivers::request_cancel(&slot).is_none());
+        let started = Instant::now();
+        let err = query_limited_by(&session, ENDLESS, &[], None, Some(&slot))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Cancelled), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

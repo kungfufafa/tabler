@@ -46,6 +46,9 @@ pub struct NewHistoryEntry {
 #[ts(export)]
 pub struct HistoryFilter {
     pub profile_id: Option<Uuid>,
+    /// Limit to this database and entries without a recorded database. Empty means all databases.
+    #[ts(optional = nullable)]
+    pub database: Option<String>,
     /// Substring match on the SQL text (case-insensitive unless `match_case`).
     pub search: Option<String>,
     /// Defaults to 200, capped at 1000.

@@ -321,7 +321,7 @@ registerMock("assistant_tool_respond", ({ decision }) => {
   return true;
 });
 
-/** Agent CLIs of the mock: Claude Code installed and signed in, Codex missing. */
+/** Agent CLIs of the mock: Claude Code signed in, Codex missing, Copilot awaiting sign-in. */
 registerMock("assistant_agent_status", ({ provider }): AssistantAgentStatus => {
   const p = provider as AssistantProvider;
   if (p === "claudeCode") {
@@ -346,10 +346,45 @@ registerMock("assistant_agent_status", ({ provider }): AssistantAgentStatus => {
       models: ["default", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"],
     };
   }
+  if (p === "copilot") {
+    return {
+      provider: p,
+      installed: true,
+      path: "C:\\Users\\Developer\\AppData\\Roaming\\npm\\copilot.cmd",
+      version: "1.0.0 (GitHub Copilot CLI)",
+      loggedIn: false,
+      message: "Not signed in to GitHub Copilot",
+      models: [
+        "default",
+        "auto",
+        "claude-sonnet-5.5",
+        "claude-opus-5.5",
+        "claude-haiku-5.5",
+        "claude-haiku-4.5",
+        "gpt-5.4",
+        "gpt-5.3-codex",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6.2-astra",
+        "gpt-6-astra",
+        "gpt-6-luna",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+      ],
+    };
+  }
   return mockError("INVALID_INPUT", "Not an agent CLI provider");
 });
 
 registerMock("assistant_agent_login", ({ provider }): AssistantAgentLogin => {
+  if (provider === "copilot") {
+    return {
+      url: null,
+      message: "Complete sign-in in the browser, close the Copilot CLI window, then press Refresh.",
+    };
+  }
   if (provider !== "claudeCode" && provider !== "codex")
     mockError("INVALID_INPUT", "Not an agent CLI provider");
   return {
@@ -367,7 +402,8 @@ registerMock("assistant_key_status", () => ({
 
 registerMock("assistant_set_key", ({ provider, key }) => {
   const p = provider as AssistantProvider;
-  if (p === "ollama") mockError("INVALID_INPUT", "Ollama does not use an API key");
+  if (p !== "anthropic" && p !== "openai")
+    mockError("INVALID_INPUT", "This provider does not use an API key");
   const k = typeof key === "string" ? key.trim() : "";
   if (k) keys.set(p, k);
   else keys.delete(p);

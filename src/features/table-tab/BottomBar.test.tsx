@@ -1,8 +1,18 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { tableMetaFor } from "@/lib/ipc/mock/fixtures";
+import { usePrefsStore } from "@/stores/prefs";
 import { TableBottomBar, type TableBottomBarProps } from "./BottomBar";
+
+beforeAll(() => {
+  // jsdom lacks these; Radix Select needs them to open and scroll to the selected item.
+  Element.prototype.hasPointerCapture ??= () => false;
+  Element.prototype.releasePointerCapture ??= () => {};
+  Element.prototype.scrollIntoView ??= () => {};
+});
 
 const columns = tableMetaFor("postgres", "public", "users")!.columns;
 
@@ -28,22 +38,30 @@ function mount(props: Partial<TableBottomBarProps> = {}) {
     hidden: [],
     columnsOpen: false,
     onColumnsOpenChange: vi.fn(),
-    onToggleColumn: vi.fn(),
-    onShowAllColumns: vi.fn(),
+    onApplyColumns: vi.fn(),
+    onJumpToColumn: vi.fn(),
+    onSearchReplace: vi.fn(),
     onExport: vi.fn(),
     ...props,
   };
-  const view = render(
-    <TooltipProvider>
-      <TableBottomBar {...all} />
-    </TooltipProvider>,
-  );
-  const rerender = (next: Partial<TableBottomBarProps>) =>
-    view.rerender(
+  function Fixture({ next = {} }: { next?: Partial<TableBottomBarProps> }) {
+    const [columnsOpen, setColumnsOpen] = useState(all.columnsOpen);
+    return (
       <TooltipProvider>
-        <TableBottomBar {...all} {...next} />
-      </TooltipProvider>,
+        <TableBottomBar
+          {...all}
+          {...next}
+          columnsOpen={next.columnsOpen ?? columnsOpen}
+          onColumnsOpenChange={(open) => {
+            (next.onColumnsOpenChange ?? all.onColumnsOpenChange)(open);
+            setColumnsOpen(open);
+          }}
+        />
+      </TooltipProvider>
     );
+  }
+  const view = render(<Fixture />);
+  const rerender = (next: Partial<TableBottomBarProps>) => view.rerender(<Fixture next={next} />);
   return { ...all, rerender };
 }
 
@@ -90,6 +108,46 @@ describe("TableBottomBar", () => {
     rerender({ loading: true });
     expect(within(summary()).getByRole("status")).toHaveTextContent("Loading");
     expect(summary()).not.toHaveTextContent("4 ms");
+  });
+
+  it("translates paging controls and preserves the focused offset draft when the language changes", async () => {
+    const user = userEvent.setup();
+    const prefs = usePrefsStore.getState().prefs;
+    const changeLanguage = (uiLanguage: "id" | "fr") =>
+      act(() => usePrefsStore.setState({ prefs: { ...prefs, uiLanguage } }));
+    changeLanguage("id");
+    try {
+      const { onPageChange, onCountExact, rerender } = mount({
+        count: { count: 1000, exact: false },
+      });
+      expect(summary()).toHaveTextContent("1–200 dari ~1,000 baris");
+      await user.click(within(summary()).getByRole("button", { name: "~1,000" }));
+      expect(onCountExact).toHaveBeenCalledOnce();
+      rerender({ count: { count: 1000, exact: true } });
+
+      expect(screen.getByRole("button", { name: "Halaman berikutnya" })).toBeEnabled();
+      await user.click(screen.getByRole("button", { name: "Pengaturan halaman" }));
+      const panel = await screen.findByRole("dialog", { name: "Paginasi" });
+      expect(within(panel).getByText("Halaman 1 dari 5")).toBeInTheDocument();
+      expect(
+        within(panel).getByRole("button", { name: "Hitung baris secara tepat" }),
+      ).toBeDisabled();
+      const offset = within(panel).getByRole("spinbutton", { name: "Lewati baris" });
+      await user.click(offset);
+      fireEvent.change(offset, { target: { value: "300" } });
+
+      changeLanguage("fr");
+      expect(screen.getByRole("dialog", { name: "Pagination" })).toBe(panel);
+      expect(within(panel).getByText("Page 1 sur 5")).toBeInTheDocument();
+      expect(within(panel).getByRole("spinbutton", { name: "Décalage" })).toBe(offset);
+      expect(offset).toHaveFocus();
+      expect(offset).toHaveValue(300);
+      expect(summary()).toHaveTextContent("1–200 sur 1,000 lignes");
+      await user.click(within(panel).getByRole("button", { name: "Aller" }));
+      expect(onPageChange).toHaveBeenCalledExactlyOnceWith({ offset: 300, limit: 200 });
+    } finally {
+      act(() => usePrefsStore.setState({ prefs }));
+    }
   });
 
   it("says how many of the table's rows are selected instead of the range", () => {
@@ -166,51 +224,160 @@ describe("TableBottomBar", () => {
     expect(filters()).toHaveTextContent(/^Filters2$/);
   });
 
-  it("[Columns] lists the columns, shows how many are visible and shows them all", () => {
-    const { onToggleColumn, onShowAllColumns } = mount({ hidden: ["bio"], columnsOpen: true });
+  it("[Columns] matches the TablePlus menu and applies the visible column list", async () => {
+    const { onApplyColumns } = mount({ hidden: ["bio"], columnsOpen: true });
     // The open menu hides the rest of the page from assistive tech.
     expect(screen.getByRole("button", { name: "Columns", hidden: true })).toHaveTextContent(
       `${columns.length - 1}/${columns.length}`,
     );
-    const bio = screen.getByRole("menuitemcheckbox", { name: "bio" });
-    expect(bio).toHaveAttribute("aria-checked", "false");
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "email" }));
-    expect(onToggleColumn).toHaveBeenCalledWith("email", false);
-    fireEvent.click(screen.getByRole("button", { name: "Show All" }));
-    expect(onShowAllColumns).toHaveBeenCalledOnce();
-  });
-
-  it("[Columns] keeps the last visible column (its box cannot be unchecked)", () => {
-    const keep = columns[0]!.name;
-    const { onToggleColumn } = mount({
-      hidden: columns.slice(1).map((c) => c.name),
-      columnsOpen: true,
-    });
-    const last = screen.getByRole("menuitemcheckbox", { name: keep });
-    expect(last).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(last);
-    expect(onToggleColumn).not.toHaveBeenCalled();
-    // The hidden ones can still be checked again.
-    expect(screen.getByRole("menuitemcheckbox", { name: columns[1]!.name })).not.toHaveAttribute(
-      "aria-disabled",
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent?.trim())).toEqual([
+      "Columns to Show…",
+      expect.stringContaining("Jump to Column…"),
+      "Search and Replace Within Table…",
+    ]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Columns to Show…" }));
+    expect(await screen.findByLabelText("Selected columns")).toHaveTextContent(
+      columns
+        .filter((c) => c.name !== "bio")
+        .map((c) => c.name)
+        .join(""),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(onApplyColumns).toHaveBeenCalledWith(
+      columns.filter((c) => c.name !== "bio").map((c) => c.name),
     );
   });
 
-  it("[Columns] offers a search field for a wide table only", () => {
-    mount({ columns: columns.slice(0, 5), columnsOpen: true });
-    expect(screen.queryByRole("textbox", { name: "Search columns" })).toBeNull();
+  it("[Columns] Clear restores all columns", async () => {
+    const { onApplyColumns } = mount({
+      hidden: columns.slice(1).map((c) => c.name),
+      columnsOpen: true,
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Columns to Show…" }));
+    expect(await screen.findByLabelText("Selected columns")).toHaveTextContent(columns[0]!.name);
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(onApplyColumns).toHaveBeenCalledWith(columns.map((c) => c.name));
   });
 
-  it("[Columns] filters a wide table's columns by the search text", () => {
+  it.each(["first", "last"] as const)(
+    "[Columns] lets the keyboard keep removing columns after deleting the %s selected column",
+    async (from) => {
+      const user = userEvent.setup();
+      const { onApplyColumns } = mount({
+        columnsOpen: true,
+        hidden: columns.slice(2).map((column) => column.name),
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Columns to Show…" }));
+      const add = await screen.findByRole("combobox", { name: "Add a column" });
+      const first = screen.getByRole("button", { name: `Remove ${columns[0]!.name}` });
+      const last = screen.getByRole("button", { name: `Remove ${columns[1]!.name}` });
+      const [starting, remaining] = from === "first" ? [first, last] : [last, first];
+      expect(add).toHaveFocus();
+      await user.tab();
+      if (from === "last") await user.tab();
+      expect(starting).toHaveFocus();
+
+      await user.keyboard("{Enter}");
+      expect(starting).not.toBeInTheDocument();
+      expect(remaining).toHaveFocus();
+      expect(fireEvent.keyDown(remaining, { key: "Enter", repeat: true })).toBe(false);
+      expect(remaining).toBeInTheDocument();
+      expect(onApplyColumns).not.toHaveBeenCalled();
+
+      await user.keyboard("{Enter}");
+      expect(remaining).not.toBeInTheDocument();
+      expect(add).toHaveFocus();
+      expect(fireEvent.keyDown(add, { key: "Enter", repeat: true })).toBe(false);
+      expect(add).toHaveAttribute("aria-expanded", "false");
+      expect(onApplyColumns).not.toHaveBeenCalled();
+    },
+  );
+
+  it("[Columns] leaves focus alone when removing a different control", async () => {
+    mount({ columnsOpen: true, hidden: columns.slice(2).map((column) => column.name) });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Columns to Show…" }));
+    const add = await screen.findByRole("combobox", { name: "Add a column" });
+    const remove = screen.getByRole("button", { name: `Remove ${columns[0]!.name}` });
+    expect(add).toHaveFocus();
+    fireEvent.click(remove);
+    expect(remove).not.toBeInTheDocument();
+    expect(add).toHaveFocus();
+  });
+
+  it("[Columns] adds a column to the list", async () => {
     const wide = Array.from({ length: 20 }, (_, i) => ({ ...columns[0]!, name: `col_${i}` }));
     mount({ columns: wide, columnsOpen: true });
-    const search = screen.getByRole("textbox", { name: "Search columns" });
-    fireEvent.change(search, { target: { value: "COL_1" } });
-    const names = screen.getAllByRole("menuitemcheckbox").map((i) => i.textContent);
-    expect(names).toEqual(["col_1", ...Array.from({ length: 10 }, (_, i) => `col_1${i}`)]);
-    fireEvent.change(search, { target: { value: "nope" } });
-    expect(screen.queryAllByRole("menuitemcheckbox")).toEqual([]);
-    expect(screen.getByText("No matching columns")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Columns to Show…" }));
+    fireEvent.click(await screen.findByRole("combobox", { name: "Add a column" }));
+    fireEvent.click(await screen.findByRole("option", { name: "col_19" }));
+    expect(screen.getByLabelText("Selected columns")).toHaveTextContent("col_19");
+  });
+
+  it("[Columns] keeps focus on the outside control the user clicked", async () => {
+    const user = userEvent.setup();
+    mount({ leading: <input aria-label="Workspace search" /> });
+    const trigger = screen.getByRole("button", { name: "Columns" });
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Columns to Show…" }));
+    const add = await screen.findByRole("combobox", { name: "Add a column" });
+    expect(add).toHaveFocus();
+
+    const search = screen.getByRole("textbox", { name: "Workspace search" });
+    await user.click(search);
+    await waitFor(() => expect(add).not.toBeInTheDocument());
+    await user.keyboard("next");
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("next");
+
+    trigger.focus();
+    await user.keyboard("{Enter}");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Columns to Show…" }));
+    await screen.findByRole("combobox", { name: "Add a column" });
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("[Columns] waits for the menu exit before focusing the picker and restores on Escape", async () => {
+    const getStyle = window.getComputedStyle.bind(window);
+    const animation = vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
+      const style = getStyle(el, pseudo);
+      if (!(el instanceof HTMLElement) || el.dataset.slot !== "dropdown-menu-content") return style;
+      return new Proxy(style, {
+        get(target, prop) {
+          if (prop === "animationName") return el.dataset.state === "closed" ? "exit" : "enter";
+          const value: unknown = Reflect.get(target, prop);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    });
+    const stubEscape = !globalThis.CSS?.escape;
+    if (stubEscape) vi.stubGlobal("CSS", { ...globalThis.CSS, escape: (value: string) => value });
+    try {
+      mount();
+      const user = userEvent.setup();
+      const trigger = screen.getByRole("button", { name: "Columns" });
+      trigger.focus();
+      await user.keyboard("{Enter}");
+      const menu = await screen.findByRole("menu");
+      await user.keyboard("{Home}{Enter}");
+      expect(menu).toHaveAttribute("data-state", "closed");
+      expect(document.querySelector('[data-slot="popover-content"]')).toBeNull();
+      act(() => {
+        menu.dispatchEvent(Object.assign(new Event("animationend"), { animationName: "exit" }));
+      });
+
+      const add = await screen.findByRole("combobox", { name: "Add a column" });
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(add).toHaveFocus();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(trigger).toHaveFocus());
+      expect(screen.queryByRole("combobox", { name: "Add a column" })).toBeNull();
+    } finally {
+      animation.mockRestore();
+      if (stubEscape) vi.unstubAllGlobals();
+    }
   });
 
   it("shows why a read-only table cannot be edited, before any edit is tried", async () => {
@@ -222,6 +389,27 @@ describe("TableBottomBar", () => {
     });
     fireEvent.focus(label);
     expect(await screen.findByRole("tooltip")).toHaveTextContent("this is a view");
+  });
+
+  it("shows commit progress while mutations are temporarily paused", () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender } = mount({
+        canAddRow: false,
+        readOnlyReason: "Wait for the commit to finish",
+        committing: true,
+      });
+      expect(screen.queryByTestId("read-only")).toBeNull();
+      expect(screen.getByRole("status")).toHaveTextContent("Committing");
+      act(() => vi.advanceTimersByTime(450));
+      expect(screen.getByRole("status")).toHaveTextContent("Committing…");
+      expect(screen.getByRole("button", { name: "Add row" })).toBeDisabled();
+      rerender({ canAddRow: true, readOnlyReason: undefined, committing: false });
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(screen.getByRole("button", { name: "Add row" })).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("says Loading… in the summary only once a page load is slow", async () => {
@@ -237,13 +425,9 @@ describe("TableBottomBar", () => {
     }
   });
 
-  it("asks for the Columns menu to open (⌥⌘F opens it the same way)", () => {
+  it("asks for the Columns menu to open (⌥⌘F opens it the same way)", async () => {
     const { onColumnsOpenChange } = mount();
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Columns" }), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
+    await userEvent.setup().click(screen.getByRole("button", { name: "Columns" }));
     expect(onColumnsOpenChange).toHaveBeenCalledWith(true);
   });
 
@@ -280,5 +464,91 @@ describe("TableBottomBar", () => {
     fireEvent.change(offset, { target: { value: "12.7" } });
     fireEvent.submit(offset.closest("form")!);
     expect(onPageChange).toHaveBeenLastCalledWith({ offset: 12, limit: 200 });
+  });
+
+  it("keeps the row estimate but waits for an exact count to offer the last page", async () => {
+    const estimated = { count: 5000, exact: false };
+    const { onPageChange, onCountExact, rerender } = mount({
+      offset: 800,
+      pageRows: 3,
+      count: estimated,
+    });
+    const user = userEvent.setup();
+    const settings = screen.getByRole("button", { name: "Pagination settings" });
+    await user.click(settings);
+    let panel = within(await screen.findByRole("dialog", { name: "Pagination" }));
+    expect(panel.getByText("Page 5")).toBeInTheDocument();
+    expect(panel.getByText("~5,000 rows")).toBeInTheDocument();
+    expect(panel.getByRole("button", { name: "Last Page" })).toBeDisabled();
+    expect(onCountExact).not.toHaveBeenCalled();
+
+    fireEvent.change(panel.getByRole("spinbutton", { name: "Offset" }), {
+      target: { value: "400" },
+    });
+    await user.click(panel.getByRole("button", { name: "Go" }));
+    expect(onPageChange).toHaveBeenCalledExactlyOnceWith({ offset: 400, limit: 200 });
+    expect(onCountExact).not.toHaveBeenCalled();
+    rerender({ offset: 400, pageRows: 200 });
+    await user.click(settings);
+    panel = within(await screen.findByRole("dialog", { name: "Pagination" }));
+    await user.click(panel.getByRole("button", { name: "Count Rows Exactly" }));
+    expect(onCountExact).toHaveBeenCalledOnce();
+
+    rerender({ offset: 400, pageRows: 200, count: { count: 803, exact: true } });
+    await user.click(settings);
+    panel = within(await screen.findByRole("dialog", { name: "Pagination" }));
+    expect(panel.getByText("Page 3 of 5")).toBeInTheDocument();
+    expect(panel.getByText("803 rows")).toBeInTheDocument();
+    const last = panel.getByRole("button", { name: "Last Page" });
+    expect(last).toBeEnabled();
+    await user.click(last);
+    expect(onPageChange).toHaveBeenLastCalledWith({ offset: 800, limit: 200 });
+  });
+
+  it.each([
+    { button: "Last Page", offset: 0, expectedOffset: 900 },
+    { button: "First Page", offset: 400, expectedOffset: 0 },
+    { button: "First Page", offset: 0, expectedOffset: 0 },
+  ])("applies the draft limit with $button from offset $offset", async (scenario) => {
+    const { onPageChange } = mount({ offset: scenario.offset });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Pagination settings" }));
+    const pagination = await screen.findByRole("dialog", { name: "Pagination" });
+    const limit = within(pagination).getByRole("combobox", { name: "Limit" });
+    await user.click(limit);
+    await user.click(await screen.findByRole("option", { name: "100 rows" }));
+    expect(limit).toHaveTextContent("100 rows");
+    expect(onPageChange).not.toHaveBeenCalled();
+
+    const jump = within(pagination).getByRole("button", { name: scenario.button });
+    expect(jump).toBeEnabled();
+    await user.click(jump);
+    expect(onPageChange).toHaveBeenCalledExactlyOnceWith({
+      offset: scenario.expectedOffset,
+      limit: 100,
+    });
+  });
+
+  it("returns to the last page from a manually entered offset beyond the rows", async () => {
+    const { onPageChange, rerender } = mount();
+    const user = userEvent.setup();
+    const settings = screen.getByRole("button", { name: "Pagination settings" });
+    await user.click(settings);
+    let pagination = await screen.findByRole("dialog", { name: "Pagination" });
+    const offset = within(pagination).getByRole("spinbutton", { name: "Offset" });
+    await user.clear(offset);
+    await user.type(offset, "1400");
+    await user.click(within(pagination).getByRole("button", { name: "Go" }));
+    expect(onPageChange).toHaveBeenCalledExactlyOnceWith({ offset: 1400, limit: 200 });
+    rerender({ offset: 1400, pageRows: 0 });
+
+    await user.click(settings);
+    pagination = await screen.findByRole("dialog", { name: "Pagination" });
+    expect(within(pagination).getByText("Page 8")).toBeInTheDocument();
+    const last = within(pagination).getByRole("button", { name: "Last Page" });
+    expect(last).toBeEnabled();
+    await user.click(last);
+    expect(onPageChange).toHaveBeenCalledTimes(2);
+    expect(onPageChange).toHaveBeenLastCalledWith({ offset: 800, limit: 200 });
   });
 });

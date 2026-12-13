@@ -709,7 +709,10 @@ fn csv_request(
             quote: "\"".into(),
             encoding: Some(TextEncoding::Utf8),
             header: true,
+            include_blank_lines: None,
         },
+        expected_header: None,
+        source_revision: None,
         target: ImportTarget::Existing {
             table: table.clone(),
         },
@@ -1091,6 +1094,7 @@ async fn dump_over_ssh(env: &str) {
     let req = SqlImportRequest {
         import_id: format!("verify-dump-{}", Uuid::new_v4().simple()),
         path: path.to_string_lossy().into_owned(),
+        source_revision: None,
         stop_on_error: true,
     };
 

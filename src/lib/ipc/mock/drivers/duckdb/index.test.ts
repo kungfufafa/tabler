@@ -292,6 +292,36 @@ describe("the mock driver", () => {
     expect(recent.rows.map((r) => r[0])).toEqual([int(1000), int(1002)]);
   });
 
+  it("rejects changed approved SQL before a row edit", async () => {
+    const connectionId = (await sample()).connectionId;
+    const before = await page(connectionId);
+    const req = {
+      table: orders,
+      returning: true,
+      changes: [
+        { op: "update", rowId: "r1", key: id(1001), changes: { status: { t: "text", v: "paid" } } },
+      ],
+    };
+    const previous = await mockInvoke<string[]>("preview_changes", {
+      connectionId,
+      req: { ...req, returning: false },
+    });
+    const latest = await mockInvoke<string[]>("preview_changes", { connectionId, req });
+    expect(latest).not.toEqual(previous);
+    await expect(
+      mockInvoke("apply_changes", { connectionId, req, expectedSql: previous }),
+    ).rejects.toMatchObject({ code: "WORKSPACE_PLAN_CHANGED" });
+    expect((await page(connectionId)).rows).toEqual(before.rows);
+
+    const applied = await mockInvoke<ApplyResult>("apply_changes", {
+      connectionId,
+      req,
+      expectedSql: latest,
+    });
+    expect(applied).toMatchObject({ success: true, sql: latest });
+    expect(applied.results[0]?.returned?.status).toEqual({ t: "text", v: "paid" });
+  });
+
   it("commits staged changes in one transaction that a failing change rolls back", async () => {
     const c = (await sample()).connectionId;
     const req = {

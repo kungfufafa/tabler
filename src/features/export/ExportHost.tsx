@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { toast, type Action } from "sonner";
 import { useAction } from "@/features/palette/actions";
 import { useLockStore } from "@/features/lock/store";
 import { useConnectionsStore } from "@/stores/connections";
@@ -11,6 +12,7 @@ import {
   cancelExport,
   exportProgressToast,
   openExportTablesForActiveTab,
+  releaseExportTarget,
   reopenExport,
   useExportStore,
 } from "./store";
@@ -22,7 +24,14 @@ const EXPORT_HOST = "export-dialog";
 const EXPORT_PROGRESS_TOAST = "export-progress";
 
 const openFromShortcut = () => void openExportTablesForActiveTab();
-const cancelAction = { label: "Cancel Export", onClick: () => void cancelExport() };
+const cancelAction: Action = {
+  label: "Cancel Export",
+  onClick: (event) => {
+    // The action is the only way to cancel a detached export. Keep it through IPC failures.
+    event.preventDefault();
+    void cancelExport();
+  },
+};
 
 /**
  * Mounts the export dialog and the global `export.open` (⌘⇧E, File ▸ Export…) handler, which opens
@@ -48,8 +57,23 @@ export function ExportHost() {
       job.sync(content && detached ? { ...content, action: cancelAction } : content);
     };
     sync();
-    const off = useExportStore.subscribe(sync);
+    const off = useExportStore.subscribe((state, previous) => {
+      if (
+        !previous.open &&
+        previous.tablesRecovery &&
+        previous.tablesRecovery !== state.tablesRecovery
+      )
+        toast.dismiss(previous.tablesRecovery.id);
+      sync();
+    });
     const offConnections = useConnectionsStore.subscribe((s, previous) => {
+      const state = useExportStore.getState();
+      if (
+        !state.open &&
+        state.tablesRecovery &&
+        (s.byId !== previous.byId || s.disconnecting !== previous.disconnecting)
+      )
+        releaseExportTarget();
       if (s.disconnecting !== previous.disconnecting) sync();
     });
     return () => {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { ipc, type DdlOp, type TableRef } from "@/lib/ipc";
+import { OBJECT_PLAN_CHANGED } from "@/lib/ipc/ddlPlan";
 import { resetMockDdl } from "@/lib/ipc/mock/ddl";
 
 async function connect(profileId: string): Promise<string> {
@@ -9,6 +10,57 @@ async function connect(profileId: string): Promise<string> {
 const PG_USERS: TableRef = { schema: "public", name: "users" };
 
 afterEach(() => resetMockDdl());
+
+it("requires the captured database for table DDL preview and apply", async () => {
+  const opening = await ipc.connections.connect("p-local-pg");
+  const id = opening.connectionId;
+  const table = { schema: "public", name: "qa_target_widgets" };
+  const ops: DdlOp[] = [{ op: "dropTable", table, ifExists: true, cascade: false }];
+  try {
+    const original = { database: opening.currentDatabase };
+    await expect(ipc.ddl.preview(id, table, ops, original)).resolves.toMatchObject({
+      statements: [expect.stringContaining("qa_target_widgets")],
+    });
+    const next = await ipc.connections.switchDatabase(id, "qa_other_database");
+    expect(next.currentDatabase).not.toBe(original.database);
+    for (const run of [ipc.ddl.preview, ipc.ddl.apply]) {
+      await expect(run(id, table, ops, original)).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+        message: expect.stringContaining("The database changed"),
+      });
+    }
+    await expect(
+      ipc.ddl.apply(id, table, ops, { database: next.currentDatabase }),
+    ).resolves.toMatchObject({
+      error: null,
+    });
+  } finally {
+    await ipc.connections.disconnect(id);
+  }
+});
+
+it("refuses a changed table DDL plan before mutating the catalog", async () => {
+  const { connectionId, currentDatabase } = await ipc.connections.connect("p-local-pg");
+  const target = { database: currentDatabase };
+  const table = { schema: "public", name: "tags" };
+  const ops: DdlOp[] = [{ op: "renameTable", table, newName: "reviewed_tags" }];
+  const names = async () =>
+    (await ipc.schema.tables(connectionId, table.schema)).map((t) => t.name);
+  try {
+    const plan = await ipc.ddl.preview(connectionId, table, ops, target);
+    const oldPlan = { ...plan, warnings: [...plan.warnings, "A previously displayed warning"] };
+    await expect(ipc.ddl.apply(connectionId, table, ops, target, oldPlan)).rejects.toMatchObject(
+      OBJECT_PLAN_CHANGED,
+    );
+    expect(await names()).toContain("tags");
+    expect(await names()).not.toContain("reviewed_tags");
+
+    expect((await ipc.ddl.apply(connectionId, table, ops, target, plan)).error).toBeNull();
+    expect(await names()).toContain("reviewed_tags");
+  } finally {
+    await ipc.connections.disconnect(connectionId);
+  }
+});
 
 describe("mock preview_ddl", () => {
   it("PostgreSQL: the clauses of one table share a transactional ALTER", async () => {

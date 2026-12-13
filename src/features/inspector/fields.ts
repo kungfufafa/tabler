@@ -6,6 +6,15 @@ import type { Value, ValueKind } from "@/lib/ipc";
 import { editText, inspectText, type ParseResult } from "@/lib/values";
 import { getPrefs } from "@/stores/prefs";
 
+/** Places the caret back in a Details field that could not be staged. */
+export function focusDetailsField(field: Element | null | undefined): boolean {
+  const editor = field?.querySelector<HTMLElement>(
+    'input[data-scope="grid-edit"], .cm-content[contenteditable="true"]',
+  );
+  editor?.focus();
+  return !!editor;
+}
+
 /** What "Copy" puts on the clipboard: the raw text (JSON verbatim), or a blob's base64. */
 export function copyText(v: Value): string {
   return v.t === "bytes" ? v.v.base64 : inspectText(v);

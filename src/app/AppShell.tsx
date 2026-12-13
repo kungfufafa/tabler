@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { QuietLoading } from "@/components/QuietLoading";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
 import { AdminHost } from "@/features/admin/AdminHost";
 import { AppearanceHost } from "@/features/appearance";
@@ -13,6 +14,7 @@ import { Launcher } from "@/features/connections/Launcher";
 import { SshPromptHost } from "@/features/connections/SshPrompt";
 import { ConsolePanel } from "@/features/console/ConsolePanel";
 import { GeometryDecoderSync } from "@/features/datagrid/geometry/DecoderSync";
+import { QuickLookWindowHost } from "@/features/datagrid/quicklook/QuickLookWindowHost";
 import { DeepLinkHost } from "@/features/deeplink/DeepLinkHost";
 import { DiagramHost } from "@/features/diagram/DiagramHost";
 import { ExportHost } from "@/features/export";
@@ -20,8 +22,10 @@ import { ImportHost } from "@/features/import";
 import { InspectorPanel } from "@/features/inspector/InspectorPanel";
 import { NotifyHost } from "@/features/notify/NotifyHost";
 import { LockHost } from "@/features/lock/LockHost";
+import { LanguageHost } from "@/features/settings/LanguageHost";
 import { LocationsHost } from "@/features/locations/LocationsHost";
 import { MetricsHost } from "@/features/metrics/MetricsHost";
+import { McpActivityHost } from "@/features/mcp/McpActivityHost";
 import { ObjectsHost } from "@/features/objects/ObjectsHost";
 import { CommandPalette } from "@/features/palette/CommandPalette";
 import { PluginsHost } from "@/features/plugins/PluginsHost";
@@ -37,16 +41,18 @@ import { TabStrip } from "@/features/tabs/TabStrip";
 import { UnsavedChangesDialog } from "@/features/tabs/UnsavedChangesDialog";
 import { UpdaterHost } from "@/features/updater/UpdaterHost";
 import { WindowHost } from "@/features/tabs/WindowHost";
+import { WorkspaceCheckpointDialog } from "@/features/tabs/WorkspaceCheckpointDialog";
 import { WorkspaceGroups } from "@/features/tabs/WorkspaceGroups";
 import { useActiveSplit, useWorkspaceHasTabs } from "@/features/tabs/workspaces";
 import { WorkspaceSwitcherHost } from "@/features/tabs/WorkspaceSwitcher";
 import { useUnsavedGuard } from "@/hooks/useUnsavedGuard";
 import { useKeymapVersion } from "@/lib/keys/keymap";
 import { applyAccent, type AccentPreset } from "@/lib/theme";
-import { useActiveConnection } from "@/stores/connections";
+import { useActiveConnection, useConnectionsStore } from "@/stores/connections";
 import { useUiStore } from "@/stores/ui";
-import { useIsWelcomeWindow } from "@/stores/windowShape";
+import { useIsWelcomeWindow, useWindowShape } from "@/stores/windowShape";
 import { ConnectionBanner } from "./ConnectionBanner";
+import { ownTitleBar } from "./titleBar";
 import { Toolbar } from "./Toolbar";
 import { WindowShapeHost } from "./WindowShapeHost";
 import { WindowTitleHost } from "./WindowTitleHost";
@@ -107,22 +113,41 @@ function Workspace() {
   const inspectorOpen = useUiStore((s) => s.inspectorOpen);
   const consoleOpen = useUiStore((s) => s.consoleOpen);
   const split = useActiveSplit();
+  const switching = useActiveConnection()?.switchingDatabase === true;
+  const disconnecting = useConnectionsStore(
+    (s) => s.activeId !== null && s.disconnecting.includes(s.activeId),
+  );
+  const status = disconnecting ? "Disconnecting…" : switching ? "Switching database…" : null;
   return (
-    <ResizablePanelGroup orientation="horizontal" className="min-h-0 min-w-0 flex-1">
-      {sidebarOpen && (
-        <>
-          <WorkspaceSidebar />
-          <ResizableHandle className="bg-pane-divider" />
-        </>
+    <div className="relative flex min-h-0 min-w-0 flex-1">
+      <ResizablePanelGroup
+        orientation="horizontal"
+        className="min-h-0 min-w-0 flex-1"
+        inert={status !== null}
+      >
+        {sidebarOpen && (
+          <>
+            <WorkspaceSidebar />
+            <ResizableHandle className="bg-pane-divider" />
+          </>
+        )}
+        <WorkspaceMain split={split} consoleOpen={consoleOpen} />
+        {inspectorOpen && (
+          <>
+            <ResizableHandle className="bg-pane-divider" />
+            <WorkspaceInspector />
+          </>
+        )}
+      </ResizablePanelGroup>
+      {status && (
+        <div
+          role="status"
+          className="bg-background/85 text-muted-foreground absolute inset-0 z-10 grid place-items-center text-sm"
+        >
+          {status}
+        </div>
       )}
-      <WorkspaceMain split={split} consoleOpen={consoleOpen} />
-      {inspectorOpen && (
-        <>
-          <ResizableHandle className="bg-pane-divider" />
-          <WorkspaceInspector />
-        </>
-      )}
-    </ResizablePanelGroup>
+    </div>
   );
 }
 
@@ -132,9 +157,10 @@ export function AppShell() {
   // macOS: a window with nothing open is the Welcome window (small, its own toolbar). It keeps
   // that layout until it has the workspace window's size (`WindowShapeHost`).
   const welcome = useIsWelcomeWindow();
+  const preparingMove = useWindowShape((s) => s.preparingTabMove);
   const showLauncher = view === "launcher" || !active || welcome;
   // Window close / quit while tabs hold unsaved work (the dialog below asks).
-  useUnsavedGuard();
+  useUnsavedGuard(undefined, ownTitleBar);
   // A remapped shortcut re-renders the shell, so menus and tooltips show the new keys.
   useKeymapVersion();
   // Settings ▸ Connections ▸ Keep connection alive (ping every 30 s).
@@ -146,10 +172,12 @@ export function AppShell() {
 
   return (
     <div className="bg-background text-foreground flex h-screen w-screen flex-col overflow-hidden">
-      {!welcome && <Toolbar launcher={showLauncher} />}
+      {!welcome && <Toolbar launcher={showLauncher} windowOnly={preparingMove} />}
       <div className="flex min-h-0 flex-1">
-        {!welcome && <WorkspaceRail />}
-        {showLauncher ? (
+        {!welcome && !preparingMove && <WorkspaceRail />}
+        {preparingMove ? (
+          <QuietLoading aria-label="Moving tab" />
+        ) : showLauncher ? (
           <main className="min-w-0 flex-1">
             <Launcher />
           </main>
@@ -159,16 +187,20 @@ export function AppShell() {
       </div>
       {/* The one unsaved-changes confirmation for every close path (tabs, disconnect, window). */}
       <UnsavedChangesDialog />
+      <WorkspaceCheckpointDialog />
       <CommandPalette />
       <SettingsDialog />
+      <LanguageHost />
       {/* Settings ▸ Appearance: theme, fonts and colours, applied to the whole window. */}
       <AppearanceHost />
       {/* App-wide hosts: the export dialog (and its ⌘⇧E default) and the SSH host-key prompt. */}
       <ExportHost />
-      {/* File ▸ Import ▸ From CSV… / From SQL Dump…. */}
+      <QuickLookWindowHost />
+      {/* File ▸ Import ▸ From CSV… / From SQL dump…. */}
       <ImportHost />
       {/* File ▸ Backup… / Restore… (pg_dump, mysqldump…). */}
       <BackupHost />
+      <McpActivityHost />
       <NotifyHost />
       <HostKeyPromptHost />
       {/* SSH keyboard-interactive (2FA) questions during connects and tests. */}
@@ -187,14 +219,14 @@ export function AppShell() {
       <ObjectsHost />
       {/* Generate Diagram… (sidebar menus, the palette). */}
       <DiagramHost />
-      {/* Metrics Board (toolbar, View ▸ Metrics Board, the palette). */}
+      {/* Metrics Board (toolbar, Tools ▸ Metrics Board, the palette). */}
       <MetricsHost />
       {/* Safe-mode alerts and password prompts (guardExecution). */}
       <SafetyHost />
       {/* Startup, session restore / auto-save, and Show Workspaces (⇧⌘\). */}
       <SessionHost />
       <WorkspaceSwitcherHost />
-      {/* New Window (⌘N), Move Tab to New Window, Split Right (⇧⌘D); this window's connections. */}
+      {/* New Workspace (⌘N / Ctrl+N), Move Tab to New Window, Split Right (⇧⌘D). */}
       <WindowHost />
       {/* macOS and Windows: the Welcome window while nothing is open, the workspace window otherwise. */}
       <WindowShapeHost />
@@ -210,12 +242,12 @@ export function AppShell() {
       <RecentHost />
       {/* File ▸ New SQL Viewer (⇧⌘O): viewer tabs, and the standalone viewer with no connection. */}
       <SqlViewerHost />
-      {/* Plugins ▸ Manage Plugins… (⌘L), the plugins' commands, menus and dialogs. */}
+      {/* Tools ▸ Manage Plugins… (⌘L), the plugins' commands, menus and dialogs. */}
       <PluginsHost />
       {/* The palette's "Ask Assistant…" (right sidebar, Assistant tab). */}
       <AssistantHost />
       {/* Check for Updates… (the app menu), the quiet check at launch and the update dialog. */}
-      <UpdaterHost />
+      <UpdaterHost showLaunchNotice={!(ownTitleBar && showLauncher && !preparingMove)} />
     </div>
   );
 }

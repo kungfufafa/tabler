@@ -28,7 +28,7 @@ function TextField({
   onCommit: (raw: string) => void;
 }) {
   const [draft, setDraft] = useState(spec.text);
-  // A new common value (an edit staged, another selection) starts the box afresh.
+  // Changes staged for these columns can update the field's starting value.
   useEffect(() => setDraft(spec.text), [spec.text, spec.mixed]);
   const dirty = draft !== spec.text;
   const commit = () => {
@@ -106,6 +106,12 @@ export function ColumnsPane({ selection }: { selection: ColumnSelection }) {
   // Dropped columns are shown but not edited.
   const target = live.length > 0 ? live : rows;
   const canEdit = editable && live.length > 0;
+  // Different selections can show the same field values.
+  const draftScope = JSON.stringify([
+    selection.tabId,
+    selection.table,
+    live.map((row) => row.key).sort(),
+  ]);
   const text = (pick: (r: ColumnRow) => string | null) => {
     const v = commonValue(target, (r) => pick(r) ?? "");
     return { text: v === MIXED ? "" : v, mixed: v === MIXED };
@@ -125,7 +131,12 @@ export function ColumnsPane({ selection }: { selection: ColumnSelection }) {
   const textField = (s: FieldSpec) => (
     <label key={s.field} className={LABEL}>
       {s.label}
-      <TextField spec={s} readOnly={!canEdit} onCommit={(raw) => onEdit(s.field, raw)} />
+      <TextField
+        key={draftScope}
+        spec={s}
+        readOnly={!canEdit}
+        onCommit={(raw) => onEdit(s.field, raw)}
+      />
     </label>
   );
   const title =

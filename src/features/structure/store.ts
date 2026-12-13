@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { DdlOp, TableRef } from "@/lib/ipc";
+import { useTabsStore } from "@/stores/tabs";
 import { retargetOps } from "./model";
 
 /** Staged DDL of one structure tab: the op list plus the earlier lists for undo / redo. */
@@ -67,6 +68,7 @@ export function redoOps(slice: StagedSlice): StagedSlice {
 
 interface StructureState {
   byTab: Record<string, StagedSlice>;
+  reloadingAfterDiscard: ReadonlySet<string>;
   /** Replaces the staged ops of `tabId` with `update(current)`, remembering the old list. */
   stage: (tabId: string, update: (ops: DdlOp[]) => DdlOp[]) => void;
   undo: (tabId: string) => void;
@@ -82,6 +84,8 @@ interface StructureState {
   markPartial: (tabId: string, ran: number) => void;
   /** Records that an apply of `tabId` failed with nothing applied (see `reverted`). */
   markReverted: (tabId: string) => void;
+  /** Removes a previous rollback notice after an apply with an unconfirmed outcome. */
+  clearReverted: (tabId: string) => void;
   /** Points the staged ops (and undo history) of `tabIds` at the renamed table `to`. */
   retarget: (tabIds: readonly string[], from: TableRef, to: TableRef) => void;
   /** Forgets the slices of closed tabs. */
@@ -92,14 +96,21 @@ interface StructureState {
 
 export const useStructureStore = create<StructureState>()((set) => ({
   byTab: {},
+  reloadingAfterDiscard: new Set(),
   stage: (tabId, update) =>
     set((s) => {
+      if (
+        s.reloadingAfterDiscard.has(tabId) ||
+        useTabsStore.getState().transferring?.tab.id === tabId
+      )
+        return s;
       const slice = s.byTab[tabId] ?? EMPTY_SLICE;
       const next = pushOps(slice, update(slice.ops));
       return next === slice ? s : { byTab: { ...s.byTab, [tabId]: next } };
     }),
   undo: (tabId) =>
     set((s) => {
+      if (s.reloadingAfterDiscard.has(tabId)) return s;
       const slice = s.byTab[tabId];
       if (!slice) return s;
       const next = undoOps(slice);
@@ -107,6 +118,7 @@ export const useStructureStore = create<StructureState>()((set) => ({
     }),
   redo: (tabId) =>
     set((s) => {
+      if (s.reloadingAfterDiscard.has(tabId)) return s;
       const slice = s.byTab[tabId];
       if (!slice) return s;
       const next = redoOps(slice);
@@ -114,6 +126,7 @@ export const useStructureStore = create<StructureState>()((set) => ({
     }),
   replace: (tabId, ops) =>
     set((s) => {
+      if (s.reloadingAfterDiscard.has(tabId)) return s;
       const slice = s.byTab[tabId] ?? EMPTY_SLICE;
       if (slice.ops === ops) return s;
       if (ops.length === 0 && slice.past.length === 0) {
@@ -142,6 +155,13 @@ export const useStructureStore = create<StructureState>()((set) => ({
       const slice = s.byTab[tabId] ?? EMPTY_SLICE;
       if (slice.reverted) return s;
       return { byTab: { ...s.byTab, [tabId]: { ...slice, reverted: true } } };
+    }),
+  clearReverted: (tabId) =>
+    set((s) => {
+      const slice = s.byTab[tabId];
+      if (!slice?.reverted) return s;
+      const { reverted: _reverted, ...rest } = slice;
+      return { byTab: { ...s.byTab, [tabId]: rest } };
     }),
   retarget: (tabIds, from, to) =>
     set((s) => {
@@ -178,6 +198,19 @@ export const useStructureStore = create<StructureState>()((set) => ({
     }),
 }));
 
+/** Keeps one discard reload in flight per tab until its metadata settles. */
+export function beginDiscardRefresh(tabId: string): (() => void) | null {
+  const { reloadingAfterDiscard } = useStructureStore.getState();
+  if (reloadingAfterDiscard.has(tabId)) return null;
+  useStructureStore.setState({ reloadingAfterDiscard: new Set([...reloadingAfterDiscard, tabId]) });
+  return () =>
+    useStructureStore.setState((state) => {
+      const remaining = new Set(state.reloadingAfterDiscard);
+      remaining.delete(tabId);
+      return { reloadingAfterDiscard: remaining };
+    });
+}
+
 /** Staged ops of a tab (a stable empty array when nothing is staged). */
 export function useStagedOps(tabId: string): DdlOp[] {
   return useStructureStore((s) => s.byTab[tabId]?.ops ?? NO_OPS);
@@ -194,11 +227,15 @@ export function useRevertedApply(tabId: string): boolean {
 }
 
 export function useCanUndo(tabId: string): boolean {
-  return useStructureStore((s) => (s.byTab[tabId]?.past.length ?? 0) > 0);
+  return useStructureStore(
+    (s) => !s.reloadingAfterDiscard.has(tabId) && (s.byTab[tabId]?.past.length ?? 0) > 0,
+  );
 }
 
 export function useCanRedo(tabId: string): boolean {
-  return useStructureStore((s) => (s.byTab[tabId]?.future?.length ?? 0) > 0);
+  return useStructureStore(
+    (s) => !s.reloadingAfterDiscard.has(tabId) && (s.byTab[tabId]?.future?.length ?? 0) > 0,
+  );
 }
 
 export function stagedOps(tabId: string): DdlOp[] {

@@ -38,6 +38,10 @@ export const oid = (hex: string): Value => ({ t: "other", v: { ty: "objectId", t
 export const NULL: Value = { t: "null" };
 export const MISSING: Value = { t: "other", v: { ty: "missing", text: "" } };
 
+export function fieldValue(doc: Doc, name: string): Value {
+  return Object.hasOwn(doc, name) ? (doc[name] ?? MISSING) : MISSING;
+}
+
 /** A 24-digit ObjectId of `n` under a prefix of four hex digits. */
 export const oidOf = (prefix: string, n: number): string =>
   `${prefix}${n.toString(16).padStart(20, "0")}`;
@@ -68,6 +72,8 @@ export function typeLabel(v: Value): string {
     case "json":
       return v.v.trimStart().startsWith("[") ? "array" : "object";
     case "other":
+      if (v.v.ty === "numberInt") return "int";
+      if (v.v.ty === "numberLong") return "long";
       return v.v.ty;
     default:
       return v.t;

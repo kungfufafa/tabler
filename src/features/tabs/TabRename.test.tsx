@@ -71,12 +71,15 @@ describe("renaming tabs", () => {
     expect(title(q)).toBe("Query 1");
   });
 
-  it("renames any tab from the context menu, and lists Close All Tabs", async () => {
+  it("shows TablePlus's tab commands and renames from the context menu", async () => {
     const t = useTabsStore.getState().openTable("c1", users);
     renderStrip();
     fireEvent.contextMenu(screen.getByRole("tab", { name: /users/ }));
-    expect(screen.getByRole("menuitem", { name: /Close All Tabs/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Rename Tab…" }));
+    expect(screen.getByRole("menuitem", { name: /^New Tab/ })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Close all Tabs" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Duplicate Tab" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Keep Open" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename Tab" }));
     const input = await nameField();
     fireEvent.change(input, { target: { value: "People" } });
     fireEvent.keyDown(input, { key: "Enter" });

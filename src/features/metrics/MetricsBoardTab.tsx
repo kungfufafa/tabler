@@ -16,7 +16,7 @@ import {
   TextCursorInput,
   type LucideIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useShallow } from "zustand/react/shallow";
 import { Button } from "@/components/ui/button";
@@ -50,6 +50,8 @@ import {
 } from "./model";
 import { openMetricsBoard, pickBoardOpenPath, type MetricsParams } from "./open";
 import {
+  boardRuntime,
+  boardScopeKey,
   boardsFor,
   createBoard,
   deleteBoard,
@@ -60,6 +62,7 @@ import {
   updateObjects,
   useMetricsStore,
   type BoardDraft,
+  type BoardScope,
 } from "./store";
 import { useBoardRuntime } from "./useBoardRuntime";
 
@@ -84,26 +87,32 @@ function freeName(base: string, boards: readonly BoardDraft[]): string {
 /** The board on the right of the tab: its bar (Edit / Done, +, Refresh), canvas and inspector. */
 function BoardView({
   connectionId,
+  database,
   dialect,
   board,
   editing,
   setEditing,
 }: {
   connectionId: string;
+  database: string | null;
   dialect: Dialect;
   board: BoardDraft;
   editing: boolean;
   setEditing: (v: boolean) => void;
 }) {
-  const runtime = useBoardRuntime(connectionId, board.id, dialect);
+  const scope = useMemo<BoardScope>(
+    () => ({ boardId: board.id, connectionId, database }),
+    [board.id, connectionId, database],
+  );
+  const runtime = useBoardRuntime(scope, dialect);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const objects = board.objects;
   const selected = editing ? (objects.find((o) => o.id === selectedId) ?? null) : null;
   const anyRunning = useMetricsStore((s) =>
-    objects.some((o) => s.runs[`${board.id}:${o.id}`]?.status === "running"),
+    objects.some((o) => boardRuntime(s, scope).runs[o.id]?.status === "running"),
   );
 
-  // ⌘R / View ▸ Refresh: every object of the board.
+  // ⌘R / Connection ▸ Reload Current Tab: every object of the board.
   useAction("view.refresh", runtime.refreshAll);
 
   const add = (kind: ObjectKind) => {
@@ -193,7 +202,7 @@ function BoardView({
       </div>
       <div className="flex min-h-0 flex-1">
         <Canvas
-          boardId={board.id}
+          scope={scope}
           objects={objects}
           editing={editing}
           selectedId={selected?.id ?? null}
@@ -209,7 +218,7 @@ function BoardView({
         {selected && (
           <Inspector
             key={selected.id}
-            boardId={board.id}
+            scope={scope}
             object={selected}
             objects={objects}
             dialect={dialect}
@@ -333,8 +342,9 @@ export function MetricsBoardTab({ tab, params }: ToolTabProps<MetricsParams>) {
       />
       {shown ? (
         <BoardView
-          key={`${connectionId}:${shown.id}`}
+          key={boardScopeKey({ connectionId, database: info.currentDatabase, boardId: shown.id })}
           connectionId={connectionId}
+          database={info.currentDatabase}
           dialect={dialect}
           board={shown}
           editing={editing}

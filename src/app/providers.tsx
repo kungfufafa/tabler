@@ -2,8 +2,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { installCustomTagsSync } from "@/features/connections/tags";
 import { NotificationToaster } from "@/features/notify/NotificationToaster";
 import { useDefaultActions } from "@/features/palette/defaultActions";
+import { PrefsLoader } from "@/features/settings/PrefsLoader";
 import { useConnectionEvents } from "@/hooks/useConnectionEvents";
 import { useNativeMenu } from "@/hooks/useNativeMenu";
 import { useSuppressNativeContextMenu } from "@/hooks/useSuppressNativeContextMenu";
@@ -49,15 +51,24 @@ export function Providers({
     () =>
       new QueryClient({
         defaultOptions: {
-          queries: { staleTime: 30_000, retry: false, refetchOnWindowFocus: false },
-          mutations: { retry: false },
+          // Native IPC can reach local files and databases even when the WebView reports offline.
+          queries: {
+            networkMode: "always",
+            staleTime: 30_000,
+            retry: false,
+            refetchOnWindowFocus: false,
+            refetchOnReconnect: true,
+          },
+          mutations: { networkMode: "always", retry: false },
         },
       }),
   );
+  useEffect(() => installCustomTagsSync(), []);
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider delayDuration={400}>
         <KeyboardProvider>
+          <PrefsLoader />
           {aux ? <AuxEffects /> : <GlobalEffects />}
           {children}
           <NotificationToaster compact={aux} />

@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { actions } from "@/features/palette/actions";
@@ -179,14 +180,14 @@ describe("Sidebar", () => {
     expect(screen.queryByRole("button", { name: /^Tables/ })).toBeNull();
     // A row keeps its own menu.
     fireEvent.contextMenu(tableRow("users"));
-    expect(screen.getByRole("menuitem", { name: /Open in New Tab/ })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Open in new tab/ })).toBeInTheDocument();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     // The list's empty area: the hidden header's menu.
     fireEvent.contextMenu(container.querySelector('[data-slot="tree-list"]')!);
     expect(await screen.findByRole("menuitem", { name: "Item Overview" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: /Generate Diagram/ })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: /Open in New Tab/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /Open in new tab/ })).toBeNull();
   });
 
   it("offers the hidden Tables header's menu from the Sidebar options button too", async () => {
@@ -233,6 +234,39 @@ describe("Sidebar", () => {
     expect(radio("History")).toHaveAttribute("aria-checked", "true");
   });
 
+  it("switches panes with arrow keys and restores the item search", async () => {
+    const user = userEvent.setup();
+    renderSidebar();
+    await screen.findByRole("button", { name: /^Tables/ });
+    fireEvent.change(itemsSearch(), { target: { value: "users" } });
+
+    await user.tab();
+    expect(radio("Items")).toHaveFocus();
+    for (const pane of ["Queries", "History", "Items"]) {
+      await user.keyboard("{ArrowRight>}");
+      await waitFor(() => {
+        expect(radio(pane)).toHaveFocus();
+        expect(radio(pane)).toHaveAttribute("aria-checked", "true");
+      });
+      await user.keyboard("{/ArrowRight}");
+    }
+    expect(itemsSearch()).toHaveValue("users");
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Search options" })).toHaveFocus();
+  });
+
+  it("selects the focused pane even when the arrow key is released immediately", async () => {
+    renderSidebar();
+    const items = radio("Items");
+    act(() => {
+      items.focus();
+      fireEvent.keyDown(items, { key: "ArrowRight" });
+      fireEvent.keyUp(document.activeElement ?? items, { key: "ArrowRight" });
+    });
+    await waitFor(() => expect(radio("Queries")).toHaveFocus());
+    expect(radio("Queries")).toHaveAttribute("aria-checked", "true");
+  });
+
   it("⇧⌘F focuses the Items search, from the History pane too", async () => {
     setSidebarPane("history");
     renderSidebar();
@@ -259,6 +293,35 @@ describe("Sidebar", () => {
     expect(itemsSearch()).toHaveFocus();
     fireEvent.keyDown(itemsSearch(), { key: "Escape" });
     expect(itemsSearch()).not.toHaveFocus();
+  });
+
+  it("clears the old item search when the workspace changes database in place", async () => {
+    renderSidebar();
+    await screen.findByRole("button", { name: /^Tables/ });
+    fireEvent.change(itemsSearch(), { target: { value: "^users$" } });
+    expect(screen.queryByRole("button", { name: /^posts/ })).toBeNull();
+
+    act(() => {
+      const connections = useConnectionsStore.getState();
+      connections.setInfo({ ...connections.byId.c1!.info, currentDatabase: "destination" });
+    });
+
+    expect(itemsSearch()).toHaveValue("");
+    expect(tableRow("posts")).toBeInTheDocument();
+  });
+
+  it("returns focus to the search field when the clear button is used", async () => {
+    const user = userEvent.setup();
+    renderSidebar();
+    await screen.findByRole("button", { name: /^Tables/ });
+    await user.type(itemsSearch(), "users");
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(itemsSearch()).toHaveValue("");
+    expect(itemsSearch()).toHaveFocus();
+    await user.keyboard("posts");
+    expect(itemsSearch()).toHaveValue("posts");
+    expect(tableRow("posts")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^users/ })).toBeNull();
   });
 
   it("Enter in the search opens the first match in a tab of its own", async () => {

@@ -82,6 +82,7 @@ async fn sqlite_state(dir: &std::path::Path) -> (AppState, Uuid) {
     let conn = Arc::new(Connection {
         id,
         profile: profile.clone(),
+        source_profile: None,
         info: RwLock::new(ConnectionInfo {
             connection_id: id,
             profile_id: profile.id,
@@ -95,6 +96,7 @@ async fn sqlite_state(dir: &std::path::Path) -> (AppState, Uuid) {
             read_only: false,
             capabilities: Some(session.capabilities()),
         }),
+        session_change: Default::default(),
         session: RwLock::new(session.into()),
         schema_cache: RwLock::new(HashMap::new()),
         status: watch::channel(ConnStatus::Connected).0,

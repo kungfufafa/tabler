@@ -6,6 +6,7 @@ import type { RoleAttributes } from "./RoleAttributes";
 /**
  * Everything the User Management window edits for one account. Only the fields of the
  * connection's driver are used; privilege names are upper case (`SELECT`, `SHOW DATABASES`).
+ * PostgreSQL carries the loaded role OID so the name can be checked before an edit.
  */
 export type UserState = { name: string, 
 /**
@@ -40,4 +41,4 @@ tablePrivileges: Array<ObjectPrivileges>,
  * PG privileges held on some, not all, tables of a schema. Left alone unless the edit moves
  * them to all (`table_privileges`) or none (dropped from here).
  */
-partialTablePrivileges: Array<ObjectPrivileges>, };
+partialTablePrivileges: Array<ObjectPrivileges>, roleOid?: string | null, };

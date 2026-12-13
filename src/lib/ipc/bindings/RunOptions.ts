@@ -27,4 +27,10 @@ timeoutSecs: number,
  * Who started the run: a plugin's `context.execute` is `Plugin`, which a session may
  * refuse more of (`DbSession::admit_plugin_run`).
  */
-origin: RunOrigin, };
+origin: RunOrigin, 
+/**
+ * The schema selected in the workspace. A PostgreSQL run resolves unqualified names against
+ * it first (its `search_path` is set for the run and put back after); other dialects ignore
+ * it. `None`: the session's own path.
+ */
+schema: string | null, };

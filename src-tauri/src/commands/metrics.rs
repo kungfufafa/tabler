@@ -4,7 +4,8 @@
 use tauri::State;
 use uuid::Uuid;
 
-use crate::drivers::CancelSlot;
+use crate::commands::query::ActiveQuery;
+use crate::drivers::{CancelSlot, cancel_requested};
 use crate::error::AppError;
 use crate::metrics;
 use crate::state::AppState;
@@ -89,46 +90,6 @@ pub async fn metrics_import_boards(
     }
 }
 
-/// Registers a running object query under (connection, query id) so `cancel_query` can stop it;
-/// removed on drop.
-struct Running<'a> {
-    state: &'a AppState,
-    key: (Uuid, String),
-}
-
-impl<'a> Running<'a> {
-    fn register(
-        state: &'a AppState,
-        connection_id: Uuid,
-        query_id: String,
-        slot: CancelSlot,
-    ) -> Result<Running<'a>, AppError> {
-        let key = (connection_id, query_id);
-        let mut active = state
-            .active_queries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if active.contains_key(&key) {
-            return Err(AppError::InvalidInput(format!(
-                "query \"{}\" is already running",
-                key.1
-            )));
-        }
-        active.insert(key.clone(), slot);
-        Ok(Running { state, key })
-    }
-}
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        self.state
-            .active_queries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.key);
-    }
-}
-
 /// Runs one board object's query (read-only unless `allowWrites`; refused on a read-only
 /// connection when it writes). Cancellable with `cancel_query` under `queryId`, a write as well
 /// as a read. A statement that is still running after the object's `timeoutSecs` (default 60 s,
@@ -152,13 +113,17 @@ pub(crate) async fn metrics_run_on(
     query_id: String,
     query: MetricsQuery,
 ) -> Result<MetricsResult, AppError> {
+    let slot = CancelSlot::default();
+    let _running =
+        ActiveQuery::register_with_early_cancel(state, connection_id, query_id, slot.clone())?;
     let conn = state.connection(connection_id).await?;
     let session = conn.session().await?;
+    if cancel_requested(&slot) {
+        return Err(AppError::Cancelled);
+    }
     let dialect = session.core_dialect(Feature::Metrics)?;
     let prepared = metrics::prepare(dialect, &query)?;
     crate::commands::safety::refuse_read_only_run(&conn, &prepared.sql, dialect.into(), None)?;
-    let slot = CancelSlot::default();
-    let _running = Running::register(state, connection_id, query_id, slot.clone())?;
     let result = metrics::run_with_timeout(
         session.as_ref(),
         &prepared,

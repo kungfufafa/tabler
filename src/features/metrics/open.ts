@@ -24,7 +24,7 @@ export function metricsParams(raw: unknown): MetricsParams | null {
  * Shows the connection's Metrics Board tab (one per connection): on `boardId` when given, else
  * on the board it already shows (a new tab shows the first board).
  */
-export function openMetricsBoard(connectionId: string, boardId?: string | null): string {
+export function openMetricsBoard(connectionId: string, boardId?: string | null): string | null {
   const existing = findToolTab(
     useTabsStore.getState().tabs,
     connectionId,

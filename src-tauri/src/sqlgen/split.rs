@@ -16,7 +16,11 @@
 //! editor works with. Empty and comment-only statements are skipped; leading comments are not
 //! part of a statement (except MySQL `/*! … */` executable comments, which are code).
 
+use std::sync::LazyLock;
+
 use super::Dialect;
+use super::classify::unicode_escaped_name;
+use super::dialect::lex::{LexProfile, PLAIN, Scan, Token, TokenKind, scan};
 
 /// One statement of the editor text. `start..end` are char offsets of `sql` in the input
 /// (terminator excluded); `line` is the 1-based line `start` is on.
@@ -105,6 +109,248 @@ pub fn code_only(sql: &str, dialect: Dialect) -> String {
         }
     }
     out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PostgresCopyStream {
+    FromStdin,
+    ToStdout,
+}
+
+/// Identifies the client stream at the first top-level direction of a PostgreSQL COPY.
+pub(crate) fn postgres_copy_stream(sql: &str) -> Option<PostgresCopyStream> {
+    let sql = sql.trim_start();
+    if !sql.starts_with(['-', '/'])
+        && !sql
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case("copy"))
+    {
+        return None;
+    }
+    let code = code_only(sql, Dialect::Postgres);
+    let (word, mut rest) = word_and_rest(code.trim_start());
+    if !word.eq_ignore_ascii_case("copy") {
+        return None;
+    }
+
+    let mut depth = 0usize;
+    while let Some(ch) = rest.chars().next() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ch if is_word_char(ch) => {
+                let (word, tail) = word_and_rest(rest);
+                if depth == 0
+                    && (word.eq_ignore_ascii_case("from") || word.eq_ignore_ascii_case("to"))
+                {
+                    let (endpoint, _) = word_and_rest(tail.trim_start());
+                    return if word.eq_ignore_ascii_case("from")
+                        && endpoint.eq_ignore_ascii_case("stdin")
+                    {
+                        Some(PostgresCopyStream::FromStdin)
+                    } else if word.eq_ignore_ascii_case("to")
+                        && endpoint.eq_ignore_ascii_case("stdout")
+                    {
+                        Some(PostgresCopyStream::ToStdout)
+                    } else {
+                        None
+                    };
+                }
+                rest = tail;
+                continue;
+            }
+            _ => {}
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    None
+}
+
+fn word_and_rest(sql: &str) -> (&str, &str) {
+    sql.split_at(sql.find(|ch| !is_word_char(ch)).unwrap_or(sql.len()))
+}
+
+const POSTGRES_SETTINGS_LEX: LexProfile = LexProfile {
+    ident_quotes: &[('"', '"')],
+    string_quotes: &['\''],
+    readings: &[PLAIN],
+    e_strings: true,
+    dollar_quotes: true,
+    dollar_tags: true,
+    triple_quotes: false,
+    raw_prefixes: false,
+    byte_prefixes: false,
+    hash_comments: false,
+    slash_slash_comments: false,
+    nested_block_comments: true,
+    dash_comment_needs_space: false,
+    batch_separator: None,
+    terminator_optional: false,
+    begin_end_bodies: false,
+    attribute_calls: true,
+};
+
+const STANDARD_STRINGS: &str = "standard_conforming_strings";
+static SET_CONFIG_TEXT: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new("(?i-u:set_config)").expect("literal function name"));
+
+fn token_word(scan: &Scan, token: &Token, name: &str) -> bool {
+    token.kind == TokenKind::Word && scan.text(token).eq_ignore_ascii_case(name)
+}
+
+fn postgres_setting_atom(scan: &Scan, token: &Token) -> Option<String> {
+    match token.kind {
+        TokenKind::Word => Some(scan.text(token)),
+        TokenKind::Ident => Some(scan.ident_name(token)),
+        TokenKind::Str => {
+            let text = scan.text(token);
+            if let Some(body) = text.strip_prefix('$') {
+                let tag_end = body.find('$')? + 2;
+                let tag = &text[..tag_end];
+                return text[tag_end..].strip_suffix(tag).map(str::to_owned);
+            }
+            let body = text
+                .strip_prefix('\'')
+                .or_else(|| {
+                    text.strip_prefix(['e', 'E'])
+                        .filter(|quoted| !quoted.contains('\\'))
+                        .and_then(|quoted| quoted.strip_prefix('\''))
+                })?
+                .strip_suffix('\'')?;
+            Some(body.replace("''", "'"))
+        }
+        _ => None,
+    }
+}
+
+fn affirms_standard_strings(scan: &Scan, token: Option<&Token>) -> bool {
+    token
+        .and_then(|token| postgres_setting_atom(scan, token))
+        .is_some_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "on" | "true" | "tr" | "tru" | "t" | "yes" | "y" | "ye" | "1"
+            )
+        })
+}
+
+fn postgres_setting_name<'a>(scan: &Scan, tokens: &'a [Token]) -> Option<(String, &'a [Token])> {
+    match tokens {
+        [prefix, ampersand, name, rest @ ..]
+            if token_word(scan, prefix, "u")
+                && scan.is_punct(ampersand, '&')
+                && name.kind == TokenKind::Ident
+                && prefix.end == ampersand.start
+                && ampersand.end == name.start =>
+        {
+            let (escape, rest) = match rest {
+                [keyword, value, rest @ ..] if token_word(scan, keyword, "uescape") => {
+                    let value = postgres_setting_atom(scan, value)?;
+                    let mut chars = value.chars();
+                    let escape = chars.next()?;
+                    if chars.next().is_some() {
+                        return None;
+                    }
+                    (escape, rest)
+                }
+                _ => ('\\', rest),
+            };
+            let name = scan.ident_name(name);
+            let mut raw = Vec::with_capacity(name.len());
+            for ch in name.chars() {
+                if ch == escape {
+                    raw.push('\\');
+                } else {
+                    if ch == '\\' {
+                        raw.push('\\');
+                    }
+                    raw.push(ch);
+                }
+            }
+            Some((unicode_escaped_name(&raw)?.into_iter().collect(), rest))
+        }
+        [name, rest @ ..] if matches!(name.kind, TokenKind::Word | TokenKind::Ident) => {
+            Some((postgres_setting_atom(scan, name)?, rest))
+        }
+        _ => None,
+    }
+}
+
+/// Direct PostgreSQL settings that could invalidate the dump splitter's standard quote rules.
+/// Function calls and triggers can also change the live setting, which the import session guards.
+pub(crate) fn postgres_changes_standard_strings(sql: &str) -> bool {
+    let (first, _) = word_and_rest(sql.trim_start());
+    if !["set", "reset", "discard"]
+        .iter()
+        .any(|word| first.eq_ignore_ascii_case(word))
+        && !sql.trim_start().starts_with(['-', '/'])
+        && !SET_CONFIG_TEXT.is_match(sql)
+    {
+        return false;
+    }
+    let parsed = scan(&POSTGRES_SETTINGS_LEX, PLAIN, sql);
+    let tokens: Vec<_> = parsed
+        .tokens
+        .iter()
+        .copied()
+        .filter(|token| !matches!(token.kind, TokenKind::Space | TokenKind::Comment))
+        .collect();
+    let word = |token, name| token_word(&parsed, token, name);
+    if let [command, rest @ ..] = tokens.as_slice() {
+        if word(command, "set") {
+            let rest = match rest {
+                [scope, rest @ ..] if word(scope, "local") || word(scope, "session") => rest,
+                _ => rest,
+            };
+            if let Some((name, [operator, value, tail @ ..])) = postgres_setting_name(&parsed, rest)
+                && name.eq_ignore_ascii_case(STANDARD_STRINGS)
+                && (word(operator, "to") || parsed.is_punct(operator, '='))
+            {
+                return !tail.is_empty() || !affirms_standard_strings(&parsed, Some(value));
+            }
+        } else if let [name, ..] = rest
+            && ((word(command, "reset")
+                && (word(name, "all")
+                    || postgres_setting_name(&parsed, rest)
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case(STANDARD_STRINGS))))
+                || (word(command, "discard") && word(name, "all")))
+        {
+            return true;
+        }
+    }
+
+    for (i, token) in tokens.iter().enumerate() {
+        let is_set_config = word(token, "set_config")
+            || (token.kind == TokenKind::Ident && parsed.ident_name(token) == "set_config");
+        if !is_set_config || !tokens.get(i + 1).is_some_and(|t| parsed.is_punct(t, '(')) {
+            continue;
+        }
+        let name = match &tokens[i + 2..] {
+            [name, comma, ..] if name.kind == TokenKind::Str && parsed.is_punct(comma, ',') => {
+                postgres_setting_atom(&parsed, name)
+            }
+            _ => None,
+        };
+        if let Some(name) = name {
+            if name.eq_ignore_ascii_case(STANDARD_STRINGS)
+                && (!affirms_standard_strings(&parsed, tokens.get(i + 4))
+                    || !tokens.get(i + 5).is_some_and(|t| parsed.is_punct(t, ',')))
+            {
+                return true;
+            }
+            continue;
+        }
+        // A computed GUC name in a direct SELECT call is unknown. A relation named
+        // set_config with a column list also has parentheses, but is not a call.
+        let mut name_start = i;
+        while name_start >= 2 && parsed.is_punct(&tokens[name_start - 1], '.') {
+            name_start -= 2;
+        }
+        if matches!(&tokens[..name_start], [select] if word(select, "select")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The first `n` keywords of a statement, upper-cased, skipping leading whitespace, comments and

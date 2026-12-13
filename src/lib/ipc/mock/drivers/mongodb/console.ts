@@ -3,7 +3,7 @@ import type { ErrorPayload } from "../../../bindings/ErrorPayload";
 import type { QueryEvent } from "../../../bindings/QueryEvent";
 import type { ResultColumn } from "../../../bindings/ResultColumn";
 import type { StatementResult } from "../../../bindings/StatementResult";
-import { databases, MISSING, type Collection, type Doc } from "./data";
+import { databases, fieldValue, MISSING, type Collection, type Doc } from "./data";
 import { litValue, queryMatches, sameValue, sortDocs } from "./query";
 import { READ_ONLY_MESSAGE, sampledColumns, SYSTEM_DATABASES, type MongoState } from "./session";
 
@@ -408,7 +408,7 @@ export function runConsole(
         }));
     const rows = out.values
       ? out.values.items.map((v) => [v ?? MISSING])
-      : docs.map((d) => columns.map((c) => d[c.name] ?? MISSING));
+      : docs.map((d) => columns.map((c) => fieldValue(d, c.name)));
     emit({ event: "columns", data: { index: 0, set: 0, columns } });
     emit({ event: "rows", data: { index: 0, set: 0, rows } });
     finish({ ...base, kind: "rows", columns, resultSets: 1, rowCount: rows.length });

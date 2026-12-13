@@ -1,14 +1,51 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   desiredShape,
   loadSavedShape,
   planReshape,
-  rememberMaximized,
+  rememberWorkspaceGeometry,
   savedWelcomeLabels,
   storeSavedShape,
   type WindowFrame,
 } from "@/stores/windowShape";
-import { applyShape, type WindowDriver } from "./windowDriver";
+import { applyShape, focusWelcomeWindow, windowDriver, type WindowDriver } from "./windowDriver";
+
+const native = vi.hoisted(() => ({
+  isTauri: vi.fn(() => false),
+  window: {
+    label: "native",
+    outerPosition: vi.fn(async () => ({ x: 600, y: 150 })),
+    outerSize: vi.fn(async () => ({ width: 746, height: 529 })),
+    innerSize: vi.fn(async () => ({ width: 746, height: 529 })),
+    scaleFactor: vi.fn(async () => 1),
+    isVisible: vi.fn(async () => true),
+    isMinimized: vi.fn(async () => false),
+    setResizable: vi.fn(async () => undefined),
+    setMaximizable: vi.fn(async () => undefined),
+    setMinSize: vi.fn(async () => undefined),
+    setPosition: vi.fn(async (_position: object) => undefined),
+    setSize: vi.fn(async (_size: object) => undefined),
+    hide: vi.fn(async () => undefined),
+    show: vi.fn(async () => undefined),
+    setFocus: vi.fn(async () => undefined),
+  },
+  monitorFromPoint: vi.fn(),
+  currentMonitor: vi.fn(),
+  getByLabel: vi.fn(),
+}));
+
+vi.mock("@/lib/ipc/transport", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/transport")>()),
+  isTauri: native.isTauri,
+}));
+
+vi.mock("@tauri-apps/api/window", async (original) => ({
+  ...(await original<typeof import("@tauri-apps/api/window")>()),
+  getCurrentWindow: () => native.window,
+  Window: { getByLabel: native.getByLabel },
+  monitorFromPoint: native.monitorFromPoint,
+  currentMonitor: native.currentMonitor,
+}));
 
 const BIG: WindowFrame = { x: 100, y: 80, width: 1400, height: 900 };
 const SMALL: WindowFrame = { x: 580, y: 300, width: 760, height: 480 };
@@ -19,6 +56,7 @@ function fakeWindow(
     frame?: WindowFrame;
     fullscreen?: boolean;
     maximized?: boolean;
+    minimized?: boolean;
     visible?: boolean;
     workArea?: WindowFrame;
   } = {},
@@ -27,6 +65,7 @@ function fakeWindow(
     frame: init.frame ?? BIG,
     fullscreen: init.fullscreen ?? false,
     maximized: init.maximized ?? false,
+    minimized: init.minimized ?? false,
     visible: init.visible ?? true,
     resizable: true,
     minSize: null as { width: number; height: number } | null,
@@ -37,7 +76,9 @@ function fakeWindow(
     frame: async () => state.frame,
     isFullscreen: async () => state.fullscreen,
     isMaximized: async () => state.maximized,
+    isMinimized: async () => state.minimized,
     isVisible: async () => state.visible,
+    onResized: async () => () => undefined,
     unmaximize: async () => {
       calls.push("unmaximize");
       state.maximized = false;
@@ -85,12 +126,12 @@ beforeEach(() => localStorage.clear());
 
 describe("desiredShape", () => {
   it("waits for the startup, then follows what is open", () => {
-    const none = { connections: 0, opening: false, decided: false };
+    const none = { workspaceActive: false, opening: false, decided: false };
     expect(desiredShape(none)).toBeNull();
     expect(desiredShape({ ...none, decided: true })).toBe("welcome");
     // The startup restore is connecting: a workspace window already.
     expect(desiredShape({ ...none, opening: true })).toBe("workspace");
-    expect(desiredShape({ ...none, connections: 1 })).toBe("workspace");
+    expect(desiredShape({ ...none, workspaceActive: true })).toBe("workspace");
     // The standalone SQL Viewer needs the room.
     expect(desiredShape({ ...none, decided: true, roomy: true })).toBe("workspace");
   });
@@ -131,12 +172,12 @@ describe("saved shapes", () => {
   });
 
   it("follows the workspace window's maximize, not the Welcome window's", () => {
-    rememberMaximized("main", true);
+    rememberWorkspaceGeometry("main", true);
     expect(loadSavedShape("main")).toEqual({ shape: "workspace", frame: null, maximized: true });
-    rememberMaximized("main", false);
+    rememberWorkspaceGeometry("main", false);
     expect(loadSavedShape("main")).toEqual({ shape: "workspace", frame: null });
     storeSavedShape("main", { shape: "welcome", frame: BIG, maximized: true });
-    rememberMaximized("main", false);
+    rememberWorkspaceGeometry("main", false);
     expect(loadSavedShape("main")).toEqual({ shape: "welcome", frame: BIG, maximized: true });
   });
 });
@@ -160,6 +201,18 @@ describe("applyShape", () => {
     expect(loadSavedShape("main")).toEqual({ shape: "welcome", frame: BIG });
   });
 
+  it("fits Welcome inside a scaled display whose work area is smaller than its normal size", async () => {
+    const area = { x: 0, y: 0, width: 680, height: 470, scaleFactor: 1.5 };
+    const { driver, calls, state } = fakeWindow({ workArea: area });
+
+    await applyShape("welcome", driver, undefined, noPause, { keepZoomed: false });
+
+    expect(state.frame).toMatchObject({ width: 680, height: 470 });
+    expect(calls).toContain("center");
+    expect(calls.indexOf("center")).toBeLessThan(calls.indexOf("reveal"));
+    expect(loadSavedShape("main")?.frame).toEqual(BIG);
+  });
+
   it("gives the workspace window its frame back", async () => {
     storeSavedShape("main", { shape: "welcome", frame: BIG });
     const { driver, state, calls } = fakeWindow({ frame: SMALL });
@@ -167,13 +220,136 @@ describe("applyShape", () => {
     expect(calls).toEqual([
       "hide",
       "resizable true",
-      "size 1400x900",
-      "position 100,80",
       "min 620x600",
+      "position 100,80",
+      "size 1400x900",
       "reveal",
     ]);
     expect(state.frame).toEqual(BIG);
     expect(loadSavedShape("main")).toEqual({ shape: "workspace", frame: BIG });
+  });
+
+  it("brings a remembered workspace frame inside its monitor before revealing it", async () => {
+    const remembered = { x: 1199, y: 542, width: 1280, height: 820 };
+    const area = { x: 0, y: 0, width: 1920, height: 1032 };
+    storeSavedShape("main", { shape: "welcome", frame: remembered });
+    const { driver, state, calls } = fakeWindow({ frame: SMALL, workArea: area });
+    const workArea = vi.spyOn(driver, "workArea");
+
+    await applyShape("workspace", driver, undefined, noPause, { keepZoomed: false });
+
+    expect(state.frame).toEqual({ x: 640, y: 212, width: 1280, height: 820 });
+    expect(workArea).toHaveBeenCalledWith(remembered);
+    expect(calls.indexOf("position 640,212")).toBeLessThan(calls.indexOf("reveal"));
+    expect(calls).not.toContain("maximize");
+    expect(loadSavedShape("main")?.frame).toEqual(state.frame);
+  });
+
+  it("fits an oversized saved frame to the work area it can use after a display change", async () => {
+    const remembered = { x: -1900, y: 20, width: 1700, height: 1000 };
+    const area = { x: 0, y: 30, width: 1280, height: 752 };
+    storeSavedShape("main", { shape: "welcome", frame: remembered });
+    const { driver, state, calls } = fakeWindow({ frame: SMALL, workArea: area });
+
+    await applyShape("workspace", driver, undefined, noPause, { keepZoomed: false });
+
+    expect(state.frame).toEqual(area);
+    expect(calls.indexOf("maximize")).toBeGreaterThan(calls.indexOf("position 0,30"));
+    expect(calls.at(-1)).toBe("reveal");
+  });
+
+  it("preserves a saved position on a display to the left of the primary display", async () => {
+    const remembered = { x: -1230, y: 95, width: 970, height: 800 };
+    const area = { x: -1440, y: 0, width: 1440, height: 900 };
+    storeSavedShape("main", { shape: "welcome", frame: remembered });
+    const { driver, state } = fakeWindow({ frame: SMALL, workArea: area });
+
+    await applyShape("workspace", driver, undefined, noPause, { keepZoomed: false });
+
+    expect(state.frame).toEqual(remembered);
+    expect(state.maximized).toBe(false);
+  });
+
+  it("returns a workspace to its 200% display after Welcome was moved to a 100% display", async () => {
+    const saved = { x: 1000, y: 40, width: 900, height: 640, scaleFactor: 2 };
+    storeSavedShape("native", { shape: "welcome", frame: saved });
+    const primary = {
+      scaleFactor: 1,
+      workArea: { position: { x: 0, y: 0 }, size: { width: 1920, height: 1032 } },
+    };
+    const secondary = {
+      scaleFactor: 2,
+      workArea: { position: { x: 1920, y: 0 }, size: { width: 2560, height: 1400 } },
+    };
+    native.monitorFromPoint.mockImplementation(async (x: number) =>
+      x >= 1920 ? secondary : primary,
+    );
+    native.isTauri.mockReturnValue(true);
+    const driver = (await windowDriver())!;
+
+    await applyShape("workspace", driver, undefined, noPause, { keepZoomed: false });
+
+    expect(native.monitorFromPoint).toHaveBeenCalledWith(2900, 720);
+    expect(native.window.setPosition).toHaveBeenCalledWith({ type: "Physical", x: 2000, y: 80 });
+    expect(native.window.setSize).toHaveBeenCalledWith({
+      type: "Physical",
+      width: 1800,
+      height: 1280,
+    });
+    expect(loadSavedShape("native")?.frame).toEqual(saved);
+  });
+
+  it("restores a workspace from a removed high-DPI display inside the remaining monitor", async () => {
+    const saved = { x: 1200, y: 40, width: 900, height: 640, scaleFactor: 2 };
+    storeSavedShape("native", { shape: "welcome", frame: saved });
+    native.monitorFromPoint.mockResolvedValue(null);
+    native.currentMonitor.mockResolvedValue({
+      scaleFactor: 1,
+      workArea: { position: { x: 0, y: 0 }, size: { width: 1920, height: 1032 } },
+    });
+    native.isTauri.mockReturnValue(true);
+    const driver = (await windowDriver())!;
+
+    await applyShape("workspace", driver, undefined, noPause, { keepZoomed: false });
+
+    expect(native.monitorFromPoint).toHaveBeenLastCalledWith(3300, 720);
+    expect(native.window.setPosition).toHaveBeenLastCalledWith({
+      type: "Physical",
+      x: 1020,
+      y: 80,
+    });
+    expect(native.window.setSize).toHaveBeenLastCalledWith({
+      type: "Physical",
+      width: 900,
+      height: 640,
+    });
+    expect(loadSavedShape("native")?.frame).toEqual({ ...saved, x: 1020, y: 80, scaleFactor: 1 });
+  });
+
+  it("fits the complete workspace frame inside the target monitor after a DPI change", async () => {
+    const saved = { x: 1500, y: 80, width: 1200, height: 640, scaleFactor: 2 };
+    storeSavedShape("native", { shape: "welcome", frame: saved });
+    native.isTauri.mockReturnValue(true);
+    native.window.outerSize.mockResolvedValueOnce({ width: 762, height: 538 });
+    native.monitorFromPoint.mockResolvedValueOnce({
+      scaleFactor: 2,
+      workArea: { position: { x: 1920, y: 0 }, size: { width: 2560, height: 1400 } },
+    });
+    const driver = (await windowDriver())!;
+
+    await applyShape("workspace", driver, undefined, noPause, { keepZoomed: false });
+
+    expect(native.window.setPosition).toHaveBeenLastCalledWith({
+      type: "Physical",
+      x: 2048,
+      y: 102,
+    });
+    expect(native.window.setSize).toHaveBeenLastCalledWith({
+      type: "Physical",
+      width: 2400,
+      height: 1280,
+    });
+    expect(loadSavedShape("native")?.frame).toEqual({ ...saved, x: 1024, y: 51 });
   });
 
   it("takes the default size when no workspace frame is remembered", async () => {
@@ -191,6 +367,45 @@ describe("applyShape", () => {
     await applyShape("workspace", driver, undefined, noPause);
     expect(calls).toContain("size 1280x752");
     expect(calls.indexOf("maximize")).toBeGreaterThan(calls.indexOf("center"));
+  });
+
+  it("lowers the workspace minimum before sizing on a work area below the standard minimum", async () => {
+    storeSavedShape("main", { shape: "welcome", frame: null });
+    const area = { x: 0, y: 0, width: 580, height: 470, scaleFactor: 2 };
+    const { driver, calls, state } = fakeWindow({ frame: SMALL, workArea: area });
+
+    await applyShape("workspace", driver, undefined, noPause, { keepZoomed: false });
+
+    expect(state.minSize).toEqual({ width: 580, height: 470 });
+    expect(calls.indexOf("min 580x470")).toBeLessThan(calls.indexOf("size 580x470"));
+    expect(calls.indexOf("size 580x470")).toBeLessThan(calls.indexOf("reveal"));
+  });
+
+  it("keeps the remembered workspace frame while temporarily fitting a smaller work area", async () => {
+    storeSavedShape("main", { shape: "welcome", frame: BIG });
+    const area = { x: 0, y: 0, width: 680, height: 470, scaleFactor: 1.5 };
+    const smallDisplay = fakeWindow({ frame: SMALL, workArea: area });
+
+    await applyShape("workspace", smallDisplay.driver, undefined, noPause, { keepZoomed: false });
+
+    expect(smallDisplay.state.frame).toMatchObject({ width: 680, height: 470 });
+    expect(smallDisplay.state.minSize).toEqual({ width: 620, height: 470 });
+    expect(loadSavedShape("main")?.frame).toEqual(BIG);
+  });
+
+  it("keeps a visible maximized workspace maximized when reapplying its shape", async () => {
+    const { driver, state } = fakeWindow({ maximized: true });
+    // Tao reapplies the current size when a minimum changes. That clears maximized on Windows.
+    const setMinSize = vi.spyOn(driver, "setMinSize").mockImplementation(async () => {
+      state.maximized = false;
+    });
+    const onSized = vi.fn();
+
+    await applyShape("workspace", driver, onSized, noPause, { keepZoomed: false });
+
+    expect(setMinSize).not.toHaveBeenCalled();
+    expect(state.maximized).toBe(true);
+    expect(onSized).toHaveBeenCalledExactlyOnceWith("workspace");
   });
 
   it("only sets the constraints of a window that has the shape already", async () => {
@@ -249,9 +464,9 @@ describe("applyShape", () => {
       "workspace",
     );
     expect(zoomed.calls.slice(-5)).toEqual([
-      "size 1400x900",
-      "position 100,80",
       "min 620x600",
+      "position 100,80",
+      "size 1400x900",
       "maximize",
       "reveal",
     ]);
@@ -272,6 +487,93 @@ describe("applyShape", () => {
     expect(calls).not.toContain("maximize");
     expect(calls).not.toContain("unmaximize");
     expect(loadSavedShape("main")).toEqual({ shape: "welcome", frame: BIG, maximized: true });
+  });
+
+  it("Windows: Restore Down followed immediately by disconnect keeps the workspace restored", async () => {
+    // The native restore already happened, but the resize listener has not saved it yet.
+    storeSavedShape("main", { shape: "workspace", frame: null, maximized: true });
+    const { driver, state, calls } = fakeWindow();
+    const windows = { keepZoomed: false, currentShape: "workspace" as const };
+
+    await applyShape("welcome", driver, undefined, noPause, windows);
+    await applyShape("workspace", driver, undefined, noPause, windows);
+
+    expect(loadSavedShape("main")).toEqual({ shape: "workspace", frame: BIG });
+    expect(calls).not.toContain("maximize");
+    expect(state.frame).toEqual(BIG);
+  });
+
+  it("Windows: a startup window shown by the native fallback honors the saved maximize setting", async () => {
+    storeSavedShape("main", { shape: "workspace", frame: BIG, maximized: true });
+    const { driver } = fakeWindow();
+
+    await applyShape("welcome", driver, undefined, noPause, {
+      keepZoomed: false,
+      currentShape: null,
+    });
+
+    expect(loadSavedShape("main")).toEqual({ shape: "welcome", frame: BIG, maximized: true });
+  });
+
+  it("Windows: a minimized workspace keeps its normal frame and maximized preference", async () => {
+    storeSavedShape("main", { shape: "workspace", frame: BIG, maximized: true });
+    const { driver, state, calls } = fakeWindow({
+      minimized: true,
+      frame: { ...BIG, x: -32000, y: -32000 },
+    });
+
+    const onDeferred = vi.fn();
+    const windows = { keepZoomed: false, onDeferred };
+    await applyShape("welcome", driver, undefined, noPause, windows);
+    await applyShape("welcome", driver, undefined, noPause, windows);
+    expect(calls).toEqual([]);
+    expect(onDeferred).toHaveBeenCalledTimes(2);
+    expect(loadSavedShape("main")).toEqual({ shape: "welcome", frame: BIG, maximized: true });
+
+    state.minimized = false;
+    state.maximized = true;
+    state.frame = BIG;
+    await applyShape("welcome", driver, undefined, noPause, {
+      ...windows,
+      restoringDeferred: true,
+    });
+    expect(calls.slice(0, 2)).toEqual(["hide", "unmaximize"]);
+    expect(calls).toContain("center");
+    expect(calls.at(-1)).toBe("reveal");
+    expect(state.maximized).toBe(false);
+    expect(onDeferred).toHaveBeenCalledTimes(2);
+    expect(loadSavedShape("main")).toEqual({ shape: "welcome", frame: BIG, maximized: true });
+  });
+
+  it("Windows: a minimized Welcome returns to its maximized workspace after restoring", async () => {
+    storeSavedShape("main", { shape: "welcome", frame: BIG, maximized: true });
+    const { driver, state, calls } = fakeWindow({ minimized: true, frame: SMALL });
+    const onDeferred = vi.fn();
+    await applyShape("workspace", driver, undefined, noPause, { onDeferred });
+    expect(calls).toEqual([]);
+    expect(onDeferred).toHaveBeenCalledOnce();
+    expect(loadSavedShape("main")).toEqual({ shape: "workspace", frame: BIG, maximized: true });
+
+    state.minimized = false;
+    await applyShape("workspace", driver, undefined, noPause, { restoringDeferred: true });
+    expect(state.frame).toEqual(BIG);
+    expect(state.maximized).toBe(true);
+    expect(calls.slice(-2)).toEqual(["maximize", "reveal"]);
+  });
+
+  it("Windows: re-shows a maximized workspace if restoring it before resize fails", async () => {
+    const { driver, state, calls } = fakeWindow({ maximized: true });
+    const unmaximize = vi.spyOn(driver, "unmaximize").mockRejectedValue(new Error("not allowed"));
+    const onSized = vi.fn();
+
+    await expect(
+      applyShape("welcome", driver, onSized, noPause, { keepZoomed: false }),
+    ).rejects.toThrow("not allowed");
+
+    expect(unmaximize).toHaveBeenCalledOnce();
+    expect(calls).toEqual(["hide", "reveal"]);
+    expect(state.visible).toBe(true);
+    expect(onSized).not.toHaveBeenCalled();
   });
 
   it("never leaves the window hidden when a step fails", async () => {
@@ -305,5 +607,48 @@ describe("the Welcome window built hidden", () => {
     expect(calls.at(-1)).toBe("reveal");
     expect(state.visible).toBe(true);
     expect(state.resizable).toBe(false);
+  });
+});
+
+describe("focusWelcomeWindow", () => {
+  beforeEach(() => {
+    native.isTauri.mockReturnValue(true);
+    native.getByLabel.mockReset();
+  });
+
+  it("restores and focuses the existing Welcome window when it is minimized", async () => {
+    const shape = { shape: "welcome", frame: BIG, maximized: true } as const;
+    storeSavedShape("native", shape);
+    storeSavedShape("w-closed", shape);
+    storeSavedShape("w-welcome", shape);
+    const state = { visible: true, minimized: true, focused: false };
+    const welcome = {
+      unminimize: vi.fn(async () => {
+        state.minimized = false;
+      }),
+      show: vi.fn(async () => {
+        state.visible = true;
+      }),
+      setFocus: vi.fn(async () => {
+        state.focused = state.visible && !state.minimized;
+      }),
+    };
+    native.getByLabel.mockImplementation(async (label: string) =>
+      label === "w-welcome" ? welcome : null,
+    );
+
+    expect(await focusWelcomeWindow()).toBe(true);
+
+    expect(native.getByLabel.mock.calls).toEqual([["w-closed"], ["w-welcome"]]);
+    expect(state).toEqual({ visible: true, minimized: false, focused: true });
+    expect(loadSavedShape("w-welcome")).toEqual(shape);
+  });
+
+  it("lets the caller open a new Welcome window when the remembered one has closed", async () => {
+    storeSavedShape("w-closed", { shape: "welcome", frame: BIG });
+    native.getByLabel.mockResolvedValue(null);
+
+    expect(await focusWelcomeWindow()).toBe(false);
+    expect(native.getByLabel).toHaveBeenCalledExactlyOnceWith("w-closed");
   });
 });

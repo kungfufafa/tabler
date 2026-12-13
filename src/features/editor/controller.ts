@@ -7,33 +7,47 @@ import {
   ipc,
   isMock,
   toIpcError,
+  type DatabaseTarget,
   type ExplainMode,
   type QueryEvent,
+  type SqlFileLink,
   type StatementResult,
 } from "@/lib/ipc";
 import { openExport, type ExportSourceSpec } from "@/features/export";
+import { blockWhileChangingEncoding } from "@/features/connections/sessionChange";
+import { runResultsOf } from "@/features/export/allResults";
 import { resultTable } from "@/features/export/resultTable";
 import { definitionOf } from "@/features/commit/definitions";
+import { blockWhileCommitting } from "@/features/commit/store";
 import { commitWorkspace, workspacePendingCount } from "@/features/commit/workspace";
 import { hasPendingResultEdits } from "@/features/results/commit";
+import { pinnedLabel } from "@/features/results/footer";
 import { confirmRerunDiscard } from "@/features/results/rerunConfirm";
-import { discardRunEdits, pendingForRun, useResultsStore } from "@/features/results/store";
+import {
+  discardRunEdits,
+  hasUnapprovedRunEdits,
+  pendingForRun,
+  pinsOf,
+  useResultsStore,
+} from "@/features/results/store";
 import { guardExecution } from "@/features/safety/guard";
-import { allowFeature } from "@/lib/caps";
+import { allowFeature, capsOf, connectionDialect } from "@/lib/caps";
+import { resolveUiLocale } from "@/lib/i18n/languages";
+import { uiText } from "@/lib/i18n/messages";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
-import { useConnectionsStore } from "@/stores/connections";
-import { getPrefs } from "@/stores/prefs";
+import { capturePickerFocus } from "@/lib/pickerFocus";
 import {
-  getQueryTab,
-  isBusy,
-  updateQueryTab,
-  useQueryTabsStore,
-  type QueryTabState,
-} from "@/stores/queryTabs";
+  sameConnectionTarget,
+  useConnectionsStore,
+  type OpenConnection,
+} from "@/stores/connections";
+import { getPrefs } from "@/stores/prefs";
+import { getQueryTab, isBusy, updateQueryTab, type QueryTabState } from "@/stores/queryTabs";
 import { dropResults, flushResultVersions, resultData } from "@/stores/resultData";
 import { useTabsStore } from "@/stores/tabs";
-import { anchorSubmission, toCurrentDoc } from "./docAnchors";
+import { useUiStore } from "@/stores/ui";
+import { toCurrentDoc, trackSubmission, type SubmissionKind } from "./docAnchors";
 import { toggleBlockCommentSmart } from "./cmExtensions";
 import {
   applyToEditor,
@@ -50,8 +64,26 @@ import {
   type DocRange,
   type Submission,
 } from "./errorPos";
-import { baseName, pickOpenPath, pickSavePath, readSqlFileGuarded } from "./files";
-import { linkTabToFile, openFileInNewQueryTab } from "./openSql";
+import {
+  baseName,
+  pickOpenPath,
+  pickSavePath,
+  readSqlFileGuarded,
+  sqlFileWorkspace,
+  writeSqlBuffer,
+} from "./files";
+import {
+  describeSqlFileWriteError,
+  queueQueryFileWrite,
+  watchQueryTabOpening,
+  writeLinkedSqlFile,
+} from "./fileAutoSave";
+import {
+  activateOpenQueryFileTab,
+  linkTabToFile,
+  openFileInNewQueryTab,
+  withOpenQueryFileTab,
+} from "./openSql";
 import {
   applyEvent,
   failRun,
@@ -59,6 +91,7 @@ import {
   firstError,
   newRun,
   normalizeError,
+  replayScopeOf,
   type RunState,
 } from "./runModel";
 import {
@@ -69,10 +102,12 @@ import {
   type EditorLanguage,
 } from "./language";
 import { findParams, paramFields, substituteParams, type Replacement } from "./params";
-import { askParams } from "./paramsPrompt";
+import { askParams, type ParamsAction } from "./paramsPrompt";
+import { resolveResultPanes } from "./panes";
 import { minifySql, statementAt } from "./scanner";
 import { changesSchema } from "./schemaChange";
-import { activeEditorKey, splitKey } from "./split";
+import { activeEditorKey, hasSplitDraft, splitKey } from "./split";
+import { runSchemaFor, runSchemaOf } from "./runSchema";
 import { recordSubmission, unsubstituteRange } from "./submissions";
 
 /**
@@ -95,6 +130,24 @@ export function maxRowsFor(limit: number | null): number {
   return limit === null ? NO_LIMIT_MAX_ROWS : Math.max(1, Math.min(limit, NO_LIMIT_MAX_ROWS));
 }
 
+/**
+ * The options of an editor run: the row cap, "Return on Error", and the schema selected in the
+ * sidebar when the session can resolve names against it (`runSchemaOf`), so the run really queries
+ * the schema the workspace shows.
+ */
+export function runOptionsFor(
+  connectionId: string,
+  rowLimit: number | null,
+  stopOnError: boolean,
+  schema = runSchemaFor(connectionId),
+): { maxRows: number; stopOnError: boolean; schema?: string } {
+  return {
+    maxRows: maxRowsFor(rowLimit),
+    stopOnError,
+    ...(schema !== null ? { schema } : {}),
+  };
+}
+
 export interface ControllerHooks {
   /** A run / explain finished (the backend wrote history rows). */
   onHistoryChanged?: () => void;
@@ -114,10 +167,71 @@ function queryTab(tabId: string) {
   // No editor for such a connection (`QueryTab` says so), or its lane is still loading:
   // nothing to run, format or save.
   if (!dialect) return null;
-  return { tab, connectionId: tab.connectionId, dialect };
+  return { tab, connectionId: tab.connectionId, connection, dialect };
 }
 
-export type RunTarget = "auto" | "current" | Submission;
+function showQueryTargetChanged(connectionId: string): void {
+  toast.error("The query target changed", {
+    id: `safe-mode-target:${connectionId}`,
+    description: "Review the selected database and schema, then run again.",
+  });
+}
+
+function checkQueryTarget(tabId: string, opening: OpenConnection, schema: string | null): boolean {
+  const { connectionId, profileId, currentDatabase, driver, readOnly } = opening.info;
+  const current = queryTab(tabId);
+  if (current?.connectionId !== connectionId || !current.connection) return false;
+  const live = current.connection;
+  if (live.switchingDatabase) {
+    toast.error("Wait for the database switch to finish", {
+      id: `safe-mode-target:${connectionId}`,
+    });
+    return false;
+  }
+  if (blockWhileChangingEncoding(connectionId)) return false;
+  if (
+    live.info.profileId !== profileId ||
+    live.info.currentDatabase !== currentDatabase ||
+    live.info.driver !== driver ||
+    live.info.readOnly !== readOnly ||
+    runSchemaOf(live) !== schema
+  ) {
+    showQueryTargetChanged(connectionId);
+    return false;
+  }
+  return true;
+}
+
+async function queryDatabaseTarget(
+  tabId: string,
+  opening: OpenConnection,
+  schema: string | null,
+  signal: AbortSignal,
+): Promise<DatabaseTarget | null> {
+  if (signal.aborted || !checkQueryTarget(tabId, opening, schema)) return null;
+  const { connectionId, profileId, driver, currentDatabase } = opening.info;
+  if (currentDatabase !== null || !capsOf(opening.info).namespaces.databases)
+    return { database: currentDatabase };
+  // A workspace awaiting its first database selection can still have a maintenance session.
+  try {
+    const connections = await ipc.connections.list();
+    if (signal.aborted || !checkQueryTarget(tabId, opening, schema)) return null;
+    const live = connections.find(
+      (info) =>
+        info.connectionId === connectionId &&
+        info.profileId === profileId &&
+        info.driver === driver,
+    );
+    if (!live) throw new Error("Reconnect or choose a database, then run again.");
+    return { database: live.currentDatabase };
+  } catch (e) {
+    if (!signal.aborted && checkQueryTarget(tabId, opening, schema))
+      toast.error("Could not identify the query database", { description: toIpcError(e).message });
+    return null;
+  }
+}
+
+export type RunTarget = "auto" | "current" | (Submission & { databaseTarget?: DatabaseTarget });
 
 /**
  * What to submit: the selection when there is one; otherwise the whole document ("auto") or the
@@ -149,6 +263,49 @@ function busyNotice(): void {
   });
 }
 
+const preparingQueries = new Map<string, AbortController>();
+
+interface QueryPreparation {
+  key: string;
+  state: EditorState;
+  signal: AbortSignal;
+  anchor: (kind: SubmissionKind, id: string) => void;
+  finish: () => void;
+}
+
+/** A closed tab must start over even when Reopen Closed Tab restores the same ID. */
+export function cancelQueryPreparation(tabId: string): void {
+  const preparation = preparingQueries.get(tabId);
+  preparingQueries.delete(tabId);
+  preparation?.abort();
+}
+
+/** Run and Explain share one preparation until canceled or published as running. */
+async function withQueryPreparation(
+  tabId: string,
+  start: (preparation: QueryPreparation) => Promise<void>,
+): Promise<void> {
+  if (preparingQueries.has(tabId)) return;
+  const key = activeEditorKey(tabId);
+  const state = getEditorState(key);
+  if (!state) return;
+  const tracked = trackSubmission(key);
+  const preparation = new AbortController();
+  const { signal } = preparation;
+  signal.addEventListener("abort", tracked.release, { once: true });
+  preparingQueries.set(tabId, preparation);
+  const finish = () => {
+    signal.removeEventListener("abort", tracked.release);
+    tracked.release();
+    if (preparingQueries.get(tabId) === preparation) preparingQueries.delete(tabId);
+  };
+  try {
+    await start({ key, state, signal, anchor: tracked.submit, finish });
+  } finally {
+    finish();
+  }
+}
+
 /** SQL about to run, after its query parameters were filled in. */
 export interface PreparedSql extends Submission {
   /** The variables replaced (empty when there were none); offsets of the submitted text. */
@@ -163,6 +320,7 @@ export async function prepareSql(
   tabId: string,
   sub: Submission,
   language: EditorLanguage,
+  action: ParamsAction = "Run",
 ): Promise<PreparedSql | null> {
   const prefs = getPrefs();
   // Parameters are read with the core lexers: a lane's text has none.
@@ -173,7 +331,7 @@ export async function prepareSql(
     inQuotes: prefs.editorQueryParamsInQuotes,
   });
   if (occurrences.length === 0) return { ...sub, replacements: [] };
-  const values = await askParams(tabId, paramFields(occurrences));
+  const values = await askParams(tabId, paramFields(occurrences), action);
   if (!values) return null;
   const { sql, replacements } = substituteParams(sub.sql, occurrences, values);
   return { sql, baseOffset: sub.baseOffset, replacements };
@@ -200,18 +358,42 @@ interface LiveRun {
   tabId: string;
   state: RunState;
   scheduled: boolean;
+  detached: boolean;
 }
 
 const liveRuns = new Map<string, LiveRun>();
 
+function keepResultPane(tabId: string, state: Readonly<QueryTabState>): boolean {
+  if (state.pane === "plan") return state.plan !== null;
+  if (
+    state.paneSelectedByUser &&
+    (state.pane === "messages" || state.run?.results.some((result) => result.id === state.pane))
+  )
+    return true;
+  return pinsOf(useResultsStore.getState(), tabId).some((pin) => pin.id === state.pane);
+}
+
 function commitLive(live: LiveRun): void {
   live.scheduled = false;
-  const stored = getQueryTab(live.tabId).run;
+  const state = getQueryTab(live.tabId);
+  const stored = state.run;
   // The tab closed, or another run replaced this one.
   if (stored?.id !== live.state.id || stored === live.state) return;
   const patch: Partial<QueryTabState> = { run: live.state };
-  // Show the first result set as soon as it exists.
-  if (stored.results.length === 0 && live.state.results.length > 0)
+  // If Stop removed the chosen empty result, keep commands on the pane the renderer now shows.
+  if (
+    stored.results.length > live.state.results.length &&
+    stored.results.some((result) => result.id === state.pane) &&
+    !live.state.results.some((result) => result.id === state.pane)
+  ) {
+    const pins = pinsOf(useResultsStore.getState(), live.tabId);
+    patch.pane = resolveResultPanes(state.pane, live.state, state.plan, pins).active;
+  } else if (
+    // Show the first result set unless the user chose a pane while waiting.
+    stored.results.length === 0 &&
+    live.state.results.length > 0 &&
+    !keepResultPane(live.tabId, state)
+  )
     patch.pane = live.state.results[0]!.id;
   updateQueryTab(live.tabId, patch);
 }
@@ -226,51 +408,128 @@ function updateLive(live: LiveRun, next: RunState, immediately = false): void {
   });
 }
 
+/** Retires the old session's execution, keeping the data already received by this tab. */
+export function retireQueryExecution(tabId: string): void {
+  const live = liveRuns.get(tabId);
+  if (live) {
+    live.detached = true;
+    live.scheduled = false;
+    liveRuns.delete(tabId);
+  }
+
+  const { run, plan } = getQueryTab(tabId);
+  const error = normalizeError({
+    code: "CANCELLED",
+    message: "Execution stopped when the connection was reopened.",
+  });
+  if (live && run?.id === live.state.id) {
+    updateLive(live, failRun(live.state, error, resultData), true);
+  } else if (run?.status === "running") {
+    updateQueryTab(tabId, { run: failRun(run, error, resultData) });
+  }
+  if (plan?.status === "running") {
+    updateQueryTab(tabId, {
+      plan: { ...plan, status: "cancelled", cancelling: false, error, finishedAt: Date.now() },
+    });
+  }
+}
+
 /** Runs SQL in the tab: selection / whole document ("auto"), current statement, or given text. */
-export async function runQuery(
+export function runQuery(
   tabId: string,
   target: RunTarget = "auto",
   hooks: ControllerHooks = {},
 ): Promise<void> {
+  return withQueryPreparation(tabId, (preparation) => startRun(tabId, target, hooks, preparation));
+}
+
+async function startRun(
+  tabId: string,
+  target: RunTarget,
+  hooks: ControllerHooks,
+  { key, state, signal, anchor, finish }: QueryPreparation,
+): Promise<void> {
   const info = queryTab(tabId);
-  // The pane focused last, when the editor is split.
-  const key = activeEditorKey(tabId);
-  const state = getEditorState(key);
-  if (!info || !state) return;
+  if (!info?.connection) return;
+  const opening = info.connection;
   if (isBusy(getQueryTab(tabId))) return busyNotice();
   const target0 = resolveTarget(state, target, info.dialect);
   if (!target0 || splitWith(info.dialect, target0.sql).length === 0) {
     toast.message(target === "current" ? "No statement under the cursor" : "Nothing to run");
     return;
   }
-  // The results this run replaces hold staged edits: ask before they go. A run started by
-  // something else (the Re-run button after a commit) drops them with a toast instead.
+  const schema = runSchemaOf(opening);
+  const databaseTarget = await queryDatabaseTarget(tabId, opening, schema, signal);
+  if (!databaseTarget || signal.aborted || !checkQueryTarget(tabId, opening, schema)) return;
+  if (
+    typeof target === "object" &&
+    target.databaseTarget &&
+    target.databaseTarget.database !== databaseTarget.database
+  ) {
+    showQueryTargetChanged(info.connectionId);
+    return;
+  }
+  // Every entry point needs approval before replacing results with staged edits.
   const replaced = getQueryTab(tabId).run?.id ?? null;
+  const openingEdits = useResultsStore.getState();
+  const lost = replaced ? pendingForRun(openingEdits, tabId, replaced) : 0;
   let discardAgreed = false;
-  if (replaced !== null && typeof target !== "object") {
-    const lost = pendingForRun(useResultsStore.getState(), tabId, replaced);
-    if (lost > 0) {
-      const answer = await confirmRerunDiscard(tabId, lost);
-      if (answer === "commit") {
-        // ⌘S's commit, through its Preview sheet (it commits every pending change of the
-        // connection, so the user sees them all first); the run follows once it committed.
-        void commitWorkspace(info.connectionId, {
-          onCommitted: () => void runQuery(tabId, target, hooks),
-        });
-        return;
-      }
-      if (answer !== "discard") return;
-      discardAgreed = true;
+  if (lost > 0) {
+    if (blockWhileCommitting(info.connectionId)) return;
+    const answer = await confirmRerunDiscard(tabId, lost);
+    if (answer !== "commit" && answer !== "discard") return;
+    if (signal.aborted || !checkQueryTarget(tabId, opening, schema)) return;
+    if (answer === "commit") {
+      // ⌘S's commit, through its Preview sheet (it commits every pending change of the
+      // connection, so the user sees them all first); the run follows once it committed.
+      void commitWorkspace(info.connectionId, {
+        onCommitted: () => {
+          if (getQueryTab(tabId).run?.id !== replaced || !checkQueryTarget(tabId, opening, schema))
+            return;
+          if (
+            typeof target !== "object" &&
+            (activeEditorKey(tabId) !== key || !getEditorState(key)?.doc.eq(state.doc))
+          ) {
+            toast.message("The query changed while committing", {
+              description: "Review the editor and run again.",
+            });
+            return;
+          }
+          // A caret move cannot change the statement the user requested before the commit.
+          const resume = typeof target === "object" ? target : { ...target0, databaseTarget };
+          void runQuery(tabId, resume, hooks);
+        },
+      });
+      return;
     }
+    discardAgreed = true;
   }
   const sub = await prepareSql(tabId, target0, info.dialect);
-  if (!sub) return;
-  // The connection's safe mode may ask first; declining is not an error.
+  if (!sub || signal.aborted || !checkQueryTarget(tabId, opening, schema)) return;
   const statements = statementsWith(info.dialect, sub.sql);
-  if (!(await guardExecution(info.connectionId, { kind: "query", statements }))) return;
+  if (statements.length === 0) {
+    toast.message("Nothing to run");
+    return;
+  }
+  // The connection's safe mode may ask first; declining is not an error.
+  if (!(await guardExecution(info.connectionId, { kind: "query", statements }, signal))) return;
+  if (signal.aborted || !checkQueryTarget(tabId, opening, schema)) return;
   const before = getQueryTab(tabId);
   // Another run may have started while the dialogs were open.
   if (isBusy(before)) return busyNotice();
+  if (before.run) {
+    const currentEdits = useResultsStore.getState();
+    const runId = before.run.id;
+    if (pendingForRun(currentEdits, tabId, runId) > 0 && blockWhileCommitting(info.connectionId))
+      return;
+    const approvedEdits = discardAgreed && runId === replaced ? openingEdits : null;
+    if (hasUnapprovedRunEdits(currentEdits, tabId, runId, approvedEdits)) {
+      toast.message("Result edits changed while preparing the query", {
+        description: "Run again to review the current edits.",
+      });
+      return;
+    }
+  }
 
   clearDiagnostics(tabId);
   // Agreed to above: dropped silently (the results lifecycle would toast about them).
@@ -278,8 +537,7 @@ export async function runQuery(
   const previous = before.run;
   if (previous) dropResults((id) => id.startsWith(`${previous.id}:`));
   const queryId = crypto.randomUUID();
-  // Error positions and spans refer to the document as it is now; edits made later are mapped.
-  anchorSubmission(key, "run", queryId);
+  anchor("run", queryId);
   recordSubmission(tabId, "run", queryId, {
     key,
     baseOffset: sub.baseOffset,
@@ -287,14 +545,24 @@ export async function runQuery(
   });
   const live: LiveRun = {
     tabId,
-    state: newRun(queryId, sub.sql, sub.baseOffset),
+    state: {
+      ...newRun(queryId, sub.sql, sub.baseOffset),
+      scope: { connection: opening, schema, databaseTarget },
+    },
     scheduled: false,
+    detached: false,
   };
   liveRuns.set(tabId, live);
   // A collapsed result pane (⌃`) opens again for the new run.
-  updateQueryTab(tabId, { run: live.state, pane: "messages", resultsCollapsed: false });
+  updateQueryTab(tabId, {
+    run: live.state,
+    pane: "messages",
+    paneSelectedByUser: false,
+    resultsCollapsed: false,
+  });
+  finish();
 
-  const alive = () => getQueryTab(tabId).run?.id === queryId;
+  const alive = () => !live.detached && getQueryTab(tabId).run?.id === queryId;
   const onEvent = (e: QueryEvent) => {
     if (!alive()) return;
     // `done` ends the run: show it at once. Everything else is batched per frame.
@@ -309,8 +577,9 @@ export async function runQuery(
       queryId,
       sub.sql,
       // "Return on Error" off: the statements after a failing one still run.
-      { maxRows: maxRowsFor(before.rowLimit), stopOnError: getPrefs().editorStopOnError },
+      runOptionsFor(info.connectionId, before.rowLimit, getPrefs().editorStopOnError, schema),
       onEvent,
+      databaseTarget,
     );
     ran = results;
     // Channel messages can trail the command response in Tauri: give them a moment.
@@ -318,11 +587,16 @@ export async function runQuery(
     if (alive()) updateLive(live, finalizeRun(live.state, results, resultData), true);
   } catch (e) {
     ran = live.state.statements;
-    if (alive()) updateLive(live, failRun(live.state, normalizeError(toIpcError(e).payload)), true);
+    if (alive())
+      updateLive(
+        live,
+        failRun(live.state, normalizeError(toIpcError(e).payload), resultData),
+        true,
+      );
   } finally {
     if (liveRuns.get(tabId) === live) liveRuns.delete(tabId);
   }
-  if (ran.some((r) => changesSchema(r.sql))) hooks.onSchemaChanged?.();
+  if (!live.detached && ran.some((r) => changesSchema(r.sql))) hooks.onSchemaChanged?.();
 
   flushResultVersions();
   if (alive()) {
@@ -334,9 +608,28 @@ export async function runQuery(
       );
       return diagnostics.length > 0 ? setDiagnostics(s, diagnostics) : null;
     });
-    if (firstError(run) || run.results.length === 0) updateQueryTab(tabId, { pane: "messages" });
+    if ((firstError(run) || run.results.length === 0) && !keepResultPane(tabId, getQueryTab(tabId)))
+      updateQueryTab(tabId, { pane: "messages" });
   }
   hooks.onHistoryChanged?.();
+}
+
+/** Changes cancellation state only for the same execution while it is still running. */
+function setCancelling(tabId: string, id: string, cancelling: boolean): boolean {
+  const s = getQueryTab(tabId);
+  if (s.run?.id === id) {
+    const live = liveRuns.get(tabId);
+    const run = live?.state.id === id ? live.state : s.run;
+    if (run.status !== "running" || run.cancelling === cancelling) return false;
+    const next = { ...run, cancelling };
+    if (live?.state === run) updateLive(live, next, true);
+    else updateQueryTab(tabId, { run: next });
+    return true;
+  }
+  const plan = s.plan;
+  if (plan?.id !== id || plan.status !== "running" || plan.cancelling === cancelling) return false;
+  updateQueryTab(tabId, { plan: { ...plan, cancelling } });
+  return true;
 }
 
 /** Stops the running statement (or explain) of the tab. */
@@ -346,29 +639,35 @@ export async function cancelQuery(tabId: string): Promise<void> {
   const s = getQueryTab(tabId);
   const id =
     s.run?.status === "running" ? s.run.id : s.plan?.status === "running" ? s.plan.id : null;
-  if (!id) return;
-  if (s.run?.status === "running" && s.run.id === id) {
-    const live = liveRuns.get(tabId);
-    if (live?.state.id === id) updateLive(live, { ...live.state, cancelling: true }, true);
-    else updateQueryTab(tabId, { run: { ...s.run, cancelling: true } });
-  }
+  if (!id || !setCancelling(tabId, id, true)) return;
   try {
-    await ipc.query.cancel(info.connectionId, id);
+    await ipc.query.cancel(info.connectionId, id, true);
   } catch (e) {
-    toast.error("Could not cancel the query", { description: toIpcError(e).message });
+    if (setCancelling(tabId, id, false))
+      toast.error("Could not cancel the query", { description: toIpcError(e).message });
   }
 }
 
 /** EXPLAIN (or EXPLAIN ANALYZE) of the selection / statement under the cursor. */
-export async function explainQuery(
+export function explainQuery(
   tabId: string,
   mode: ExplainMode = "plan",
   hooks: ControllerHooks = {},
 ): Promise<void> {
+  return withQueryPreparation(tabId, (preparation) =>
+    startExplain(tabId, mode, hooks, preparation),
+  );
+}
+
+async function startExplain(
+  tabId: string,
+  mode: ExplainMode,
+  hooks: ControllerHooks,
+  { key, state, signal, anchor, finish }: QueryPreparation,
+): Promise<void> {
   const info = queryTab(tabId);
-  const key = activeEditorKey(tabId);
-  const state = getEditorState(key);
-  if (!info || !state) return;
+  if (!info?.connection) return;
+  const opening = info.connection;
   if (isBusy(getQueryTab(tabId))) return busyNotice();
   if (!allowFeature(info.connectionId, mode === "analyze" ? "explainAnalyze" : "explain")) return;
   const target = resolveTarget(state, "current", info.dialect);
@@ -376,14 +675,28 @@ export async function explainQuery(
     toast.message("No statement under the cursor");
     return;
   }
-  const sub = await prepareSql(tabId, target, info.dialect);
-  if (!sub) return;
+  const schema = runSchemaOf(opening);
+  const databaseTarget = await queryDatabaseTarget(tabId, opening, schema, signal);
+  if (!databaseTarget || signal.aborted || !checkQueryTarget(tabId, opening, schema)) return;
+  const sub = await prepareSql(
+    tabId,
+    target,
+    info.dialect,
+    mode === "analyze" ? "Explain Analyze" : "Explain",
+  );
+  if (!sub || signal.aborted || !checkQueryTarget(tabId, opening, schema)) return;
+  if (statementsWith(info.dialect, sub.sql).length === 0) {
+    toast.message("No statement to explain");
+    return;
+  }
   const wrapped = `${mode === "analyze" ? "EXPLAIN ANALYZE" : "EXPLAIN"} ${sub.sql}`;
-  if (!(await guardExecution(info.connectionId, { kind: "query", statements: [wrapped] }))) return;
+  if (!(await guardExecution(info.connectionId, { kind: "query", statements: [wrapped] }, signal)))
+    return;
+  if (signal.aborted || !checkQueryTarget(tabId, opening, schema)) return;
   if (isBusy(getQueryTab(tabId))) return busyNotice();
   clearDiagnostics(tabId);
   const id = crypto.randomUUID();
-  anchorSubmission(key, "plan", id);
+  anchor("plan", id);
   recordSubmission(tabId, "plan", id, {
     key,
     baseOffset: sub.baseOffset,
@@ -399,30 +712,43 @@ export async function explainQuery(
       sql: sub.sql,
       baseOffset: sub.baseOffset,
       status: "running",
+      cancelling: false,
       result: null,
       error: null,
       startedAt,
       finishedAt: null,
     },
   });
-  const settle = (patch: Partial<NonNullable<QueryTabState["plan"]>>) =>
-    useQueryTabsStore
-      .getState()
-      .update(tabId, (s) =>
-        s.plan?.id === id ? { plan: { ...s.plan, ...patch, finishedAt: Date.now() } } : {},
-      );
+  finish();
+  const settle = (patch: Partial<NonNullable<QueryTabState["plan"]>>): boolean => {
+    const plan = getQueryTab(tabId).plan;
+    if (plan?.id !== id || plan.status !== "running") return false;
+    updateQueryTab(tabId, {
+      plan: { ...plan, ...patch, cancelling: false, finishedAt: Date.now() },
+    });
+    return true;
+  };
   try {
-    const result = await ipc.query.explain(info.connectionId, sub.sql, mode, id);
+    const result = await ipc.query.explain(
+      info.connectionId,
+      sub.sql,
+      mode,
+      id,
+      schema ?? undefined,
+      databaseTarget,
+    );
     settle({ status: "done", result });
   } catch (e) {
     const error = normalizeError(toIpcError(e).payload);
-    settle({ status: error.code === "CANCELLED" ? "cancelled" : "error", error });
-    const range = error.code === "CANCELLED" ? null : errorRange(error, sub);
-    const at = range && toCurrentDoc(key, id, unsubstitute(range, sub), { unlessEdited: true });
-    if (at)
-      applyToEditor(key, (s) =>
-        setDiagnostics(s, [diagnostic(clampRange(at, s.doc.length), error)]),
-      );
+    const cancelled = error.code === "CANCELLED";
+    if (settle({ status: cancelled ? "cancelled" : "error", error }) && !cancelled) {
+      const range = errorRange(error, sub);
+      const at = range && toCurrentDoc(key, id, unsubstitute(range, sub), { unlessEdited: true });
+      if (at)
+        applyToEditor(key, (s) =>
+          setDiagnostics(s, [diagnostic(clampRange(at, s.doc.length), error)]),
+        );
+    }
   }
   hooks.onHistoryChanged?.();
 }
@@ -471,6 +797,13 @@ async function rewriteQuery(
   if (!allowFeature(info.connectionId, "format")) return;
   const sub = resolveTarget(state, "current", info.dialect);
   if (!sub || sub.sql.trim() === "") return;
+  const view = getEditorView(key);
+  const focused = document.activeElement;
+  const canRefocus = () =>
+    useTabsStore.getState().activeId === tabId &&
+    activeEditorKey(tabId) === key &&
+    getEditorView(key) === view &&
+    document.activeElement === focused;
   const out = await rewrite(sub.sql, info.dialect);
   if (out === sub.sql) return;
   const from = sub.baseOffset;
@@ -478,16 +811,19 @@ async function rewriteQuery(
   const applied = applyToEditor(key, (s) => {
     if (s.doc !== state.doc) return null;
     const sel = s.selection.main;
+    const changes = s.changes({ from, to, insert: out });
     return {
-      changes: { from, to, insert: out },
-      selection: sel.empty
-        ? EditorSelection.cursor(cursorAfterReplace(sel.head, from, to, out.length))
-        : EditorSelection.range(from, from + out.length),
-      scrollIntoView: true,
+      changes,
+      selection: !s.selection.eq(state.selection)
+        ? s.selection.map(changes)
+        : sel.empty
+          ? EditorSelection.cursor(cursorAfterReplace(sel.head, from, to, out.length))
+          : EditorSelection.range(from, from + out.length),
+      scrollIntoView: canRefocus(),
       userEvent: "input.format",
     };
   });
-  if (applied) focusEditor(key);
+  if (applied && canRefocus()) focusEditor(key);
 }
 
 /** "Beautify SQL": formats the selection (or the statement under the cursor) with sql-formatter. */
@@ -554,6 +890,62 @@ export async function insertSql(
   if (opts.run && inserted) await runQuery(tabId, inserted, opts);
 }
 
+/** A picked copy may overwrite its destination, but the editor's own file uses its known version. */
+function writePickedSqlFile(
+  path: string,
+  text: string,
+  current: Readonly<QueryTabState>,
+  original: Readonly<QueryTabState>,
+): Promise<string> {
+  const source = current.headOf ?? original.headOf;
+  if (path === current.filePath) {
+    return writeLinkedSqlFile(path, text, current.fileRevision, source);
+  }
+  const linkedSources: SqlFileLink[] = [];
+  if (current.filePath) {
+    linkedSources.push({ path: current.filePath, revision: current.fileRevision ?? null });
+  }
+  if (original.filePath && original.filePath !== current.filePath) {
+    linkedSources.push({ path: original.filePath, revision: original.fileRevision ?? null });
+  }
+  return writeSqlBuffer(path, text, null, source, linkedSources);
+}
+
+async function pickQuerySavePath(
+  tabId: string,
+  connectionId: string,
+  suggested: string,
+  opening: ReturnType<typeof watchQueryTabOpening>,
+): Promise<string | null> {
+  const key = activeEditorKey(tabId);
+  const editor = getEditorView(key);
+  const view = useUiStore.getState().view;
+  const originIsActive = () =>
+    opening.isOpen() &&
+    useUiStore.getState().view === view &&
+    useConnectionsStore.getState().activeId === connectionId &&
+    useTabsStore.getState().activeId === tabId &&
+    activeEditorKey(tabId) === key &&
+    getEditorView(key) === editor;
+  if (!editor || !originIsActive()) return pickSavePath(suggested);
+
+  const restore = capturePickerFocus(editor.contentDOM);
+  try {
+    return await pickSavePath(suggested);
+  } finally {
+    if (
+      originIsActive() &&
+      editor.contentDOM.isConnected &&
+      !editor.contentDOM.closest("[inert]")
+    ) {
+      restore();
+      // A menu item can disappear while the picker is open.
+      const doc = editor.contentDOM.ownerDocument;
+      if (doc.activeElement === doc.body) editor.focus();
+    }
+  }
+}
+
 /** Saves the buffer to its file (asking for a path the first time, or always with `saveAs`). */
 export async function saveQuery(tabId: string, opts: { saveAs?: boolean } = {}): Promise<boolean> {
   // Results package: with staged edits in an editable result, ⌘S commits them instead of saving
@@ -563,8 +955,7 @@ export async function saveQuery(tabId: string, opts: { saveAs?: boolean } = {}):
     if (connectionId) return commitWorkspace(connectionId);
   }
   const info = queryTab(tabId);
-  const state = getEditorState(tabId);
-  if (!info || !state) return false;
+  if (!info || !getEditorState(tabId)) return false;
   // A routine opened from the sidebar, or a New ▸ View / Function / Procedure template: its text
   // is a pending change of the workspace (not a file), so ⌘S commits it - with every other
   // pending change, through the Preview SQL and the safe mode; Save As still saves a file.
@@ -577,28 +968,57 @@ export async function saveQuery(tabId: string, opts: { saveAs?: boolean } = {}):
     }
     return commitWorkspace(info.connectionId);
   }
-  let path = getQueryTab(tabId).filePath;
-  if (!path || opts.saveAs) {
-    // A title that already names a .sql file ("users.sql" from "Open in SQL") keeps its extension.
-    const title = info.tab.title.replace(/[^\w.-]+/g, "-");
-    const suggested = path ? baseName(path) : /\.sql$/i.test(title) ? title : `${title}.sql`;
-    path = await pickSavePath(suggested);
-  }
-  if (!path) return false;
-  const text = getEditorState(tabId)?.doc.toString() ?? state.doc.toString();
+  const original = getQueryTab(tabId);
+  const originalPath = original.filePath;
+  const opening = watchQueryTabOpening(tabId, info.connectionId);
   try {
-    // A `.sql.gz` path is written compressed.
-    await ipc.sqlFiles.write(path, text);
+    let pickedPath: string | null = null;
+    if (!originalPath || opts.saveAs) {
+      // A title that already names a .sql file ("users.sql" from "Open in SQL") keeps its extension.
+      const title = info.tab.title.replace(/[^\w.-]+/g, "-");
+      const suggested = originalPath
+        ? baseName(originalPath)
+        : /\.sql$/i.test(title)
+          ? title
+          : `${title}.sql`;
+      pickedPath = await pickQuerySavePath(tabId, info.connectionId, suggested, opening);
+      if (!pickedPath || !opening.isOpen()) return false;
+    }
+    const saving = queueQueryFileWrite(tabId, async () => {
+      const state = getEditorState(tabId);
+      const current = getQueryTab(tabId);
+      const path = pickedPath ?? current.filePath;
+      if (!path || !state || !opening.isOpen()) return false;
+
+      // A `.sql.gz` path is written compressed.
+      const text = state.doc.toString();
+      const fileRevision = pickedPath
+        ? await writePickedSqlFile(path, text, current, original)
+        : await writeLinkedSqlFile(
+            path,
+            text,
+            current.fileRevision,
+            current.headOf ?? original.headOf,
+          );
+      if (!opening.isOpen()) return false;
+      const latest = getQueryTab(tabId);
+      if (latest.filePath === current.filePath && latest.fileRevision === current.fileRevision) {
+        markSaved(tabId, state.doc);
+        // Saved: the tab now follows its own file (the head of a big file is a copy no more).
+        updateQueryTab(tabId, { filePath: path, fileRevision, headNotice: null });
+        useTabsStore.getState().rename(tabId, baseName(path));
+      }
+      toast.success(`Saved ${baseName(path)}`);
+      return true;
+    });
+    return saving ? await saving : false;
   } catch (e) {
-    toast.error("Could not save the file", { description: toIpcError(e).message });
+    if (opening.isOpen())
+      toast.error("Could not save the file", { description: describeSqlFileWriteError(e) });
     return false;
+  } finally {
+    opening.stop();
   }
-  markSaved(tabId, text);
-  // Saved: the tab now follows its own file (the head of a big file is a copy no more).
-  updateQueryTab(tabId, { filePath: path, headNotice: null });
-  useTabsStore.getState().rename(tabId, baseName(path));
-  toast.success(`Saved ${baseName(path)}`);
-  return true;
 }
 
 /** The selected text (every selection range, one per line), or "" when nothing is selected. */
@@ -623,11 +1043,22 @@ export function sqlToKeep(tabId: string): string {
   return (current?.sql ?? state.doc.toString()).trim();
 }
 
+// Keep an open native picker registered with its window when the dev renderer reloads a module.
+// The keyboard and native menu can briefly retain handlers from different module instances.
+const selectionSaveKey = Symbol.for("tabler.query.selectionSave");
+type PendingSelectionSaves = Map<string, ReturnType<typeof watchQueryTabOpening>>;
+const selectionSaveWindow = globalThis as typeof globalThis & {
+  [selectionSaveKey]?: PendingSelectionSaves;
+};
+const pendingSelectionSaves = (selectionSaveWindow[selectionSaveKey] ??= new Map());
+
 /**
  * "Save Selected SQL Statements As…" (⇧⌘S): writes the selection, or the statement under the
  * cursor, to a new file. The tab keeps its own file and stays as it is.
  */
 export async function saveSelectionAs(tabId: string): Promise<boolean> {
+  // The native menu may deliver repeated activations without a keyboard repeat flag.
+  if (pendingSelectionSaves.get(tabId)?.isOpen()) return false;
   const info = queryTab(tabId);
   const state = getEditorState(activeEditorKey(tabId));
   if (!info || !state) return false;
@@ -642,59 +1073,144 @@ export async function saveSelectionAs(tabId: string): Promise<boolean> {
     return false;
   }
   const title = info.tab.title.replace(/\.sql$/i, "").replace(/[^\w.-]+/g, "-");
-  const path = await pickSavePath(`${title}-selection.sql`);
-  if (!path) return false;
+  const original = getQueryTab(tabId);
+  const opening = watchQueryTabOpening(tabId, info.connectionId);
+  pendingSelectionSaves.set(tabId, opening);
   try {
-    await ipc.sqlFiles.write(path, text.endsWith("\n") ? text : `${text}\n`);
+    const path = await pickQuerySavePath(
+      tabId,
+      info.connectionId,
+      `${title}-selection.sql`,
+      opening,
+    );
+    if (!path || !opening.isOpen()) return false;
+    const saving = queueQueryFileWrite(tabId, async () => {
+      if (!opening.isOpen()) return false;
+      await writePickedSqlFile(
+        path,
+        text.endsWith("\n") ? text : `${text}\n`,
+        getQueryTab(tabId),
+        original,
+      );
+      if (!opening.isOpen()) return false;
+      toast.success(`Saved ${baseName(path)}`);
+      return true;
+    });
+    return saving ? await saving : false;
   } catch (e) {
-    toast.error("Could not save the file", { description: toIpcError(e).message });
+    if (opening.isOpen())
+      toast.error("Could not save the file", { description: describeSqlFileWriteError(e) });
     return false;
+  } finally {
+    opening.stop();
+    if (pendingSelectionSaves.get(tabId) === opening) pendingSelectionSaves.delete(tabId);
   }
-  toast.success(`Saved ${baseName(path)}`);
-  return true;
 }
 
+let queryFilePickerOpen = false;
+
 /**
- * Opens a .sql file: into this tab when it is empty and clean, otherwise into a new query tab (or
- * the tab that already shows that file). A big file asks first (`readSqlFileGuarded`): its head
+ * Opens a .sql file: into an unused, clean query tab, otherwise into a new query tab (or the
+ * tab that already shows that file). A big file asks first (`readSqlFileGuarded`): its head
  * opens in a tab that is NOT linked to the file, so saving can never truncate the original.
  */
 export async function openQueryFile(tabId: string): Promise<void> {
+  if (queryFilePickerOpen) return;
   const info = queryTab(tabId);
   if (!info) return;
-  const path = await pickOpenPath();
-  if (!path) return;
-  const already = Object.entries(useQueryTabsStore.getState().slices).find(
-    ([id, s]) => s.filePath === path && useTabsStore.getState().tabs.some((t) => t.id === id),
+  const { connectionId } = info;
+  const connection = sqlFileWorkspace(connectionId);
+  if (!connection) return;
+  const view = useUiStore.getState().view;
+  const opening = watchQueryTabOpening(tabId, connectionId);
+  const originIsActive = () =>
+    useTabsStore.getState().activeId === tabId &&
+    useConnectionsStore.getState().activeId === connectionId &&
+    useUiStore.getState().view === view;
+  const currentQuery = () =>
+    opening.isOpen() && sameConnectionTarget(connection, sqlFileWorkspace(connectionId))
+      ? queryTab(tabId)
+      : null;
+  const restoreFocus = capturePickerFocus(
+    getEditorView(activeEditorKey(tabId))?.contentDOM ?? null,
   );
-  if (already) {
-    useTabsStore.getState().activate(already[0]);
-    return;
-  }
-  let file: Awaited<ReturnType<typeof readSqlFileGuarded>>;
   try {
+    queryFilePickerOpen = true;
+    const path = await pickOpenPath()
+      .catch((error: unknown) => {
+        if (currentQuery())
+          toast.error("Could not open the file dialog", { description: toIpcError(error).message });
+        return null;
+      })
+      .finally(() => {
+        queryFilePickerOpen = false;
+        if (originIsActive() && currentQuery()) restoreFocus();
+      });
+    if (!path || !currentQuery()) return;
+    const options = { openingConnectionId: connectionId, isCurrent: () => currentQuery() !== null };
+    const already = await withOpenQueryFileTab(path, options, (linked) => {
+      if (!linked) return false;
+      if (originIsActive()) activateOpenQueryFileTab(linked, path);
+      return true;
+    });
+    if (already || !currentQuery()) return;
     // `.sql.gz` files open decompressed; a file that is not UTF-8 opens too.
-    file = await readSqlFileGuarded(path, { connectionId: info.connectionId });
-  } catch (e) {
-    toast.error("Could not open the file", { description: toIpcError(e).message });
-    return;
+    const file = await readSqlFileGuarded(path, {
+      connectionId,
+      isCurrent: () => currentQuery() !== null,
+    }).catch((error: unknown) => {
+      if (currentQuery())
+        toast.error("Could not open the file", { description: toIpcError(error).message });
+      return null;
+    });
+    // Cancelled, or sent to the SQL import wizard instead.
+    if (!file) return;
+    const finish = (linked: string | null) => {
+      const current = currentQuery();
+      // A later Open may have finished first. Leave its tab and the current focus alone.
+      if (linked || !current) return;
+      const text = file.text;
+      const state = getEditorState(tabId);
+      const { filePath, headOf, headNotice } = getQueryTab(tabId);
+      const reuse =
+        state !== null &&
+        state.doc.length === 0 &&
+        !current.tab.dirty &&
+        !hasSplitDraft(tabId) &&
+        !filePath &&
+        !headOf &&
+        !headNotice;
+      if (!reuse) {
+        openFileInNewQueryTab(connectionId, path, file, coreLanguage(current.dialect), {
+          activate: originIsActive(),
+        });
+        return;
+      }
+      applyToEditor(tabId, (s) => ({
+        changes: { from: 0, to: s.doc.length, insert: text },
+        selection: EditorSelection.cursor(0),
+        scrollIntoView: true,
+      }));
+      markSaved(tabId, getEditorState(tabId)?.doc ?? text);
+      linkTabToFile(tabId, path, file);
+    };
+    if (file.readOnlyHead) finish(null);
+    else await withOpenQueryFileTab(path, options, finish);
+  } finally {
+    opening.stop();
   }
-  // Cancelled, or sent to the SQL import wizard instead.
-  if (!file) return;
-  const text = file.text;
-  const state = getEditorState(tabId);
-  const reuse = state !== null && state.doc.length === 0 && !info.tab.dirty;
-  if (!reuse) {
-    openFileInNewQueryTab(info.connectionId, path, file, coreLanguage(info.dialect));
-    return;
-  }
-  applyToEditor(tabId, (s) => ({
-    changes: { from: 0, to: s.doc.length, insert: text },
-    selection: EditorSelection.cursor(0),
-    scrollIntoView: true,
-  }));
-  markSaved(tabId, getEditorState(tabId)?.doc ?? text);
-  linkTabToFile(tabId, path, file);
+}
+
+function visibleResultForExport(tabId: string) {
+  const { run, pane, plan } = getQueryTab(tabId);
+  const { active, pin } = resolveResultPanes(
+    pane,
+    run,
+    plan,
+    pinsOf(useResultsStore.getState(), tabId),
+  );
+  const index = run ? run.results.findIndex((result) => result.id === active) : -1;
+  return { run, pin, index, info: pin?.info ?? run?.results[index] };
 }
 
 /**
@@ -703,27 +1219,44 @@ export async function openQueryFile(tabId: string): Promise<void> {
  * A result whose statement was cancelled or failed after some rows arrived is marked `stopped`:
  * those rows are not the whole result.
  */
-export function shownResultSource(tabId: string): ExportSourceSpec | null {
-  const { run, pane } = getQueryTab(tabId);
-  const index = run ? run.results.findIndex((r) => r.id === pane) : -1;
-  const info = run?.results[index];
-  if (!run || !info?.done) return null;
+export function shownResultSource(
+  tabId: string,
+): Extract<ExportSourceSpec, { kind: "rows" }> | null {
+  const { run, pin, index, info } = visibleResultForExport(tabId);
+  if (!info?.done) return null;
   const buffer = resultData.get(info.id);
   if (!buffer) return null;
   const columns = buffer.columns.length > 0 ? buffer.columns : info.columns;
-  const statement = run.statements.find((s) => s.index === info.statementIndex);
+  const statement = pin ? null : run?.statements.find((s) => s.index === info.statementIndex);
+  const sql = pin?.sql ?? statement?.sql ?? null;
   // Without its statement (the command itself failed), the run's outcome says how it ended.
-  const status = statement?.status ?? (run.status === "done" ? "ok" : run.status);
+  const status = statement?.status ?? (run?.status === "done" ? "ok" : run?.status);
+  const label = pin
+    ? pinnedLabel(pin.label, (message) => uiText(message, resolveUiLocale(getPrefs().uiLanguage)))
+    : `Result ${index + 1}`;
+  const tab = useTabsStore.getState().tabs.find((item) => item.id === tabId);
+  const connection = tab && useConnectionsStore.getState().byId[tab.connectionId];
+  const dialect = connection ? connectionDialect(connection.info) : null;
+  const runResults = !pin && run && run.results.length > 1 ? runResultsOf(tabId, dialect) : [];
+  const rerunScope = pin ? pin.scope : replayScopeOf(run, info.statementIndex);
   return {
     kind: "rows",
     columns: columns.map((c) => ({ ...c })),
     rows: buffer.rows.map((row) => [...row]),
-    label: `Result ${index + 1}`,
-    table: resultTable(columns, statement?.sql ?? null),
+    label,
+    ...(runResults.length > 1 && { runResults }),
+    table: resultTable(columns, sql, dialect),
     // Running the statement again exports its first result set only.
-    sql: info.set === 0 ? (statement?.sql ?? null) : null,
+    sql: info.set === 0 ? sql : null,
+    ...(rerunScope !== undefined && { rerunScope }),
     truncated: info.truncated,
-    stopped: status === "ok" ? null : status === "cancelled" ? "cancelled" : "error",
+    stopped: pin
+      ? pin.stopped
+      : status === "ok"
+        ? null
+        : status === "cancelled"
+          ? "cancelled"
+          : "error",
   };
 }
 
@@ -739,6 +1272,16 @@ export function exportQuery(tabId: string): void {
   const shown = shownResultSource(tabId);
   if (shown) {
     openExport({ connectionId: info.connectionId, source: shown });
+    return;
+  }
+  const { info: visible, pin } = visibleResultForExport(tabId);
+  if (visible) {
+    const description = !visible.done
+      ? "Wait for the result to finish before exporting."
+      : pin
+        ? "The pinned result is unavailable."
+        : "The result is unavailable.";
+    toast.message("Nothing to export", { description });
     return;
   }
   const state = getEditorState(activeEditorKey(tabId));

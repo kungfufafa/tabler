@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window, the windows opened later (w-2, w-3…), the Welcome window, the Settings window, the Export windows (export-*) and the connection picker and form windows (connection-picker-*, connection-form-*)",
+  "description": "Capability for workspace, Settings, transfer, connection, native prompt, feature, and export windows",
   "windows": [
     "main",
     "w-*",
@@ -9,7 +9,12 @@
     "settings",
     "export-*",
     "connection-picker-*",
-    "connection-form-*"
+    "connection-form-*",
+    "export-pattern-*",
+    "backup-*",
+    "quick-look-*",
+    "dialog-*",
+    "feature-*"
   ],
   "permissions": [
     "core:default",
@@ -19,6 +24,7 @@
     "core:window:allow-close",
     "core:window:allow-destroy",
     "core:window:allow-set-focus",
+    "core:window:allow-set-enabled",
     "core:window:allow-unminimize",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
@@ -35,6 +41,7 @@
     "core:window:allow-set-maximizable",
     "core:window:allow-unmaximize",
     "core:window:allow-maximize",
+    "core:webview:allow-create-webview-window",
     "opener:default",
     "dialog:default",
     "log:default",

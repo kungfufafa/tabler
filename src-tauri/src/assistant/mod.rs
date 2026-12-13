@@ -407,9 +407,10 @@ async fn api_key(
     provider: AssistantProvider,
 ) -> Result<Option<String>, AssistantFailure> {
     let key = match provider {
-        AssistantProvider::Ollama | AssistantProvider::ClaudeCode | AssistantProvider::Codex => {
-            None
-        }
+        AssistantProvider::Ollama
+        | AssistantProvider::ClaudeCode
+        | AssistantProvider::Codex
+        | AssistantProvider::Copilot => None,
         _ => keys
             .get(provider)
             .await

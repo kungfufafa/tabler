@@ -3,6 +3,7 @@ import { SectionLabel } from "@/components/SectionLabel";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, SquareTerminal } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { schemaKeys } from "@/features/sidebar/useSchemaTree";
 import { BarIconButton, BottomBarFrame } from "@/features/table-tab/BarParts";
@@ -78,10 +79,29 @@ export function ReadOnlyStructure({
     staleTime: 5 * 60_000,
   });
   const [showDdl, setShowDdl] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const noun = nounsOf(caps).table;
   const showsDdl = has(caps, "tableDdl");
   const m = meta.data;
   const options = m ? tableOptionRows(m.options, sessionDialect(caps) === "mysql") : [];
+  const busy = refreshing || meta.isFetching;
+
+  const refresh = async () => {
+    if (busy) return;
+    setRefreshing(true);
+    try {
+      // The metadata read uses the backend cache until its invalidation finishes.
+      await ipc.schema.invalidate(connectionId, table);
+      await qc.invalidateQueries({ queryKey: key });
+    } catch (error) {
+      toast.error(`Could not refresh the ${noun.toLowerCase()}`, {
+        description: errorWithHint(error),
+      });
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col" data-slot="read-only-structure">
       <div className="min-h-0 flex-1 overflow-auto p-3">
@@ -160,11 +180,9 @@ export function ReadOnlyStructure({
         )}
         <BarIconButton
           label="Refresh"
-          onClick={() => {
-            void ipc.schema.invalidate(connectionId, table).catch(() => {});
-            void qc.invalidateQueries({ queryKey: key });
-          }}
-          disabled={meta.isFetching}
+          onClick={() => void refresh()}
+          aria-disabled={busy}
+          className="aria-disabled:opacity-50"
         >
           <RefreshCw />
         </BarIconButton>

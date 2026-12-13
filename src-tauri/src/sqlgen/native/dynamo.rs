@@ -2948,6 +2948,34 @@ mod tests {
     }
 
     #[test]
+    fn explicit_dynamodb_json_changes_attribute_types_without_reinterpreting_text() {
+        let write = |value| {
+            let changes = vec![StagedChange::Update {
+                row_id: "r1".into(),
+                key: pk("a", 1),
+                changes: BTreeMap::from([("n".to_string(), value)]),
+                exprs: None,
+            }];
+            let plan = plan_changes("t", &keys(), &columns(), &loaded(), &changes, "tok").unwrap();
+            plan.ops[0].request().1
+        };
+        let explicit = write(Value::other(attr::TY_EXPLICIT_ATTRIBUTE, r#"{"S":"42"}"#));
+        assert_eq!(
+            explicit["ExpressionAttributeValues"][":v0"],
+            json!({"S": "42"})
+        );
+        assert_eq!(
+            explicit["ExpressionAttributeValues"][":v1"],
+            json!({"N": "5"})
+        );
+        let implicit = write(text("42"));
+        assert_eq!(
+            implicit["ExpressionAttributeValues"][":v0"],
+            json!({"N": "42"})
+        );
+    }
+
+    #[test]
     fn updates_guard_the_key_and_the_old_values() {
         let changes = vec![StagedChange::Update {
             row_id: "r1".into(),

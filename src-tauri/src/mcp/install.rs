@@ -1,19 +1,26 @@
 //! The command MCP clients run, and registering it with Claude Code, Codex, Cursor and VS Code.
 //!
 //! - Claude Code / Codex: their CLI (`claude mcp add --scope user tabler -- <exe> --mcp`, `codex
-//!   mcp add tabler -- <exe> --mcp`), run through the user's login shell so its PATH applies.
+//!   mcp add tabler -- <exe> --mcp`), discovered through the login shell on Unix and the CLI
+//!   search locations on Windows.
 //!   Without the CLI the renderer copies the command line instead.
 //! - Cursor / VS Code: their `mcp.json` gets Tabler's entry ([`super::config::merge_server`]),
 //!   after the user confirmed the change.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 
+#[cfg(windows)]
+use crate::assistant::agents;
 use crate::error::AppError;
+#[cfg(not(windows))]
 use crate::secrets::login_shell;
+#[cfg(windows)]
+use crate::types::assistant::AssistantProvider;
 use crate::types::mcp::{McpCliResult, McpClient, McpClientStatus, McpConfigPreview, McpInfo};
 
 use super::config::merge_server;
@@ -22,6 +29,7 @@ use super::{MCP_FLAG, SERVER_NAME};
 /// How long a CLI may take to register Tabler.
 const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long looking a CLI up may take.
+#[cfg(not(windows))]
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest CLI output kept for the message.
 const MESSAGE_MAX_CHARS: usize = 600;
@@ -313,8 +321,26 @@ struct Output {
     text: String,
 }
 
-/// Runs `script` through the login shell (the one password commands use, cmd on Windows unless
-/// `$SHELL` names a program), without stdin, bounded by `timeout`.
+impl From<std::process::Output> for Output {
+    fn from(out: std::process::Output) -> Self {
+        let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        if !err.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(err);
+        }
+        Self {
+            success: out.status.success(),
+            text,
+        }
+    }
+}
+
+/// Runs `script` through the login shell, without stdin, bounded by `timeout`.
+#[cfg(not(windows))]
 async fn run_shell(script: &str, timeout: Duration) -> Result<Output, AppError> {
     let shell = login_shell();
     let mut cmd = shell.command(script)?;
@@ -326,22 +352,12 @@ async fn run_shell(script: &str, timeout: Duration) -> Result<Output, AppError> 
         .await
         .map_err(|_| AppError::Timeout)?
         .map_err(|e| AppError::Io(format!("cannot run {}: {e}", shell.program())))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !err.is_empty() {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&err);
-    }
-    Ok(Output {
-        success: out.status.success(),
-        text,
-    })
+    Ok(out.into())
 }
 
 /// Places a CLI is often installed to, for when the login shell's PATH misses it (set up in an
 /// interactive-only rc file).
+#[cfg(not(windows))]
 fn usual_locations(cli: &str, home: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![
         home.join(".local/bin"),
@@ -357,7 +373,8 @@ fn usual_locations(cli: &str, home: &Path) -> Vec<PathBuf> {
 }
 
 /// The CLI's path: as the login shell resolves it, else from a usual install location.
-async fn find_cli(cli: &str) -> Option<String> {
+#[cfg(not(windows))]
+async fn find_shell_cli(cli: &str) -> Option<PathBuf> {
     if let Ok(out) = run_shell(&format!("command -v {cli}"), LOOKUP_TIMEOUT).await
         && out.success
         && let Some(path) = out
@@ -366,13 +383,74 @@ async fn find_cli(cli: &str) -> Option<String> {
             .map(str::trim)
             .rfind(|l| l.starts_with('/'))
     {
-        return Some(path.to_string());
+        return Some(PathBuf::from(path));
     }
     let home = home()?;
     usual_locations(cli, &home)
         .into_iter()
         .find(|p| p.is_file())
-        .map(|p| p.to_string_lossy().into_owned())
+}
+
+struct DetectedCli {
+    path: PathBuf,
+    #[cfg(windows)]
+    dirs: Vec<PathBuf>,
+}
+
+impl DetectedCli {
+    async fn run(&self, args: &[String], timeout: Duration) -> Result<Output, AppError> {
+        #[cfg(windows)]
+        {
+            agents::run_bounded(&self.path, args, &self.dirs, timeout)
+                .await
+                .map_err(|e| AppError::Io(format!("cannot run {}: {e}", self.path.display())))?
+                .map(Output::from)
+                .ok_or(AppError::Timeout)
+        }
+        #[cfg(not(windows))]
+        {
+            let script = std::iter::once(shell_quote(&self.path.to_string_lossy()))
+                .chain(args.iter().map(|a| shell_quote(a)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            run_shell(&script, timeout).await
+        }
+    }
+}
+
+async fn find_cli(client: McpClient) -> Option<DetectedCli> {
+    #[cfg(windows)]
+    {
+        let provider = match client {
+            McpClient::ClaudeCode => AssistantProvider::ClaudeCode,
+            McpClient::Codex => AssistantProvider::Codex,
+            _ => return None,
+        };
+        let dirs = agents::search_dirs().await;
+        let path = agents::find_in(provider, None, &dirs)?;
+        Some(DetectedCli { path, dirs })
+    }
+    #[cfg(not(windows))]
+    Some(DetectedCli {
+        path: find_shell_cli(cli_name(client)?).await?,
+    })
+}
+
+async fn register_cli(
+    cli: &DetectedCli,
+    client: McpClient,
+    exe: &Path,
+    timeout: Duration,
+) -> Result<Output, AppError> {
+    let args = cli_add_args(client, exe);
+    let mut out = cli.run(&args, timeout).await?;
+    if !out.success && out.text.to_lowercase().contains("already exists") {
+        let removed = cli.run(&cli_remove_args(client), timeout).await?;
+        if removed.success {
+            out = cli.run(&args, timeout).await?;
+        }
+    }
+    Ok(out)
 }
 
 fn shorten(text: &str) -> String {
@@ -390,7 +468,7 @@ pub async fn install_cli(client: McpClient, exe: &Path) -> Result<McpCliResult, 
         AppError::InvalidInput(format!("{} is set up through its mcp.json", label(client)))
     })?;
     let command = cli_command(client, exe).unwrap_or_default();
-    let Some(path) = find_cli(cli).await else {
+    let Some(found) = find_cli(client).await else {
         return Ok(McpCliResult {
             ok: false,
             cli_found: false,
@@ -398,19 +476,7 @@ pub async fn install_cli(client: McpClient, exe: &Path) -> Result<McpCliResult, 
             message: format!("The {cli} command was not found."),
         });
     };
-    let script = |args: Vec<String>| {
-        std::iter::once(shell_quote(&path))
-            .chain(args.iter().map(|a| shell_quote(a)))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let mut out = run_shell(&script(cli_add_args(client, exe)), CLI_TIMEOUT).await?;
-    if !out.success && out.text.to_lowercase().contains("already exists") {
-        let removed = run_shell(&script(cli_remove_args(client)), CLI_TIMEOUT).await?;
-        if removed.success {
-            out = run_shell(&script(cli_add_args(client, exe)), CLI_TIMEOUT).await?;
-        }
-    }
+    let out = register_cli(&found, client, exe, CLI_TIMEOUT).await?;
     let message = if out.text.is_empty() {
         if out.success {
             format!("Tabler was added to {}.", label(client))
@@ -431,7 +497,7 @@ pub async fn install_cli(client: McpClient, exe: &Path) -> Result<McpCliResult, 
 /// The command line and the clients, as Settings shows them.
 pub async fn info(exe: &Path) -> McpInfo {
     let home = home();
-    let (claude, codex) = tokio::join!(find_cli("claude"), find_cli("codex"));
+    let (claude, codex) = tokio::join!(find_cli(McpClient::ClaudeCode), find_cli(McpClient::Codex));
     let config_status = |client: McpClient| {
         let target = home.as_deref().and_then(|h| config_target(client, h));
         let detected = match (client, &home, &target) {
@@ -448,11 +514,11 @@ pub async fn info(exe: &Path) -> McpInfo {
             detail: target.map(|(p, _)| p.to_string_lossy().into_owned()),
         }
     };
-    let cli_status = |client: McpClient, found: Option<String>| McpClientStatus {
+    let cli_status = |client: McpClient, found: Option<DetectedCli>| McpClientStatus {
         client,
         label: label(client).into(),
         detected: found.is_some(),
-        detail: found,
+        detail: found.map(|cli| cli.path.to_string_lossy().into_owned()),
     };
     McpInfo {
         executable: exe.to_string_lossy().into_owned(),
@@ -809,6 +875,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn the_shell_runner_reports_output_and_status() {
         let ok = run_shell("printf 'hi'", LOOKUP_TIMEOUT).await.unwrap();
@@ -819,6 +886,99 @@ mod tests {
             .unwrap();
         assert!(!bad.success);
         assert_eq!(bad.text, "oops");
-        assert!(find_cli("tabler-no-such-cli-xyz").await.is_none());
+        assert!(find_shell_cli("tabler-no-such-cli-xyz").await.is_none());
+    }
+
+    #[cfg(windows)]
+    fn system32() -> PathBuf {
+        let root = std::env::var_os("SystemRoot").expect("Windows system root");
+        Path::new(&root).join("System32")
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_mcp_cli_runs_executables_with_unchanged_arguments() {
+        let cli = DetectedCli {
+            path: system32().join(r"WindowsPowerShell\v1.0\powershell.exe"),
+            dirs: vec![system32()],
+        };
+        let args = [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::WriteLine('Tabler''s $tools %SystemRoot% !SystemRoot!')",
+        ]
+        .map(str::to_owned);
+        let out = cli.run(&args, Duration::from_secs(15)).await.unwrap();
+        assert!(out.success, "{}", out.text);
+        assert_eq!(out.text, "Tabler's $tools %SystemRoot% !SystemRoot!");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_mcp_cli_replaces_an_existing_registration_through_a_cmd_shim() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch
+            .path()
+            .join("Tabler's $tools %SystemRoot% !SystemRoot! 管理");
+        std::fs::create_dir(&dir).unwrap();
+        let shim = dir.join("claude.cmd");
+        let script = r#"@echo off
+if not "%~1"=="mcp" exit /b 80
+if not "%~3"=="--scope" exit /b 81
+if not "%~4"=="user" exit /b 82
+if not "%~5"=="tabler" exit /b 83
+if "%~2"=="remove" goto remove
+if not "%~2"=="add" exit /b 84
+if not "%~6"=="--" exit /b 85
+if /i not "%~7"=="%~dp0tabler.exe" exit /b 86
+if not "%~8"=="--mcp" exit /b 87
+if exist "%~dp0removed" goto installed
+type nul > "%~dp0pending"
+echo Already exists 1>&2
+exit /b 3
+:remove
+if not exist "%~dp0pending" exit /b 88
+type nul > "%~dp0removed"
+exit /b 0
+:installed
+echo installed
+exit /b 0
+"#;
+        std::fs::write(&shim, script.replace('\n', "\r\n")).unwrap();
+        let cli = DetectedCli {
+            path: shim,
+            dirs: vec![system32()],
+        };
+        let out = register_cli(
+            &cli,
+            McpClient::ClaudeCode,
+            &dir.join("tabler.exe"),
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap();
+        assert!(out.success, "{}", out.text);
+        assert_eq!(out.text, "installed");
+        assert!(dir.join("pending").is_file());
+        assert!(dir.join("removed").is_file());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_mcp_cli_times_out_a_slow_cmd_shim() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("fake cli.cmd");
+        std::fs::write(
+            &path,
+            "@echo off\r\n\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 10\"\r\n",
+        )
+        .unwrap();
+        let cli = DetectedCli {
+            path,
+            dirs: vec![system32()],
+        };
+        let result = cli.run(&[], Duration::from_secs(1)).await;
+        assert!(matches!(result, Err(AppError::Timeout)));
     }
 }

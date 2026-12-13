@@ -2,6 +2,10 @@
 
 export type SqlImportRequest = { importId: string, path: string, 
 /**
+ * The preview's revision when the import was approved from a preview.
+ */
+sourceRevision?: string, 
+/**
  * "Stop on error": the first failing statement ends the import.
  */
 stopOnError: boolean, };

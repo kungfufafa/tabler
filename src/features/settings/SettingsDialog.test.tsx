@@ -1,25 +1,27 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { Providers } from "@/app/providers";
 import { actions, type ActionId } from "@/features/palette/actions";
 import { resetMockSettings } from "@/lib/ipc/mock/settings";
-import { KeyboardProvider } from "@/lib/keys/useShortcuts";
+import { shortcutFor } from "@/lib/keys/keymap";
 import { SECRET_STORE } from "@/lib/platform";
-import { DEFAULT_PREFS, getPrefs, resetPrefsForTests, usePrefsStore } from "@/stores/prefs";
+import {
+  DEFAULT_PREFS,
+  getPrefs,
+  resetPrefsForTests,
+  setPref,
+  usePrefsStore,
+} from "@/stores/prefs";
 import { useUiStore } from "@/stores/ui";
 import { SettingsDialog } from "./SettingsDialog";
 import { closeSettings, useSettingsDialog } from "./store";
 
 function renderDialog() {
-  // Sections may read through React Query (the provider is app-wide in the real shell).
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
-    <QueryClientProvider client={qc}>
-      <KeyboardProvider>
-        <SettingsDialog />
-      </KeyboardProvider>
-    </QueryClientProvider>,
+    <Providers aux>
+      <SettingsDialog />
+    </Providers>,
   );
 }
 
@@ -78,6 +80,28 @@ describe("SettingsDialog", () => {
     expect(getPrefs().confirmCommit).toBe(true);
   });
 
+  it("returns focus to the opener after closing fallback Settings", async () => {
+    const user = userEvent.setup();
+    render(
+      <Providers aux>
+        <input type="search" aria-label="Search connections" />
+        <SettingsDialog />
+      </Providers>,
+    );
+    const opener = screen.getByRole("searchbox", { name: "Search connections" });
+    await user.click(opener);
+    expect(opener).toHaveFocus();
+
+    await act(() => actions.run("settings.open"));
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    expect(opener).not.toHaveFocus();
+
+    await user.keyboard("{Escape}");
+
+    expect(dialog).not.toBeInTheDocument();
+    await waitFor(() => expect(opener).toHaveFocus());
+  });
+
   it("switches sections with Mod+digit and commits the connect timeout", async () => {
     const user = userEvent.setup();
     renderDialog();
@@ -97,6 +121,20 @@ describe("SettingsDialog", () => {
     expect(getPrefs().editorLineWrap).toBe(true);
   });
 
+  it("explains what happens to unsaved query tabs and saved SQL files with auto-save off", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+    act(() => useSettingsDialog.setState({ open: true, section: "editor" }));
+    const row = await screen.findByRole("combobox", { name: "Auto Save SQL Query Tab" });
+    await user.click(row);
+    await user.click(await screen.findByRole("option", { name: "Do not keep query drafts" }));
+
+    expect(getPrefs().autoSaveQueryTabs).toBe("none");
+    expect(row).toHaveAccessibleDescription(
+      "Unsaved query tabs are omitted after a restart. Saved .sql files reopen with their contents on disk.",
+    );
+  });
+
   it("lists shortcuts and filters them by search", async () => {
     const user = userEvent.setup();
     renderDialog();
@@ -112,7 +150,7 @@ describe("SettingsDialog", () => {
       "duplicate",
     );
     expect(within(dialog).getByText("Duplicate Row")).toBeInTheDocument();
-    expect(within(dialog).queryByText("New Query Tab")).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("New Tab")).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Global")).not.toBeInTheDocument();
 
     // Esc clears a non-empty search before it closes the dialog.
@@ -121,6 +159,76 @@ describe("SettingsDialog", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  });
+
+  it("keeps Settings open after a held Escape clears the Shortcuts search", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+    act(() => useSettingsDialog.setState({ open: true, section: "shortcuts" }));
+    const dialog = await screen.findByRole("dialog");
+    const search = within(dialog).getByRole("searchbox", { name: "Search shortcuts" });
+    await user.type(search, "duplicate");
+
+    const escape = { key: "Escape", code: "Escape" };
+    fireEvent.keyDown(search, escape);
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+
+    fireEvent.keyDown(search, { ...escape, repeat: true });
+    expect(dialog).toBeVisible();
+    expect(search).toHaveFocus();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  });
+
+  it("keeps Shortcuts search open with its draft on composing Escape", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+    act(() => useSettingsDialog.setState({ open: true, section: "shortcuts" }));
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const search = within(dialog).getByRole("searchbox", { name: "Search shortcuts" });
+    await user.click(search);
+    fireEvent.compositionStart(search);
+    fireEvent.change(search, { target: { value: "設定" } });
+    fireEvent.keyDown(search, { key: "Escape", code: "Escape", isComposing: true });
+
+    expect(dialog).toBeInTheDocument();
+    expect(search).toHaveValue("設定");
+    expect(search).toHaveFocus();
+
+    fireEvent.compositionEnd(search, { data: "設定" });
+    await user.keyboard("{Escape}");
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(dialog).not.toBeInTheDocument();
+  });
+
+  it("returns focus to shortcut search when a changed binding no longer matches it", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+    await waitFor(() => expect(usePrefsStore.getState().loaded).toBe(true));
+    act(() => useSettingsDialog.setState({ open: true, section: "shortcuts" }));
+    const dialog = await screen.findByRole("dialog");
+    const search = within(dialog).getByRole("searchbox", { name: "Search shortcuts" });
+    await user.type(search, "Ctrl+W");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Close Tab: Ctrl+W. Change shortcut" }),
+    );
+    const recorder = within(dialog).getByRole("button", { name: "Close Tab: type a shortcut" });
+    expect(recorder).toHaveFocus();
+
+    fireEvent.keyDown(recorder, { key: "u", code: "KeyU", ctrlKey: true, altKey: true });
+
+    expect(getPrefs().keymapOverrides["tab.close"]).toEqual(["Mod+Alt+U"]);
+    expect(recorder).not.toBeInTheDocument();
+    expect(search).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(search).toHaveValue("");
+    expect(
+      within(dialog).getByRole("button", { name: "Close Tab: Ctrl+Alt+U. Change shortcut" }),
+    ).toBeInTheDocument();
   });
 
   it("gives Locations, AI Assistant and MCP Server sections of their own (Mod+4, Mod+7, Mod+8)", async () => {
@@ -228,7 +336,6 @@ describe("SettingsDialog", () => {
     const user = userEvent.setup();
     const background = {
       "tab.goto-1": vi.fn(),
-      "tab.close-all": vi.fn(),
       "tab.new-query": vi.fn(),
       "ui.toggle-sidebar": vi.fn(),
     } satisfies Partial<Record<ActionId, () => void>>;
@@ -256,6 +363,35 @@ describe("SettingsDialog", () => {
     expect(useSettingsDialog.getState().section).toBe("general");
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
     expect(within(dialog).getByRole("tab", { name: /General/ })).toHaveFocus();
+  });
+
+  it("navigates to General from the portaled font size listbox when Close Tab uses Ctrl+1", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+    act(() => useSettingsDialog.setState({ open: true, section: "editor" }));
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    await waitFor(() => expect(usePrefsStore.getState().loaded).toBe(true));
+    act(() => setPref("keymapOverrides", { "tab.close": ["Mod+1"] }));
+    expect(shortcutFor("tab.close")).toBe("Mod+1");
+    const close = vi.fn();
+    unregister.push(actions.observe("tab.close", close));
+
+    within(dialog).getByRole("combobox", { name: "Font size" }).focus();
+    await user.keyboard("{Enter}");
+    const listbox = await screen.findByRole("listbox");
+    expect(dialog).not.toContainElement(listbox);
+    await waitFor(() => expect(screen.getByRole("option", { name: "13 px" })).toHaveFocus());
+
+    await user.keyboard("{Control>}1{/Control}");
+
+    expect({
+      closeCalls: close.mock.calls.length,
+      open: useSettingsDialog.getState().open,
+      section: useSettingsDialog.getState().section,
+    }).toEqual({ closeCalls: 0, open: true, section: "general" });
+    expect(dialog).toBeVisible();
+    expect(within(dialog).getByRole("tab", { name: /^General/ })).toHaveFocus();
+    expect(listbox).not.toBeInTheDocument();
   });
 
   it("tabs from the section list straight to the first control", async () => {

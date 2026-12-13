@@ -264,7 +264,9 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
         ],
         returning: true,
     };
-    let result = apply_changes_on(&state, conn.id, failing).await.unwrap();
+    let result = apply_changes_on(&state, conn.id, failing, None)
+        .await
+        .unwrap();
     assert!(!result.success);
     assert_eq!(count(&fake, "t WHERE v = 'z'"), 0);
 
@@ -289,7 +291,9 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
         ],
         returning: true,
     };
-    let result = apply_changes_on(&state, conn.id, edits).await.unwrap();
+    let result = apply_changes_on(&state, conn.id, edits, None)
+        .await
+        .unwrap();
     assert!(result.success, "{:?}", result.error);
     assert!(result.results.iter().all(|r| r.returned.is_none()));
     assert_eq!(count(&fake, "t WHERE id = 2 AND data = x'0908'"), 1);
@@ -305,7 +309,7 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
         returning: false,
     };
     assert!(matches!(
-        apply_changes_on(&state, conn.id, keyless).await,
+        apply_changes_on(&state, conn.id, keyless, None).await,
         Err(AppError::Unsupported(_))
     ));
 
@@ -798,6 +802,7 @@ async fn hostile_names_and_values_are_quoted_or_bound() {
             ],
             returning: false,
         },
+        None,
     )
     .await
     .unwrap();

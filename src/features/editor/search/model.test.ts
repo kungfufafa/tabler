@@ -198,4 +198,12 @@ describe("find in results: replace", () => {
     };
     expect(planReplace([{ r: 0, c: 1 }], deleted, columns, matcher(q("a")), "o").skipped).toBe(1);
   });
+
+  it("counts a match on a read-only row without replacing it", () => {
+    const readOnly = (r: number): ViewRow => ({ ...getRow(r)!, readOnlyReason: "Incomplete key" });
+    expect(planReplace([{ r: 0, c: 1 }], readOnly, columns, matcher(q("a")), "o")).toEqual({
+      edits: [],
+      skipped: 1,
+    });
+  });
 });

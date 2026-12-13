@@ -1,11 +1,12 @@
 import { toast } from "sonner";
 import { create } from "zustand";
-import type { ResultSetInfo } from "@/features/editor/runModel";
+import { blockWhileCommitting } from "@/features/commit/store";
+import { replayScopeOf, type ResultSetInfo, type RunScope } from "@/features/editor/runModel";
 import { emptyStaging, pendingCount } from "@/features/staging/model";
 import type { StagingState } from "@/features/staging/types";
-import { useQueryTabsStore } from "@/stores/queryTabs";
+import { getQueryTab, useQueryTabsStore } from "@/stores/queryTabs";
 import { dropResults, resultData } from "@/stores/resultData";
-import { registerUnsavedSource, useTabsStore } from "@/stores/tabs";
+import { registerUnsavedSource, retainedTabs, useTabsStore } from "@/stores/tabs";
 import { sameTarget, type ResultEditability, type ResultEditTarget } from "./editability";
 
 /**
@@ -35,11 +36,15 @@ export interface PinnedResult {
   info: ResultSetInfo;
   /** The statement that produced it. */
   sql: string | null;
+  /** Session and namespace that produced the snapshot, when the original run is known. */
+  scope: RunScope | null;
+  /** Whether the statement stopped before all its rows arrived. */
+  stopped: "cancelled" | "error" | null;
 }
 
 interface ResultsState {
   edits: Record<string, ResultEdits>;
-  editability: Record<string, ResultEditability>;
+  editability: Record<string, ResultEditability & { connectionId: string }>;
   /** By query tab id, in pin order. */
   pins: Record<string, PinnedResult[]>;
 }
@@ -79,6 +84,22 @@ export function pendingForRun(s: ResultsState, tabId: string, runId: string): nu
   for (const [id, e] of Object.entries(s.edits))
     if (e.tabId === tabId && ofRun(id, runId)) n += pendingCount(e.staging);
   return n;
+}
+
+/** Whether replacing this run would drop staged changes outside the approved snapshot. */
+export function hasUnapprovedRunEdits(
+  s: ResultsState,
+  tabId: string,
+  runId: string,
+  approved: ResultsState | null,
+): boolean {
+  return Object.entries(s.edits).some(
+    ([id, e]) =>
+      e.tabId === tabId &&
+      ofRun(id, runId) &&
+      pendingCount(e.staging) > 0 &&
+      e.staging.changes !== approved?.edits[id]?.staging.changes,
+  );
 }
 
 /** The result of the tab that holds staged edits (one at a time), if any. */
@@ -124,6 +145,25 @@ export function setResultStaging(
   resultId: string,
   fn: (s: StagingState) => StagingState,
   target: ResultEditTarget | null = null,
+): boolean {
+  if (blockResultChangeWhileCommitting(tabId)) return false;
+  settleResultStaging(tabId, resultId, fn, target);
+  return true;
+}
+
+function blockResultChangeWhileCommitting(tabId: string): boolean {
+  const { tabs, transferring } = useTabsStore.getState();
+  if (transferring?.tab.id === tabId) return true;
+  const tab = tabs.find((tab) => tab.id === tabId);
+  return blockWhileCommitting(tab?.connectionId ?? null);
+}
+
+/** Settles submitted changes and errors even while user edits to the result are locked. */
+export function settleResultStaging(
+  tabId: string,
+  resultId: string,
+  fn: (s: StagingState) => StagingState,
+  target: ResultEditTarget | null = null,
 ): void {
   useResultsStore.setState((st) => {
     const cur = stagingOf(st, resultId);
@@ -143,10 +183,18 @@ export function setResultStaging(
   });
 }
 
-export function setResultEditability(resultId: string, e: ResultEditability): void {
-  useResultsStore.setState((st) =>
-    st.editability[resultId] === e ? st : { editability: { ...st.editability, [resultId]: e } },
-  );
+export function setResultEditability(
+  tabId: string,
+  resultId: string,
+  connectionId: string,
+  editability: ResultEditability,
+): void {
+  const tab = useTabsStore.getState().tabs.find((candidate) => candidate.id === tabId);
+  // The query tab can have moved to a replacement session while metadata was loading.
+  if (tab?.kind !== "query" || tab.connectionId !== connectionId) return;
+  useResultsStore.setState((st) => ({
+    editability: { ...st.editability, [resultId]: { ...editability, connectionId } },
+  }));
 }
 
 function dropKeys(pred: (resultId: string, tabId: string | null) => boolean): number {
@@ -173,7 +221,12 @@ function dropKeys(pred: (resultId: string, tabId: string | null) => boolean): nu
 
 /** Forgets a result's staged edits (Discard). */
 export function discardResultEdits(resultId: string): void {
-  dropKeys((id) => id === resultId);
+  useResultsStore.setState((st) => {
+    if (!(resultId in st.edits)) return st;
+    const edits = { ...st.edits };
+    delete edits[resultId];
+    return { edits };
+  });
 }
 
 /**
@@ -185,7 +238,7 @@ export function discardRunEdits(runId: string): number {
 }
 
 /**
- * Pins a result of the tab's run: its rows are copied to a buffer of its own, which a re-run
+ * Pins a finished result of the tab's run: its rows are copied to a buffer of its own, which a re-run
  * leaves alone. Staged edits move along. Returns the pinned result's id.
  */
 export function pinResult(
@@ -194,10 +247,29 @@ export function pinResult(
   label: string,
   sql: string | null,
 ): string | null {
+  const run = getQueryTab(tabId).run;
+  const source = run?.results.find((result) => result.id === info.id);
+  const snapshot = source ?? info;
+  if (!snapshot.done) return null;
+  if (blockResultChangeWhileCommitting(tabId)) return null;
+  const status =
+    source && run
+      ? (run.statements.find((s) => s.index === source.statementIndex)?.status ??
+        (run.status === "done" ? "ok" : run.status))
+      : "ok";
+  const stopped = status === "ok" ? null : status === "cancelled" ? "cancelled" : "error";
   const id = `pin:${crypto.randomUUID()}`;
   if (!resultData.copy(info.id, id)) return null;
   useResultsStore.setState((st) => {
-    const pin: PinnedResult = { id, sourceId: info.id, label, info: { ...info, id }, sql };
+    const pin: PinnedResult = {
+      id,
+      sourceId: info.id,
+      label,
+      info: { ...snapshot, id },
+      sql,
+      scope: source ? (replayScopeOf(run, source.statementIndex) ?? null) : null,
+      stopped,
+    };
     const edits = { ...st.edits };
     const moved = edits[info.id];
     if (moved) {
@@ -211,6 +283,7 @@ export function pinResult(
 
 /** Removes a pinned result (and its rows). */
 export function unpinResult(tabId: string, pinId: string): void {
+  if (blockResultChangeWhileCommitting(tabId)) return;
   useResultsStore.setState((st) => ({
     pins: { ...st.pins, [tabId]: pinsOf(st, tabId).filter((p) => p.id !== pinId) },
   }));
@@ -224,16 +297,20 @@ let installed = false;
 
 /**
  * Keeps the per-result state in step with the tabs: a new run drops the staged edits of the
- * results it replaced, a closed query tab its pins and edits. Runs from the editor ask first
- * (`confirmRerunDiscard`) and discard the edits themselves, so the toast here is only the safety
- * net for runs started elsewhere (the Re-run button after a commit…).
+ * results it replaced, a closed query tab its pins and edits. The query controller asks first
+ * (`confirmRerunDiscard`) and discards the edits itself. The toast reports other run-state
+ * replacements that removed staged edits.
  */
 export function installResultsLifecycle(): void {
   if (installed) return;
   installed = true;
   // Closing a query tab (or quitting) with uncommitted result edits asks first, like a table tab.
-  registerUnsavedSource((tab) =>
-    tab.kind === "query" ? pendingForTab(useResultsStore.getState(), tab.id) : 0,
+  registerUnsavedSource(
+    (tab) => (tab.kind === "query" ? pendingForTab(useResultsStore.getState(), tab.id) : 0),
+    (tab) =>
+      Object.entries(useResultsStore.getState().edits).flatMap(([id, edit]) =>
+        edit.tabId === tab.id ? [[id, edit.staging.changes] as const] : [],
+      ),
   );
   useQueryTabsStore.subscribe((s, prev) => {
     if (s.slices === prev.slices) return;
@@ -251,9 +328,9 @@ export function installResultsLifecycle(): void {
     }
   });
   useTabsStore.subscribe((s, prev) => {
-    if (s.tabs === prev.tabs) return;
-    const open = new Set(s.tabs.map((t) => t.id));
-    for (const t of prev.tabs) {
+    if (s.tabs === prev.tabs && s.transferring === prev.transferring) return;
+    const open = new Set(retainedTabs(s).map((t) => t.id));
+    for (const t of retainedTabs(prev)) {
       if (t.kind !== "query" || open.has(t.id)) continue;
       const pins = pinsOf(useResultsStore.getState(), t.id);
       dropKeys((id, tabId) => tabId === t.id || pins.some((p) => p.id === id));

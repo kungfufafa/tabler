@@ -34,6 +34,7 @@ pub mod params;
 pub mod processes;
 pub mod reply;
 pub mod session;
+mod source_shape;
 #[cfg(test)]
 pub mod testing;
 #[cfg(test)]

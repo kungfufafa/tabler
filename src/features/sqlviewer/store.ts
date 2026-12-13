@@ -10,22 +10,23 @@ import type { SqlDialect } from "@/features/editor/scanner";
 export const STANDALONE = "standalone";
 
 export interface ViewerDoc {
+  /** A reopened viewer gets a new identity even when it uses the same key. */
+  instanceId: string;
   /** The file it shows; null for an untitled buffer. */
   path: string | null;
+  /** The last verified on-disk revision from a complete read or a successful save. */
+  fileRevision: string | null;
   /** Highlighting and the comment syntax (no completion against a server). */
   dialect: SqlDialect;
   /** The buffer differs from the file (or an untitled buffer has text). */
   dirty: boolean;
-  /**
-   * The doc holds only the head of this (big) file: it is a copy, `path` stays null so saving
-   * can never overwrite the original. Null for everything else.
-   */
+  /** The original file protected from replacement, even after this copy has been saved. */
   headOf: string | null;
   /** "Showing the first 5 MB of x.sql; saving here will not overwrite the file" (with `headOf`). */
   headNotice: string | null;
   /** The file is being read. */
   loading: boolean;
-  /** Why the file could not be read. */
+  /** The current file-loading error or save conflict. */
   error: string | null;
   /** Bumped when the text is replaced from outside the editor (a file opened into it). */
   revision: number;
@@ -46,7 +47,9 @@ export const useSqlViewerStore = create<SqlViewerState>()(() => ({
 
 export function newDoc(path: string | null, dialect: SqlDialect = "postgres"): ViewerDoc {
   return {
+    instanceId: crypto.randomUUID(),
     path,
+    fileRevision: null,
     dialect,
     dirty: false,
     headOf: null,
@@ -60,6 +63,14 @@ export function newDoc(path: string | null, dialect: SqlDialect = "postgres"): V
 
 export function getDoc(key: string): ViewerDoc | undefined {
   return useSqlViewerStore.getState().docs[key];
+}
+
+/** The same viewer and loaded document, allowing edits and other local state changes. */
+export function currentViewerDoc(key: string, original: ViewerDoc): ViewerDoc | undefined {
+  const current = getDoc(key);
+  return current?.instanceId === original.instanceId && current.revision === original.revision
+    ? current
+    : undefined;
 }
 
 /** Creates the viewer's doc unless it exists; returns it. */

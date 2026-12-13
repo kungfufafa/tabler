@@ -1,5 +1,6 @@
-import { useId, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Controller } from "react-hook-form";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -8,7 +9,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import type { SslMode } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
+import { toIpcError, type SslMode } from "@/lib/ipc";
+import { capturePickerFocus } from "@/lib/pickerFocus";
 import { cn } from "@/lib/utils";
 import { baseName, pickFile } from "./files";
 import { Row, type ConnectionForm } from "./Row";
@@ -16,49 +19,106 @@ import { Row, type ConnectionForm } from "./Row";
 type SslFileField = "sslKeyPath" | "sslCertPath" | "sslCaPath";
 
 /** TablePlus's "Key…" / "Cert…" / "CA Cert…" buttons: the chosen file's name, and "—" to clear. */
-function SslFileButton({
+export function SslFileButtons({
   form,
-  field,
-  label,
-  title,
+  session,
 }: {
   form: ConnectionForm;
-  field: SslFileField;
-  label: string;
-  title: string;
+  session: RefObject<number>;
 }) {
-  const path = form.watch(field);
-  const set = (v: string) =>
-    form.setValue(field, v, { shouldDirty: true, shouldValidate: form.formState.isSubmitted });
+  const text = useUiText();
+  const pending = useRef<number | null>(null);
+  const [pickingSession, setPickingSession] = useState<number | null>(null);
+  const picking = pickingSession === session.current;
+  const setPath = (field: SslFileField, path: string) =>
+    form.setValue(field, path, { shouldDirty: true, shouldValidate: form.formState.isSubmitted });
+  const files: { field: SslFileField; label: string; title: string }[] = [
+    {
+      field: "sslKeyPath",
+      label: text("Key…"),
+      title: text("Choose the client private key (PEM)"),
+    },
+    {
+      field: "sslCertPath",
+      label: text("Cert…"),
+      title: text("Choose the client certificate (PEM)"),
+    },
+    { field: "sslCaPath", label: text("CA Cert…"), title: text("Choose the CA certificate (PEM)") },
+  ];
+
+  useEffect(
+    () => () => {
+      pending.current = null;
+    },
+    [],
+  );
+
+  async function choose(field: SslFileField, title: string, button: HTMLButtonElement) {
+    const opened = session.current;
+    if (pending.current === opened) return;
+    const original = form.getValues(field);
+    const restoreFocus = capturePickerFocus(button, button.closest('[role="dialog"]'));
+    const current = () => pending.current === opened && session.current === opened;
+    pending.current = opened;
+    setPickingSession(opened);
+    try {
+      const path = await pickFile(title);
+      if (path && current() && form.getValues(field) === original) setPath(field, path);
+    } catch (error) {
+      if (current())
+        toast.error(text("Could not open the SSL file picker"), {
+          description: toIpcError(error).message,
+        });
+    } finally {
+      if (current()) restoreFocus();
+      if (pending.current === opened) {
+        pending.current = null;
+        setPickingSession(null);
+      }
+    }
+  }
+
   return (
-    <div className="flex items-center">
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        title={path ? path : title}
-        aria-label={path ? `${label} ${baseName(path)}` : label}
-        className={cn("max-w-40", path && "rounded-r-none font-mono text-xs")}
-        onClick={async () => {
-          const p = await pickFile(title);
-          if (p) set(p);
-        }}
-      >
-        <span className="truncate">{path ? baseName(path) : label}</span>
-      </Button>
-      {path && (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          aria-label={`Clear ${label.replace("…", "")}`}
-          title="Remove"
-          className="-ml-px rounded-l-none px-2"
-          onClick={() => set("")}
-        >
-          —
-        </Button>
-      )}
+    <div
+      role="group"
+      aria-label={text("SSL keys")}
+      className="flex min-h-8 flex-wrap items-center gap-1.5"
+    >
+      {files.map(({ field, label, title }) => {
+        const path = form.watch(field);
+        return (
+          <div key={field} className="flex items-center">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              title={path || title}
+              aria-label={path ? `${label} ${baseName(path)}` : label}
+              aria-disabled={picking}
+              className={cn(
+                "max-w-40 aria-disabled:opacity-50",
+                path && "rounded-r-none font-mono text-xs",
+              )}
+              onClick={(event) => void choose(field, title, event.currentTarget)}
+            >
+              <span className="truncate">{path ? baseName(path) : label}</span>
+            </Button>
+            {path && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-label={`Clear ${label.replace("…", "")}`}
+                title={text("Remove")}
+                className="-ml-px rounded-l-none px-2"
+                onClick={() => setPath(field, "")}
+              >
+                —
+              </Button>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -70,17 +130,21 @@ function SslFileButton({
  */
 export function SslRows({
   form,
+  session,
   modes,
   hint,
   extra,
   keysHint = "PEM files: an unencrypted key (PKCS#8, PKCS#1 or SEC1) and the client certificate followed by its intermediates (one file with both works for Key… and Cert…); the CA certificate for verify-ca / verify-full",
 }: {
   form: ConnectionForm;
+  session?: RefObject<number>;
   modes: ReadonlyArray<readonly [SslMode, string]>;
   hint?: ReactNode;
   extra?: ReactNode;
   keysHint?: string;
 }) {
+  const text = useUiText();
+  const standaloneSession = useRef(0);
   const { control, formState, watch } = form;
   const errors = formState.errors;
   const uid = useId();
@@ -91,7 +155,7 @@ export function SslRows({
   return (
     <>
       <Row
-        label="SSL mode"
+        label={text("SSL mode")}
         htmlFor={`${uid}-ssl`}
         error={errors.pgSslNegotiation?.message}
         hint={hint}
@@ -108,7 +172,7 @@ export function SslRows({
                 <SelectContent>
                   {modes.map(([m, label]) => (
                     <SelectItem key={m} value={m}>
-                      {label}
+                      {text(label)}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -120,34 +184,11 @@ export function SslRows({
       </Row>
       {keys && (
         <Row
-          label="SSL keys"
+          label={text("SSL keys")}
           error={errors.sslKeyPath?.message ?? errors.sslCertPath?.message}
           hint={keysHint}
         >
-          <div
-            role="group"
-            aria-label="SSL keys"
-            className="flex min-h-8 flex-wrap items-center gap-1.5"
-          >
-            <SslFileButton
-              form={form}
-              field="sslKeyPath"
-              label="Key…"
-              title="Choose the client private key (PEM)"
-            />
-            <SslFileButton
-              form={form}
-              field="sslCertPath"
-              label="Cert…"
-              title="Choose the client certificate (PEM)"
-            />
-            <SslFileButton
-              form={form}
-              field="sslCaPath"
-              label="CA Cert…"
-              title="Choose the CA certificate (PEM)"
-            />
-          </div>
+          <SslFileButtons form={form} session={session ?? standaloneSession} />
         </Row>
       )}
     </>

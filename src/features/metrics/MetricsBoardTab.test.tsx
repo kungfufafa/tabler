@@ -2,9 +2,10 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { actions } from "@/features/palette/actions";
+import * as safety from "@/features/safety/guard";
 import { TabBody } from "@/features/tabs/TabContent";
 import { capsOf } from "@/lib/caps";
-import { ipc, type ConnectionInfo, type MetricsQuery } from "@/lib/ipc";
+import { ipc, type ConnectionInfo, type MetricsQuery, type MetricsResult } from "@/lib/ipc";
 import { resetMockMetrics } from "@/lib/ipc/mock/metrics";
 import { useConnectionsStore } from "@/stores/connections";
 import { useTabsStore, type ToolTab } from "@/stores/tabs";
@@ -64,6 +65,27 @@ async function openBoardTab() {
   return view;
 }
 
+function metricNumber(value: number): MetricsResult {
+  return {
+    columns: [{ name: "value", dataType: "integer", kind: "int", nullable: null, table: null }],
+    rows: [[{ t: "int", v: value }]],
+    truncated: false,
+    affected: null,
+    durationMs: 1,
+    sql: "SELECT 42",
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+
 describe("Metrics Board tab", () => {
   it("opens from metrics.open as one tab per connection, and lists the boards", async () => {
     await openBoardTab();
@@ -91,6 +113,70 @@ describe("Metrics Board tab", () => {
     const wipe = await screen.findByRole("group", { name: "Wipe" });
     expect(await within(wipe).findByRole("alert")).toHaveTextContent(WRITE_REFUSED);
   });
+
+  it.each(["connection", "database"])(
+    "keeps shared-board results and inputs scoped to the %s",
+    async (scope) => {
+      const board = await createBoard(null, "Shared board", [
+        { ...defaultObject("scoreboard", "t", "Scoped result"), sql: "SELECT {{n}} AS scoped" },
+        {
+          ...defaultObject("input", "in", "Filter"),
+          variable: "n",
+          defaultValue: "original",
+          layout: { x: 6, y: 0, w: 6, h: 2 },
+        },
+      ]);
+      const next = scope === "connection" ? await ipc.connections.connect("p-local-pg") : null;
+      const run = ipc.metrics.run;
+      const spy = vi.spyOn(ipc.metrics, "run").mockImplementation(async (...args) => {
+        if (!sqlOf(args).includes("AS scoped")) return run(...args);
+        const database = useConnectionsStore.getState().byId[args[0]]?.info.currentDatabase;
+        return metricNumber(
+          args[0] === info.connectionId && database === info.currentDatabase ? 101 : 202,
+        );
+      });
+      const view = await openBoardTab();
+      try {
+        await userEvent.click(await screen.findByRole("button", { name: /^Shared board/ }));
+        const original = metricsTab();
+        const score = () => within(screen.getByRole("group", { name: "Scoped result" }));
+        const input = () => screen.getByRole("textbox", { name: "Filter" });
+        expect(await score().findByText("101")).toBeInTheDocument();
+        fireEvent.change(input(), { target: { value: "draft" } });
+
+        if (next) {
+          let tab!: ToolTab;
+          act(() => {
+            useConnectionsStore.getState().add(next);
+            const id = openMetricsBoard(next.connectionId, board.id);
+            tab = useTabsStore.getState().tabs.find((candidate) => candidate.id === id) as ToolTab;
+          });
+          view.rerender(<TabBody tab={tab} />);
+        } else {
+          act(() =>
+            useConnectionsStore.getState().setInfo({ ...info, currentDatabase: "alternate" }),
+          );
+        }
+        expect(score().queryByText("101")).toBeNull();
+        expect(input()).toHaveValue("original");
+        expect(await score().findByText("202")).toBeInTheDocument();
+
+        if (next) view.rerender(<TabBody tab={original} />);
+        else act(() => useConnectionsStore.getState().setInfo(info));
+        expect(score().getByText("101")).toBeInTheDocument();
+        expect(input()).toHaveValue("draft");
+        await userEvent.click(screen.getByRole("button", { name: "Refresh all" }));
+        await waitFor(() =>
+          expect(
+            spy.mock.calls.filter((call) => sqlOf(call).includes("AS scoped")).at(-1)?.[2].values,
+          ).toEqual([{ t: "text", v: "draft" }]),
+        );
+      } finally {
+        view.unmount();
+        if (next) await ipc.connections.disconnect(next.connectionId);
+      }
+    },
+  );
 
   it("re-runs a wired object with the input's new value", async () => {
     await createBoard(null, "Search", [
@@ -288,6 +374,43 @@ describe("Metrics Board tab", () => {
     expect(run.mock.calls.filter((c) => sqlOf(c).includes("DELETE"))).toEqual([]);
   });
 
+  it("only runs an event-wired write when a button requests it", async () => {
+    await createBoard(null, "Write triggers", [
+      {
+        ...defaultObject("input", "in", "Value"),
+        variable: "n",
+        defaultValue: "1",
+        targets: ["t"],
+      },
+      {
+        ...defaultObject("button", "go", "Apply"),
+        targets: ["t"],
+        layout: { x: 6, y: 0, w: 6, h: 2 },
+      },
+      {
+        ...defaultObject("table", "t", "Write result"),
+        sql: "UPDATE users SET id = id WHERE id = {{n}}",
+        allowWrites: true,
+        refresh: { mode: "event" },
+        layout: { x: 0, y: 3, w: 6, h: 4 },
+      },
+    ]);
+    const run = vi.spyOn(ipc.metrics, "run");
+    await openBoardTab();
+    await userEvent.click(await screen.findByRole("button", { name: /^Write triggers/ }));
+    const object = await screen.findByRole("group", { name: "Write result" });
+    await within(object).findByRole("alert");
+    const input = screen.getByRole("textbox", { name: "Value" });
+    fireEvent.change(input, { target: { value: "2" } });
+    await act(async () => void fireEvent.keyDown(input, { key: "Enter" }));
+    const writes = () => run.mock.calls.filter((call) => sqlOf(call).includes("UPDATE"));
+    expect(writes()).toHaveLength(0);
+
+    await userEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(writes()[0]![2].values).toEqual([{ t: "text", v: "2" }]);
+  });
+
   it("refreshes the objects wired to a button when it is clicked", async () => {
     await createBoard(null, "Buttons", [
       { ...defaultObject("button", "go", "Reload"), targets: ["t"] },
@@ -307,6 +430,84 @@ describe("Metrics Board tab", () => {
     await waitFor(() => expect(people()).toHaveLength(2));
     // The button has no query of its own: nothing else ran for it.
     expect(run.mock.calls.filter((c) => sqlOf(c) === "")).toEqual([]);
+  });
+
+  it.each(["direct", "wired"])("coalesces repeated clicks during a %s write", async (kind) => {
+    const sql = "UPDATE users SET id = id WHERE id = 1";
+    const button = {
+      ...defaultObject("button", "apply", "Submit change"),
+      sql: kind === "direct" ? sql : "",
+      allowWrites: true,
+      targets: kind === "wired" ? ["target"] : [],
+    };
+    await createBoard(null, "Button writes", [
+      button,
+      ...(kind === "wired"
+        ? [
+            {
+              ...defaultObject("scoreboard", "target", "Write result"),
+              sql,
+              allowWrites: true,
+              refresh: { mode: "event" as const },
+              layout: { x: 6, y: 0, w: 6, h: 3 },
+            },
+          ]
+        : []),
+    ]);
+    const response = deferred<MetricsResult>();
+    const run = ipc.metrics.run;
+    const spy = vi
+      .spyOn(ipc.metrics, "run")
+      .mockImplementation((...args) => (sqlOf(args) === sql ? response.promise : run(...args)));
+    const writes = () => spy.mock.calls.filter((call) => sqlOf(call) === sql);
+    const view = await openBoardTab();
+    try {
+      await userEvent.click(await screen.findByRole("button", { name: /^Button writes/ }));
+      let click: HTMLElement;
+      if (kind === "direct") {
+        await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+        fireEvent.focus(screen.getByRole("group", { name: "Submit change" }));
+        const inspector = await screen.findByRole("complementary", { name: "Button settings" });
+        click = within(inspector).getByRole("button", { name: "Click" });
+      } else {
+        const target = screen.getByRole("group", { name: "Write result" });
+        await within(target).findByRole("alert");
+        click = screen.getByRole("button", { name: "Submit change" });
+      }
+      fireEvent.click(click);
+      await waitFor(() => expect(writes()).toHaveLength(1));
+      if (kind === "direct") expect(click).toBeDisabled();
+      fireEvent.click(click);
+      await act(async () => response.resolve({ ...metricNumber(1), affected: 1 }));
+      expect(writes()).toHaveLength(1);
+      fireEvent.click(click);
+      await waitFor(() => expect(writes()).toHaveLength(2));
+    } finally {
+      view.unmount();
+      response.resolve(metricNumber(1));
+    }
+  });
+
+  it("does not dispatch a write approved by Safe Mode after its board closes", async () => {
+    const sql = "UPDATE users SET id = id WHERE id = 1";
+    await createBoard(null, "Guarded board", [
+      { ...defaultObject("button", "apply", "Submit change"), sql, allowWrites: true },
+    ]);
+    const confirmation = deferred<boolean>();
+    const guard = vi.spyOn(safety, "guardExecution").mockReturnValueOnce(confirmation.promise);
+    const run = vi.spyOn(ipc.metrics, "run");
+    const view = await openBoardTab();
+    try {
+      await userEvent.click(await screen.findByRole("button", { name: /^Guarded board/ }));
+      await userEvent.click(screen.getByRole("button", { name: "Submit change" }));
+      expect(guard).toHaveBeenCalledOnce();
+      view.unmount();
+      await act(async () => confirmation.resolve(true));
+      expect(run.mock.calls.filter((call) => sqlOf(call) === sql)).toHaveLength(0);
+    } finally {
+      view.unmount();
+      confirmation.resolve(false);
+    }
   });
 
   it("gives every object a query timeout setting that the run sends", async () => {
@@ -394,7 +595,44 @@ describe("Metrics Board tab", () => {
     expect(cancel).not.toHaveBeenCalled();
     view.unmount();
     expect(cancel).toHaveBeenCalledOnce();
-    expect(cancel).toHaveBeenCalledWith(info.connectionId, run.mock.calls[0]![1]);
+    const queryId = run.mock.calls[0]![1];
+    expect(queryId).toMatch(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
+    expect(cancel).toHaveBeenCalledWith(info.connectionId, queryId, true);
+  });
+
+  it("ignores a query failure from before a board was closed and reopened", async () => {
+    const sql = "SELECT 42 AS changing_score";
+    await createBoard(null, "Changing count", [
+      { ...defaultObject("scoreboard", "score", "Active result"), sql },
+    ]);
+    const stale = deferred<MetricsResult>();
+    const fresh = deferred<MetricsResult>();
+    const run = ipc.metrics.run;
+    let attempts = 0;
+    const spy = vi.spyOn(ipc.metrics, "run").mockImplementation((...args) => {
+      if (sqlOf(args) !== sql) return run(...args);
+      return ++attempts === 1 ? stale.promise : fresh.promise;
+    });
+    const matching = () => spy.mock.calls.filter((call) => sqlOf(call) === sql);
+    const view = await openBoardTab();
+    try {
+      await userEvent.click(await screen.findByRole("button", { name: /^Changing count/ }));
+      await waitFor(() => expect(matching()).toHaveLength(1));
+      const tab = metricsTab();
+      view.rerender(<></>);
+      view.rerender(<TabBody tab={tab} />);
+      await waitFor(() => expect(matching()).toHaveLength(2));
+      await act(async () => fresh.resolve(metricNumber(202)));
+      const object = within(screen.getByRole("group", { name: "Active result" }));
+      expect(object.getByText("202")).toBeInTheDocument();
+      await act(async () => stale.reject(new Error("Older query failed")));
+      expect(object.queryByRole("alert")).toBeNull();
+      expect(object.getByText("202")).toBeInTheDocument();
+    } finally {
+      view.unmount();
+      stale.resolve(metricNumber(101));
+      fresh.resolve(metricNumber(202));
+    }
   });
 
   it("refuses a read that calls a function with side effects unless data changes are allowed", async () => {

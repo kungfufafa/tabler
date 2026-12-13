@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { ipc, type ConnectionProfile, type SessionDetails } from "@/lib/ipc";
+import { DESCRIPTORS } from "@/features/drivers/catalog";
+import { ipc, type ConnectionProfile, type Driver, type SessionDetails } from "@/lib/ipc";
 import type { AccentPreset } from "@/lib/theme";
 import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
 
@@ -25,7 +26,7 @@ export function useSessionDetails(conn: OpenConnection | null): SessionDetails |
 /** Where the connection points: socket / file / host:port. */
 export function hostLabel(profile: ConnectionProfile | null): string | null {
   if (!profile) return null;
-  if (profile.driver === "sqlite") return profile.sqlitePath;
+  if (DESCRIPTORS[profile.driver].location === "file") return profile.sqlitePath;
   const socket = profile.options.socketPath;
   if (profile.options.useSocket && socket) return socket;
   if (!profile.host) return null;
@@ -33,8 +34,8 @@ export function hostLabel(profile: ConnectionProfile | null): string | null {
 }
 
 /** "TLSv1.3 · TLS_AES_256_GCM_SHA384", "Not encrypted", or "…" while unknown. */
-export function tlsLabel(details: SessionDetails | null, driver: string): string {
-  if (driver === "sqlite") return "Local file";
+export function tlsLabel(details: SessionDetails | null, driver: Driver): string {
+  if (DESCRIPTORS[driver].location === "file") return "Local file";
   if (!details) return "…";
   if (!details.tls) return "Not encrypted";
   return [details.tlsVersion ?? "TLS", details.tlsCipher].filter(Boolean).join(" · ");

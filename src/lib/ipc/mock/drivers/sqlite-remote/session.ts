@@ -10,6 +10,7 @@ import type { StagedChange } from "../../../bindings/StagedChange";
 import type { TableRef } from "../../../bindings/TableRef";
 import type { Value } from "../../../bindings/Value";
 import { DRIVER_CATALOG } from "../../../bindings/driverCatalog";
+import { exactMockRowid } from "../../rowid";
 import { matchesGroup, sortRows } from "../../rows";
 import { mockError } from "../../transport";
 import type { MockSession } from "../types";
@@ -191,7 +192,7 @@ function changeSql(c: StagedChange): Record<string, string> {
 
 function keySql(c: StagedChange): string {
   if (c.op === "insert") return "";
-  if (c.key.kind === "rowid") return `rowid = ${c.key.value}`;
+  if (c.key.kind === "rowid") return `rowid = ${exactMockRowid(c.key.value)}`;
   return Object.entries(c.key.value)
     .map(([k, v]) => (v.t === "null" ? `${quote(k)} IS NULL` : `${quote(k)} = ${literal(v)}`))
     .join(" AND ");

@@ -5,6 +5,7 @@ import type { ServerExpr } from "../../../bindings/ServerExpr";
 import type { TableMeta } from "../../../bindings/TableMeta";
 import type { Value } from "../../../bindings/Value";
 import type { ValueKind } from "../../../bindings/ValueKind";
+import { exactMockRowid } from "../../rowid";
 import { mockError } from "../../transport";
 
 /**
@@ -362,7 +363,10 @@ export function resetDatabases(): void {
 
 /** The row a key names: its index in the table's rows, or -1. */
 export function findRow(t: Table, key: RowKey): number {
-  if (key.kind === "rowid") return t.rowids.indexOf(key.value);
+  if (key.kind === "rowid") {
+    const rowid = exactMockRowid(key.value);
+    return t.rowids.findIndex((id) => BigInt(id) === rowid);
+  }
   const names = t.cols.map((c) => c.name);
   return t.data.findIndex((row) =>
     Object.entries(key.value).every(([name, v]) => {

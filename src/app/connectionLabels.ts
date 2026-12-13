@@ -44,10 +44,16 @@ export function serverLabel(info: Pick<ConnectionInfo, "driver" | "serverVersion
   return number ? `${driverLabel(info.driver)} ${number}` : driverLabel(info.driver);
 }
 
-/** The database segment: SQLite reports its file path, which shows as the file name. */
+/** SQLite reports a path. Show its file name and retain the path for details. */
+export function databaseDisplay({
+  driver,
+  currentDatabase,
+}: Pick<ConnectionInfo, "driver" | "currentDatabase">) {
+  const path = driver === "sqlite" ? (currentDatabase ?? undefined) : undefined;
+  return { label: path?.split(/[\\/]/).pop() || currentDatabase || "", path };
+}
+
+/** The database segment of a connection label. */
 export function databaseLabel(info: Pick<ConnectionInfo, "driver" | "currentDatabase">): string {
-  const db = info.currentDatabase;
-  if (!db) return "";
-  if (info.driver !== "sqlite") return db;
-  return db.split(/[\\/]/).pop() || db;
+  return databaseDisplay(info).label;
 }

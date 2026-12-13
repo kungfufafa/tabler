@@ -1,7 +1,8 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { create } from "zustand";
-import { ipc, type ConnectionProfile, type ConnectionTag } from "@/lib/ipc";
+import { ipc, type ConnectionTag } from "@/lib/ipc";
+import { listenEvent } from "@/lib/ipc/events";
 import { ACCENT_PRESETS, type AccentPreset } from "@/lib/theme";
 import { HEX_COLOR, TAG_COLOR, TAG_LABEL } from "./colors";
 import { CONNECTION_TAGS, TAG_NAME_MAX, type BuiltinTag } from "./schema";
@@ -75,32 +76,67 @@ export function tagsError(tags: readonly CustomTag[]): string | null {
  * The custom tags, loaded once from the settings (Edit Tags… updates them). A store rather than a
  * query, so the tag pills work anywhere (and the lookups outside React see the same list).
  */
-export const useCustomTagsStore = create<{ tags: readonly CustomTag[]; loaded: boolean }>()(() => ({
-  tags: [],
-  loaded: false,
-}));
+export const useCustomTagsStore = create<{
+  tags: readonly CustomTag[];
+  loaded: boolean;
+  /** The stored value before normalizing legacy tags for display. */
+  snapshot: unknown;
+}>()(() => ({ tags: [], loaded: false, snapshot: null }));
 
 let loading: Promise<CustomTag[]> | null = null;
+let loadGeneration = 0;
 
-export async function loadCustomTags(): Promise<CustomTag[]> {
-  loading ??= ipc.settings
+function reloadCustomTags(): Promise<CustomTag[]> {
+  const generation = ++loadGeneration;
+  const currentTags = () => [...useCustomTagsStore.getState().tags];
+  loading = ipc.settings
     .get()
     .then((all) => {
-      const tags = sanitizeTags(all[TAGS_SETTING]);
-      useCustomTagsStore.setState({ tags, loaded: true });
+      if (generation !== loadGeneration) return loading ?? currentTags();
+      const snapshot = all[TAGS_SETTING] ?? null;
+      const tags = sanitizeTags(snapshot);
+      useCustomTagsStore.setState({ tags, loaded: true, snapshot });
       return tags;
     })
     .catch(() => {
-      loading = null;
-      return [];
+      if (generation !== loadGeneration) return loading ?? currentTags();
+      useCustomTagsStore.setState({ loaded: false });
+      return currentTags();
+    })
+    .finally(() => {
+      if (generation === loadGeneration) loading = null;
     });
   return loading;
 }
 
+export async function loadCustomTags(): Promise<CustomTag[]> {
+  if (loading) return loading;
+  const { tags, loaded } = useCustomTagsStore.getState();
+  return loaded ? [...tags] : reloadCustomTags();
+}
+
+/** Subscribe before reading so a newly opened WebView also sees saves made during startup. */
+export function installCustomTagsSync(): () => void {
+  let disposed = false;
+  const subscribed = listenEvent("connection-tags:changed", () => {
+    if (!disposed) void reloadCustomTags();
+  });
+  void subscribed
+    .then(() => {
+      if (!disposed) void reloadCustomTags();
+    })
+    .catch((error: unknown) => console.warn("[connection-tags] could not follow changes", error));
+  return () => {
+    disposed = true;
+    void subscribed.then((off) => off()).catch(() => undefined);
+  };
+}
+
 /** Test helper: forget the loaded tags. */
 export function resetCustomTags(tags: readonly CustomTag[] = [], loaded = false): void {
-  loading = loaded ? Promise.resolve([...tags]) : null;
-  useCustomTagsStore.setState({ tags, loaded });
+  loadGeneration++;
+  loading = null;
+  useCustomTagsStore.setState({ tags, loaded, snapshot: loaded ? tags : null });
 }
 
 /** The custom tags (loads them on first use). */
@@ -184,31 +220,24 @@ export function useSaveCustomTags() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async ({
+      expected,
       tags,
       renames,
-      profiles,
     }: {
+      expected: unknown;
       tags: CustomTag[];
       renames: ReadonlyMap<string, string>;
-      profiles: readonly ConnectionProfile[];
     }) => {
       const error = tagsError(tags);
       if (error) throw new Error(error);
       const clean = tags.map((t) => ({ name: t.name.trim(), color: t.color }));
-      await ipc.settings.set(TAGS_SETTING, clean);
-      useCustomTagsStore.setState({ tags: clean, loaded: true });
-      const renamed = profiles.filter((p) => p.options.tag !== null && renames.has(p.options.tag));
-      for (const p of renamed) {
-        await ipc.profiles.save({
-          profile: { ...p, options: { ...p.options, tag: renames.get(p.options.tag!)! } },
-          password: null,
-          sshPassword: null,
-          sshPassphrase: null,
-          clearPassword: false,
-        });
+      if (!(await ipc.settings.saveConnectionTags(expected, clean, [...renames]))) {
+        throw new Error(
+          "Connection tags changed in another window. Reopen Edit Tags to review the saved tags.",
+        );
       }
-      if (renamed.length > 0) await qc.invalidateQueries({ queryKey: profileKeys.all });
-      return clean;
+      await reloadCustomTags();
+      if (renames.size > 0) await qc.invalidateQueries({ queryKey: profileKeys.all });
     },
   });
 }

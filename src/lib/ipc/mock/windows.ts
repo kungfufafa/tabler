@@ -1,5 +1,5 @@
 import type { WindowHandoff } from "../bindings/WindowHandoff";
-import { registerMock } from "./transport";
+import { mockEmit, mockError, registerMock } from "./transport";
 
 /**
  * Mock windows (`pnpm dev:mock`): a new window is a new browser tab of the same app with
@@ -10,6 +10,13 @@ import { registerMock } from "./transport";
 
 const HANDOFF_PREFIX = "tabler.mock.handoff.";
 const COUNTER_KEY = "tabler.mock.window-counter";
+const MOVE_PREFIX = "tabler.mock.tab-move.";
+
+type MockTabMove = {
+  source: string;
+  child: string;
+  phase: "opening" | "ready" | "commit" | "cancel" | "opened";
+};
 
 /** What each mock window last reported as its connections. */
 export const mockWindowConnections = new Map<string, string[]>();
@@ -40,17 +47,101 @@ function nextLabel(): string {
   return `w-${n}`;
 }
 
-registerMock("window_open", ({ handoff }) => {
+function mockTabMove(moveId: string): MockTabMove | null {
+  const raw = storage()?.getItem(MOVE_PREFIX + moveId);
+  return raw ? (JSON.parse(raw) as MockTabMove) : null;
+}
+
+function setMockTabMove(moveId: string, move: MockTabMove): void {
+  storage()?.setItem(MOVE_PREFIX + moveId, JSON.stringify(move));
+}
+
+function waitForMove(
+  moveId: string,
+  pending: MockTabMove["phase"],
+  timeout: number,
+): Promise<MockTabMove | null> {
+  return new Promise((resolve) => {
+    const finish = (move: MockTabMove | null) => {
+      clearTimeout(timer);
+      window.removeEventListener("storage", received);
+      resolve(move);
+    };
+    const received = (e?: StorageEvent) => {
+      if (e && e.key !== MOVE_PREFIX + moveId) return;
+      const move = mockTabMove(moveId);
+      if (move?.phase !== pending) finish(move);
+    };
+    const timer = setTimeout(() => finish(null), timeout);
+    window.addEventListener("storage", received);
+    received();
+  });
+}
+
+registerMock("window_open", ({ handoff, moveId, sourceConnectionId }) => {
+  const id = typeof moveId === "string" ? moveId : null;
+  const source = mockWindowLabel();
+  if (id) {
+    if (typeof sourceConnectionId !== "string")
+      mockError("INVALID_INPUT", "A tab move needs its source connection.");
+    if (!mockWindowConnections.get(source)?.includes(sourceConnectionId))
+      mockError("CANCELLED", "The source workspace no longer owns that connection.");
+  }
   const label = nextLabel();
-  const parked = (handoff as WindowHandoff | null | undefined) ?? null;
+  const parked = handoff ? { ...(handoff as WindowHandoff), ...(id && { moveId: id }) } : null;
   if (parked) storage()?.setItem(HANDOFF_PREFIX + label, JSON.stringify(parked));
   mockOpenedWindows.push({ label, handoff: parked });
-  if (import.meta.env.MODE !== "test" && typeof globalThis.open === "function") {
-    const url = new URL(globalThis.location.href);
-    url.searchParams.set("window", label);
-    globalThis.open(url.toString(), "_blank");
+  if (id)
+    setMockTabMove(id, {
+      source,
+      child: label,
+      phase: import.meta.env.MODE === "test" ? "ready" : "opening",
+    });
+  if (import.meta.env.MODE === "test") return label;
+  const url = new URL(globalThis.location.href);
+  url.searchParams.set("window", label);
+  const child = globalThis.open(url.toString(), "_blank");
+  if (!id) return label;
+  return (async () => {
+    if (child && (await waitForMove(id, "opening", 75_000))?.phase === "ready") return label;
+    storage()?.removeItem(MOVE_PREFIX + id);
+    storage()?.removeItem(HANDOFF_PREFIX + label);
+    child?.close();
+    throw new Error("The new window could not open the tab.");
+  })();
+});
+
+registerMock("window_prepare_tab_move", async ({ moveId, ready }) => {
+  const id = String(moveId);
+  const move = mockTabMove(id);
+  if (!move || move.child !== mockWindowLabel() || move.phase !== "opening") return false;
+  setMockTabMove(id, { ...move, phase: ready ? "ready" : "cancel" });
+  if (!ready) return false;
+  const decision = await waitForMove(id, "ready", 30_000);
+  return decision?.phase === "commit";
+});
+
+registerMock("window_finish_tab_move", async ({ child, moveId, commit }) => {
+  const id = String(moveId);
+  const move = mockTabMove(id);
+  if (move?.phase !== "ready" || move.child !== child || move.source !== mockWindowLabel())
+    return false;
+  if (import.meta.env.MODE === "test" || !commit) {
+    storage()?.removeItem(MOVE_PREFIX + id);
+    return true;
   }
-  return label;
+  setMockTabMove(id, { ...move, phase: "commit" });
+  const result = await waitForMove(id, "commit", 15_000);
+  storage()?.removeItem(MOVE_PREFIX + id);
+  return result?.phase === "opened";
+});
+
+registerMock("window_confirm_tab_move", ({ moveId, opened }) => {
+  const id = String(moveId);
+  const move = mockTabMove(id);
+  if (!move || move.child !== mockWindowLabel() || move.phase !== "commit") return false;
+  setMockTabMove(id, { ...move, phase: opened ? "opened" : "cancel" });
+  return opened === true;
 });
 
 /** The label `window_route_profile` answers with (tests set it: a workspace window is open). */
@@ -75,6 +166,7 @@ registerMock("window_take_handoff", () => {
     return null;
   }
 });
+registerMock("window_finish_handoff", () => undefined);
 
 registerMock("window_set_connections", ({ connectionIds }) => {
   mockWindowConnections.set(mockWindowLabel(), [...((connectionIds as string[]) ?? [])]);
@@ -83,12 +175,35 @@ registerMock("window_set_connections", ({ connectionIds }) => {
 
 registerMock("window_label", () => mockWindowLabel());
 
+registerMock("window_save_close_state", () => null);
+
+registerMock("window_session_instances", () =>
+  Object.fromEntries(
+    [mockWindowLabel(), mockWorkspaceWindow.label].flatMap((label) =>
+      label && (label === "main" || label === "welcome" || label.startsWith("w-"))
+        ? [[label, `mock-session-${label}`]]
+        : [],
+    ),
+  ),
+);
+
 /** Every mock window is its own app: the main one keeps the session (tests may change it). */
 export const mockSessionOwner = { label: "main" };
 
 registerMock("window_is_session_owner", () => mockWindowLabel() === mockSessionOwner.label);
 
-registerMock("cancel_quit", () => null);
+let quitAttempt: string | null = null;
+registerMock("request_quit", () => {
+  quitAttempt ??= crypto.randomUUID();
+  mockEmit("app:quit-requested", quitAttempt);
+});
+registerMock("active_quit", () => quitAttempt);
+registerMock("cancel_quit", ({ attempt }) => {
+  if (quitAttempt !== null && attempt === quitAttempt) {
+    quitAttempt = null;
+    mockEmit("app:quit-cancelled", attempt);
+  }
+});
 
 /**
  * Sections the Settings window was asked for (tests read it). In the browser mock Settings stays
@@ -101,11 +216,31 @@ registerMock("window_open_settings", ({ section }) => {
   mockSettingsOpens.push((section as string | null | undefined) ?? null);
   return null;
 });
+registerMock("window_close_settings", () => null);
 
 // The browser has no native child webview; the export host falls back to its in-page dialog.
 registerMock("window_open_export", () => {
   throw new Error("Native export window unavailable");
 });
+registerMock("window_open_backup", () => {
+  throw new Error("Native Backup or Restore window unavailable");
+});
+registerMock("window_take_backup_request", () => null);
+registerMock("window_request_backup_sync", () => {
+  throw new Error("Native Backup or Restore window unavailable");
+});
+registerMock("window_backup_message", () => {
+  throw new Error("Native Backup or Restore window unavailable");
+});
+registerMock("window_restore_workspace_request", () => []);
+registerMock("window_restore_workspace_reply", () => false);
+registerMock("window_open_export_pattern", () => {
+  throw new Error("Native filename editor unavailable");
+});
+registerMock("window_take_export_pattern", () => null);
+registerMock("window_show_export_pattern", () => null);
+registerMock("window_focus_export_pattern", () => false);
+registerMock("window_finish_export_pattern", () => null);
 registerMock("window_open_connection_picker", () => {
   throw new Error("Native connection picker unavailable");
 });
@@ -113,7 +248,6 @@ registerMock("window_select_connection_kind", () => {
   throw new Error("Native connection picker unavailable");
 });
 registerMock("window_close_connection_picker", () => null);
-registerMock("window_hide_connection_children", () => null);
 registerMock("window_connection_picker_action", () => {
   throw new Error("Native connection picker unavailable");
 });
@@ -130,6 +264,14 @@ registerMock("window_export_message", () => {
   throw new Error("Native export window unavailable");
 });
 registerMock("window_close_export", () => null);
+registerMock("window_open_quick_look", () => {
+  throw new Error("Native Quick Look window unavailable");
+});
+registerMock("window_take_quick_look", () => null);
+registerMock("window_quick_look_message", () => {
+  throw new Error("Native Quick Look window unavailable");
+});
+registerMock("window_close_quick_look", () => null);
 
 let settingsSectionTaken = false;
 

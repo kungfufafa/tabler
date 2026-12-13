@@ -1,9 +1,17 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, RefreshCw, Server, TriangleAlert } from "lucide-react";
-import { useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/EmptyState";
 import { QuietStatus } from "@/components/QuietLoading";
+import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -50,7 +58,7 @@ import {
 } from "./processes";
 import { errorInfo } from "./run";
 
-/** Connection ▸ Process List… (⌘.): the server's sessions, with Kill Query / Kill Connection. */
+/** Tools ▸ Process List… (⌘.): the server's sessions, with Kill Query / Kill Connection. */
 export function ProcessListDialog({
   connectionId,
   driver,
@@ -83,18 +91,55 @@ export function ProcessListDialog({
   );
 }
 
+interface KillRequest {
+  scope: KillScope;
+  targets: ProcessRow[];
+}
+
+function processSelectionKey({ id, user, client, database, application }: ProcessRow): string {
+  return JSON.stringify([id, user, client, database, application]);
+}
+
+/** Compare the available session identity and, for Kill Query, the observed statement. */
+function killTargetsMatch({ scope, targets }: KillRequest, rows: readonly ProcessRow[] = []) {
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return targets.every((target) => {
+    const row = byId.get(target.id);
+    if (!row || processSelectionKey(row) !== processSelectionKey(target)) return false;
+    if (scope === "connection") return true;
+    return (
+      row.query === target.query &&
+      row.command === target.command &&
+      row.startedAt === target.startedAt &&
+      // MySQL has no query start timestamp, but a shorter duration can reveal a restart.
+      (row.startedAt !== null ||
+        row.durationMs === null ||
+        target.durationMs === null ||
+        row.durationMs >= target.durationMs)
+    );
+  });
+}
+
 function ProcessListBody({ connectionId, driver }: { connectionId: string; driver: Driver }) {
+  const qc = useQueryClient();
   const [auto, setAuto] = useState(false);
   const [hideIdle, setHideIdle] = useState(false);
   const [database, setDatabase] = useState<string | null>(null);
   const [sort, setSort] = useState<ProcessSort>({ column: "id", desc: false });
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [anchor, setAnchor] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<KillScope | null>(null);
+  const [confirm, setConfirm] = useState<KillRequest | null>(null);
   const [killing, setKilling] = useState(false);
+  const lifetime = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    return () => controller.abort();
+  }, []);
 
+  const listKey = adminKeys.processes(connectionId);
   const list = useQuery({
-    queryKey: adminKeys.processes(connectionId),
+    queryKey: listKey,
     queryFn: () => ipc.admin.processes(connectionId),
     refetchInterval: auto ? PROCESS_REFRESH_MS : false,
     refetchOnWindowFocus: false,
@@ -104,26 +149,48 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
   const columns = processColumns(driver);
   const all = useMemo(() => list.data ?? [], [list.data]);
   const databases = useMemo(() => processDatabases(all), [all]);
-  const rows = useMemo(
-    () => sortProcesses(filterProcesses(all, { database, hideIdle }), sort),
-    [all, database, hideIdle, sort],
-  );
-  const ids = useMemo(() => rows.map((r) => r.id), [rows]);
-  // Sessions that ended (or were filtered out) drop out of the selection.
-  const picked = rows.filter((r) => selected.has(r.id));
-  const focused = rows.find((r) => r.id === anchor) ?? null;
+  const rows = useMemo(() => {
+    if (list.isError) return [];
+    return sortProcesses(filterProcesses(all, { database, hideIdle }), sort).map((row) => ({
+      row,
+      key: processSelectionKey(row),
+    }));
+  }, [all, database, hideIdle, list.isError, sort]);
+  const keys = useMemo(() => rows.map(({ key }) => key), [rows]);
+  // A refresh can reuse a process ID for a different session.
+  const picked = rows.filter(({ key }) => selected.has(key)).map(({ row }) => row);
+  const focused = rows.find(({ key }) => key === anchor)?.row;
+  useLayoutEffect(() => {
+    if (list.isError) setConfirm(null);
+    if (!list.isSuccess) return;
+    const visible = new Set(keys);
+    setSelected((current) => {
+      const remaining = [...current].filter((key) => visible.has(key));
+      return remaining.length === current.size ? current : new Set(remaining);
+    });
+    setAnchor((current) => (current !== null && visible.has(current) ? current : null));
+  }, [keys, list.isError, list.isSuccess]);
 
-  const onRowClick = (e: MouseEvent, id: string) => {
+  const requestKill = (scope: KillScope) => {
+    if (picked.length > 0 && !killing) setConfirm({ scope, targets: picked });
+  };
+
+  const reportChangedTargets = () =>
+    toast.error("Could not kill", {
+      description: "The selected processes changed. Review the list and try again.",
+    });
+
+  const onRowClick = (e: MouseEvent, key: string) => {
     const toggle = isMac ? e.metaKey : e.ctrlKey;
-    setSelected(clickSelection(ids, selected, anchor, id, { toggle, range: e.shiftKey }));
-    if (!e.shiftKey) setAnchor(id);
+    setSelected(clickSelection(keys, selected, anchor, key, { toggle, range: e.shiftKey }));
+    if (!e.shiftKey) setAnchor(key);
   };
 
   // A right-click on a row outside the selection acts on that row alone, as in the sidebar.
-  const onRowContextMenu = (id: string) => {
-    if (selected.has(id)) return;
-    setSelected(new Set([id]));
-    setAnchor(id);
+  const onRowContextMenu = (key: string) => {
+    if (selected.has(key)) return;
+    setSelected(new Set([key]));
+    setAnchor(key);
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -133,20 +200,21 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
     const mod = isMac ? e.metaKey : e.ctrlKey;
     if (mod && e.key.toLowerCase() === "a") {
       e.preventDefault();
-      setSelected(new Set(ids));
+      setSelected(new Set(keys));
       return;
     }
     // Delete asks to kill the selected queries, through the usual confirmation. Kill Connection
     // stays on the menu and the footer only: it is too destructive for a single key.
     if ((e.key === "Delete" || e.key === "Backspace") && !mod && !e.shiftKey && !e.altKey) {
       e.preventDefault();
-      if (picked.length > 0 && !killing) setConfirm("query");
+      requestKill("query");
       return;
     }
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
-    const at = anchor === null ? -1 : ids.indexOf(anchor);
-    const next = ids[Math.max(0, Math.min(ids.length - 1, at + (e.key === "ArrowDown" ? 1 : -1)))];
+    const at = anchor === null ? -1 : keys.indexOf(anchor);
+    const next =
+      keys[Math.max(0, Math.min(keys.length - 1, at + (e.key === "ArrowDown" ? 1 : -1)))];
     if (next === undefined) return;
     setAnchor(next);
     setSelected(new Set([next]));
@@ -155,26 +223,64 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
   const toggleSort = (column: ProcessColumnId) =>
     setSort((s) => (s.column === column ? { column, desc: !s.desc } : { column, desc: false }));
 
-  const kill = async (scope: KillScope) => {
-    const targets = picked.map((r) => r.id);
-    if (targets.length === 0 || killing) return;
+  const kill = async (request: KillRequest) => {
+    const { scope } = request;
+    const targets = request.targets.map((r) => r.id);
+    const signal = lifetime.current?.signal;
+    const before = qc.getQueryState<ProcessRow[]>(listKey);
+    if (
+      targets.length === 0 ||
+      killing ||
+      !signal ||
+      signal.aborted ||
+      before?.status !== "success"
+    )
+      return;
     setConfirm(null);
+    if (!killTargetsMatch(request, before.data)) {
+      reportChangedTargets();
+      return;
+    }
+    setKilling(true);
     const label = `Kill ${scope === "query" ? "the query" : "the connection"} of ${
       targets.length === 1 ? `process ${targets[0]}` : `${targets.length} processes`
     }`;
-    if (!(await guardExecution(connectionId, { kind: "operation", label, write: true }))) return;
-    setKilling(true);
+    let dispatched = false;
     try {
+      const approved = await guardExecution(
+        connectionId,
+        { kind: "operation", label, write: true },
+        signal,
+      );
+      if (!approved || signal.aborted) return;
+      const current = qc.getQueryState<ProcessRow[]>(listKey);
+      if (current?.status !== "success" || current.errorUpdateCount !== before.errorUpdateCount) {
+        toast.error("Could not kill", {
+          description: "The process list could not be refreshed. Review the list and try again.",
+        });
+        return;
+      }
+      if (!killTargetsMatch(request, current.data)) {
+        reportChangedTargets();
+        return;
+      }
+      dispatched = true;
       const outcomes = await ipc.admin.kill(connectionId, targets, scope);
       const summary = killSummary(outcomes, scope);
       const description = summary.failed.map((f) => `${f.id}: ${f.message}`).join("\n");
       if (summary.failed.length === 0) toast.success(summary.title);
       else toast.error(summary.title, { description });
     } catch (e) {
-      toast.error("Could not kill", { description: errorInfo(e).message });
+      if (dispatched || !signal.aborted)
+        toast.error("Could not kill", { description: errorInfo(e).message });
     } finally {
-      setKilling(false);
-      void list.refetch();
+      if (!signal.aborted) setKilling(false);
+      if (dispatched) {
+        const affected = { queryKey: listKey, exact: true };
+        // A reopened list may have started reading before the kill finished.
+        await qc.cancelQueries(affected);
+        void qc.invalidateQueries(affected);
+      }
     }
   };
 
@@ -275,16 +381,16 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
               </tr>
             </thead>
             <tbody>
-              {rows.map((r) => (
+              {rows.map(({ row, key }) => (
                 <ProcessTableRow
-                  key={r.id}
-                  row={r}
+                  key={key}
+                  row={row}
                   columns={columns.map((c) => c.id)}
                   numeric={columns.filter((c) => c.numeric).map((c) => c.id)}
-                  selected={selected.has(r.id)}
-                  onClick={(e) => onRowClick(e, r.id)}
-                  onContextMenu={() => onRowContextMenu(r.id)}
-                  onKill={(scope) => !killing && setConfirm(scope)}
+                  selected={selected.has(key)}
+                  onClick={(e) => onRowClick(e, key)}
+                  onContextMenu={() => onRowContextMenu(key)}
+                  onKill={requestKill}
                 />
               ))}
               {rows.length === 0 && (
@@ -319,7 +425,7 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
           variant="outline"
           size="sm"
           disabled={picked.length === 0 || killing}
-          onClick={() => setConfirm("query")}
+          onClick={() => requestKill("query")}
         >
           Kill Query
         </Button>
@@ -327,17 +433,17 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
           variant="destructive"
           size="sm"
           disabled={picked.length === 0 || killing}
-          onClick={() => setConfirm("connection")}
+          onClick={() => requestKill("connection")}
         >
           Kill Connection
         </Button>
       </DialogFooter>
 
-      {confirm && (
+      {confirm && !list.isError && (
         <KillConfirm
           driver={driver}
-          scope={confirm}
-          targets={picked}
+          scope={confirm.scope}
+          targets={confirm.targets}
           onCancel={() => setConfirm(null)}
           onConfirm={() => void kill(confirm)}
         />
@@ -502,38 +608,63 @@ function KillConfirm({
       ? `Kill the ${what} of process ${targets[0]?.id}?`
       : `Kill the ${what === "query" ? "queries" : "connections"} of ${targets.length} processes?`;
   return (
-    <AlertDialog open onOpenChange={(open) => !open && onCancel()}>
-      <AlertDialogContent className="data-[size=default]:sm:max-w-md">
-        <AlertDialogHeader>
-          <AlertDialogTitle className="text-sm">{title}</AlertDialogTitle>
-          <AlertDialogDescription className="text-xs">
-            {KILL_TEXT[driver]?.[scope]}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        {own.length > 0 && (
-          <p
-            role="alert"
-            className="border-warning/40 bg-warning/10 flex gap-2 rounded-md border px-2.5 py-2 text-xs"
-          >
-            <TriangleAlert aria-hidden className="text-warning mt-0.5 size-3.5 shrink-0" />
-            <span>
-              {own.length === targets.length && own.length === 1
-                ? "This is "
-                : `${own.length} of them ${own.length === 1 ? "is" : "are"} `}
-              {driver === "mysql" ? "probably " : ""}
-              Tabler&apos;s own {own.length === 1 ? "session" : "sessions"} (browsing, the SQL
-              editor or this list). Killing {own.length === 1 ? "it" : "them"} interrupts Tabler,
-              which reconnects on its next query.
-            </span>
-          </p>
-        )}
-        <AlertDialogFooter>
-          <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
-          <Button variant="destructive" size="sm" autoFocus onClick={onConfirm}>
-            {scope === "query" ? "Kill Query" : "Kill Connection"}
-          </Button>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <NativePromptGate
+      requestId={`${scope}:${targets.map((target) => target.id).join(":")}`}
+      spec={{
+        title,
+        message: [
+          KILL_TEXT[driver]?.[scope],
+          own.length > 0
+            ? `${own.length === targets.length && own.length === 1 ? "This is " : `${own.length} of them ${own.length === 1 ? "is" : "are"} `}${driver === "mysql" ? "probably " : ""}Tabler's own ${own.length === 1 ? "session" : "sessions"} (browsing, the SQL editor or this list). Killing ${own.length === 1 ? "it" : "them"} interrupts Tabler, which reconnects on its next query.`
+            : null,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        defaultButtonId: "confirm",
+        buttons: [
+          { id: "cancel", label: "Cancel", variant: "outline" },
+          {
+            id: "confirm",
+            label: scope === "query" ? "Kill Query" : "Kill Connection",
+            variant: "destructive",
+          },
+        ],
+      }}
+      onResult={(result) => (result?.buttonId === "confirm" ? onConfirm() : onCancel())}
+    >
+      <AlertDialog open onOpenChange={(open) => !open && onCancel()}>
+        <AlertDialogContent className="data-[size=default]:sm:max-w-md">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-sm">{title}</AlertDialogTitle>
+            <AlertDialogDescription className="text-xs">
+              {KILL_TEXT[driver]?.[scope]}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {own.length > 0 && (
+            <p
+              role="alert"
+              className="border-warning/40 bg-warning/10 flex gap-2 rounded-md border px-2.5 py-2 text-xs"
+            >
+              <TriangleAlert aria-hidden className="text-warning mt-0.5 size-3.5 shrink-0" />
+              <span>
+                {own.length === targets.length && own.length === 1
+                  ? "This is "
+                  : `${own.length} of them ${own.length === 1 ? "is" : "are"} `}
+                {driver === "mysql" ? "probably " : ""}
+                Tabler&apos;s own {own.length === 1 ? "session" : "sessions"} (browsing, the SQL
+                editor or this list). Killing {own.length === 1 ? "it" : "them"} interrupts Tabler,
+                which reconnects on its next query.
+              </span>
+            </p>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+            <Button variant="destructive" size="sm" autoFocus onClick={onConfirm}>
+              {scope === "query" ? "Kill Query" : "Kill Connection"}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </NativePromptGate>
   );
 }

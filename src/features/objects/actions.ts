@@ -5,12 +5,13 @@ import { markDefinition } from "@/features/commit/definitions";
 import { notAvailableFor } from "@/features/drivers/catalog";
 import { applyToEditor } from "@/features/editor/editorStates";
 import {
-  activateObjectTab,
+  findOpenObjectTab,
   openSqlInNewQueryTab,
   openSqlInObjectTab,
 } from "@/features/editor/openSql";
 import { openExport, openExportTables } from "@/features/export/store";
 import { openImport, type ImportKind } from "@/features/import/store";
+import { useLockStore } from "@/features/lock/store";
 import { actions } from "@/features/palette/actions";
 import { openGroupDialog } from "@/features/sidebar/groups";
 import { dialectFor, kindFor } from "@/lib/caps";
@@ -25,7 +26,9 @@ import {
   type TableRef,
   type TableSummary,
 } from "@/lib/ipc";
+import { useConnectionsStore } from "@/stores/connections";
 import { isPinned, togglePin } from "@/stores/pins";
+import { prepareNewQueryTab, useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { laravelMigrations } from "./laravel";
 import type { NewTarget } from "./menu";
@@ -94,8 +97,8 @@ const routineTabKey = (r: RoutineSummary) =>
   `routine\u0000${r.schema ?? ""}\u0000${r.name}\u0000${r.kind}\u0000${r.identityArguments}`;
 const sequenceTabKey = (s: SequenceSummary) => `sequence\u0000${s.schema ?? ""}\u0000${s.name}`;
 
-/** Objects whose definition is being fetched: a click meanwhile must not open a second tab. */
-const opening = new Set<string>();
+/** The latest ordinary definition open in each workspace. */
+const opening = new Map<string, { key: string; isCurrent: () => boolean }>();
 
 /**
  * Opens an object's SQL (`load`) in a tab titled `name`, remembered by `key`. The tab it is
@@ -109,25 +112,70 @@ async function openObjectSql(
   newTab: boolean,
   load: () => Promise<string>,
 ): Promise<string | null> {
-  if (!newTab && activateObjectTab(ctx.connectionId, key) !== null) {
-    showWorkspace();
-    return null;
+  const { connectionId } = ctx;
+  const origin = useConnectionsStore.getState().byId[connectionId]?.info;
+  if (!origin) return null;
+  const originView = useUiStore.getState().view;
+  const originTab = useTabsStore.getState().activeId;
+  const lockCount = useLockStore.getState().lockCount;
+  let retained = true;
+  const isAtOrigin = () => {
+    if (!retained) return false;
+    const { activeId, byId } = useConnectionsStore.getState();
+    const connection = byId[connectionId];
+    const lock = useLockStore.getState();
+    return (
+      activeId === connectionId &&
+      connection?.status === "connected" &&
+      !connection.switchingDatabase &&
+      connection.info.profileId === origin.profileId &&
+      connection.info.driver === origin.driver &&
+      connection.info.currentDatabase === origin.currentDatabase &&
+      connection.info.currentUser === origin.currentUser &&
+      useUiStore.getState().view === originView &&
+      (newTab || useTabsStore.getState().activeId === originTab) &&
+      lock.status === "unlocked" &&
+      lock.lockCount === lockCount
+    );
+  };
+  if (!isAtOrigin()) return null;
+  const isCurrent = (): boolean =>
+    isAtOrigin() && (newTab || opening.get(connectionId) === request);
+  const request = { key, isCurrent };
+  if (!newTab) {
+    const pending = opening.get(connectionId);
+    if (pending?.key === key && pending.isCurrent()) return null;
+    const existing = findOpenObjectTab(connectionId, key);
+    if (existing !== null) {
+      if (!useTabsStore.getState().navigate(existing)) return null;
+      opening.delete(connectionId);
+      showWorkspace();
+      return null;
+    }
+    opening.set(connectionId, request);
   }
-  // Only the reusing open is guarded: Open in New Tab asks for another copy, and must not clear
-  // the guard of a click whose definition is still loading.
-  const busy = newTab ? null : `${ctx.connectionId}\u0000${key}`;
-  if (busy !== null && opening.has(busy)) return null;
-  if (busy !== null) opening.add(busy);
+  // Leaving and returning while a read is held still abandons that read.
+  const watch = () => {
+    retained = isCurrent();
+  };
+  const offConnection = useConnectionsStore.subscribe(watch);
+  const offView = useUiStore.subscribe(watch);
+  const offTab = newTab ? undefined : useTabsStore.subscribe(watch);
   try {
     const dialect = requireSessionDialect(ctx);
-    const id = openSqlInObjectTab(ctx.connectionId, key, await load(), dialect, name);
+    const sql = await load();
+    if (!isCurrent() || !prepareNewQueryTab(connectionId) || !isCurrent()) return null;
+    const id = openSqlInObjectTab(connectionId, key, sql, dialect, name);
     showWorkspace();
     return id;
   } catch (e) {
-    failed(`Could not open ${name}`, e);
+    if (isCurrent()) failed(`Could not open ${name}`, e);
     return null;
   } finally {
-    if (busy !== null) opening.delete(busy);
+    offConnection();
+    offView();
+    offTab?.();
+    if (opening.get(connectionId) === request) opening.delete(connectionId);
   }
 }
 
@@ -201,6 +249,7 @@ export function runNew(ctx: ObjectContext, what: NewTarget, createTable?: () => 
       return;
     default:
       try {
+        if (!prepareNewQueryTab(ctx.connectionId)) return;
         openNewObject(ctx, what);
       } catch (e) {
         toast.error(toIpcError(e).message);
@@ -241,18 +290,27 @@ async function copyPlan(ctx: ObjectContext, op: ObjectOp, what: string): Promise
 }
 
 export type ScriptKind = "creation" | "drop" | "truncate";
+export type TableScriptKind = ScriptKind | "selectTop100";
 
 /** Copy Script As ▸ CREATION / DROP / TRUNCATE of the clicked table or view. */
 export async function copyTableScript(
   ctx: ObjectContext,
   table: TableSummary,
-  kind: ScriptKind,
+  kind: TableScriptKind,
 ): Promise<void> {
   if (kind === "creation") {
     try {
       copyText(await ipc.ddl.tableDdl(ctx.connectionId, refOf(table)), "Copied CREATE script");
     } catch (e) {
       failed("Could not load the CREATE script", e);
+    }
+    return;
+  }
+  if (kind === "selectTop100") {
+    try {
+      copyText(await ipc.ddl.selectTop100(ctx.connectionId, refOf(table)), "Copied SELECT TOP 100");
+    } catch (e) {
+      failed("Could not build the SELECT TOP 100 query", e);
     }
     return;
   }

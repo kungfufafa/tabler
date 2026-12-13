@@ -52,12 +52,8 @@ export function compareValues(a: Value, b: Value): number {
   if (an || bn) return an === bn ? 0 : an ? -1 : 1;
   const x = numeric(a);
   const y = numeric(b);
-  if (x !== null && y !== null) {
-    if (typeof x === typeof y) return x < y ? -1 : x > y ? 1 : 0;
-    const fx = Number(x);
-    const fy = Number(y);
-    return fx < fy ? -1 : fx > fy ? 1 : 0;
-  }
+  // Relational operators compare bigint and number without rounding the bigint.
+  if (x !== null && y !== null) return x < y ? -1 : x > y ? 1 : 0;
   return collator.compare(valueText(a) ?? "", valueText(b) ?? "");
 }
 

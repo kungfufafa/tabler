@@ -1,0 +1,1202 @@
+{
+  "types": 89,
+  "bodies": 3095,
+  "counts": {
+    "ShowDialog": 24,
+    "set_WindowStartupLocation": 18,
+    "Show": 36,
+    "DragMove": 31,
+    "set_Left": 8,
+    "set_Owner": 42,
+    "set_Top": 10
+  },
+  "memberReferenceResolved": 9533,
+  "memberReferenceNonTypeRefOrUnresolved": 2635,
+  "bodyErrors": [],
+  "boundaryErrors": [],
+  "calls": [
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "ShowWelcomeBackups",
+      "il_offset": "0x34",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "UpdateDelegate",
+      "il_offset": "0xd7",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "UpdateDelegate",
+      "il_offset": "0xdc",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": ".ctor",
+      "il_offset": "0x150",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Top"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": ".ctor",
+      "il_offset": "0x160",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Left"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": ".ctor",
+      "il_offset": "0x189",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "CreateConnectionIn",
+      "il_offset": "0x2e",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "CreateConnectionIn",
+      "il_offset": "0x57",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "BackupDatabase",
+      "il_offset": "0x5",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "RestoreDatabase",
+      "il_offset": "0x5",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "OpenPreferences",
+      "il_offset": "0x16",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "OpenPluginsManager",
+      "il_offset": "0x1c",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "OpenPreferences",
+      "il_offset": "0x16",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "CheckForUpdates",
+      "il_offset": "0x28",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "CheckForUpdates",
+      "il_offset": "0x2d",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "loadFile",
+      "il_offset": "0x7",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.MainWindow",
+      "method": "RestoreWorkspaceCache",
+      "il_offset": "0x47",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Register.RegisterWindow",
+      "method": "ActivateHandler",
+      "il_offset": "0x22",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Register.RegisterWindow",
+      "method": "ActivateHandler",
+      "il_offset": "0x27",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.MCP.MCPApprovalWindow",
+      "method": "Prompt",
+      "il_offset": "0x4a",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.MCP.MCPApprovalWindow",
+      "method": "Prompt",
+      "il_offset": "0x6c",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.MCP.MCPApprovalWindow",
+      "method": "Prompt",
+      "il_offset": "0x19f",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.MCP.MCPApprovalWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.MCP.MCPIntegrationsActivityWindow",
+      "method": "Present",
+      "il_offset": "0x70",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.MCP.MCPIntegrationsActivityWindow",
+      "method": "Present",
+      "il_offset": "0x80",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.MCP.MCPTokenSetupWindow",
+      "method": "AssignOwner",
+      "il_offset": "0x1f",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.MCP.MCPTokenSetupWindow",
+      "method": "AssignOwner",
+      "il_offset": "0x26",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.MCP.MCPTokenSetupWindow",
+      "method": "Present",
+      "il_offset": "0x9",
+      "opcode": "call",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Main.ConnectionListWindow",
+      "method": "RunImportConnectionFromUrl",
+      "il_offset": "0x1d",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Main.ConnectionListWindow",
+      "method": "NewGroupClicked",
+      "il_offset": "0x24",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Main.ConnectionListWindow",
+      "method": "NewGroupClicked",
+      "il_offset": "0x3b",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Layout.AlertInputWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Layout.LicenseActivationWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Layout.AlertWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Layout.SSHDebugLogWindow",
+      "method": "ShowConsole",
+      "il_offset": "0x4a",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Layout.MissingPasswordWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Layout.PasscodeConfirmationWindow",
+      "method": "RequestPasscode",
+      "il_offset": "0x1",
+      "opcode": "call",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Layout.PasscodeSetupWindow",
+      "method": "RequestPasscode",
+      "il_offset": "0x1",
+      "opcode": "call",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Layout.SimpleInputWindow",
+      "method": "ShowInputDialog",
+      "il_offset": "0x1",
+      "opcode": "call",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Layout.SimpleInputWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Layout.StartupScriptPromptWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Form.FormConnection",
+      "method": "ConnectionTagChanged",
+      "il_offset": "0x49",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Form.FormConnection",
+      "method": "ConnectionTagChanged",
+      "il_offset": "0x60",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.DatabaseRestore.DatabaseRestoreWindow",
+      "method": "StartRestore",
+      "il_offset": "0x2ff",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.DatabaseRestore.DatabaseRestoreWindow",
+      "method": "CreateNewDatabase",
+      "il_offset": "0x77",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.DatabaseRestore.DatabaseRestoreWindow",
+      "method": "CreateNewDatabase",
+      "il_offset": "0x7c",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.DatabaseBackup.ProcessLogWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.DatabaseBackup.DatabaseBackupWindow",
+      "method": "StartBackup",
+      "il_offset": "0x318",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncAlertWindow",
+      "method": "Ask",
+      "il_offset": "0x1",
+      "opcode": "call",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncAlertWindow",
+      "method": "Prepare",
+      "il_offset": "0x39",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncAlertWindow",
+      "method": "Prepare",
+      "il_offset": "0x40",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncAlertWindow",
+      "method": "Prepare",
+      "il_offset": "0x48",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncRenameWindow",
+      "method": "Ask",
+      "il_offset": "0x1",
+      "opcode": "call",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncRenameWindow",
+      "method": "<.ctor>b__9_4",
+      "il_offset": "0xa",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncWindow",
+      "method": "EditDumpFileNamePattern",
+      "il_offset": "0x1d",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncWindow",
+      "method": "EditDumpFileNamePattern",
+      "il_offset": "0x24",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncWindow",
+      "method": "ConfirmSafeMode",
+      "il_offset": "0x10d",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncWindow",
+      "method": "AskNewDatabase",
+      "il_offset": "0x32",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncWindow",
+      "method": "AskNewDatabase",
+      "il_offset": "0x37",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.SyncWindow",
+      "method": "Open",
+      "il_offset": "0x2b",
+      "opcode": "call",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.CommandLogWindow",
+      "method": "Present",
+      "il_offset": "0x9",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.CommandLogWindow",
+      "method": "Present",
+      "il_offset": "0x4f",
+      "opcode": "call",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Sync.CommandLogWindow",
+      "method": "WindowMouseLeftButtonDown",
+      "il_offset": "0xc",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.BackupHistoryWindow",
+      "method": "Show",
+      "il_offset": "0x2b",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.BackupHistoryWindow",
+      "method": ".ctor",
+      "il_offset": "0xa4",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.BackupHistoryWindow",
+      "method": ".ctor",
+      "il_offset": "0xb1",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Left"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.BackupHistoryWindow",
+      "method": ".ctor",
+      "il_offset": "0xbe",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Top"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.BackupHistoryWindow",
+      "method": ".ctor",
+      "il_offset": "0xe1",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.BackupRunLogSheet",
+      "method": ".ctor",
+      "il_offset": "0x74",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.BackupRunLogSheet",
+      "method": "Begin",
+      "il_offset": "0x9",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.BackupRunLogSheet",
+      "method": "Begin",
+      "il_offset": "0x3e",
+      "opcode": "call",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.BackupRunLogSheet",
+      "method": "<.ctor>b__5_2",
+      "il_offset": "0x17",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.ScheduleApprovalSheet",
+      "method": ".ctor",
+      "il_offset": "0x23e",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.ScheduleApprovalSheet",
+      "method": ".ctor",
+      "il_offset": "0x245",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.ScheduleApprovalSheet",
+      "method": ".ctor",
+      "il_offset": "0x24e",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.ScheduleApprovalSheet",
+      "method": "Begin",
+      "il_offset": "0x1",
+      "opcode": "call",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Schedules.ScheduleApprovalSheet",
+      "method": "<.ctor>b__30_4",
+      "il_offset": "0xa",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportTableWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportTableWindow",
+      "method": "SelectDelimiter",
+      "il_offset": "0x2a",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportWindow",
+      "method": "SelectDelimiter",
+      "il_offset": "0x2a",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.StickyQuicklookWindow",
+      "method": ".ctor",
+      "il_offset": "0xd9",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Top"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.StickyQuicklookWindow",
+      "method": ".ctor",
+      "il_offset": "0xe9",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Left"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.StickyQuicklookWindow",
+      "method": ".ctor",
+      "il_offset": "0x112",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.CommonDialog",
+      "method": "DialogDragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.EditorWindow",
+      "method": "ViewFile",
+      "il_offset": "0x7",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.EditorWindow",
+      "method": "OpenMainController",
+      "il_offset": "0x54",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportFileNameCustomizeWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportFilterResultWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportFilterResultWindow",
+      "method": "SelectDelimiter",
+      "il_offset": "0x2a",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportMultipleResultsWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportMultipleResultsWindow",
+      "method": "SelectDelimiter",
+      "il_offset": "0x2a",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PluginWindow",
+      "method": ".ctor",
+      "il_offset": "0xc7",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PluginWindow",
+      "method": ".ctor",
+      "il_offset": "0xd7",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Top"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PluginWindow",
+      "method": ".ctor",
+      "il_offset": "0xe7",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Left"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PluginWindow",
+      "method": ".ctor",
+      "il_offset": "0xef",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "EditCsvDefaultDelimiter",
+      "il_offset": "0x30",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "ShowAcknowledgements",
+      "il_offset": "0x1c",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "ShowAcknowledgements",
+      "il_offset": "0x3c",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "AboutCheckForUpdates",
+      "il_offset": "0x28",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "AboutCheckForUpdates",
+      "il_offset": "0x2d",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "TurnOnPassCode",
+      "il_offset": "0x35",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "TurnOffPassCode",
+      "il_offset": "0x35",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "ChangeLocalPasscode",
+      "il_offset": "0x7",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "ChangeLocalPasscode",
+      "il_offset": "0x1f",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "ImportThemeFromGit",
+      "il_offset": "0x7",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.PreferencesWindow",
+      "method": "ImportThemeFromGit",
+      "il_offset": "0xe",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ThemeGitImportWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.DatabaseWindow",
+      "method": "ShowDatabaseNameWindow",
+      "il_offset": "0x4f",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.DatabaseWindow",
+      "method": "ShowDatabaseNameWindow",
+      "il_offset": "0x54",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.DatabaseWindow",
+      "method": "ValidateDropDatabase",
+      "il_offset": "0x31",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.DatabaseWindow",
+      "method": "ValidateDropDatabase",
+      "il_offset": "0x74",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportResultWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ExportResultWindow",
+      "method": "SelectDelimiter",
+      "il_offset": "0x2a",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.FavoriteEditorWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.FavoriteGroupEditorWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ImportCsvWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ImportCsvWindow",
+      "method": "DelimiterChanged",
+      "il_offset": "0xbc",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ImportCsvWindow",
+      "method": "DelimiterChanged",
+      "il_offset": "0xef",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ImportCsvWindow",
+      "method": "QuoteChanged",
+      "il_offset": "0xbc",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ImportCsvWindow",
+      "method": "QuoteChanged",
+      "il_offset": "0xef",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ImportJSONWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ProgressBarWindow",
+      "method": "BackgroundAction",
+      "il_offset": "0x25",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ProgressBarWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.QuickLookWindow",
+      "method": "OpenInStickyQuicklook",
+      "il_offset": "0x48",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.BinaryQuickLookWindow",
+      "method": ".ctor",
+      "il_offset": "0x93",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.BinaryQuickLookWindow",
+      "method": "OpenInWindow",
+      "il_offset": "0x5e",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.SafeModeConfirmWindow",
+      "method": "ShowValidation",
+      "il_offset": "0x1",
+      "opcode": "call",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.SafeModeConfirmWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.TableDataCounterPopup",
+      "method": "UpdatePopupState",
+      "il_offset": "0x78",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Top"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.TableDataCounterPopup",
+      "method": "UpdatePopupState",
+      "il_offset": "0xd3",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Top"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.VariablesWindow",
+      "method": "GetVariableValues",
+      "il_offset": "0x1",
+      "opcode": "call",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.VariablesWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.ViewSQLWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WebViewWindow",
+      "method": ".ctor",
+      "il_offset": "0x3c",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Top"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WebViewWindow",
+      "method": ".ctor",
+      "il_offset": "0x48",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Left"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WebViewWindow",
+      "method": ".ctor",
+      "il_offset": "0x69",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WebViewWindow",
+      "method": "DragWindow",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.OpenAnythingWindow",
+      "method": "AlignToOwner",
+      "il_offset": "0x9f",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Left"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.OpenAnythingWindow",
+      "method": "AlignToOwner",
+      "il_offset": "0xac",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Top"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.OpenAnythingWindow",
+      "method": "ApplyFallbackOwnerBounds",
+      "il_offset": "0x7",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Left"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.OpenAnythingWindow",
+      "method": "ApplyFallbackOwnerBounds",
+      "il_offset": "0x13",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Top"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": ".ctor",
+      "il_offset": "0xd6",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Top"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": ".ctor",
+      "il_offset": "0xe6",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_Left"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": ".ctor",
+      "il_offset": "0x10f",
+      "opcode": "call",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "OnClosing",
+      "il_offset": "0x182",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "ToggleOpenAnythingPalette",
+      "il_offset": "0x6a",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "ToggleOpenAnythingPalette",
+      "il_offset": "0x8e",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "OpenPluginsManager",
+      "il_offset": "0x1c",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "OpenNewConnection",
+      "il_offset": "0x7",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "OpenNewConnection",
+      "il_offset": "0xe",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "OpenNewConnection",
+      "il_offset": "0x2d",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "CheckForUpdates",
+      "il_offset": "0x28",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "CheckForUpdates",
+      "il_offset": "0x2d",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "BackupDatabase",
+      "il_offset": "0x5",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "RestoreDatabase",
+      "il_offset": "0x5",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "MoveWorkspaceToNewWindow",
+      "il_offset": "0xc7",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "LicenseWarningClicked",
+      "il_offset": "0x3d",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "LicenseWarningClicked",
+      "il_offset": "0x42",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "<LicenseWarningClicked>b__330_0",
+      "il_offset": "0x7",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.WorkspaceWindow",
+      "method": "<LicenseWarningClicked>b__330_0",
+      "il_offset": "0x12",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::ShowDialog"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.Components.ConfirmationWindow",
+      "method": "WindowMouseDown",
+      "il_offset": "0x12",
+      "opcode": "call",
+      "target": "System.Windows.Window::DragMove"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.Control.FindAndReplaceWindow",
+      "method": "ShowForReplace",
+      "il_offset": "0x14",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.Control.FindAndReplaceWindow",
+      "method": "ShowForReplace",
+      "il_offset": "0x1b",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.Control.FindAndReplaceWindow",
+      "method": "ShowForReplace",
+      "il_offset": "0x3a",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.Control.FindAndReplaceWindow",
+      "method": "ShowForFind",
+      "il_offset": "0x14",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_Owner"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.Control.FindAndReplaceWindow",
+      "method": "ShowForFind",
+      "il_offset": "0x1b",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::set_WindowStartupLocation"
+    },
+    {
+      "type": "TablePlus.Source.Windows.Workspace.Control.FindAndReplaceWindow",
+      "method": "ShowForFind",
+      "il_offset": "0x3a",
+      "opcode": "callvirt",
+      "target": "System.Windows.Window::Show"
+    }
+  ]
+}

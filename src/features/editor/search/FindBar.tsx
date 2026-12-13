@@ -24,7 +24,8 @@ import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useLacksFields } from "@/features/datagrid/lacksFields";
 import type { CellPos, GridColumn, ViewRow } from "@/features/datagrid/types";
-import { formatCombo } from "@/lib/keys/combo";
+import { useUiText } from "@/lib/i18n/messages";
+import { formatCombo, keyFromEvent } from "@/lib/keys/combo";
 import { cn } from "@/lib/utils";
 import {
   compileQuery,
@@ -36,10 +37,11 @@ import {
   type FindOptions,
   type ReplaceEdit,
 } from "./model";
-import { closeFind, setFind, useFind } from "./store";
+import { closeFind, setFind, takeFindFocus, useFind } from "./store";
 
 export interface FindBarProps {
   tabId: string;
+  targetLabel?: "result" | "table";
   /** The grid's rows, in its order (staged changes applied, new rows last). */
   rowCount: number;
   getRow: (r: number) => ViewRow | undefined;
@@ -94,13 +96,13 @@ function OptionToggle({
 const INPUT = "h-6 rounded-md px-2 text-xs md:text-xs";
 
 /**
- * Find (and replace) in a SQL editor result, above its grid: ↩ / ⇧↩ step through the matches
- * (the grid selects and scrolls to each), ⎋ closes. Matching runs over the loaded rows as the grid
- * shows them; NULL never matches. Replace stages cell edits like typing them would, so it needs an
- * editable result; ⌘S commits them, ⌘Z undoes a Replace All in one step.
+ * Find (and replace) in the rows the grid has loaded: ↩ / ⇧↩ step through matches, ⌘↩ replaces
+ * all, and ⎋ closes. Replace stages cell edits like typing them would; ⌘S commits them, ⌘Z undoes
+ * a Replace All in one step.
  */
 export function FindBar({
   tabId,
+  targetLabel = "result",
   rowCount,
   getRow,
   columns,
@@ -110,10 +112,12 @@ export function FindBar({
   onReplace,
   onClose,
 }: FindBarProps) {
+  const t = useUiText();
   const find = useFind(tabId);
   const lacksFields = useLacksFields();
   const findRef = useRef<HTMLInputElement>(null);
   const text = useDeferredValue(find.text);
+  const searchPending = text !== find.text;
   const options: FindOptions = {
     matchCase: find.matchCase,
     wholeWord: find.wholeWord,
@@ -131,10 +135,10 @@ export function FindBar({
   );
   const matches = useMemo(
     () =>
-      compiled.kind === "ok"
+      !searchPending && compiled.kind === "ok"
         ? findMatches(rowCount, getRow, visibleColumns, compiled.matcher, lacksFields)
         : [],
-    [compiled, rowCount, getRow, visibleColumns, lacksFields],
+    [searchPending, compiled, rowCount, getRow, visibleColumns, lacksFields],
   );
 
   // The current match follows the cell it was on as rows stream in or edits change the matches.
@@ -153,26 +157,29 @@ export function FindBar({
     [anchor, matches, visibleColumns],
   );
 
-  // Typing (or a changed option) jumps to the first match.
-  const matchesRef = useRef(matches);
-  matchesRef.current = matches;
+  const match = current === null ? undefined : matches[current];
+  const row = match?.r;
+  const column = match?.c;
+  // A current match can also appear or move when the results arrive or change.
   useEffect(() => {
-    const first = matchesRef.current[0];
-    if (first) onReveal(first);
-  }, [compiled, onReveal]);
+    if (row !== undefined && column !== undefined) onReveal({ r: row, c: column });
+  }, [compiled, row, column, onReveal]);
 
   // ⌘F again (or the search icon) focuses the field with its text selected.
   useEffect(() => {
-    findRef.current?.focus();
-    findRef.current?.select();
-  }, [find.focusSeq]);
+    const field = findRef.current;
+    if (!field || !takeFindFocus(tabId, find.focusSeq)) return;
+    field.focus();
+    field.select();
+  }, [tabId, find.focusSeq]);
 
   const step = (dir: 1 | -1) => {
     const i = stepMatch(current, matches.length, dir);
     const cell = i === null ? undefined : matches[i];
     if (!cell) return;
     setAnchor({ cell, after: false });
-    onReveal(cell);
+    // A single match can be revealed again even if the user scrolled away from it.
+    if (i === current) onReveal(cell);
   };
 
   const canReplace = readOnlyReason === null && compiled.kind === "ok" && matches.length > 0;
@@ -191,18 +198,16 @@ export function FindBar({
     if (plan.edits.length === 0) {
       if (plan.skipped > 0)
         toast.message("This value cannot be replaced", {
-          description: "Its column is read-only, or its type does not accept the new text.",
+          description: "Its row or column is read-only, or its type does not accept the new text.",
         });
       step(1);
       return;
     }
     if (!onReplace(plan.edits)) return;
     setAnchor({ cell, after: true });
-    const next = matches.length > 1 ? matches[(current + 1) % matches.length] : undefined;
-    if (next) onReveal(next);
   };
   const replaceAll = () => {
-    if (compiled.kind !== "ok") return;
+    if (compiled.kind !== "ok" || matches.length === 0) return;
     const plan = planReplace(
       matches,
       getRow,
@@ -218,7 +223,7 @@ export function FindBar({
       n === 0 ? "Nothing was replaced" : `Replaced ${n} value${n === 1 ? "" : "s"}`,
       plan.skipped > 0
         ? {
-            description: `${plan.skipped} matching value${plan.skipped === 1 ? " was" : "s were"} left alone (read-only column, or a type that does not accept the new text).`,
+            description: `${plan.skipped} matching value${plan.skipped === 1 ? " was" : "s were"} left alone (read-only row or column, or a type that does not accept the new text).`,
           }
         : {},
     );
@@ -229,41 +234,48 @@ export function FindBar({
     onClose();
   };
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Escape") {
+    if (e.nativeEvent.isComposing) return;
+    const key = keyFromEvent(e);
+    if (key === "Escape") {
       e.preventDefault();
       close();
-    } else if (e.key === "g" && (e.metaKey || e.ctrlKey) && !e.altKey) {
+    } else if (key === "G" && (e.metaKey || e.ctrlKey) && !e.altKey) {
       e.preventDefault();
       step(e.shiftKey ? -1 : 1);
-    } else if (e.key === "f" && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+    } else if (key === "F" && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
       e.preventDefault();
       findRef.current?.focus();
       findRef.current?.select();
     }
   };
   const onFindKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== "Enter" || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.nativeEvent.isComposing || e.key !== "Enter" || e.metaKey || e.ctrlKey || e.altKey)
+      return;
     e.preventDefault();
     step(e.shiftKey ? -1 : 1);
   };
   const onReplaceKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== "Enter" || e.metaKey || e.ctrlKey || !canReplace) return;
+    if (e.nativeEvent.isComposing || e.key !== "Enter" || e.altKey || !canReplace) return;
     e.preventDefault();
-    if (e.altKey) replaceAll();
+    if (e.metaKey || e.ctrlKey) replaceAll();
     else replaceOne();
   };
 
+  const invalid = !searchPending && compiled.kind === "invalid";
   const counter =
-    compiled.kind === "invalid"
-      ? "Invalid regex"
-      : compiled.kind === "empty"
-        ? ""
+    searchPending || compiled.kind === "empty"
+      ? ""
+      : invalid
+        ? t("Invalid regex")
         : counterLabel(current, matches.length);
+  const findLabel = t(targetLabel === "result" ? "Find in result" : "Find in table");
+  const readOnlyLabel = t(targetLabel === "result" ? "Read-only result" : "Read-only table");
 
   return (
     <div
       role="search"
-      aria-label="Find in result"
+      aria-label={findLabel}
+      data-scope="find"
       className="border-border bg-surface-2 flex shrink-0 flex-col gap-1 border-b px-1.5 py-1 text-xs"
       onKeyDown={onKeyDown}
     >
@@ -271,9 +283,9 @@ export function FindBar({
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label={find.replacing ? "Hide Replace" : "Show Replace"}
+          aria-label={t(find.replacing ? "Hide Replace" : "Show Replace")}
           aria-expanded={find.replacing}
-          title={find.replacing ? "Hide Replace" : "Show Replace"}
+          title={t(find.replacing ? "Hide Replace" : "Show Replace")}
           className="text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent aria-expanded:bg-accent"
           onClick={() => setFind(tabId, { replacing: !find.replacing })}
         >
@@ -286,9 +298,9 @@ export function FindBar({
             value={find.text}
             onChange={(e) => setFind(tabId, { text: e.target.value })}
             onKeyDown={onFindKey}
-            placeholder="Find"
-            aria-label="Find"
-            aria-invalid={compiled.kind === "invalid" || undefined}
+            placeholder={t("Find")}
+            aria-label={t("Find")}
+            aria-invalid={invalid || undefined}
             spellCheck={false}
             autoComplete="off"
             className={cn(INPUT, "pl-6")}
@@ -297,40 +309,41 @@ export function FindBar({
         <OptionToggle
           pressed={options.matchCase}
           onPressedChange={(on) => setFind(tabId, { matchCase: on })}
-          label="Match Case"
+          label={t("Match Case")}
         >
           <CaseSensitive />
         </OptionToggle>
         <OptionToggle
           pressed={options.wholeWord}
           onPressedChange={(on) => setFind(tabId, { wholeWord: on })}
-          label="Whole Word"
+          label={t("Whole Word")}
         >
           <WholeWord />
         </OptionToggle>
         <OptionToggle
           pressed={options.regex}
           onPressedChange={(on) => setFind(tabId, { regex: on })}
-          label="Regular Expression"
+          label={t("Regular Expression")}
         >
           <Regex />
         </OptionToggle>
         <span
           className={cn(
             "min-w-20 shrink-0 px-1 tabular-nums",
-            compiled.kind === "invalid" ? "text-error" : "text-muted-foreground",
+            invalid ? "text-error" : "text-muted-foreground",
           )}
           role="status"
           aria-live="polite"
-          title={compiled.kind === "invalid" ? compiled.error : undefined}
+          aria-busy={searchPending || undefined}
+          title={invalid ? compiled.error : undefined}
         >
           {counter}
         </span>
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label="Previous Match"
-          title={`Previous Match (${formatCombo("Shift+Enter")})`}
+          aria-label={t("Previous Match")}
+          title={`${t("Previous Match")} (${formatCombo("Shift+Enter")})`}
           disabled={matches.length === 0}
           className="text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent aria-expanded:bg-accent"
           onClick={() => step(-1)}
@@ -340,8 +353,8 @@ export function FindBar({
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label="Next Match"
-          title={`Next Match (${formatCombo("Enter")})`}
+          aria-label={t("Next Match")}
+          title={`${t("Next Match")} (${formatCombo("Enter")})`}
           disabled={matches.length === 0}
           className="text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent aria-expanded:bg-accent"
           onClick={() => step(1)}
@@ -352,8 +365,8 @@ export function FindBar({
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label="Close Find"
-          title={`Close (${formatCombo("Escape")})`}
+          aria-label={t("Close Find")}
+          title={`${t("Close")} (${formatCombo("Escape")})`}
           className="text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent aria-expanded:bg-accent"
           onClick={close}
         >
@@ -366,8 +379,8 @@ export function FindBar({
             value={find.replacement}
             onChange={(e) => setFind(tabId, { replacement: e.target.value })}
             onKeyDown={onReplaceKey}
-            placeholder="Replace"
-            aria-label="Replace"
+            placeholder={t("Replace")}
+            aria-label={t("Replace")}
             spellCheck={false}
             autoComplete="off"
             className={cn(INPUT, "w-64 min-w-32 shrink")}
@@ -378,24 +391,24 @@ export function FindBar({
             disabled={!canReplace || current === null}
             title={
               readOnlyReason ??
-              `Replace this match and go to the next one (${formatCombo("Enter")})`
+              `${t("Replace this match and go to the next one")} (${formatCombo("Enter")})`
             }
             onClick={replaceOne}
           >
-            Replace
+            {t("Replace")}
           </Button>
           <Button
             variant="outline"
             size="xs"
             disabled={!canReplace}
-            title={readOnlyReason ?? `Replace every match (${formatCombo("Alt+Enter")})`}
+            title={readOnlyReason ?? `${t("Replace every match")} (${formatCombo("Mod+Enter")})`}
             onClick={replaceAll}
           >
-            Replace All
+            {t("Replace All")}
           </Button>
           {readOnlyReason !== null && (
             <span className="text-muted-foreground min-w-0 truncate" title={readOnlyReason}>
-              Read-only result
+              {readOnlyLabel}
             </span>
           )}
         </div>

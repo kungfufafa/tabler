@@ -186,6 +186,27 @@ describe("RefreshScheduler", () => {
     s.stop();
   });
 
+  it("keeps an explicit button request ahead of a pending input event without replaying clicks", async () => {
+    const { calls, runner } = recorder(1_000);
+    const s = new RefreshScheduler(runner);
+    s.start([
+      obj("input", { mode: "none" }, { runs: false, targets: ["t"] }),
+      obj("button", { mode: "none" }, { runs: false, targets: ["t"] }),
+      obj("t", { mode: "event" }),
+    ]);
+    s.fire("input");
+    s.fire("button", "button");
+    s.fire("button", "button");
+    await vi.advanceTimersByTimeAsync(1_000);
+    s.fire("button", "button");
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(calls).toEqual([
+      ["t", "open"],
+      ["t", "button"],
+    ]);
+    s.stop();
+  });
+
   it("follows edits: a new interval re-arms, another mode clears the timer", async () => {
     const { calls, runner } = recorder();
     const s = new RefreshScheduler(runner);

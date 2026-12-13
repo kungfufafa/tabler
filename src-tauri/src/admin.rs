@@ -177,18 +177,89 @@ async fn run_sequential(
     }
 }
 
+struct PgRoleChange<'a> {
+    name: &'a str,
+    oid: &'a str,
+    destination: Option<&'a str>,
+}
+
+impl<'a> PgRoleChange<'a> {
+    fn for_session(session: &dyn DbSession, change: &'a UserChange) -> Option<Self> {
+        if session.flavor().is_some() {
+            return None;
+        }
+        let original = change.original.as_ref()?;
+        Some(Self {
+            name: &original.name,
+            oid: original.role_oid.as_deref()?,
+            destination: change.edited.as_ref().map(|role| role.name.as_str()),
+        })
+    }
+
+    fn params(&self, name: &str) -> Vec<Value> {
+        vec![Value::Text(name.into()), Value::Text(self.oid.into())]
+    }
+}
+
 /// Runs `statements` in one transaction (PG roles and grants): all or nothing.
 async fn run_transaction(
     session: &dyn DbSession,
     statements: &[AdminStatement],
     secrets: &[String],
-) -> AdminResult {
+    role: Option<PgRoleChange<'_>>,
+    edited: Option<&UserState>,
+) -> Result<AdminResult, AppError> {
     let start = Instant::now();
-    let tx = statements
-        .iter()
-        .map(|s| TxStatement::new(s.sql.clone(), Vec::new()))
-        .collect();
-    match session.transaction(tx).await {
+    let offset = usize::from(role.is_some());
+    let mut tx = Vec::with_capacity(statements.len() + 2 * offset);
+    if let Some(role) = &role {
+        let available = session
+            .query(admin_sql::PG_ROLE_LOCK_AVAILABLE, &[])
+            .await?;
+        let lock = available.rows.first().is_some_and(|row| flag(row, 0));
+        let check = if lock {
+            admin_sql::PG_LOCK_ROLE
+        } else {
+            admin_sql::PG_ROLE_MATCH
+        };
+        tx.push(TxStatement::new(check, role.params(role.name)).expecting(1));
+    }
+    tx.extend(
+        statements
+            .iter()
+            .map(|s| TxStatement::new(s.sql.clone(), Vec::new())),
+    );
+    let role_check_index = if let Some(role) = &role {
+        let (check, params) = match role.destination {
+            Some(name) => (admin_sql::PG_ROLE_MATCH, role.params(name)),
+            None => (
+                admin_sql::PG_ROLE_REMOVED,
+                vec![Value::Text(role.oid.into())],
+            ),
+        };
+        let index = tx.len();
+        tx.push(TxStatement::new(check, params).expecting(1));
+        Some(index)
+    } else {
+        None
+    };
+    // PostgreSQL can execute only part of a grant or revoke and return a warning. Verify the
+    // requested ACL changes before committing, with each check tied to its visible statement.
+    let checks_start = tx.len();
+    let mut checks_for = Vec::new();
+    if session.flavor().is_none()
+        && let Some(edited) = edited
+    {
+        let oid = role.as_ref().map(|role| role.oid);
+        for (index, statement) in statements.iter().enumerate() {
+            if let Some(check) = &statement.pg_privilege_check {
+                let (sql, params) = admin_sql::pg_privilege_postcondition(check, &edited.name, oid);
+                tx.push(TxStatement::new(sql, params).expecting(1));
+                checks_for.push(index);
+            }
+        }
+    }
+    Ok(match session.transaction(tx).await {
         Ok(_) => AdminResult {
             executed: statements.iter().map(|s| s.display.clone()).collect(),
             failed_index: None,
@@ -196,20 +267,51 @@ async fn run_transaction(
             duration_ms: start.elapsed().as_millis() as u64,
         },
         Err(e) => {
-            let failed_index = match &e {
+            let tx_index = match &e {
                 AppError::Db {
                     statement_index, ..
                 } => *statement_index,
                 _ => None,
             };
+            let direct_failure = tx_index
+                .and_then(|index| index.checked_sub(offset))
+                .filter(|index| *index < statements.len());
+            let privilege_failure = tx_index
+                .and_then(|index| index.checked_sub(checks_start))
+                .and_then(|index| checks_for.get(index).copied());
+            let role_check_failed = tx_index.is_some_and(|index| {
+                (index == 0 && role.is_some()) || Some(index) == role_check_index
+            });
+            let failed_index = direct_failure.or(privilege_failure);
+            let e = if role_check_failed && is_role_identity_conflict(&e) {
+                AppError::RoleReplaced
+            } else if privilege_failure.is_some() && expected_row_missing(&e) {
+                AppError::db(
+                    "PostgreSQL did not apply all requested privileges. Check your grant options and try again.",
+                )
+            } else {
+                e
+            };
+            let mut error = scrub(e, secrets).to_payload();
+            error.statement_index = failed_index;
             AdminResult {
                 executed: Vec::new(),
                 failed_index,
-                error: Some(scrub(e, secrets).to_payload()),
+                error: Some(error),
                 duration_ms: start.elapsed().as_millis() as u64,
             }
         }
-    }
+    })
+}
+
+fn is_role_identity_conflict(error: &AppError) -> bool {
+    matches!(error, AppError::Db { sqlstate: Some(state), .. } if state == "42704")
+        || expected_row_missing(error)
+}
+
+fn expected_row_missing(error: &AppError) -> bool {
+    matches!(error, AppError::Db { message, .. }
+        if message.starts_with("expected to affect 1 row(s) but matched 0;"))
 }
 
 /// Masks the password should a server message quote it back, in any of the forms it was sent
@@ -606,14 +708,15 @@ pub async fn load_user(session: &dyn DbSession, user: &UserRef) -> Result<UserDe
     let name = Value::Text(user.name.clone());
     match session.core_dialect(Feature::Users)? {
         Dialect::Postgres => {
-            let params = [name];
             let attrs = session
-                .query(admin_sql::PG_ROLE_ATTRIBUTES, &params)
+                .query(admin_sql::PG_ROLE_ATTRIBUTES, std::slice::from_ref(&name))
                 .await?;
             let row = attrs
                 .rows
                 .first()
                 .ok_or_else(|| AppError::NotFound(format!("role {}", user.name)))?;
+            let oid = cell(row, 8);
+            let params = [name, oid.clone().map_or(Value::Null, Value::Text)];
             let databases = session
                 .query(admin_sql::PG_DATABASE_GRANTS, &params)
                 .await?;
@@ -624,6 +727,7 @@ pub async fn load_user(session: &dyn DbSession, user: &UserRef) -> Result<UserDe
             Ok(UserDetail {
                 state: UserState {
                     name: user.name.clone(),
+                    role_oid: oid.filter(|_| session.flavor().is_none()),
                     host: None,
                     global_privileges: Vec::new(),
                     limits: None,
@@ -653,6 +757,7 @@ pub async fn load_user(session: &dyn DbSession, user: &UserRef) -> Result<UserDe
             Ok(UserDetail {
                 state: UserState {
                     name: user.name.clone(),
+                    role_oid: None,
                     host: Some(host),
                     global_privileges,
                     limits: Some(limits),
@@ -759,6 +864,16 @@ pub async fn preview_user_on(
     change: &UserChange,
 ) -> Result<Vec<String>, AppError> {
     let dialect = session.core_dialect(Feature::Users)?;
+    if dialect == Dialect::Postgres
+        && let Some(role) = PgRoleChange::for_session(session, change)
+        && session
+            .query(admin_sql::PG_ROLE_MATCH, &role.params(role.name))
+            .await?
+            .rows
+            .is_empty()
+    {
+        return Err(AppError::RoleReplaced);
+    }
     let mut ctx = user_context(session, change).await?;
     // The password is masked in the preview: no need to derive a verifier for it.
     ctx.pg_password = PgPassword::Plain;
@@ -786,10 +901,19 @@ pub async fn apply_user(
             duration_ms: 0,
         });
     }
-    Ok(match dialect {
-        Dialect::Postgres => run_transaction(session, &statements, &secrets).await,
-        _ => run_sequential(session, &statements, &secrets).await,
-    })
+    match dialect {
+        Dialect::Postgres => {
+            run_transaction(
+                session,
+                &statements,
+                &secrets,
+                PgRoleChange::for_session(session, change),
+                change.edited.as_ref(),
+            )
+            .await
+        }
+        _ => Ok(run_sequential(session, &statements, &secrets).await),
+    }
 }
 
 #[cfg(test)]
@@ -989,6 +1113,7 @@ mod tests {
             sql: r"ALTER USER 'u'@'%' IDENTIFIED BY 'p''w\\d' X".into(),
             display: "ALTER USER 'u'@'%' IDENTIFIED BY '********' X".into(),
             secret: Some(r"'p''w\\d'".into()),
+            pg_privilege_check: None,
         }];
         let forms = admin_sql::secret_forms(Some(r"p'w\d"), &statements);
         let e = AppError::db(r"You have an error in your SQL syntax near 'p''w\\d' X' at line 1");

@@ -17,9 +17,8 @@ use async_trait::async_trait;
 use rusqlite::OpenFlags;
 
 use crate::drivers::{
-    CANCEL_SETTLE_LIMIT, CancelHandle, CancelSlot, DbSession, RowSink, ServerInfo, SqlTrace,
-    StatementOutcome, TraceCounts, TxState, TxStatement, arm_cancel, check_affected,
-    classify_statement, settle_cancels_blocking, trace_sql,
+    CancelHandle, CancelSlot, DbSession, RowSink, ServerInfo, SqlTrace, StatementOutcome,
+    TraceCounts, TxState, TxStatement, check_affected, classify_statement, trace_sql,
 };
 use crate::error::AppError;
 use crate::sqlgen::{Dialect, SqlDialect};
@@ -259,7 +258,11 @@ impl LiteSession {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        for sql in [resource, startup].into_iter().flatten() {
+        for (source, sql) in [
+            ("SQLite resource file (.sqliterc)", resource),
+            ("SQLite bootstrap SQL", startup),
+        ] {
+            let Some(sql) = sql else { continue };
             for actor in [&editor, &worker] {
                 let sql = sql.to_string();
                 let ran = actor
@@ -268,10 +271,13 @@ impl LiteSession {
                         Ok(())
                     })
                     .await;
-                if let Err(e) = ran {
+                if let Err(mut error) = ran {
                     editor.close();
                     worker.close();
-                    return Err(e);
+                    if let AppError::Db { message, .. } = &mut error {
+                        *message = format!("{source} failed: {message}");
+                    }
+                    return Err(error);
                 }
             }
         }
@@ -380,7 +386,7 @@ impl DbSession for LiteSession {
         let params = params.to_vec();
         let trace = self.trace.clone();
         self.worker
-            .run(move |conn| traced_query(conn, &trace, &sql, &params))
+            .run(move |conn| traced_query(conn, &trace, &sql, &params, None))
             .await
     }
 
@@ -396,16 +402,9 @@ impl DbSession for LiteSession {
         let interrupt = self.worker.interrupt_handle();
         self.worker
             .run(move |conn| {
-                // Armed only while the statement runs on the actor thread, not while the job
-                // waits behind others (see `execute_cancellable`).
-                let armed = arm_cancel(&cancel, CancelHandle::Sqlite(interrupt))?;
-                let result = traced_query(conn, &trace, &sql, &params);
-                drop(armed);
-                // A late `interrupt()` must not hit the next job's statement.
-                if !settle_cancels_blocking(&cancel, CANCEL_SETTLE_LIMIT) {
-                    log::warn!("sqlite: a cancel request did not finish in time");
-                }
-                result
+                exec::with_statement_cancel(conn, interrupt, &cancel, || {
+                    traced_query(conn, &trace, &sql, &params, Some(&cancel))
+                })
             })
             .await
     }
@@ -415,7 +414,7 @@ impl DbSession for LiteSession {
         let params = params.to_vec();
         let trace = self.trace.clone();
         self.worker
-            .run(move |conn| traced_execute(conn, &trace, &sql, &params))
+            .run(move |conn| traced_execute(conn, &trace, &sql, &params, None))
             .await
     }
 
@@ -431,16 +430,9 @@ impl DbSession for LiteSession {
         let interrupt = self.worker.interrupt_handle();
         self.worker
             .run(move |conn| {
-                // The interrupt handle goes into the slot only while this statement runs on the
-                // actor thread, not while the job waits behind others (see `exec::run_on_actor`).
-                let armed = arm_cancel(&cancel, CancelHandle::Sqlite(interrupt))?;
-                let result = traced_execute(conn, &trace, &sql, &params);
-                drop(armed);
-                // A late `interrupt()` must not hit the next job's statement.
-                if !settle_cancels_blocking(&cancel, CANCEL_SETTLE_LIMIT) {
-                    log::warn!("sqlite: a cancel request did not finish in time");
-                }
-                result
+                exec::with_statement_cancel(conn, interrupt, &cancel, || {
+                    traced_execute(conn, &trace, &sql, &params, Some(&cancel))
+                })
             })
             .await
     }
@@ -452,21 +444,16 @@ impl DbSession for LiteSession {
         let trace = self.trace.clone();
         self.worker
             .run(move |conn| {
-                conn.execute_batch("BEGIN")?;
+                let tx = conn.transaction()?;
                 let mut out = Vec::with_capacity(statements.len());
                 for (i, st) in statements.iter().enumerate() {
-                    match traced_execute(conn, &trace, &st.sql, &st.params).and_then(|o| {
-                        check_affected(st, &o, i)?;
-                        Ok(o)
-                    }) {
-                        Ok(o) => out.push(o),
-                        Err(e) => {
-                            let _ = conn.execute_batch("ROLLBACK");
-                            return Err(e);
-                        }
-                    }
+                    let outcome = traced_execute(&tx, &trace, &st.sql, &st.params, None)?;
+                    check_affected(st, &outcome, i)?;
+                    out.push(outcome);
                 }
-                conn.execute_batch("COMMIT")?;
+                // A COMMIT error can leave SQLite's transaction open (e.g. a deferred FK).
+                // The guard rolls it back before this worker processes another request.
+                tx.commit()?;
                 Ok(out)
             })
             .await
@@ -542,12 +529,13 @@ fn traced_query(
     trace: &SqlTrace,
     sql: &str,
     params: &[Value],
+    cancel: Option<&CancelSlot>,
 ) -> Result<ResultSet, AppError> {
     trace.run(
         classify_statement(sql, Dialect::Sqlite),
         trace_sql(Dialect::Sqlite, sql, params),
         |rs: &ResultSet| TraceCounts::rows(rs.rows.len()),
-        || decode::run_query(conn, sql, params, None),
+        || decode::run_query(conn, sql, params, None, cancel),
     )
 }
 
@@ -557,12 +545,13 @@ fn traced_execute(
     trace: &SqlTrace,
     sql: &str,
     params: &[Value],
+    cancel: Option<&CancelSlot>,
 ) -> Result<ExecOutcome, AppError> {
     trace.run(
         classify_statement(sql, Dialect::Sqlite),
         trace_sql(Dialect::Sqlite, sql, params),
         TraceCounts::of_exec,
-        || decode::run_execute(conn, sql, params),
+        || decode::run_execute(conn, sql, params, cancel),
     )
 }
 
@@ -643,6 +632,59 @@ mod tests {
         .unwrap();
         drop(db);
         (LiteSession::open(&profile(Some(&path))).await.unwrap(), dir)
+    }
+
+    #[tokio::test]
+    async fn a_failed_sqlite_commit_leaves_the_worker_ready_for_retry() {
+        let (session, _dir) = seeded_session().await;
+        session
+            .worker
+            .run(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                     CREATE TABLE child (
+                         parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED
+                     );",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let insert_child = || TxStatement::new("INSERT INTO child VALUES (7)", Vec::new());
+        let error = session.transaction(vec![insert_child()]).await.unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+        assert!(
+            session
+                .worker
+                .run(|conn| Ok(conn.is_autocommit()))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            session
+                .query("SELECT COUNT(*) FROM child", &[])
+                .await
+                .unwrap()
+                .rows,
+            vec![vec![Value::Int(0)]]
+        );
+
+        session
+            .transaction(vec![
+                TxStatement::new("INSERT INTO parent VALUES (7)", Vec::new()),
+                insert_child(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .query("SELECT parent_id FROM child", &[])
+                .await
+                .unwrap()
+                .rows,
+            vec![vec![Value::Int(7)]]
+        );
     }
 
     #[tokio::test]

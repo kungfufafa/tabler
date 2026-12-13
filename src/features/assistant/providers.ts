@@ -11,6 +11,7 @@ export const ASSISTANT_PROVIDERS = [
   "ollama",
   "claudeCode",
   "codex",
+  "copilot",
 ] as const satisfies readonly AssistantProvider[];
 
 export const PROVIDER_LABELS: Record<AssistantProvider, string> = {
@@ -19,6 +20,7 @@ export const PROVIDER_LABELS: Record<AssistantProvider, string> = {
   ollama: "Ollama (local)",
   claudeCode: "Claude Code",
   codex: "Codex",
+  copilot: "GitHub Copilot",
 };
 
 /** Short labels of the composer's provider picker. */
@@ -28,11 +30,14 @@ export const PROVIDER_SHORT_LABELS: Record<AssistantProvider, string> = {
   ollama: "Ollama",
   claudeCode: "Claude Code",
   codex: "Codex",
+  copilot: "Copilot",
 };
 
 /** Agent CLIs: they run on this machine and sign in by themselves (no API key here). */
-export function isCliProvider(provider: AssistantProvider): provider is "claudeCode" | "codex" {
-  return provider === "claudeCode" || provider === "codex";
+export function isCliProvider(
+  provider: AssistantProvider,
+): provider is "claudeCode" | "codex" | "copilot" {
+  return provider === "claudeCode" || provider === "codex" || provider === "copilot";
 }
 
 /** Claude Code's model aliases (mirrors `CLAUDE_CODE_MODELS` in src-tauri/src/assistant/agents.rs). */
@@ -52,6 +57,26 @@ export const CODEX_EFFORT_LABELS: Record<string, string> = {
   high: "High",
   xhigh: "Extra high",
 };
+/** Models currently listed by GitHub Copilot CLI; arbitrary model IDs remain valid. */
+export const COPILOT_MODELS = [
+  "default",
+  "auto",
+  "claude-sonnet-5.5",
+  "claude-opus-5.5",
+  "claude-haiku-5.5",
+  "claude-haiku-4.5",
+  "gpt-5.4",
+  "gpt-5.3-codex",
+  "gpt-6.2-sol",
+  "gpt-6.1-sol",
+  "gpt-6.1-terra",
+  "gpt-6.2-astra",
+  "gpt-6-astra",
+  "gpt-6-luna",
+  "gemini-3.7-flash",
+  "gemini-3.8-flash",
+  "gemini-4-hydrogen",
+] as const;
 
 export const MAX_CLI_PATH_LENGTH = 1024;
 
@@ -86,6 +111,8 @@ export const DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434";
 /** Presets of the OpenAI-compatible base URL field. */
 export const OPENAI_BASE_URL_PRESETS = [
   { label: "OpenAI", url: DEFAULT_OPENAI_BASE_URL },
+  { label: "Google AI", url: "https://generativelanguage.googleapis.com/v1beta/openai/" },
+  { label: "OpenRouter", url: "https://openrouter.ai/api/v1" },
   { label: "DeepSeek", url: "https://api.deepseek.com/v1" },
   { label: "LM Studio", url: "http://localhost:1234/v1" },
   { label: "Ollama (/v1)", url: "http://localhost:11434/v1" },
@@ -154,6 +181,8 @@ export interface AssistantSettings {
   assistantCodexModel: string;
   assistantCodexPath: string;
   assistantCodexEffort: string;
+  assistantCopilotModel: string;
+  assistantCopilotPath: string;
 }
 
 /** An agent's optional override of the provider and model. */
@@ -202,6 +231,13 @@ export function resolveProvider(
         baseUrl: null,
         cliPath: settings.assistantCodexPath.trim() || null,
         reasoning: settings.assistantCodexEffort,
+      };
+    case "copilot":
+      return {
+        provider,
+        model: overrideModel ?? settings.assistantCopilotModel,
+        baseUrl: null,
+        cliPath: settings.assistantCopilotPath.trim() || null,
       };
   }
 }

@@ -38,6 +38,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { openConnectionDialog } from "@/features/connections/store";
 import { profileKeys, useProfiles } from "@/features/connections/useConnections";
+import { keepCellEditorFocused } from "@/features/datagrid/useDraftWork";
 import { driverLabel } from "@/features/drivers/catalog";
 import { actions } from "@/features/palette/actions";
 import {
@@ -48,12 +49,13 @@ import {
   safeModeText,
 } from "@/features/safety/levels";
 import { changeSafeModeLevel } from "@/features/safety/setLevel";
-import { useUpdaterStore } from "@/features/updater/store";
+import { wheelToScrollLeft } from "@/features/tabs/wheel";
+import { openAvailableUpdate, useUpdaterStore } from "@/features/updater/store";
 import { useWindowFullscreen } from "@/hooks/useWindowFullscreen";
 import { toIpcError, type ConnectionProfile, type Driver, type SafeModeLevel } from "@/lib/ipc";
 import { has } from "@/lib/caps";
 import { cn } from "@/lib/utils";
-import { useActiveConnection } from "@/stores/connections";
+import { useActiveConnection, useConnectionsStore } from "@/stores/connections";
 import { setPref, usePrefs } from "@/stores/prefs";
 import { useUiStore } from "@/stores/ui";
 import { ActionControl } from "./ActionControl";
@@ -123,6 +125,7 @@ function SafeModeLock() {
         toast.success(`Safe mode: ${SAFE_MODE_LABEL[next]}`, { description: saved.name });
       }
     } catch (err) {
+      void qc.invalidateQueries({ queryKey: profileKeys.all });
       toast.error("Could not change the safe mode", { description: toIpcError(err).message });
     } finally {
       setBusy(false);
@@ -226,6 +229,9 @@ function SafeModeLock() {
 /** One toolbar item; `text` adds the captions of "Icon and Text". */
 function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
   const active = useActiveConnection();
+  const disconnecting = useConnectionsStore(
+    (s) => id === "databases" && s.activeId !== null && s.disconnecting.includes(s.activeId),
+  );
   const hasConnection = active !== null;
   const caption = text ? TOOLBAR_ITEM_SHORT[id] : undefined;
   // The panel switches leave the left sidebar to the Toggle Sidebar item when the toolbar has it.
@@ -248,7 +254,14 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
       return <ActionControl />;
     case "safeMode":
       return <SafeModeLock />;
-    case "databases":
+    case "databases": {
+      const newQueryDisabledReason = !active
+        ? NO_CONNECTION
+        : disconnecting
+          ? "Disconnecting…"
+          : active.switchingDatabase
+            ? "Switching database…"
+            : undefined;
       return (
         // Always in a capsule (`GROUPED`): spaced like its other buttons.
         <div className="flex items-center gap-0">
@@ -258,14 +271,15 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
           <ToolbarTip
             label="New query"
             action="tab.new-query"
-            disabledReason={hasConnection ? undefined : NO_CONNECTION}
+            disabledReason={newQueryDisabledReason}
             wrap
           >
             <Button
               variant="ghost"
               size="sm"
               aria-label="New query"
-              disabled={!hasConnection}
+              disabled={newQueryDisabledReason !== undefined}
+              onPointerDown={keepCellEditorFocused}
               onClick={() => void actions.run("tab.new-query")}
               className={cn(TOOLBAR_BUTTON, "w-8 px-0 text-[11px] font-semibold tracking-tight")}
             >
@@ -274,11 +288,17 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
           </ToolbarTip>
         </div>
       );
+    }
     case "status":
       return <StatusPill />;
     case "refresh":
       return (
-        <ToolbarButton label="Refresh" action="view.refresh" text={caption}>
+        <ToolbarButton
+          label="Refresh"
+          action="view.refresh"
+          text={caption}
+          onPointerDown={keepCellEditorFocused}
+        >
           <RotateCw {...TOOLBAR_ICON} />
         </ToolbarButton>
       );
@@ -286,7 +306,12 @@ function ToolbarItem({ id, text }: { id: ToolbarItemId; text: boolean }) {
       // Gives way in a narrow window: Ctrl/⌘P opens it all the same.
       return (
         <span data-slot="toolbar-open-anything" className="flex @max-3xl/toolbar:hidden">
-          <ToolbarButton label="Open anything" action="palette.open" text={caption}>
+          <ToolbarButton
+            label="Open anything"
+            action="palette.open"
+            text={caption}
+            onPointerDown={keepCellEditorFocused}
+          >
             <Command {...TOOLBAR_ICON} />
           </ToolbarButton>
         </span>
@@ -365,6 +390,7 @@ const GROUPED: ReadonlySet<Entry> = new Set<Entry>([
 
 /** A toolbar side keeps its width, unless it holds a Flexible Space: then it grows with the pill. */
 const SIDE_FLEX = "has-[[data-slot=toolbar-flexible-space]]:flex-1";
+const ITEM_GAP = "gap-2.5 @max-3xl/toolbar:gap-1 @max-2xl/toolbar:gap-0.5";
 
 /** The items that give way in a narrow window (`@max-3xl/toolbar:hidden` on their own). */
 const NARROW_HIDDEN: ReadonlySet<Entry> = new Set<Entry>(["metrics", "openAnything"]);
@@ -390,23 +416,18 @@ function EntryItem({ id, text }: { id: Entry; text: boolean }) {
   return <ToolbarItem id={id} text={text} />;
 }
 
-/** The updater store holds a newer build (offered, downloading, downloaded, or failed on one). */
-function useUpdateAvailable(): boolean {
-  return useUpdaterStore((s) => "update" in s.phase && s.phase.update !== null);
-}
-
 /**
- * The ⓘ beside the pill in TablePlus for Windows's own title bar. Tabler has no licence notice, so
- * it opens the nearest thing: Check for Updates. Amber only while the updater knows of a newer
- * build; gives way in a narrow window (the app menu has the same item).
+ * The info button beside the status pill reopens a known update or starts a check. Gives way
+ * in a narrow window, where the app menu still offers Check for Updates.
  */
 function InfoButton() {
-  const available = useUpdateAvailable();
+  const available = useUpdaterStore((s) => s.availableUpdate !== null);
   return (
     <span data-slot="toolbar-info" className="flex shrink-0 @max-3xl/toolbar:hidden">
       <ToolbarButton
         label={available ? "Update available" : "Check for updates"}
         action="app.check-updates"
+        onClick={available ? openAvailableUpdate : undefined}
         className={cn(
           "size-8 shrink-0",
           available
@@ -470,10 +491,16 @@ function LeftItems({ items, text }: { items: readonly ToolbarItemId[]; text: boo
  * the status pill filling the middle, then Refresh, Open Anything, Show Workspaces, User
  * Management, Metrics Board (once something handles it) and the panel toggles. The empty space drags the window. The
  * traffic lights sit in the left inset (gone in fullscreen). The launcher shows only the title.
- * On Windows the toolbar is the title bar without an inset: the ⋮ app menu on the left, the window
- * buttons on the right, and the launcher shows just those two. Linux looks like Windows.
+ * On Windows and Linux the toolbar is the title bar. The launcher puts its app menu above the
+ * logo, so only the window buttons stay in this toolbar when the launcher is visible.
  */
-export function Toolbar({ launcher }: { launcher: boolean }) {
+export function Toolbar({
+  launcher,
+  windowOnly = false,
+}: {
+  launcher: boolean;
+  windowOnly?: boolean;
+}) {
   const fullscreen = useWindowFullscreen();
   const items = usePrefs((p) => p.toolbarItems);
   const display = usePrefs((p) => p.toolbarDisplay);
@@ -482,7 +509,7 @@ export function Toolbar({ launcher }: { launcher: boolean }) {
   const [customizing, setCustomizing] = useState(false);
   const inset = overlayTitleBar && !fullscreen ? 80 : 8;
 
-  if (launcher) {
+  if (launcher || windowOnly) {
     if (ownTitleBar)
       return (
         <header
@@ -490,7 +517,6 @@ export function Toolbar({ launcher }: { launcher: boolean }) {
           data-slot="toolbar"
           className="bg-toolbar flex h-10 shrink-0 items-center pl-2"
         >
-          <AppMenuButton />
           <div data-tauri-drag-region className="h-full flex-1" />
           <WindowControls />
         </header>
@@ -530,12 +556,21 @@ export function Toolbar({ launcher }: { launcher: boolean }) {
             )}
             style={{ paddingLeft: inset }}
           >
-            {/* The items clip when the window is too narrow for them (a window snapped to half
-                the screen), never the window buttons after them. */}
+            {/* A custom layout can be wider than the toolbar. The caption buttons stay outside
+                the scroll area. */}
             <div
               data-tauri-drag-region
               data-slot="toolbar-items"
-              className="flex h-full min-w-0 flex-1 items-center gap-2.5 overflow-hidden"
+              onWheel={(event) => {
+                const strip = event.currentTarget;
+                if (event.ctrlKey || event.shiftKey || strip.scrollWidth <= strip.clientWidth)
+                  return;
+                strip.scrollLeft += wheelToScrollLeft(event, strip.clientWidth);
+              }}
+              className={cn(
+                "flex h-full min-w-0 flex-1 [scrollbar-width:thin] items-center overflow-x-auto overflow-y-hidden",
+                ITEM_GAP,
+              )}
             >
               {rows.status ? (
                 <>
@@ -544,7 +579,7 @@ export function Toolbar({ launcher }: { launcher: boolean }) {
                   <div
                     data-tauri-drag-region
                     data-slot="toolbar-side"
-                    className={cn("flex h-full flex-none items-center gap-2.5", SIDE_FLEX)}
+                    className={cn("flex h-full flex-none items-center", ITEM_GAP, SIDE_FLEX)}
                   >
                     <LeftItems items={rows.left} text={text} />
                   </div>
@@ -553,7 +588,8 @@ export function Toolbar({ launcher }: { launcher: boolean }) {
                     data-tauri-drag-region
                     data-slot="toolbar-side"
                     className={cn(
-                      "flex h-full flex-none items-center justify-end gap-2.5",
+                      "flex h-full flex-none items-center justify-end",
+                      ITEM_GAP,
                       SIDE_FLEX,
                     )}
                   >
@@ -564,13 +600,15 @@ export function Toolbar({ launcher }: { launcher: boolean }) {
               ) : (
                 <div
                   data-tauri-drag-region
-                  className="flex h-full min-w-0 flex-1 items-center gap-2.5"
+                  className={cn("flex h-full min-w-0 flex-1 items-center", ITEM_GAP)}
                 >
                   <LeftItems items={rows.left} text={text} />
                 </div>
               )}
             </div>
-            {ownTitleBar && <WindowControls className="ml-1.5" />}
+            {ownTitleBar && (
+              <WindowControls className="ml-1.5 @max-3xl/toolbar:[&_button]:w-9 @max-2xl/toolbar:[&_button]:w-8" />
+            )}
           </header>
         </ContextMenuTrigger>
         <ContextMenuContent className="min-w-44">

@@ -1,3 +1,4 @@
+import { isEsArrayProjection } from "@/features/drivers/elasticsearch/cellValues";
 import { classifyRequest } from "@/features/drivers/elasticsearch/classify";
 import { fromPlain, parseStrict, toText, type Json } from "@/features/drivers/elasticsearch/json";
 import { consoleText, type EsRequest } from "@/features/drivers/elasticsearch/request";
@@ -25,7 +26,7 @@ import { matchesGroup, sortRows } from "../../rows";
 import { mockError } from "../../transport";
 import type { MockSession } from "../types";
 import { runConsole } from "./console";
-import { at, cellOf, kindOf } from "./values";
+import { ARRAY_COLUMN_TYPE, arrayAncestor, at, browseCell, cellOf, kindOf } from "./values";
 import {
   indicesOf,
   mergedFields,
@@ -164,6 +165,7 @@ function writtenValue(v: Value, field: string, type: string | null): unknown {
       }
     case "other":
       if (v.v.ty === "missing") return refuse("a missing field has no value to write");
+      if (isEsArrayProjection(v)) return refuse("edit the complete array instead");
       return textAs(v.v.text, type);
     case "text":
       return textAs(v.v, type);
@@ -392,7 +394,7 @@ export function esSession(profile: ConnectionProfile): MockSession {
   const fieldType = (fields: readonly Field[], column: string): string | null =>
     fields.find((x) => x.path === column)?.type ?? null;
 
-  const rowOf = (hit: Hit, columns: readonly ColumnMeta[]): Value[] =>
+  const rowOf = (hit: Hit, columns: readonly ColumnMeta[], browsing = false): Value[] =>
     columns.map((c) => {
       switch (c.name) {
         case "_index":
@@ -404,7 +406,9 @@ export function esSession(profile: ConnectionProfile): MockSession {
         case "_primary_term":
           return { t: "int", v: hit.doc.primaryTerm };
         default:
-          return cellOf(at(hit.doc.source, c.name), c.dataType);
+          return browsing
+            ? browseCell(hit.doc.source, c.name, c.dataType)
+            : cellOf(at(hit.doc.source, c.name), c.dataType);
       }
     });
 
@@ -430,12 +434,9 @@ export function esSession(profile: ConnectionProfile): MockSession {
         (r) => matchesGroup(plain, r.row, m.columns) && rawMatches(filter, r.h, fields),
       );
     }
-    const sorted = sortRows(
-      rows.map((r) => r.row),
-      [...sort],
-      m.columns,
-    );
-    return { m, fields, rows: sorted };
+    const byRow = new Map(rows.map((r) => [r.row, r.h]));
+    const sorted = sortRows([...byRow.keys()], [...sort], m.columns);
+    return { m, hits: sorted.map((row) => byRow.get(row)!) };
   };
 
   const preview = (req: ApplyRequest): string[] => {
@@ -462,15 +463,32 @@ export function esSession(profile: ConnectionProfile): MockSession {
       const id = textOf(values._id);
       action = { _index: index, ...(id ? { _id: id } : {}) };
       source = {};
+      const projected: string[] = [];
       for (const [col, v] of Object.entries(values)) {
         if (META.includes(col) || v.t === "default" || (v.t === "other" && v.v.ty === "missing"))
           continue;
+        if (isEsArrayProjection(v)) {
+          projected.push(col);
+          continue;
+        }
         insertPath(source, col, writtenValue(v, col, fieldType(fields, col)));
+      }
+      for (const col of projected) {
+        if (arrayAncestor(source, col) === undefined)
+          mockError("INVALID_INPUT", `${col}: include the complete array when duplicating`);
       }
       lines.push(fromPlain({ create: action }), fromPlain(source));
     } else {
       action = guarded(change.key, target);
       if (change.op === "update") {
+        const original = cluster.indices
+          .get(String(action._index))
+          ?.docs.find(
+            (doc) =>
+              doc.id === action._id &&
+              doc.seqNo === action.if_seq_no &&
+              doc.primaryTerm === action.if_primary_term,
+          );
         source = {};
         for (const [col, v] of Object.entries(change.changes)) {
           if (META.includes(col))
@@ -483,6 +501,9 @@ export function esSession(profile: ConnectionProfile): MockSession {
               "INVALID_INPUT",
               `${col}: removing a field needs a script; use the console (\`ctx._source.remove\`)`,
             );
+          const parent = original && arrayAncestor(original.source, col);
+          if (parent !== undefined)
+            mockError("INVALID_INPUT", `${col}: edit the complete array in ${parent} instead`);
           insertPath(source, col, writtenValue(v, col, fieldType(fields, col)));
         }
         if (Object.keys(source).length === 0)
@@ -661,14 +682,29 @@ export function esSession(profile: ConnectionProfile): MockSession {
     },
     tableMeta: meta,
     browse: (req): BrowsePage => {
-      const { m, rows } = search(req.table, req.filter, req.sort);
+      const { m, hits } = search(req.table, req.filter, req.sort);
       const columns = req.columns
         ? m.columns.filter((c) => c.isPk || req.columns!.includes(c.name))
-        : m.columns;
-      const idx = columns.map((c) => m.columns.indexOf(c));
+        : [...m.columns];
       const from = req.cursor ? positionOf(req.cursor) : 0;
       const limit = Math.max(1, req.limit);
-      const page = rows.slice(from, from + limit);
+      const page = hits.slice(from, from + limit);
+      if (!req.columns) {
+        const names = new Set(columns.map((c) => c.name));
+        const arrays = new Set<string>();
+        for (const hit of page) {
+          for (const name of names) {
+            const parent = arrayAncestor(hit.doc.source, name);
+            if (parent !== undefined && !names.has(parent)) arrays.add(parent);
+          }
+        }
+        for (const name of [...arrays].sort()) {
+          columns.push({
+            ...column(name, ARRAY_COLUMN_TYPE, columns.length + 1),
+            extra: "not sortable",
+          });
+        }
+      }
       const body = fromPlain({
         from,
         size: limit,
@@ -681,7 +717,7 @@ export function esSession(profile: ConnectionProfile): MockSession {
       });
       return {
         columns,
-        rows: page.map((r) => idx.map((i) => r[i] ?? { t: "null" })),
+        rows: page.map((hit) => rowOf(hit, columns, true)),
         pkColumns: m.primaryKey,
         identity: "pk",
         rowIds: null,
@@ -702,7 +738,7 @@ export function esSession(profile: ConnectionProfile): MockSession {
       const total = meta(table).rowEstimate ?? 0;
       // Unfiltered, the indices' document count (not exact); filtered, `_count`.
       if (filter === null) return { count: total, exact: false };
-      return { count: search(table, filter, []).rows.length, exact: true };
+      return { count: search(table, filter, []).hits.length, exact: true };
     },
     fetchCell: (table, key, field) => {
       if (key.kind !== "pk")

@@ -6,10 +6,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { resetCommitStore } from "@/features/commit/store";
 import { CommitTestHost } from "@/features/commit/testHost";
+import * as nativePrompt from "@/features/dialogs/nativePrompt";
 import { actions } from "@/features/palette/actions";
-import { ipc, type TableRef } from "@/lib/ipc";
+import {
+  filterMemoryKey,
+  recallFilters,
+  rememberFilters,
+  resetFilterMemoryForTests,
+} from "@/features/table-tab/filterMemory";
+import { RAW_SQL_COLUMN } from "@/features/table-tab/filters";
+import {
+  recallColumnLayout,
+  rememberColumnLayout,
+  resetTableViewMemoryForTests,
+} from "@/features/table-tab/tableViewMemory";
+import { ipc, type SortSpec, type TableRef } from "@/lib/ipc";
 import { resetMockDdl } from "@/lib/ipc/mock/ddl";
 import { useConnectionsStore } from "@/stores/connections";
+import { newFilterRow, useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore, type Tab } from "@/stores/tabs";
 import { useStructureStore } from "./store";
 import { StructureTab } from "./StructureTab";
@@ -146,6 +160,7 @@ async function apply() {
 beforeEach(() => {
   useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
   useTabsStore.setState({ tabs: [], activeId: null, closed: [], closeRequest: null });
+  useTableTabsStore.setState({ slices: {} });
   useStructureStore.setState({ byTab: {} });
   resetCommitStore();
   guard.guardExecution.mockClear();
@@ -153,7 +168,10 @@ beforeEach(() => {
 
 afterEach(() => {
   resetMockDdl();
+  resetFilterMemoryForTests();
+  resetTableViewMemoryForTests();
   Object.values(toast).forEach((fn) => fn.mockReset());
+  vi.restoreAllMocks();
 });
 
 describe("structure header", () => {
@@ -177,6 +195,103 @@ describe("structure header", () => {
     await waitFor(() => expect(cell("table:name").value).toBe("members"));
     expect(ops()).toEqual([]);
   });
+
+  it.each(["rename", "drop"] as const)(
+    "carries the Data view settings through a committed column %s",
+    async (operation) => {
+      const { id, connectionId, ops } = await setup();
+      const tabs = useTabsStore.getState();
+      const tableTabs = useTableTabsStore.getState();
+      const info = useConnectionsStore.getState().byId[connectionId]!.info;
+      const key = filterMemoryKey(info.profileId, info.currentDatabase, USERS);
+      const columnSort: SortSpec = { column: "bio", dir: "desc", nulls: "last" };
+      const survivingSort: SortSpec = { column: "id", dir: "asc", nulls: null };
+      const columnFilter = newFilterRow("bio", "contains", "example");
+      const disabledFilter = { ...newFilterRow("bio", "isNull"), enabled: false };
+      const rawSql = "bio IS NOT NULL";
+      const survivingFilters = [
+        newFilterRow("id", "gt", "17"),
+        newFilterRow(RAW_SQL_COLUMN, "eq", rawSql),
+      ];
+      const columnState = {
+        order: ["id", "bio", "email"],
+        hidden: ["bio"],
+        widths: { bio: 160, email: 180 },
+      };
+      const initial = {
+        sort: [columnSort, survivingSort],
+        filters: [columnFilter, disabledFilter, ...survivingFilters],
+        conjunction: "or" as const,
+        filtersVisible: true,
+        columnState,
+        limit: 25,
+        offset: 50,
+        cursorPages: { scope: "before-commit", stack: [{ cursor: "next", before: 50 }] },
+        viewport: {
+          selection: { rows: [{ anchor: 2, focus: 2 }], cols: [], focus: { r: 2, c: 0 } },
+          selectionColumns: ["email", "id"],
+          selectionRows: [{ index: 2, key: "row-2" }],
+        },
+      };
+      let second = "";
+      let other = "";
+      act(() => {
+        second = tabs.openTable(connectionId, USERS, "table", { newTab: true });
+        other = tabs.openTable(connectionId, { schema: "public", name: "posts" });
+        tabs.activate(id);
+        tableTabs.ensure(id, initial);
+        tableTabs.ensure(second, { ...initial, sort: [survivingSort, columnSort] });
+        tableTabs.ensure(other, { sort: [survivingSort], offset: 25 });
+      });
+      const otherBefore = useTableTabsStore.getState().slices[other];
+      rememberColumnLayout(key, columnState);
+      rememberFilters(key, { filters: initial.filters, conjunction: "or", visible: true });
+
+      const renaming = operation === "rename";
+      if (renaming) type(cell("c:bio:name"), "about");
+      else {
+        const handle = screen.getByRole("button", { name: "Select column bio" });
+        handle.focus();
+        fireEvent.keyDown(handle, { key: "Delete" });
+      }
+      expect(ops()).toMatchObject([{ op: renaming ? "renameColumn" : "dropColumn", name: "bio" }]);
+      await apply();
+      await waitFor(() => expect(toast.success).toHaveBeenCalled());
+
+      const changedSort = renaming ? [{ ...columnSort, column: "about" }] : [];
+      const filters = renaming
+        ? [
+            { ...columnFilter, column: "about" },
+            { ...disabledFilter, column: "about" },
+            ...survivingFilters,
+          ]
+        : survivingFilters;
+      const layout = renaming
+        ? { order: ["id", "about", "email"], hidden: ["about"], widths: { about: 160, email: 180 } }
+        : { order: ["id", "email"], hidden: [], widths: { email: 180 } };
+      const slices = useTableTabsStore.getState().slices;
+      const expected = {
+        filters,
+        conjunction: "or",
+        filtersVisible: true,
+        limit: 25,
+        offset: 0,
+        cursorPages: null,
+      };
+      expect(slices[id]).toMatchObject({ ...expected, sort: [...changedSort, survivingSort] });
+      expect(slices[second]).toMatchObject({ ...expected, sort: [survivingSort, ...changedSort] });
+      for (const tabId of [id, second]) {
+        const slice = slices[tabId]!;
+        expect(slice.columnState).toEqual(layout);
+        expect(slice.viewport.selection?.rows ?? []).toHaveLength(0);
+        expect(slice.viewport.selection?.focus ?? null).toBeNull();
+        expect(slice.filters.at(-1)?.value).toBe(rawSql);
+      }
+      expect(slices[other]).toBe(otherBefore);
+      expect(recallFilters(key)).toMatchObject({ filters, conjunction: "or", visible: true });
+      expect(recallColumnLayout(key)).toEqual(layout);
+    },
+  );
 
   it("safe mode can stop the apply: nothing runs, the changes stay staged", async () => {
     const { ops } = await setup();
@@ -331,8 +446,8 @@ describe("columns grid", () => {
       within(form.parentElement!).getByText(/Create a foreign key on column/),
     ).toBeInTheDocument();
     const select = within(form).getByLabelText("Referenced table");
-    await within(select).findByRole("option", { name: "tags" });
-    fireEvent.change(select, { target: { value: "tags" } });
+    const tags = await within(select).findByRole<HTMLOptionElement>("option", { name: "tags" });
+    fireEvent.change(select, { target: { value: tags.value } });
     const refs = await within(form).findByRole("group", { name: "Referenced columns" });
     await waitFor(() =>
       expect(within(refs).getByRole("button", { name: /id/ })).toHaveAttribute(
@@ -398,6 +513,56 @@ describe("columns grid", () => {
     fireEvent.click(within(fks).getByRole("button", { name: "Foreign Key" }));
     const add = await screen.findByRole("dialog", { name: "Add Foreign Key" });
     expect(within(add).getByLabelText("Constraint name")).toHaveValue("");
+  });
+
+  it("keeps the referenced schema when editing an existing foreign key's action", async () => {
+    const posts = { schema: "public", name: "posts" };
+    const referenced = { schema: "accounts", name: "users" };
+    const read = ipc.schema.table;
+    const metadata = vi.spyOn(ipc.schema, "table").mockImplementation(async (id, table) => {
+      if (table.schema === referenced.schema && table.name === referenced.name) {
+        return { ...(await read(id, USERS)), table: referenced };
+      }
+      const result = await read(id, table);
+      if (table.schema !== posts.schema || table.name !== posts.name) return result;
+      return {
+        ...result,
+        foreignKeys: result.foreignKeys.map((fk) =>
+          fk.name === "posts_user_id_fkey" ? { ...fk, refTable: referenced } : fk,
+        ),
+      };
+    });
+    const { ops, connectionId } = await setup("p-local-pg", posts);
+    fireEvent.doubleClick(screen.getByText("posts_user_id_fkey").closest("tr")!);
+    const dialog = within(await screen.findByRole("dialog", { name: "Edit Foreign Key" }));
+    const refSelect = dialog.getByLabelText<HTMLSelectElement>("Referenced table");
+    const shownTarget = refSelect.selectedOptions[0]?.textContent;
+    fireEvent.change(dialog.getByLabelText("On delete"), { target: { value: "SET NULL" } });
+    const save = dialog.getByRole("button", { name: "Save" });
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+
+    expect(ops()).toEqual([
+      { op: "dropForeignKey", table: posts, name: "posts_user_id_fkey" },
+      {
+        op: "addForeignKey",
+        table: posts,
+        fk: expect.objectContaining({
+          refTable: referenced,
+          refColumns: ["id"],
+          onDelete: "SET NULL",
+        }),
+      },
+    ]);
+    expect(shownTarget).toBe("accounts.users");
+    expect(metadata).toHaveBeenCalledWith(connectionId, referenced);
+    expect(metadata).not.toHaveBeenCalledWith(connectionId, USERS);
+    const staged = document.querySelector<HTMLElement>(
+      '[data-row-kind="fk"][data-status="added"]',
+    )!;
+    expect(within(staged).getByRole("button", { name: "accounts.users" })).toBeVisible();
+    expect(cell("c:user_id:foreignKey")).toHaveTextContent("accounts.users(id)");
+    expect(screen.getByRole("button", { name: "Open accounts.users" })).toBeVisible();
   });
 
   it("index, check, foreign key and trigger rows have a right-click menu", async () => {
@@ -560,6 +725,118 @@ describe("indexes and checks", () => {
 });
 
 describe("triggers", () => {
+  type TriggerPrompt = {
+    spec: nativePrompt.NativePromptSpec;
+    handlers: nativePrompt.NativePromptHandlers | undefined;
+    finish: (result: nativePrompt.NativePromptResult | null) => void;
+    complete: (result: nativePrompt.NativePromptResult) => void;
+  };
+
+  const stageNative = (prompt: TriggerPrompt, sql: string) => {
+    const values = { sql };
+    if (prompt.spec.buttons.find((button) => button.id === "stage")?.stayOpen)
+      prompt.handlers?.onAction?.("stage", values);
+    else prompt.finish({ buttonId: "stage", values });
+  };
+
+  async function openNativeTrigger() {
+    const prompts: TriggerPrompt[] = [];
+    vi.spyOn(nativePrompt, "supportsNativePromptWindows").mockReturnValue(true);
+    vi.spyOn(nativePrompt, "openNativePrompt").mockImplementation(
+      (spec, signal, handlers) =>
+        new Promise((finish) => {
+          const prompt = { spec, handlers, finish, complete: vi.fn(finish) };
+          prompts.push(prompt);
+          handlers?.onSession?.({
+            update: (next) => (prompt.spec = next),
+            complete: prompt.complete,
+          });
+          signal?.addEventListener("abort", () => finish(null), { once: true });
+        }),
+    );
+    const posts = { schema: "public", name: "posts" };
+    const { ops } = await setup("p-local-pg", posts);
+    fireEvent.click(screen.getByRole("button", { name: "Triggers" }));
+    const region = screen.getByRole("region", { name: "Triggers" });
+    const row = within(region).getByText("posts_set_updated_at").closest("tr")!;
+    row.focus();
+    fireEvent.doubleClick(row);
+    const edit = await waitFor(() => {
+      const current = prompts.at(-1);
+      expect(current?.spec.title).toBe("Edit Trigger");
+      expect(current?.spec.fields?.[0]?.value).toMatch(/BEFORE UPDATE/);
+      return current!;
+    });
+    return { edit, prompts, ops, posts, row };
+  }
+
+  it.each(["body", "another control"] as const)(
+    "restores the trigger opener after native Cancel when the workspace focuses %s",
+    async (focus) => {
+      const { edit, prompts, ops, row } = await openNativeTrigger();
+      const refresh = screen.getByRole("button", { name: "Refresh" });
+      if (focus === "body") row.blur();
+      else refresh.focus();
+
+      await act(async () => edit.finish({ buttonId: "cancel", values: {} }));
+      expect(ops()).toEqual([]);
+      expect(prompts).toHaveLength(1);
+      expect(focus === "body" ? row : refresh).toHaveFocus();
+    },
+  );
+
+  it.each(["cancel", null] as const)(
+    "reopens the native trigger draft after Keep Editing from %s",
+    async (buttonId) => {
+      const { edit, prompts, ops, posts } = await openNativeTrigger();
+      const original = String(edit.spec.fields?.[0]?.value);
+      const draft = original.replace("BEFORE UPDATE", "AFTER UPDATE");
+      if (buttonId === "cancel")
+        act(() => edit.handlers?.onValuesChange?.({ sql: `-- earlier\n${original}` }));
+      await act(async () => edit.finish({ buttonId, values: { sql: draft } }));
+      expect(ops()).toEqual([]);
+      const confirm = prompts.at(-1)!;
+      expect(confirm.spec.title).toBe("Discard unsaved changes?");
+
+      const beforeKeep = prompts.length;
+      await act(async () => confirm.finish({ buttonId: "keep", values: {} }));
+      const reopened = prompts[beforeKeep]!;
+      expect(reopened?.spec.title).toBe("Edit Trigger");
+      expect(reopened.spec.fields?.[0]?.value).toBe(draft);
+      await act(async () => stageNative(reopened, draft));
+      expect(ops()).toEqual([
+        { op: "dropTrigger", table: posts, name: "posts_set_updated_at" },
+        { op: "createTrigger", table: posts, name: "posts_set_updated_at", sql: draft },
+      ]);
+    },
+  );
+
+  it("keeps the native trigger editor open while a rejected draft is corrected", async () => {
+    const { edit, prompts, ops, posts } = await openNativeTrigger();
+    const original = String(edit.spec.fields?.[0]?.value);
+    const draft = "-- partially typed\nCREATE TRIGGER";
+    await act(async () => stageNative(edit, draft));
+    expect(ops()).toEqual([]);
+    expect(prompts).toHaveLength(1);
+    expect(edit.complete).not.toHaveBeenCalled();
+    expect(edit.spec.details?.[0]?.text).toMatch(/Write a CREATE TRIGGER/);
+    expect(edit.spec.fields?.[0]?.value).toBe(draft);
+
+    const corrected = original.replace("BEFORE UPDATE", "AFTER UPDATE");
+    await act(async () => {
+      stageNative(edit, corrected);
+      stageNative(edit, corrected);
+    });
+    expect(edit.complete).toHaveBeenCalledExactlyOnceWith({
+      buttonId: "stage",
+      values: { sql: corrected },
+    });
+    expect(ops()).toEqual([
+      { op: "dropTrigger", table: posts, name: "posts_set_updated_at" },
+      { op: "createTrigger", table: posts, name: "posts_set_updated_at", sql: corrected },
+    ]);
+  });
+
   it("PostgreSQL: the enabled cell stages DISABLE / ENABLE TRIGGER; a disabled row is muted", async () => {
     const { ops } = await setup("p-local-pg", { schema: "public", name: "posts" });
     const posts = { schema: "public", name: "posts" };

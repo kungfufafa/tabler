@@ -202,6 +202,8 @@ pub struct PlanContext {
     /// MySQL: how the session that runs the plan reads backslashes in string literals
     /// (comments, defaults); `sql_mode` with `NO_BACKSLASH_ESCAPES` takes them as they are.
     pub mysql_mode: MysqlLiteralMode,
+    /// MariaDB uses the MySQL dialect but handles some index and primary key changes differently.
+    pub mysql_mariadb: bool,
 }
 
 /// Plans `ops` for `dialect`. `meta` describes the table being designed (when there is one);
@@ -222,7 +224,7 @@ pub fn plan_ddl_with(
     ops: &[DdlOp],
     context: &PlanContext,
 ) -> Result<DdlPlan, AppError> {
-    let mut planner = Planner::with_mode(dialect, meta, context.mysql_mode);
+    let mut planner = Planner::with_mode(dialect, meta, context.mysql_mode, context.mysql_mariadb);
     if let Some(m) = planner.model.as_mut() {
         m.constraint_indexes = context.constraint_indexes.clone();
         m.owned_sequences = context.owned_sequences.clone();
@@ -806,6 +808,13 @@ impl Col {
                 col.generated = mysql_is_generated(c);
                 col.auto_increment = c.is_auto_increment;
                 col.default_expr = mysql_default_from_meta(c, mode);
+                if mode == MysqlLiteralMode::NoBackslashEscapes
+                    && col.data_type.contains('\\')
+                    && matches!(base_type(&col.data_type).as_str(), "enum" | "set")
+                    && let Some(data_type) = mysql_catalog_sql_for_mode(col.data_type.clone(), mode)
+                {
+                    col.data_type = data_type;
+                }
                 col.on_update = MYSQL_ON_UPDATE.captures(extra).map(|m| m[1].to_string());
                 col.invisible = extra.to_ascii_lowercase().contains("invisible");
             }
@@ -954,7 +963,7 @@ impl Model {
         if dialect == Dialect::Sqlite
             && let Some(ddl) = meta.ddl.as_deref()
         {
-            let (defs, tail) = split_create_table(ddl);
+            let (defs, tail) = split_create_table(ddl, false);
             for col in &mut columns {
                 let Some((_, def)) = defs.iter().find(|(n, _)| n.eq_ignore_ascii_case(&col.name))
                 else {
@@ -981,17 +990,27 @@ impl Model {
         if dialect == Dialect::Mysql
             && let Some(ddl) = meta.ddl.as_deref()
         {
-            // `SHOW CREATE TABLE` spells every default exactly as the server will accept it back
-            // (information_schema loses the difference between 'now()' and now())
-            let (defs, _) = split_create_table(ddl);
-            for (col, cm) in columns.iter_mut().zip(&meta.columns) {
+            // `SHOW CREATE TABLE` distinguishes defaults such as 'now()' and now(), which can
+            // look identical in information_schema.
+            let (defs, _) = split_create_table(ddl, true);
+            // SHOW CREATE lists every column before its indexes and constraints. Trust bare
+            // names (sql_quote_show_create=0) only when all columns line up with metadata.
+            let names_match = defs.len() >= columns.len()
+                && defs
+                    .iter()
+                    .zip(&columns)
+                    .all(|((n, _), col)| n == &col.name);
+            for (i, (col, cm)) in columns.iter_mut().zip(&meta.columns).enumerate() {
                 if col.generated {
                     continue;
                 }
-                let def = defs
-                    .iter()
-                    .find(|(n, d)| d.trim_start().starts_with('`') && n == &col.name);
-                let Some(default) = def.and_then(|(_, d)| mysql_default_from_ddl(d)) else {
+                let def = if names_match {
+                    defs.get(i)
+                } else {
+                    defs.iter()
+                        .find(|(n, d)| d.starts_with(['`', '"']) && n == &col.name)
+                };
+                let Some(default) = def.and_then(|(_, d)| mysql_default_from_ddl(d, mode)) else {
                     continue;
                 };
                 // MySQL quotes numeric defaults (`DEFAULT '0'`); keep them bare
@@ -1359,6 +1378,7 @@ struct Planner {
     dialect: Dialect,
     /// MySQL: how the session reads backslashes in string literals (`PlanContext::mysql_mode`).
     mysql_mode: MysqlLiteralMode,
+    mysql_mariadb: bool,
     model: Option<Model>,
     statements: Vec<String>,
     warnings: Vec<String>,
@@ -1445,6 +1465,8 @@ struct Clause {
     /// statement cannot add the name again (the key is rebuilt over the new column: 1089 /
     /// 1171 / 1283), two statements can.
     keyed_drop: bool,
+    /// MariaDB refuses to drop a member of a composite primary key without replacing the key.
+    mariadb_pk_drop: bool,
     /// A foreign key clause (`ADD CONSTRAINT … FOREIGN KEY` / `DROP FOREIGN KEY`): MySQL
     /// refuses to drop and add the same constraint name in one statement (1826).
     fk: bool,
@@ -1911,17 +1933,19 @@ fn is_nextval(expr: &str) -> bool {
 
 impl Planner {
     fn new(dialect: Dialect, meta: Option<&TableMeta>) -> Planner {
-        Planner::with_mode(dialect, meta, MysqlLiteralMode::default())
+        Planner::with_mode(dialect, meta, MysqlLiteralMode::default(), false)
     }
 
     fn with_mode(
         dialect: Dialect,
         meta: Option<&TableMeta>,
         mysql_mode: MysqlLiteralMode,
+        mysql_mariadb: bool,
     ) -> Planner {
         Planner {
             dialect,
             mysql_mode,
+            mysql_mariadb,
             model: meta.map(|m| Model::from_meta(dialect, m, mysql_mode)),
             statements: Vec::new(),
             warnings: Vec::new(),
@@ -2114,6 +2138,7 @@ impl Planner {
         let Some(g) = self.alter.take() else { return };
         let sql = match g.clauses.as_slice() {
             [only] if only.alone.is_some() => only.alone.clone().unwrap_or_default(),
+            clauses if clauses.iter().any(|c| c.mariadb_pk_drop) => self.mariadb_pk_alter(&g),
             clauses => format!(
                 "ALTER TABLE {} {}",
                 self.qt(&g.table),
@@ -2125,6 +2150,54 @@ impl Planner {
             ),
         };
         self.statements.push(sql);
+    }
+
+    /// Rebuild the key in the same statement, using an explicitly staged key change when present.
+    fn mariadb_pk_alter(&self, group: &AlterGroup) -> String {
+        let drops_primary = |clause: &Clause| clause.sql == "DROP PRIMARY KEY";
+        let explicit_change = group
+            .clauses
+            .iter()
+            .any(|clause| drops_primary(clause) || clause.sql.starts_with("ADD PRIMARY KEY ("));
+        let mut clauses = vec!["DROP PRIMARY KEY".to_string()];
+        clauses.extend(
+            group
+                .clauses
+                .iter()
+                .filter(|clause| !drops_primary(clause))
+                .map(|clause| clause.sql.clone()),
+        );
+        if !explicit_change
+            && let Some(model) = self
+                .model
+                .as_ref()
+                .filter(|m| same_table(&m.table, &group.table))
+            && !model.primary_key.is_empty()
+        {
+            let known = model.names();
+            let index = model.indexes.iter().find(|i| i.primary);
+            let parts = model
+                .primary_key
+                .iter()
+                .map(|name| {
+                    let entry = index
+                        .and_then(|i| {
+                            i.columns
+                                .iter()
+                                .find(|c| *c == name || entry_base(c) == name)
+                        })
+                        .unwrap_or(name);
+                    self.index_part(entry, &known)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            clauses.push(format!("ADD PRIMARY KEY ({parts})"));
+        }
+        format!(
+            "ALTER TABLE {} {}",
+            self.qt(&group.table),
+            clauses.join(", ")
+        )
     }
 
     fn is_model(&self, t: &TableRef) -> bool {
@@ -2198,6 +2271,7 @@ impl Planner {
         let mut sim = Planner {
             dialect: self.dialect,
             mysql_mode: self.mysql_mode,
+            mysql_mariadb: self.mysql_mariadb,
             model: self.model.clone(),
             statements: Vec::new(),
             warnings: Vec::new(),
@@ -2936,10 +3010,13 @@ impl Planner {
                     Clause::new(format!("DROP COLUMN {}", self.q(name))).col(name, Touch::Dropped);
                 // (`update_model` runs after this: the model still has the keys of the column;
                 // without the table's metadata the worst is assumed)
-                clause.keyed_drop = d == Dialect::Mysql
-                    && self
-                        .model_of(table, "")
-                        .map_or(true, |m| m.column_in_key(name));
+                if d == Dialect::Mysql {
+                    let model = self.model_of(table, "");
+                    clause.keyed_drop = model.as_ref().map_or(true, |m| m.column_in_key(name));
+                    clause.mariadb_pk_drop = self.mysql_mariadb
+                        && model
+                            .is_ok_and(|m| m.primary_key.len() > 1 && m.primary_key.contains(name));
+                }
                 self.alter(table, clause);
             }
             DdlOp::RenameColumn {
@@ -3915,6 +3992,9 @@ impl Planner {
         if matches!(kind.as_deref(), Some("FULLTEXT" | "SPATIAL")) {
             return Ok(());
         }
+        // For a single TEXT column MariaDB can choose a prefix or a HASH unique index.
+        // Leave explicit methods and composite keys to the existing prefix validation.
+        let maria_text_default = self.mysql_mariadb && index.columns.len() == 1 && kind.is_none();
         let Some(m) = self
             .model
             .as_ref()
@@ -3930,6 +4010,7 @@ impl Planner {
             }
             if let Some(c) = m.col(base)
                 && mysql_is_blob_or_text(&c.data_type)
+                && !(maria_text_default && mysql_is_text(&c.data_type))
             {
                 return Err(invalid(format!(
                     "index \"{}\" covers the {} column \"{base}\" in full: MySQL needs a prefix length for it, as in {base}(10)",
@@ -4477,6 +4558,13 @@ fn mysql_is_blob_or_text(ty: &str) -> bool {
     )
 }
 
+fn mysql_is_text(ty: &str) -> bool {
+    matches!(
+        base_type(ty).as_str(),
+        "tinytext" | "text" | "mediumtext" | "longtext"
+    )
+}
+
 /// `expr` wrapped in one pair of parentheses.
 fn parenthesized(expr: &str) -> String {
     let e = expr.trim();
@@ -4498,9 +4586,9 @@ fn mysql_default_sql(expr: &str) -> String {
     }
 }
 
-/// The `DEFAULT` clause of a column line of `SHOW CREATE TABLE`, verbatim: `Some(None)` when
-/// the column has none (or `DEFAULT NULL`), `None` when the line cannot be read with certainty.
-fn mysql_default_from_ddl(def: &str) -> Option<Option<String>> {
+/// The `DEFAULT` of a `SHOW CREATE TABLE` column, spelled for the executing worker.
+/// `Some(None)` means there is no default (or `DEFAULT NULL`); `None` means it could not be read.
+fn mysql_default_from_ddl(def: &str, mode: MysqlLiteralMode) -> Option<Option<String>> {
     const FOLLOWERS: &[&str] = &[
         "ON",
         "COMMENT",
@@ -4524,16 +4612,16 @@ fn mysql_default_from_ddl(def: &str) -> Option<Option<String>> {
         "SECONDARY_ENGINE_ATTRIBUTE",
     ];
     let chars: Vec<char> = def.chars().collect();
-    if chars.first() != Some(&'`') {
-        return None;
-    }
-    let mut i = skip_quoted(&chars, 0);
+    let mut i = match chars.first()? {
+        '`' | '"' => quoted_end(&chars, 0, false)?,
+        _ => chars.iter().position(|c| c.is_whitespace())?,
+    };
     let mut depth = 0i32;
     while i < chars.len() {
         let c = chars[i];
         match c {
             '\'' | '"' | '`' => {
-                i = skip_quoted(&chars, i);
+                i = mysql_catalog_quote_end(&chars, i)?;
                 continue;
             }
             '(' => depth += 1,
@@ -4558,7 +4646,11 @@ fn mysql_default_from_ddl(def: &str) -> Option<Option<String>> {
                 if !rest_blank && !FOLLOWERS.iter().any(|f| f.eq_ignore_ascii_case(&next)) {
                     return None;
                 }
-                return Some((!value.eq_ignore_ascii_case("NULL")).then_some(value));
+                return if value.eq_ignore_ascii_case("NULL") {
+                    Some(None)
+                } else {
+                    Some(Some(mysql_catalog_sql_for_mode(value, mode)?))
+                };
             }
             _ => {}
         }
@@ -4571,28 +4663,37 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
 }
 
-/// Index just past the quoted run starting at `start` (`'…'`, `"…"` or `` `…` ``; doubled
-/// quotes and, inside string literals, backslash escapes).
-fn skip_quoted(chars: &[char], start: usize) -> usize {
-    let q = chars[start];
+/// Index past a complete quoted run. Backslash escapes are optional for string literals,
+/// while quotes in quoted names are doubled (except for bracket-quoted names).
+fn quoted_end(chars: &[char], start: usize, backslash_escapes: bool) -> Option<usize> {
+    let q = if chars[start] == '[' {
+        ']'
+    } else {
+        chars[start]
+    };
     let mut i = start + 1;
     while i < chars.len() {
         match chars[i] {
-            '\\' if q != '`' => i += 2,
+            '\\' if backslash_escapes && matches!(q, '\'' | '"') => i += 2,
             c if c == q => {
-                if chars.get(i + 1) == Some(&q) {
+                if q != ']' && chars.get(i + 1) == Some(&q) {
                     i += 2;
                 } else {
-                    return i + 1;
+                    return Some(i + 1);
                 }
             }
             _ => i += 1,
         }
     }
-    chars.len()
+    None
 }
 
-/// Index just past the parenthesised group starting at `start`.
+/// `SHOW CREATE TABLE` uses backslash escapes for its string literals in every `sql_mode`.
+/// The other quote forms delimit identifiers, where a backslash is an ordinary character.
+fn mysql_catalog_quote_end(chars: &[char], start: usize) -> Option<usize> {
+    quoted_end(chars, start, chars[start] == '\'')
+}
+
 /// Whether the SQL expression `expr` may name the column `name`: the name, in any case, as a
 /// whole word (a quoted `"b"` or `` `b` `` counts, `bb` and `b2` do not).
 fn mentions_name(expr: &str, name: &str) -> bool {
@@ -4608,27 +4709,32 @@ fn mentions_name(expr: &str, name: &str) -> bool {
         })
 }
 
-fn skip_group(chars: &[char], start: usize) -> usize {
+/// Index past a complete parenthesised group under the same string quoting rules.
+fn group_end(
+    chars: &[char],
+    start: usize,
+    quote_end: fn(&[char], usize) -> Option<usize>,
+) -> Option<usize> {
     let mut depth = 0i32;
     let mut i = start;
     while i < chars.len() {
         match chars[i] {
             '\'' | '"' | '`' => {
-                i = skip_quoted(chars, i);
+                i = quote_end(chars, i)?;
                 continue;
             }
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return i + 1;
+                    return Some(i + 1);
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    chars.len()
+    None
 }
 
 /// The value after `DEFAULT` (starting at `start`) and the index after it.
@@ -4639,8 +4745,8 @@ fn default_value(chars: &[char], start: usize) -> Option<(String, usize)> {
     }
     let from = i;
     match chars.get(i)? {
-        '(' => i = skip_group(chars, i),
-        '\'' | '"' => i = skip_quoted(chars, i),
+        '(' => i = group_end(chars, i, mysql_catalog_quote_end)?,
+        '\'' | '"' => i = mysql_catalog_quote_end(chars, i)?,
         _ => {
             while i < chars.len() && (is_word_char(chars[i]) || matches!(chars[i], '.' | '+' | '-'))
             {
@@ -4657,13 +4763,71 @@ fn default_value(chars: &[char], start: usize) -> Option<(String, usize)> {
                 }
             }
             match chars.get(j) {
-                Some('\'') => i = skip_quoted(chars, j),
-                Some('(') if j == i => i = skip_group(chars, i),
+                Some('\'') => i = mysql_catalog_quote_end(chars, j)?,
+                Some('(') if j == i => i = group_end(chars, i, mysql_catalog_quote_end)?,
                 _ => {}
             }
         }
     }
     Some((chars[from..i].iter().collect(), i))
+}
+
+/// Decode an escaped catalog literal without its surrounding quotes. MySQL and MariaDB's
+/// SHOW CREATE printers double quotes or backslash-escape them, and escape backslashes,
+/// NUL, CR, LF and (in an expression) Ctrl+Z.
+fn mysql_catalog_literal(contents: &[char]) -> Option<String> {
+    let mut chars = contents.iter().copied();
+    let mut decoded = String::with_capacity(contents.len());
+    while let Some(ch) = chars.next() {
+        let decoded_char = match ch {
+            '\\' => match chars.next()? {
+                c @ ('\\' | '\'') => c,
+                '0' => '\0',
+                'b' => '\u{0008}',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'Z' => '\u{1a}',
+                _ => return None,
+            },
+            '\'' => {
+                if chars.next()? != '\'' {
+                    return None;
+                }
+                '\''
+            }
+            c => c,
+        };
+        decoded.push(decoded_char);
+    }
+    Some(decoded)
+}
+
+/// Change only the string literals from the catalog. Keep introducers, identifiers
+/// and expression text, including where MySQL already prints a literal valid in both modes.
+fn mysql_catalog_sql_for_mode(value: String, mode: MysqlLiteralMode) -> Option<String> {
+    if mode == MysqlLiteralMode::BackslashEscapes || !value.contains('\\') {
+        return Some(value);
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let mut sql = String::with_capacity(value.len());
+    let mut i = 0;
+    while let Some(&ch) = chars.get(i) {
+        if matches!(ch, '\'' | '"' | '`') {
+            let end = mysql_catalog_quote_end(&chars, i)?;
+            if ch == '\'' && chars[i + 1..end - 1].contains(&'\\') {
+                let decoded = mysql_catalog_literal(&chars[i + 1..end - 1])?;
+                sql.push_str(&Dialect::Mysql.quote_literal_with(&decoded, mode));
+            } else {
+                sql.extend(&chars[i..end]);
+            }
+            i = end;
+        } else {
+            sql.push(ch);
+            i += 1;
+        }
+    }
+    Some(sql)
 }
 
 /// Fallback for a default from `information_schema` when `SHOW CREATE TABLE` is unavailable.
@@ -4932,10 +5096,10 @@ fn replay_trigger(def: &str, schema: Option<&str>) -> String {
     }
 }
 
-/// Column definitions `(name, text)` of a SQLite `CREATE TABLE` statement, plus the table
-/// options after the closing parenthesis (`WITHOUT ROWID`, `STRICT`).
-fn split_create_table(ddl: &str) -> (Vec<(String, String)>, Option<String>) {
-    let (parts, tail) = split_create_parts(ddl);
+/// Column definitions `(name, text)` of a `CREATE TABLE` statement, plus the table options after
+/// the closing parenthesis (`WITHOUT ROWID`, `STRICT` on SQLite).
+fn split_create_table(ddl: &str, mysql_catalog: bool) -> (Vec<(String, String)>, Option<String>) {
+    let (parts, tail) = split_create_parts(ddl, mysql_catalog);
     let defs = parts
         .into_iter()
         .filter_map(|p| {
@@ -4953,7 +5117,7 @@ fn split_create_table(ddl: &str) -> (Vec<(String, String)>, Option<String>) {
 
 /// Every element (column definition or table constraint) of a `CREATE TABLE` statement, with
 /// comments blanked out, plus the table options after the closing parenthesis.
-fn split_create_parts(ddl: &str) -> (Vec<String>, Option<String>) {
+fn split_create_parts(ddl: &str, mysql_catalog: bool) -> (Vec<String>, Option<String>) {
     let chars: Vec<char> = ddl.chars().collect();
     let mut parts = Vec::new();
     let mut cur = String::new();
@@ -4965,22 +5129,10 @@ fn split_create_parts(ddl: &str) -> (Vec<String>, Option<String>) {
         let c = chars[i];
         // (end of the run, whether it is a comment)
         let run = match c {
-            '\'' | '"' | '`' | '[' => {
-                let close = if c == '[' { ']' } else { c };
-                let mut j = i + 1;
-                while j < chars.len() {
-                    if chars[j] == close {
-                        if close != ']' && chars.get(j + 1) == Some(&close) {
-                            j += 2;
-                            continue;
-                        }
-                        j += 1;
-                        break;
-                    }
-                    j += 1;
-                }
-                Some((j, false))
-            }
+            '\'' | '"' | '`' | '[' => Some((
+                quoted_end(&chars, i, mysql_catalog && c == '\'').unwrap_or(chars.len()),
+                false,
+            )),
             '-' if chars.get(i + 1) == Some(&'-') => {
                 let mut j = i;
                 while j < chars.len() && chars[j] != '\n' {
@@ -5098,7 +5250,7 @@ fn after_leading_ident(def: &str) -> &str {
     let s = def.trim_start();
     let chars: Vec<char> = s.chars().collect();
     let end = match chars.first() {
-        Some('"' | '`') => skip_quoted(&chars, 0),
+        Some('"' | '`') => quoted_end(&chars, 0, true).unwrap_or(chars.len()),
         Some('[') => chars
             .iter()
             .position(|c| *c == ']')
@@ -5387,7 +5539,7 @@ fn scan_checks(text: &str, column: Option<&str>, out: &mut Vec<ParsedCheck>) {
 /// Every CHECK constraint of a SQLite `CREATE TABLE` statement, column-level ones first (the
 /// order SQLite requires: column definitions come before table constraints).
 fn parse_sqlite_checks(ddl: &str, table: &str) -> Vec<ParsedCheck> {
-    let (parts, _) = split_create_parts(ddl);
+    let (parts, _) = split_create_parts(ddl, false);
     let mut out = Vec::new();
     for p in &parts {
         let Some((lead, quoted)) = leading_ident(p) else {
@@ -5463,7 +5615,8 @@ pub fn check_expression(def: &str) -> String {
     };
     let chars: Vec<char> = body.chars().collect();
     let mut expr = if chars.first() == Some(&'(') {
-        let end = skip_group(&chars, 0);
+        let end =
+            group_end(&chars, 0, |chars, i| quoted_end(chars, i, true)).unwrap_or(chars.len());
         let close = if end > 1 && chars[end - 1] == ')' {
             end - 1
         } else {
@@ -6449,7 +6602,7 @@ mod tests {
 
     #[test]
     fn mysql_reads_defaults_from_show_create_lines() {
-        let d = |line: &str| mysql_default_from_ddl(line);
+        let d = |line: &str| mysql_default_from_ddl(line, MysqlLiteralMode::BackslashEscapes);
         let some = |s: &str| Some(Some(s.to_string()));
         assert_eq!(d("`a` int DEFAULT NULL"), Some(None));
         assert_eq!(d("`a` int NOT NULL"), Some(None));
@@ -6477,9 +6630,95 @@ mod tests {
             some("'it''s'")
         );
         assert_eq!(d("`a` int DEFAULT -1"), some("-1"));
+        assert_eq!(d("a int DEFAULT -2"), some("-2"));
         // anything not followed by a known attribute is left to the fallback
         assert_eq!(d("`a` int DEFAULT 1 + 1"), None);
-        assert_eq!(d("KEY `k` (`a`)"), None);
+        assert_eq!(d("`a` varchar(20) DEFAULT 'unfinished"), None);
+        assert_eq!(d("`a` varchar(20) DEFAULT (concat('a', 'b')"), None);
+    }
+
+    #[test]
+    fn mysql_catalog_defaults_keep_structure_while_converting_escapes() {
+        let source =
+            r#"(concat(_utf8mb4'it\'s\\', 'n\nr\rb\bt\tz\Zzero\0', "name\", `ref\`, b'1', x'0a'))"#;
+        let def = format!(r#""joined\" varchar(64) DEFAULT {source} COMMENT 'note'"#);
+        let expected = format!(
+            r#"(concat(_utf8mb4'it''s\', '{}', "name\", `ref\`, b'1', x'0a'))"#,
+            "n\nr\rb\u{0008}t\tz\u{001a}zero\0"
+        );
+        assert_eq!(
+            mysql_default_from_ddl(&def, MysqlLiteralMode::BackslashEscapes),
+            Some(Some(source.into()))
+        );
+        assert_eq!(
+            mysql_default_from_ddl(&def, MysqlLiteralMode::NoBackslashEscapes),
+            Some(Some(expected))
+        );
+    }
+
+    #[test]
+    fn mysql_preserves_show_create_defaults_in_the_worker_mode() {
+        let table = t(Some("db"), "paths");
+        let catalog_path = r"'folder\\'";
+        let catalog_joined = r"(concat(_utf8mb4'it\'s, (here)', _utf8mb4'folder\\'))";
+        let catalog_enum = r"enum('folder\\','it''s')";
+        let catalog_set = r"set('folder\\','more')";
+        let mut m = meta(
+            table.clone(),
+            vec![
+                cm("path", "varchar(30)", false),
+                cm("joined", "varchar(30)", false),
+                cm("choices", catalog_enum, false),
+                cm("options", catalog_set, false),
+            ],
+            &[],
+        );
+        m.ddl = Some(format!(
+            "CREATE TABLE `paths` (path varchar(30) NOT NULL DEFAULT {catalog_path} COMMENT 'a, b', \
+             \"joined\" varchar(30) NOT NULL DEFAULT {catalog_joined}, \
+             `choices` {catalog_enum} NOT NULL DEFAULT {catalog_path}, \
+             `options` {catalog_set} NOT NULL DEFAULT {catalog_path}, KEY path (path)) ENGINE=InnoDB"
+        ));
+        let ops: Vec<_> = ["path", "joined", "choices", "options"]
+            .into_iter()
+            .map(|name| DdlOp::SetColumnComment {
+                table: table.clone(),
+                name: name.into(),
+                comment: Some("updated".into()),
+            })
+            .collect();
+
+        for (mode, path, joined, choices, options) in [
+            (
+                MysqlLiteralMode::NoBackslashEscapes,
+                r"'folder\'",
+                r"(concat(_utf8mb4'it''s, (here)', _utf8mb4'folder\'))",
+                r"enum('folder\','it''s')",
+                r"set('folder\','more')",
+            ),
+            (
+                MysqlLiteralMode::BackslashEscapes,
+                catalog_path,
+                catalog_joined,
+                catalog_enum,
+                catalog_set,
+            ),
+        ] {
+            let context = PlanContext {
+                mysql_mode: mode,
+                ..PlanContext::default()
+            };
+            let p = plan_ddl_with(Dialect::Mysql, Some(&m), &ops, &context).unwrap();
+            assert_eq!(
+                p.statements,
+                [format!(
+                    "ALTER TABLE `db`.`paths` MODIFY COLUMN `path` varchar(30) NOT NULL DEFAULT {path} COMMENT 'updated', \
+                     MODIFY COLUMN `joined` varchar(30) NOT NULL DEFAULT {joined} COMMENT 'updated', \
+                     MODIFY COLUMN `choices` {choices} NOT NULL DEFAULT {path} COMMENT 'updated', \
+                     MODIFY COLUMN `options` {options} NOT NULL DEFAULT {path} COMMENT 'updated'"
+                )]
+            );
+        }
     }
 
     #[test]
@@ -7696,6 +7935,7 @@ mod tests {
     fn splits_sqlite_create_table() {
         let (defs, tail) = split_create_table(
             "CREATE TABLE \"a(b\" (\n  id INTEGER PRIMARY KEY, -- the key, really\n  \"x,y\" TEXT DEFAULT 'a,b)' CHECK (length(\"x,y\") > 0),\n  [z] REAL,\n  CONSTRAINT u UNIQUE (id, z),\n  FOREIGN KEY (z) REFERENCES p(id)\n) STRICT, WITHOUT ROWID;",
+            false,
         );
         let names: Vec<&str> = defs.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["id", "x,y", "z"]);
@@ -7704,7 +7944,7 @@ mod tests {
             "\"x,y\" TEXT DEFAULT 'a,b)' CHECK (length(\"x,y\") > 0)"
         );
         assert_eq!(tail.as_deref(), Some("STRICT, WITHOUT ROWID"));
-        assert_eq!(split_create_table("CREATE TABLE t (a)").1, None);
+        assert_eq!(split_create_table("CREATE TABLE t (a)", false).1, None);
     }
 
     #[test]
@@ -10748,6 +10988,104 @@ mod tests {
                 table: t(None, "users"),
                 index: idx("users_name_ix", &["name"]),
             }],
+        );
+    }
+
+    #[test]
+    fn mariadb_chooses_the_index_method_for_one_text_column() {
+        let mut meta = my_items();
+        meta.columns.push(cm("body", "text", true));
+        meta.columns.push(cm("binary", "blob", true));
+        let context = PlanContext {
+            mysql_mariadb: true,
+            ..PlanContext::default()
+        };
+        let add = |columns: &[&str], unique: bool| DdlOp::AddIndex {
+            table: meta.table.clone(),
+            index: IndexDef {
+                unique,
+                ..idx("items_ix", columns)
+            },
+        };
+        for (unique, create) in [(false, "CREATE INDEX"), (true, "CREATE UNIQUE INDEX")] {
+            let ops = [add(&["body"], unique)];
+            assert!(plan_ddl(Dialect::Mysql, Some(&meta), &ops).is_err());
+            let plan = plan_ddl_with(Dialect::Mysql, Some(&meta), &ops, &context).unwrap();
+            assert_eq!(
+                plan.statements,
+                [format!("{create} `items_ix` ON `shop`.`items` (`body`)")]
+            );
+        }
+        for cols in [&["name", "body"][..], &["binary"][..]] {
+            let error = plan_ddl_with(Dialect::Mysql, Some(&meta), &[add(cols, false)], &context)
+                .unwrap_err();
+            assert!(error.to_string().contains("prefix length"), "{error}");
+        }
+    }
+
+    #[test]
+    fn mariadb_repairs_the_final_composite_primary_key_in_one_alter() {
+        let mut meta = my_items();
+        meta.primary_key = vec!["id".into(), "qty".into(), "name".into()];
+        meta.columns.push(cm("replacement", "int", false));
+        let table = meta.table.clone();
+        let drop = |name: &str| DdlOp::DropColumn {
+            table: table.clone(),
+            name: name.into(),
+        };
+        let context = PlanContext {
+            mysql_mariadb: true,
+            ..PlanContext::default()
+        };
+        let maria =
+            |ops: &[DdlOp]| plan_ddl_with(Dialect::Mysql, Some(&meta), ops, &context).unwrap();
+
+        assert_eq!(
+            plan_ddl(Dialect::Mysql, Some(&meta), &[drop("qty")])
+                .unwrap()
+                .statements,
+            ["ALTER TABLE `shop`.`items` DROP COLUMN `qty`"]
+        );
+        let implicit = maria(&[drop("qty"), drop("name")]);
+        assert!(implicit.transactional);
+        assert_eq!(
+            implicit.statements,
+            [
+                "ALTER TABLE `shop`.`items` DROP PRIMARY KEY, DROP COLUMN `qty`, DROP COLUMN `name`, ADD PRIMARY KEY (`id`)"
+            ]
+        );
+
+        let explicit_drop = DdlOp::DropPrimaryKey {
+            table: table.clone(),
+        };
+        let replacement = DdlOp::AddPrimaryKey {
+            table: table.clone(),
+            columns: vec!["name".into()],
+        };
+        assert_eq!(
+            maria(&[drop("qty"), explicit_drop.clone()]).statements,
+            ["ALTER TABLE `shop`.`items` DROP PRIMARY KEY, DROP COLUMN `qty`"]
+        );
+        assert_eq!(
+            maria(&[drop("qty"), explicit_drop, replacement]).statements,
+            [
+                "ALTER TABLE `shop`.`items` DROP PRIMARY KEY, DROP COLUMN `qty`, ADD PRIMARY KEY (`name`)"
+            ]
+        );
+        assert_eq!(
+            maria(&[
+                drop("qty"),
+                drop("name"),
+                drop("id"),
+                DdlOp::AddPrimaryKey {
+                    table: table.clone(),
+                    columns: vec!["replacement".into()],
+                },
+            ])
+            .statements,
+            [
+                "ALTER TABLE `shop`.`items` DROP PRIMARY KEY, DROP COLUMN `qty`, DROP COLUMN `name`, DROP COLUMN `id`, ADD PRIMARY KEY (`replacement`)"
+            ]
         );
     }
 }

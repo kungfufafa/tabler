@@ -1,9 +1,7 @@
 import type { SafeModeLevel } from "@/lib/ipc";
 
 /**
- * TablePlus's safe-mode levels, in its menu order, with its labels and descriptions. `summary` is
- * Tabler's own plain-language line shown next to the label: the numbered names alone do not say
- * what a level does.
+ * Safe Mode levels in menu order. The summary describes the scope of each level beside its label.
  */
 export const SAFE_MODE_OPTIONS = [
   {
@@ -27,15 +25,15 @@ export const SAFE_MODE_OPTIONS = [
   {
     level: "safe",
     label: "Safe Mode 1",
-    summary: "Password for every query",
-    description: "Prompt for password before sending queries to the server",
+    summary: "Verify before every query",
+    description: "Require verification before sending queries to the server",
   },
   {
     level: "safeNonSelect",
     label: "Safe Mode 2",
-    summary: "Password for queries that change data",
+    summary: "Verify before queries that change data",
     description:
-      "Prompt for password before sending queries to the server, except SELECT/EXPLAIN/SHOW queries",
+      "Require verification before sending queries to the server, except SELECT/EXPLAIN/SHOW queries",
   },
 ] as const satisfies readonly {
   level: SafeModeLevel;

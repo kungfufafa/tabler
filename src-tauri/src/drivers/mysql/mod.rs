@@ -16,16 +16,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Pool, Row, TxOpts};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::drivers::{
     CANCEL_SETTLE_LIMIT, CancelHandle, CancelSlot, ConnectTarget, DbSession, LATE_CANCEL_NOTICE,
-    RowSink, ServerInfo, SqlTrace, StatementOutcome, TraceCounts, TxState, TxStatement, arm_cancel,
-    cancel_requested, cancel_safe_on_stop, check_affected, classify_statement, settle_cancels,
-    trace_sql, tx_effect,
+    MysqlDdlWorker, RowSink, ServerInfo, SqlTrace, StatementOutcome, TraceCounts, TxState,
+    TxStatement, arm_cancel, cancel_requested, cancel_safe_on_stop, check_affected,
+    classify_statement, settle_cancels, trace_sql, tx_effect,
 };
 use crate::error::AppError;
 use crate::secrets::CommandPassword;
+use crate::sqlgen::quote::MysqlLiteralMode;
 use crate::sqlgen::{Dialect, SqlDialect};
 use crate::types::browse::TracedSql;
 use crate::types::profile::Driver;
@@ -74,6 +75,8 @@ pub struct MySession {
     workers: std::sync::Mutex<Workers>,
     /// Held while the workers are renewed, so one renewal serves everyone waiting.
     renewing: Mutex<()>,
+    /// At most one DDL plan holds a worker while fetching metadata from the rest of the pool.
+    ddl_worker: Mutex<()>,
     /// Where new connections get their password when the profile's comes from a command.
     token: Option<Arc<CommandPassword>>,
     /// Dedicated SQL-editor connection; `None` once closed.
@@ -106,6 +109,7 @@ impl MySession {
                 generation: 0,
             }),
             renewing: Mutex::new(()),
+            ddl_worker: Mutex::new(()),
             token: CommandPassword::for_profile(target.profile, target.password),
             editor_conn_id: opened.editor.id(),
             editor: Mutex::new(Some(opened.editor)),
@@ -249,6 +253,113 @@ pub async fn connect(target: ConnectTarget<'_>) -> Result<Arc<dyn DbSession>, Ap
 async fn settle(cancel: &CancelSlot) {
     if !settle_cancels(cancel, CANCEL_SETTLE_LIMIT).await {
         log::warn!("mysql: a KILL request did not finish in time");
+    }
+}
+
+async fn execute_on(
+    trace: &SqlTrace,
+    conn: &mut Conn,
+    sql: &str,
+    params: &[Value],
+) -> Result<ExecOutcome, AppError> {
+    trace
+        .run_async(
+            classify_statement(sql, Dialect::Mysql),
+            trace_sql(Dialect::Mysql, sql, params),
+            TraceCounts::of_exec,
+            exec::run_execute(conn, sql, params),
+        )
+        .await
+}
+
+async fn transaction_on(
+    trace: &SqlTrace,
+    conn: &mut Conn,
+    statements: Vec<TxStatement>,
+) -> Result<Vec<ExecOutcome>, AppError> {
+    let mut tx = conn.start_transaction(TxOpts::default()).await?;
+    let mut out = Vec::with_capacity(statements.len());
+    for (index, st) in statements.iter().enumerate() {
+        match trace
+            .run_async(
+                classify_statement(&st.sql, Dialect::Mysql),
+                trace_sql(Dialect::Mysql, &st.sql, &st.params),
+                TraceCounts::of_exec,
+                exec::run_execute(&mut tx, &st.sql, &st.params),
+            )
+            .await
+            .and_then(|o| {
+                check_affected(st, &o, index)?;
+                Ok(o)
+            }) {
+            Ok(outcome) => out.push(outcome),
+            Err(e) => {
+                // Dropping the transaction would also roll back; do it explicitly so the
+                // pooled connection is clean when it is returned.
+                let _ = tx.rollback().await;
+                return Err(e.with_statement_index(index));
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(out)
+}
+
+async fn worker_literal_mode(
+    trace: &SqlTrace,
+    conn: &mut Conn,
+) -> Result<MysqlLiteralMode, AppError> {
+    let sql = MysqlLiteralMode::QUERY;
+    let value = trace
+        .run_async(
+            classify_statement(sql, Dialect::Mysql),
+            trace_sql(Dialect::Mysql, sql, &[]),
+            |value: &Option<String>| TraceCounts::rows(value.iter().len()),
+            async {
+                conn.query_first::<String, _>(sql)
+                    .await
+                    .map_err(AppError::from)
+            },
+        )
+        .await?
+        .ok_or_else(|| AppError::internal("MySQL returned no session sql_mode for DDL"))?;
+    Ok(MysqlLiteralMode::from_sql_mode(&value))
+}
+
+struct LeasedDdlWorker<'a> {
+    conn: Mutex<Conn>,
+    mode: MysqlLiteralMode,
+    trace: &'a SqlTrace,
+    _lease: MutexGuard<'a, ()>,
+}
+
+#[async_trait]
+impl MysqlDdlWorker for LeasedDdlWorker<'_> {
+    fn literal_mode(&self) -> MysqlLiteralMode {
+        self.mode
+    }
+
+    async fn table_meta(&self, table: &TableRef) -> Result<TableMeta, AppError> {
+        let mut conn = self.conn.lock().await;
+        introspect::table_meta(&mut introspect::Traced::new(&mut conn, self.trace), table).await
+    }
+
+    async fn transaction(
+        &self,
+        statements: Vec<TxStatement>,
+    ) -> Result<Vec<ExecOutcome>, AppError> {
+        let mut conn = self.conn.lock().await;
+        // A preceding raw statement in a sequential plan can change this worker's mode.
+        if worker_literal_mode(self.trace, &mut conn).await? != self.mode {
+            return Err(AppError::ObjectPlanChanged);
+        }
+        transaction_on(self.trace, &mut conn, statements).await
+    }
+
+    async fn execute(&self, sql: &str, params: &[Value]) -> Result<ExecOutcome, AppError> {
+        let mut conn = self.conn.lock().await;
+        // Cleanup, including rollback, must still reach the worker if its mode changed.
+        execute_on(self.trace, &mut conn, sql, params).await
     }
 }
 
@@ -401,14 +512,7 @@ impl DbSession for MySession {
 
     async fn execute(&self, sql: &str, params: &[Value]) -> Result<ExecOutcome, AppError> {
         let mut conn = self.conn().await?;
-        self.trace
-            .run_async(
-                classify_statement(sql, Dialect::Mysql),
-                trace_sql(Dialect::Mysql, sql, params),
-                TraceCounts::of_exec,
-                exec::run_execute(&mut conn, sql, params),
-            )
-            .await
+        execute_on(&self.trace, &mut conn, sql, params).await
     }
 
     async fn execute_cancellable(
@@ -443,33 +547,37 @@ impl DbSession for MySession {
         statements: Vec<TxStatement>,
     ) -> Result<Vec<ExecOutcome>, AppError> {
         let mut conn = self.conn().await?;
-        let mut tx = conn.start_transaction(TxOpts::default()).await?;
-        let mut out = Vec::with_capacity(statements.len());
-        for (index, st) in statements.iter().enumerate() {
-            match self
-                .trace
-                .run_async(
-                    classify_statement(&st.sql, Dialect::Mysql),
-                    trace_sql(Dialect::Mysql, &st.sql, &st.params),
-                    TraceCounts::of_exec,
-                    exec::run_execute(&mut tx, &st.sql, &st.params),
-                )
-                .await
-                .and_then(|o| {
-                    check_affected(st, &o, index)?;
-                    Ok(o)
-                }) {
-                Ok(outcome) => out.push(outcome),
-                Err(e) => {
-                    // Dropping the transaction would also roll back; do it explicitly so the
-                    // pooled connection is clean when it is returned.
-                    let _ = tx.rollback().await;
-                    return Err(e.with_statement_index(index));
-                }
-            }
-        }
-        tx.commit().await?;
-        Ok(out)
+        transaction_on(&self.trace, &mut conn, statements).await
+    }
+
+    async fn import_transaction(
+        &self,
+        table: &TableRef,
+        statements: Vec<TxStatement>,
+    ) -> Result<Option<TableRef>, AppError> {
+        let mut conn = self.conn().await?;
+        transaction_on(&self.trace, &mut conn, statements).await?;
+        // Startup SQL can create a temporary shadow on a worker. Inspect the same worker that
+        // wrote the batch, and keep the committed result even if its lookup fails.
+        Ok(introspect::import_catalog_table(
+            &mut introspect::Traced::new(&mut conn, &self.trace),
+            table,
+        )
+        .await
+        .ok()
+        .flatten())
+    }
+
+    async fn mysql_ddl_worker(&self) -> Result<Box<dyn MysqlDdlWorker + '_>, AppError> {
+        let lease = self.ddl_worker.lock().await;
+        let mut conn = self.conn().await?;
+        let mode = worker_literal_mode(&self.trace, &mut conn).await?;
+        Ok(Box::new(LeasedDdlWorker {
+            conn: Mutex::new(conn),
+            mode,
+            trace: &self.trace,
+            _lease: lease,
+        }))
     }
 
     async fn run_statement(
@@ -660,6 +768,108 @@ mod tests {
             host_override: None,
         };
         Some(MySession::open(&target).await.expect("connect"))
+    }
+
+    #[tokio::test]
+    async fn ddl_worker_keeps_its_connection_and_rejects_a_mode_changed_between_batches() {
+        let Some(session) = open().await else {
+            return;
+        };
+        let worker = session.mysql_ddl_worker().await.unwrap();
+        let statement = |sql: &str| TxStatement::new(sql, Vec::new());
+        let identity = "SELECT CAST(CONNECTION_ID() AS SIGNED)";
+        let before = worker
+            .transaction(vec![
+                statement("SET @tabler_ddl_mode_probe = NULL"),
+                statement(identity),
+            ])
+            .await
+            .unwrap();
+        let (change_mode, restore_mode) = match worker.literal_mode() {
+            MysqlLiteralMode::BackslashEscapes => (
+                "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'",
+                "SET SESSION sql_mode = ''",
+            ),
+            MysqlLiteralMode::NoBackslashEscapes => (
+                "SET SESSION sql_mode = ''",
+                "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'",
+            ),
+        };
+        worker
+            .transaction(vec![statement(change_mode)])
+            .await
+            .unwrap();
+        assert!(matches!(
+            worker
+                .transaction(vec![statement("SET @tabler_ddl_mode_probe = 1")])
+                .await,
+            Err(AppError::ObjectPlanChanged)
+        ));
+
+        worker.execute(restore_mode, &[]).await.unwrap();
+        let after = worker
+            .transaction(vec![
+                statement(identity),
+                statement("SELECT @tabler_ddl_mode_probe"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            before[1].rows.as_ref().unwrap().rows,
+            after[0].rows.as_ref().unwrap().rows
+        );
+        assert_eq!(
+            after[1].rows.as_ref().unwrap().rows,
+            vec![vec![Value::Null]]
+        );
+        drop(worker);
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn ddl_worker_reads_table_metadata_on_its_own_session() {
+        let Some(session) = open().await else {
+            return;
+        };
+        let worker = session.mysql_ddl_worker().await.unwrap();
+        let name = format!("tabler_ddl_meta_{}", uuid::Uuid::new_v4().simple());
+        let table = TableRef::new(None, &name);
+        let quoted_table = Dialect::Mysql.quote_ident(&name);
+        worker
+            .execute(&format!("CREATE TABLE {quoted_table} (id INT)"), &[])
+            .await
+            .unwrap();
+
+        let definitions = async {
+            worker
+                .execute("SET SESSION sql_quote_show_create = 0", &[])
+                .await?;
+            let unquoted = worker.table_meta(&table).await?.ddl;
+            worker
+                .execute("SET SESSION sql_quote_show_create = 1", &[])
+                .await?;
+            let quoted = worker.table_meta(&table).await?.ddl;
+            Ok::<_, AppError>((unquoted, quoted))
+        }
+        .await;
+        let cleanup = worker
+            .execute(&format!("DROP TABLE {quoted_table}"), &[])
+            .await;
+        drop(worker);
+        session.close().await;
+        cleanup.unwrap();
+
+        let (unquoted, quoted) = definitions.unwrap();
+        assert!(
+            unquoted
+                .unwrap()
+                .starts_with(&format!("CREATE TABLE {name} ("))
+        );
+        let quoted = quoted.unwrap();
+        assert!(
+            quoted.starts_with(&format!("CREATE TABLE {quoted_table} ("))
+                || quoted.starts_with(&format!("CREATE TABLE \"{name}\" ("))
+        );
     }
 
     /// Regression: the password of a "Command Line (IAM authentication)" profile was frozen into

@@ -31,6 +31,7 @@ use crate::sqlgen::transfer::{
     table_structure, time_zone_footer, time_zone_header,
 };
 use crate::sqlgen::{BuiltSql, Dialect};
+use crate::types::export::TableScriptFlags;
 use crate::types::schema::{TableMeta, TableRef};
 use crate::types::value::Value;
 
@@ -51,6 +52,20 @@ pub fn same_table(a: &TableRef, b: &TableRef) -> bool {
 pub struct ScriptTable<'a> {
     pub meta: &'a TableMeta,
     pub context: PgTableContext,
+    /// What this table contributes; `None` = the script's own choices.
+    pub flags: Option<TableScriptFlags>,
+}
+
+impl ScriptTable<'_> {
+    pub fn drops(&self, script: SqlScript) -> bool {
+        self.flags.map_or(script.drop_table, |f| f.drop_table)
+    }
+    pub fn creates(&self, script: SqlScript) -> bool {
+        self.flags.map_or(script.structure, |f| f.structure)
+    }
+    pub fn has_rows(&self, script: SqlScript) -> bool {
+        self.flags.map_or(script.content, |f| f.content)
+    }
 }
 
 /// The parts of a script around its rows.
@@ -135,20 +150,27 @@ pub fn script_layout(
         .filter(|&i| !is_view(tables[i].meta.kind))
         .collect();
     let mut drops = String::new();
-    if script.drop_table {
-        for &i in structured.iter().rev() {
+    {
+        for &i in structured
+            .iter()
+            .rev()
+            .filter(|&&i| tables[i].drops(script))
+        {
             drops.push_str(&drop_table_if_exists(dialect, &tables[i].meta.table));
             drops.push('\n');
         }
     }
     let mut creates = Vec::new();
     let (mut resets, mut foreign_keys, mut triggers) = (Vec::new(), Vec::new(), Vec::new());
-    if script.structure {
+    if tables.iter().any(|t| t.creates(script)) {
         let mut created_sequences: Vec<String> = Vec::new();
         // per shared sequence: whether one of its tables resets it (it owns it)
         let mut shared_reset = vec![false; sequences.len()];
         for &i in &structured {
             let t = &tables[i];
+            if !t.creates(script) {
+                continue;
+            }
             if dialect == Dialect::Postgres {
                 let mut parts = table_parts(dialect, t.meta, &t.context);
                 parts.sequences.retain(|s| !created_sequences.contains(s));
@@ -168,7 +190,7 @@ pub fn script_layout(
                         .create_sections(&partition_of, &partition_indexes)
                         .join("\n\n"),
                 );
-                if script.content {
+                if t.has_rows(script) {
                     for (reset, column) in
                         parts.sequence_resets.into_iter().zip(&parts.reset_columns)
                     {
@@ -204,7 +226,13 @@ pub fn script_layout(
 
     let mut opening = String::new();
     // Without rows there are no timestamps: a structure-only script sets no time zone.
-    let header = match (with_header, script.content) {
+    // A script of rows alone (no tables listed) follows the script's own choice.
+    let any_rows = if tables.is_empty() {
+        script.content
+    } else {
+        tables.iter().any(|t| t.has_rows(script))
+    };
+    let header = match (with_header, any_rows) {
         (true, true) => script_header(dialect, zone),
         (true, false) => foreign_key_header(dialect),
         (false, true) => time_zone_header(dialect, zone),
@@ -232,7 +260,7 @@ pub fn script_layout(
         rows,
         opening,
         closing,
-        footer: match (with_header, script.content) {
+        footer: match (with_header, any_rows) {
             (true, true) => script_footer(dialect),
             (true, false) => foreign_key_footer(dialect),
             (false, true) => time_zone_footer(dialect),

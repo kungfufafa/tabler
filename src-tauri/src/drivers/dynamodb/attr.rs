@@ -30,6 +30,8 @@ pub const TY_MISSING: &str = "missing";
 pub const TY_PREVIEW: &str = "jsonPreview";
 /// `Other` type the shared cell editor gives text typed into a cell of an `other` column.
 pub const TY_TEXT: &str = "other";
+/// `Other` type for one explicit AttributeValue from the DynamoDB JSON editor.
+pub const TY_EXPLICIT_ATTRIBUTE: &str = "dynamodbAttribute";
 /// Maps and lists longer than this as JSON text are cut in grid cells; `fetch_cell` loads them.
 pub const JSON_CELL_CAP: usize = 64 * 1024;
 /// DynamoDB nests at most 32 levels; deeper replies are refused, not recursed into.
@@ -749,6 +751,11 @@ fn content(j: &Json) -> Result<Attr, AppError> {
 
 /// A set, refusing what DynamoDB refuses: no members, or a member twice.
 fn check_set<T: Eq + std::hash::Hash>(items: Vec<T>, ty: AttrType) -> Result<Vec<T>, AppError> {
+    validate_set(&items, ty)?;
+    Ok(items)
+}
+
+fn validate_set<T: Eq + std::hash::Hash>(items: &[T], ty: AttrType) -> Result<(), AppError> {
     if items.is_empty() {
         return Err(invalid(format!(
             "a DynamoDB set ({}) cannot be empty: set the attribute to NULL or remove it",
@@ -763,7 +770,18 @@ fn check_set<T: Eq + std::hash::Hash>(items: Vec<T>, ty: AttrType) -> Result<Vec
             ty.as_str()
         )));
     }
-    Ok(items)
+    Ok(())
+}
+
+/// Validates the sets of an explicit AttributeValue, including those in maps and lists.
+fn validate_explicit_sets(value: &Attr) -> Result<(), AppError> {
+    match value {
+        Attr::M(items) => items.values().try_for_each(validate_explicit_sets),
+        Attr::L(items) => items.iter().try_for_each(validate_explicit_sets),
+        Attr::Ss(items) | Attr::Ns(items) => validate_set(items, value.ty()),
+        Attr::Bs(items) => validate_set(items, value.ty()),
+        _ => Ok(()),
+    }
 }
 
 fn make_set(ty: AttrType, members: Vec<Attr>) -> Result<Attr, AppError> {
@@ -908,6 +926,12 @@ pub fn from_value(v: &Value, hint: Option<AttrType>) -> Result<Option<Attr>, App
         Value::Other(o) if o.ty == TY_PREVIEW => Err(invalid(
             "the value was cut for display; load the full value before editing it",
         )),
+        Value::Other(o) if o.ty == TY_EXPLICIT_ATTRIBUTE => {
+            let value = typed(&parse_json(&o.text)?, 0)
+                .ok_or_else(|| invalid("not a valid DynamoDB AttributeValue"))?;
+            validate_explicit_sets(&value)?;
+            Ok(Some(value))
+        }
         Value::Other(o) if o.ty == TY_TEXT => text(&o.text),
         Value::Other(o) => match AttrType::parse(&o.ty) {
             Some(t) => text_as(&o.text, Some(t)).map(Some),
@@ -1163,6 +1187,32 @@ mod tests {
             {
                 assert_eq!(text_as(&t, Some(a.ty())).unwrap(), a, "{t}");
             }
+        }
+    }
+
+    #[test]
+    fn explicit_attribute_values_validate_type_and_members_before_writing() {
+        let explicit = |text: &str| {
+            from_value(
+                &Value::other(TY_EXPLICIT_ATTRIBUTE, text),
+                Some(AttrType::M),
+            )
+        };
+        let raw = serde_json::json!({"L": [{"M": {"zip": {"S": "12"}}}, {"NS": ["1.25", "2"]}]});
+        let value = explicit(&raw.to_string()).unwrap().unwrap();
+        assert_eq!(value.to_json(), raw);
+        for malformed in [
+            r#"{"M":{"bad":{"N":"not a number"}}}"#,
+            r#"{"L":[{"NULL":false}]}"#,
+            r#"{"SS":[]}"#,
+            r#"{"L":[{"NS":["1","1"]}]}"#,
+            r#"{"BS":["not base64"]}"#,
+            r#"{"S":"a","S":"b"}"#,
+        ] {
+            assert!(matches!(
+                explicit(malformed),
+                Err(AppError::InvalidInput(_))
+            ));
         }
     }
 

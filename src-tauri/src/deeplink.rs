@@ -4,13 +4,13 @@
 //! double-clicked in Finder (`.db`, `.sqlite`, `.sqlite3`, `.sql`, `.sql.gz`).
 //!
 //! macOS hands URLs and files over as `RunEvent::Opened` (registered in `Info.plist` and
-//! `bundle.fileAssociations`); command-line arguments are read at start. Requests are queued
-//! here until the renderer takes them (`take_pending_opens`), so what arrives while the app
-//! starts is not lost; `deeplink:open` tells a running renderer to look. The renderer parses and
-//! routes them (`src/features/deeplink`).
+//! `bundle.fileAssociations`); command-line arguments are read at start. On Windows the primary
+//! process also accepts the arguments of a later launch. Requests wait here for the receiving
+//! renderer (`take_pending_opens`); `deeplink:open` tells it to look. The renderer parses and routes
+//! them (`src/features/deeplink`).
 //!
 //! A URL that matches no saved connection opens a temporary one: a profile saved for the
-//! session only and listed under [`TEMPORARY_KEY`], so it is deleted when its connection closes,
+//! session only and marked temporary, so it is deleted when its last connection closes,
 //! or at the next start if the app quit first, unless the user saves it.
 
 use std::fs::{File, OpenOptions, TryLockError};
@@ -24,11 +24,13 @@ use uuid::Uuid;
 
 use crate::appdb::AppDb;
 use crate::error::AppError;
+use crate::state::AppState;
+use crate::types::driver::Location;
+use crate::types::profile::ConnectionProfile;
+use crate::windows::WindowRegistry;
 
 /// Tells the renderer that requests are waiting (`take_pending_opens`).
 pub const EVENT_OPEN: &str = "deeplink:open";
-/// App settings key listing the temporary profiles (URL opens not saved by the user).
-pub const TEMPORARY_KEY: &str = "deeplink.temporaryProfiles";
 
 /// The URL schemes Tabler opens (also in `Info.plist`).
 pub const URL_SCHEMES: [&str; 10] = [
@@ -135,8 +137,54 @@ pub fn from_args<I: IntoIterator<Item = String>>(args: I, cwd: &Path) -> Vec<Ope
     out
 }
 
-fn pending() -> &'static Mutex<Vec<OpenRequest>> {
-    static PENDING: Mutex<Vec<OpenRequest>> = Mutex::new(Vec::new());
+fn from_launch_args<I: IntoIterator<Item = String>>(args: I, cwd: &Path) -> Vec<OpenRequest> {
+    from_args(args.into_iter().skip(1), cwd)
+}
+
+struct PendingOpen {
+    owner: Option<String>,
+    request: OpenRequest,
+}
+
+#[derive(Default)]
+struct PendingOpens {
+    entries: Vec<PendingOpen>,
+}
+
+impl PendingOpens {
+    fn enqueue(&mut self, owner: Option<&str>, requests: Vec<OpenRequest>) {
+        self.entries
+            .extend(requests.into_iter().map(|request| PendingOpen {
+                owner: owner.map(str::to_owned),
+                request,
+            }));
+    }
+
+    fn take(&mut self, window: &str) -> Vec<OpenRequest> {
+        self.entries
+            .extract_if(.., |entry| {
+                entry.owner.as_deref().is_none_or(|owner| owner == window)
+            })
+            .map(|entry| entry.request)
+            .collect()
+    }
+
+    fn reroute(&mut self, closed: &str, target: Option<&str>) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.owner.as_deref() == Some(closed) {
+                entry.owner = target.map(str::to_owned);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn pending() -> &'static Mutex<PendingOpens> {
+    static PENDING: Mutex<PendingOpens> = Mutex::new(PendingOpens {
+        entries: Vec::new(),
+    });
     &PENDING
 }
 
@@ -145,7 +193,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Queues requests; true when there was something to queue.
-pub fn enqueue(requests: Vec<OpenRequest>) -> bool {
+fn enqueue(owner: Option<&str>, requests: Vec<OpenRequest>) -> bool {
     if requests.is_empty() {
         return false;
     }
@@ -155,13 +203,117 @@ pub fn enqueue(requests: Vec<OpenRequest>) -> bool {
             OpenRequest::File { path } => log::info!("open request: {path}"),
         }
     }
-    lock(pending()).extend(requests);
+    lock(pending()).enqueue(owner, requests);
     true
 }
 
-/// Takes the queued requests (oldest first).
-pub fn take() -> Vec<OpenRequest> {
-    std::mem::take(&mut *lock(pending()))
+/// Queues requests for a window before telling its renderer to look.
+pub(crate) fn enqueue_for_window<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    owner: Option<&str>,
+    requests: Vec<OpenRequest>,
+) {
+    if enqueue(owner, requests) {
+        crate::windows::emit_to_window(app, owner, EVENT_OPEN, ());
+    }
+}
+
+/// Takes this window's and unassigned requests in their original order.
+pub(crate) fn take(window: &str) -> Vec<OpenRequest> {
+    lock(pending()).take(window)
+}
+
+/// Resolves a local SQLite file to a profile without changing the path SQLite opens.
+/// Its journal and WAL use pathnames, so a hard link is not the same target.
+pub(crate) fn match_sqlite_file_profile<'a>(
+    path: &str,
+    profiles: &'a [ConnectionProfile],
+    temporary: &[Uuid],
+) -> io::Result<Option<&'a ConnectionProfile>> {
+    let path = path.trim();
+    let mut candidates: Vec<_> = profiles
+        .iter()
+        .filter(|profile| {
+            let driver = profile.driver.descriptor();
+            driver.location == Location::File
+                && driver.file_extensions.contains(&"sqlite")
+                && profile.ssh.is_none()
+        })
+        .filter_map(|profile| Some((profile, profile.sqlite_path.as_deref()?.trim())))
+        .filter(|(_, candidate)| !candidate.is_empty())
+        .collect();
+    candidates
+        .sort_by_key(|(profile, candidate)| (temporary.contains(&profile.id), *candidate != path));
+    let Some(&(preferred, preferred_path)) = candidates.first() else {
+        return Ok(None);
+    };
+    if preferred_path == path {
+        return Ok(Some(preferred));
+    }
+    let canonical = canonical_local_sqlite_file(Path::new(path))?;
+    Ok(candidates.into_iter().find_map(|(profile, candidate)| {
+        let matches = candidate == path
+            || canonical.as_ref().is_some_and(|canonical| {
+                canonical_local_sqlite_file(Path::new(candidate))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|resolved| resolved == *canonical)
+            });
+        matches.then_some(profile)
+    }))
+}
+
+fn canonical_local_sqlite_file(path: &Path) -> io::Result<Option<PathBuf>> {
+    if !local_sqlite_path(path) {
+        return Ok(None);
+    }
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(
+        (local_sqlite_path(&resolved) && std::fs::metadata(&resolved)?.is_file())
+            .then_some(resolved),
+    )
+}
+
+#[cfg(windows)]
+fn local_sqlite_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+
+    let Some(Component::Prefix(prefix)) = path.components().next().filter(|_| path.is_absolute())
+    else {
+        return false;
+    };
+    let drive = match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+        _ => return false,
+    };
+    let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+    // SAFETY: The drive root is a live, NUL-terminated UTF-16 string.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    // Removable, fixed, optical and RAM disks. Mapped drives can be remote too.
+    matches!(kind, 2 | 3 | 5 | 6)
+}
+
+#[cfg(not(windows))]
+fn local_sqlite_path(path: &Path) -> bool {
+    path.is_absolute()
+}
+
+/// Hands a closed window's untaken requests to another workspace or the next window to mount.
+pub(crate) fn reroute_pending_opens<R: tauri::Runtime>(app: &tauri::AppHandle<R>, closed: &str) {
+    let target = crate::windows::open_request_target(app, Some(closed));
+    let rerouted = lock(pending()).reroute(closed, target.as_deref());
+    if rerouted && let Some(target) = target.as_deref() {
+        crate::windows::emit_to_window(app, Some(target), EVENT_OPEN, ());
+    }
 }
 
 /// A URL for the log: only what cannot hold a secret, `scheme://host[:port]/...` of its first
@@ -207,9 +359,22 @@ fn plain_host(host: &str) -> bool {
 
 /// `RunEvent::Opened` (macOS): queues what Tabler opens and tells the renderer.
 pub fn on_opened(app: &tauri::AppHandle, urls: &[tauri::Url]) {
-    let requests: Vec<OpenRequest> = urls.iter().filter_map(|u| classify(u.as_str())).collect();
-    if enqueue(requests) {
-        crate::windows::emit_to_target(app, EVENT_OPEN, ());
+    let requests = urls
+        .iter()
+        .filter_map(|url| classify(url.as_str()))
+        .collect();
+    let target = crate::windows::open_request_target(app, None);
+    enqueue_for_window(app, target.as_deref(), requests);
+}
+
+/// Windows forwards files and URLs from a later launch to the original process.
+#[cfg(windows)]
+pub fn on_second_launch(app: &tauri::AppHandle, args: Vec<String>, cwd: String) {
+    let requests = from_launch_args(args, Path::new(&cwd));
+    let target = crate::windows::open_request_target(app, None);
+    enqueue_for_window(app, target.as_deref(), requests);
+    if let Some(target) = target {
+        crate::windows::raise_open_request_target(app, &target);
     }
 }
 
@@ -260,7 +425,7 @@ fn claim_instance() -> bool {
 /// running (see [`claim_instance`]).
 pub fn startup(app: &tauri::AppHandle) {
     let cwd = std::env::current_dir().unwrap_or_default();
-    enqueue(from_args(std::env::args().skip(1), &cwd));
+    enqueue(None, from_launch_args(std::env::args(), &cwd));
     if !claim_instance() {
         return;
     }
@@ -269,80 +434,73 @@ pub fn startup(app: &tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         use tauri::Manager;
         if let Some(state) = app.try_state::<crate::state::AppState>() {
-            purge_temporary(&state).await;
+            let registry = app.state::<WindowRegistry>();
+            purge_temporary(&state, &registry).await;
         }
     });
 }
 
 // ----- temporary profiles -----------------------------------------------------------------------
 
-/// A temporary profile as marked: its `updated_at` then. Saving it in the connection form (or any
-/// other change the user makes) moves `updated_at`, and the profile is kept from then on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Marked {
-    id: Uuid,
-    updated_at: String,
-}
-
-fn marked(appdb: &AppDb) -> Vec<Marked> {
-    appdb
-        .get_setting(TEMPORARY_KEY)
-        .ok()
-        .flatten()
-        .and_then(|v| serde_json::from_value::<Vec<Marked>>(v).ok())
-        .unwrap_or_default()
-}
-
-fn store_marked(appdb: &AppDb, list: &[Marked]) -> Result<(), AppError> {
-    appdb.set_setting(TEMPORARY_KEY, &serde_json::to_value(list)?)
-}
-
 /// The profiles opened from a URL and not saved by the user. Profiles that were changed since
 /// (saved in the connection form) or deleted are dropped from the list.
 pub fn temporary_profiles(appdb: &AppDb) -> Vec<Uuid> {
-    let list = marked(appdb);
-    let (keep, gone): (Vec<Marked>, Vec<Marked>) = list.into_iter().partition(
-        |m| matches!(appdb.get_profile(m.id), Ok(Some(p)) if p.updated_at == m.updated_at),
-    );
-    if !gone.is_empty() {
-        let _ = store_marked(appdb, &keep);
-    }
-    keep.into_iter().map(|m| m.id).collect()
+    appdb.temporary_profile_ids().unwrap_or_default()
 }
 
 /// Adds (`temporary`) or removes a profile from the temporary list.
 pub fn mark_temporary(appdb: &AppDb, id: Uuid, temporary: bool) -> Result<(), AppError> {
-    let mut list = marked(appdb);
-    list.retain(|m| m.id != id);
-    if temporary {
-        let profile = appdb
-            .get_profile(id)?
-            .ok_or_else(|| AppError::NotFound(format!("profile {id}")))?;
-        list.push(Marked {
-            id,
-            updated_at: profile.updated_at,
-        });
-    }
-    store_marked(appdb, &list)
+    appdb.mark_temporary_profile(id, temporary)
 }
 
 /// Deletes the temporary profiles left by an earlier run (the app quit while they were open).
-pub async fn purge_temporary(state: &crate::state::AppState) {
-    let ids = temporary_profiles(&state.appdb);
-    if ids.is_empty() {
-        return;
-    }
-    for id in &ids {
-        if let Err(e) = state.appdb.delete_profile(*id) {
-            log::warn!("could not delete the temporary connection {id}: {e}");
+pub async fn purge_temporary(state: &AppState, registry: &WindowRegistry) {
+    let revisions = match state.appdb.temporary_profile_revisions() {
+        Ok(revisions) => revisions,
+        Err(e) => {
+            log::warn!("could not read temporary connections from the last run: {e}");
+            return;
         }
-        let _ = state.secrets.delete_all(*id).await;
+    };
+    let mut removed = 0;
+    for (id, revision) in revisions {
+        match retire_temporary(state, id, Some(&revision), Some(registry)).await {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(e) => log::warn!("could not delete the temporary connection {id}: {e}"),
+        }
     }
-    let _ = store_marked(&state.appdb, &[]);
-    log::info!(
-        "removed {} temporary connection(s) of the last run",
-        ids.len()
-    );
+    if removed > 0 {
+        log::info!("removed {removed} temporary connection(s) of the last run");
+    }
+}
+
+/// Removes a temporary profile only after its final workspace or pending handoff goes away.
+pub(crate) async fn retire_temporary(
+    state: &AppState,
+    id: Uuid,
+    expected: Option<&str>,
+    registry: Option<&WindowRegistry>,
+) -> Result<bool, AppError> {
+    let _lifetime = state.profile_lifetime(id).write_owned().await;
+    if registry.is_some_and(|registry| registry.has_pending_profile_handoff(id))
+        || state
+            .connections
+            .read()
+            .await
+            .values()
+            .any(|connection| connection.profile.id == id)
+    {
+        return Ok(false);
+    }
+    let Some(profile) = state.appdb.retire_temporary_profile(id, expected)? else {
+        return Ok(false);
+    };
+    let key_path = profile.ssh.as_ref().and_then(|ssh| ssh.key_path.as_deref());
+    if let Err(e) = crate::commands::profiles::cleanup_deleted_profile(state, id, key_path).await {
+        log::warn!("could not clean up credentials for temporary connection {id}: {e}");
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -425,6 +583,46 @@ mod tests {
     }
 
     #[test]
+    fn parses_forwarded_files_relative_to_the_sender_and_keeps_argument_order() {
+        let cwd = tempfile::tempdir().unwrap();
+        for name in ["program.sql", "first file.sql", "second file.sqlite"] {
+            std::fs::write(cwd.path().join(name), b"").unwrap();
+        }
+        let link = "tabler://connection/00000000-0000-0000-0000-000000000001";
+        let args = ["program.sql", "first file.sql", link, "second file.sqlite"].map(String::from);
+        assert_eq!(
+            from_launch_args(args, cwd.path()),
+            vec![
+                OpenRequest::File {
+                    path: cwd
+                        .path()
+                        .join("first file.sql")
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+                OpenRequest::Url { url: link.into() },
+                OpenRequest::File {
+                    path: cwd
+                        .path()
+                        .join("second file.sqlite")
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_windows_installer_registers_tabler_urls() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.windows.conf.json")).unwrap();
+        let schemes = config["plugins"]["deep-link"]["desktop"]["schemes"]
+            .as_array()
+            .expect("Windows desktop deep link schemes");
+        assert!(schemes.contains(&serde_json::json!("tabler")));
+    }
+
+    #[test]
     fn supported_files() {
         for name in ["a.db", "A.SQLITE", "x.sqlite3", "q.sql", "dump.SQL.gz"] {
             assert!(is_supported_file(Path::new(name)), "{name}");
@@ -435,19 +633,45 @@ mod tests {
     }
 
     #[test]
-    fn queue_and_redaction() {
-        take();
-        assert!(!enqueue(Vec::new()));
-        assert!(enqueue(vec![OpenRequest::File {
-            path: "/a.db".into()
-        }]));
+    fn a_window_only_takes_its_own_requests_and_unassigned_startup_requests() {
+        let mut queue = PendingOpens::default();
+        let file = |path: &str| OpenRequest::File { path: path.into() };
+        queue.enqueue(Some("workspace"), vec![file("first.sql")]);
+        queue.enqueue(None, vec![file("startup.sql")]);
+        queue.enqueue(Some("another"), vec![file("other.sql")]);
+        queue.enqueue(Some("workspace"), vec![file("second.sql")]);
+
+        assert_eq!(queue.take("new-window"), vec![file("startup.sql")]);
+        assert!(queue.take("new-window").is_empty());
         assert_eq!(
-            take(),
-            vec![OpenRequest::File {
-                path: "/a.db".into()
-            }]
+            queue.take("workspace"),
+            vec![file("first.sql"), file("second.sql")]
         );
-        assert!(take().is_empty());
+        assert!(queue.take("workspace").is_empty());
+        assert_eq!(queue.take("another"), vec![file("other.sql")]);
+    }
+
+    #[test]
+    fn retargets_a_closed_windows_requests_without_reordering_or_losing_them() {
+        let mut queue = PendingOpens::default();
+        let file = |path: &str| OpenRequest::File { path: path.into() };
+        queue.enqueue(Some("closing"), vec![file("first.sql")]);
+        queue.enqueue(Some("surviving"), vec![file("second.sql")]);
+        queue.enqueue(Some("closing"), vec![file("third.sql")]);
+        queue.enqueue(Some("unrelated"), vec![file("unrelated.sql")]);
+
+        assert!(queue.reroute("closing", Some("surviving")));
+        assert!(!queue.reroute("closing", None));
+        assert!(queue.take("closing").is_empty());
+        assert_eq!(
+            queue.take("surviving"),
+            vec![file("first.sql"), file("second.sql"), file("third.sql")]
+        );
+        assert_eq!(queue.take("unrelated"), vec![file("unrelated.sql")]);
+
+        queue.enqueue(Some("last"), vec![file("waiting.sql")]);
+        assert!(queue.reroute("last", None));
+        assert_eq!(queue.take("next-window"), vec![file("waiting.sql")]);
     }
 
     #[test]
@@ -555,6 +779,97 @@ mod tests {
             .collect();
         for ext in FILE_EXTENSIONS {
             assert!(exts.contains(&ext.to_string()), "{ext}");
+        }
+    }
+
+    fn sqlite_profile(path: &Path) -> ConnectionProfile {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(),
+            "name": "SQLite fixture",
+            "driver": "sqlite",
+            "sqlitePath": path.to_str().unwrap(),
+            "options": { "readOnly": true },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn sqlite_handoff_reuses_saved_paths_before_temporary_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Review Fixture.sqlite");
+        let sub = dir.path().join("subdirectory");
+        std::fs::create_dir(&sub).unwrap();
+        let alias = sub.join("..").join("Review Fixture.sqlite");
+        let db = rusqlite::Connection::open(&file).unwrap();
+        db.execute_batch("CREATE TABLE fixture(id INTEGER); INSERT INTO fixture VALUES (21);")
+            .unwrap();
+        drop(db);
+        let saved = sqlite_profile(&file);
+        let temporary = sqlite_profile(&alias);
+        let profiles = [temporary.clone(), saved.clone()];
+        let found = match_sqlite_file_profile(alias.to_str().unwrap(), &profiles, &[temporary.id])
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, saved.id);
+        assert!(found.options.read_only);
+        let strong_match = match_sqlite_file_profile(alias.to_str().unwrap(), &profiles, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(strong_match.id, temporary.id);
+        #[cfg(windows)]
+        {
+            let casing = dir.path().join("REVIEW FIXTURE.SQLITE");
+            if casing.is_file() {
+                assert_eq!(
+                    match_sqlite_file_profile(casing.to_str().unwrap(), &profiles, &[temporary.id])
+                        .unwrap()
+                        .unwrap()
+                        .id,
+                    saved.id
+                );
+            } else {
+                std::fs::write(&casing, b"a different file on a case-sensitive volume").unwrap();
+                assert!(
+                    match_sqlite_file_profile(casing.to_str().unwrap(), &profiles, &[])
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_handoff_keeps_new_paths_and_hard_links_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("original.sqlite");
+        let hard_link = dir.path().join("hard-link.sqlite");
+        let missing = dir.path().join("new.sqlite");
+        std::fs::write(&file, b"fixture").unwrap();
+        std::fs::hard_link(&file, &hard_link).unwrap();
+        let profiles = [sqlite_profile(&file)];
+        for distinct in [hard_link, missing.clone()] {
+            assert!(
+                match_sqlite_file_profile(distinct.to_str().unwrap(), &profiles, &[])
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"fixture");
+
+        for driver in [
+            crate::types::profile::Driver::Duckdb,
+            crate::types::profile::Driver::Libsql,
+        ] {
+            let wrong_driver = ConnectionProfile {
+                driver,
+                ..sqlite_profile(&file)
+            };
+            assert!(
+                match_sqlite_file_profile(file.to_str().unwrap(), &[wrong_driver], &[])
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 

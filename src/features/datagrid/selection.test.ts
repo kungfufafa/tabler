@@ -4,6 +4,7 @@ import {
   isCellSelected,
   isRowSelected,
   mergeSpans,
+  remapSelectionColumns,
   selectedColumns,
   selectedRowCount,
   selectedRows,
@@ -20,6 +21,44 @@ const click = (r: number, c: number, mods: { shift?: boolean; meta?: boolean } =
   ({ type: "click", pos: { r, c }, shift: !!mods.shift, meta: !!mods.meta }) as const;
 const move = (dr: number, dc: number, mods: { shift?: boolean; jump?: boolean } = {}) =>
   ({ type: "move", dr, dc, shift: !!mods.shift, jump: !!mods.jump }) as const;
+
+describe("selection after columns change", () => {
+  const columns = ["id", "name", "email", "note"];
+
+  it("keeps exactly the visible members of a whole-column selection after reorder and hide", () => {
+    const before = run([
+      { type: "selectColumn", c: 1, shift: false, meta: false },
+      { type: "selectColumn", c: 3, shift: true, meta: false },
+    ]);
+    const after = remapSelectionColumns(before, columns, ["note", "id", "name"]);
+    expect(selectedColumns(after)).toEqual([0, 2]);
+    expect(after.focus).toEqual({ r: 0, c: 0 });
+  });
+
+  it("keeps a cell range after hiding one of its columns", () => {
+    const before = run([click(1, 1), { type: "dragTo", pos: { r: 3, c: 3 } }]);
+    const after = remapSelectionColumns(before, columns, ["id", "note", "name"]);
+    expect(selectionRect(after)).toEqual({ r0: 1, r1: 3, c0: 1, c1: 2 });
+    expect(after.focus).toEqual({ r: 3, c: 1 });
+  });
+
+  it("clears a cell rectangle when a new in-between column would add unrelated cells", () => {
+    const before = run([click(1, 1), { type: "dragTo", pos: { r: 3, c: 2 } }]);
+    expect(remapSelectionColumns(before, columns, ["name", "note", "email", "id"])).toBe(
+      EMPTY_SELECTION,
+    );
+  });
+
+  it("extends the last selected row range after its focused field is hidden", () => {
+    const before = run([click(1, 1), click(4, 1, { meta: true }), click(6, 1, { shift: true })]);
+    const after = remapSelectionColumns(before, columns, ["id", "email", "note"]);
+    expect(after.focus).toBeNull();
+
+    const extended = run([move(1, 0, { shift: true })], after);
+    expect(selectedRows(extended)).toEqual([1, 4, 5, 6, 7]);
+    expect(extended.focus).toEqual({ r: 7, c: 0 });
+  });
+});
 
 describe("selectionReducer (rows, TablePlus)", () => {
   it("a click selects the row and focuses the clicked cell", () => {

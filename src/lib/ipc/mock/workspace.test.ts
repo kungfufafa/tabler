@@ -5,9 +5,12 @@ import {
   type ServerExpr,
   type TableRef,
   type WorkspaceGroup,
+  type WorkspaceResult,
 } from "@/lib/ipc";
+import type { InvokeArgs } from "../transport";
 import { resetMockDdl } from "./ddl";
 import { resetMockObjects } from "./objects";
+import { mockInvoke, observeMock } from "./transport";
 
 const USERS: TableRef = { schema: "public", name: "users" };
 
@@ -21,7 +24,7 @@ afterEach(() => {
 });
 
 /** An update of a timestamp column with the server's NOW() and of the name with a value. */
-const rows = (): WorkspaceGroup => ({
+const rows = (name = "Ada"): WorkspaceGroup => ({
   kind: "rows",
   request: {
     table: USERS,
@@ -31,7 +34,7 @@ const rows = (): WorkspaceGroup => ({
         op: "update",
         rowId: "r1",
         key: { kind: "pk", value: { id: { t: "int", v: 1 } } },
-        changes: { name: { t: "text", v: "Ada" } },
+        changes: { name: { t: "text", v: name } },
         exprs: { last_login: "now" },
       },
     ],
@@ -56,6 +59,59 @@ const object: WorkspaceGroup = {
 };
 
 describe("mock workspace commit", () => {
+  it("sends a fresh request ID for each logical Apply, with or without a reviewed plan", async () => {
+    const connectionId = await connect();
+    const groups: WorkspaceGroup[] = [];
+    const expectedPlan = await ipc.workspace.preview(connectionId, groups);
+    const calls: InvokeArgs[] = [];
+    const stop = observeMock((command, args) => {
+      if (command === "apply_workspace_changes") calls.push(args);
+    });
+    try {
+      await ipc.workspace.apply(connectionId, groups, expectedPlan);
+      await ipc.workspace.apply(connectionId, groups, expectedPlan);
+      await ipc.workspace.apply(connectionId, groups);
+    } finally {
+      stop();
+    }
+
+    const requestId = expect.stringMatching(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(calls).toEqual([
+      { connectionId, groups, requestId, expectedPlan },
+      { connectionId, groups, requestId, expectedPlan },
+      { connectionId, groups, requestId },
+    ]);
+    expect(new Set(calls.map((args) => args.requestId)).size).toBe(3);
+  });
+
+  it("replays the same request without another write and rejects the ID on a changed group", async () => {
+    const connectionId = await connect();
+    const groups = [rows()];
+    const expectedPlan = await ipc.workspace.preview(connectionId, groups);
+    const requestId = crypto.randomUUID();
+    const args = { connectionId, groups, requestId, expectedPlan };
+    const send = () => mockInvoke<WorkspaceResult>("apply_workspace_changes", args);
+    let writes = 0;
+    const stop = observeMock((command) => {
+      if (command === "apply_changes") writes++;
+    });
+    try {
+      const [first, duplicate] = await Promise.all([send(), send()]);
+      expect(first.success).toBe(true);
+      expect(writes).toBe(1);
+      expect(duplicate).toEqual(first);
+      expect(await send()).toEqual(first);
+      await expect(
+        mockInvoke("apply_workspace_changes", { ...args, groups: [rows("Grace")] }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+      expect(writes).toBe(1);
+    } finally {
+      stop();
+    }
+  });
+
   it("previews each group with the SQL of its own command, the server's NOW() unquoted", async () => {
     const c = await connect();
     const plan = await ipc.workspace.preview(c, [rows(), ddl, object]);
@@ -213,6 +269,64 @@ describe("mock workspace commit", () => {
     // The structure change took: the table's comment follows.
     const meta = await ipc.schema.table(c, USERS, true);
     expect(meta.comment).toBe("people");
+  });
+
+  it("requires a fresh approval before any group runs when its plan changed", async () => {
+    const c = await connect();
+    const key = { kind: "pk", value: { id: { t: "int", v: 1 } } } as const;
+    const readName = () => ipc.browse.cell(c, USERS, key, "name");
+    const readComment = async () => (await ipc.schema.table(c, USERS, true)).comment;
+    const nameBefore = await readName();
+    const commentBefore = await readComment();
+    const rowEdit = rows("Unapproved name");
+    const expectedPlan = await ipc.workspace.preview(c, [rowEdit, ddl]);
+    const changed: WorkspaceGroup = {
+      kind: "ddl",
+      table: USERS,
+      ops: [{ op: "setTableComment", table: USERS, comment: "new comment" }],
+    };
+
+    await expect(ipc.workspace.apply(c, [rowEdit, changed], expectedPlan)).rejects.toMatchObject({
+      code: "WORKSPACE_PLAN_CHANGED",
+      message: "The SQL preview changed. Review the new preview and confirm again.",
+    });
+    expect(await readName()).toEqual(nameBefore);
+    expect(await readComment()).toBe(commentBefore);
+
+    const reviewed = await ipc.workspace.preview(c, [changed]);
+    expect(await ipc.workspace.apply(c, [changed], reviewed)).toMatchObject({ success: true });
+    expect(await readComment()).toBe("new comment");
+  });
+
+  it("reports a stale primary key before comparing the approved plan", async () => {
+    const c = await connect();
+    const expectedPlan = await ipc.workspace.preview(c, [rows()]);
+    const stale: WorkspaceGroup = {
+      kind: "rows",
+      request: {
+        table: USERS,
+        returning: false,
+        changes: [
+          {
+            op: "delete",
+            rowId: "r1",
+            key: { kind: "pk", value: { email: { t: "text", v: "ayu0@example.com" } } },
+          },
+        ],
+      },
+    };
+    const error = {
+      code: "INVALID_INPUT",
+      message: "The table's primary key changed. Refresh the data and stage the changes again.",
+    };
+
+    expect(await ipc.workspace.preview(c, [stale])).toMatchObject({ groups: [{ error }] });
+    expect(await ipc.workspace.apply(c, [stale], expectedPlan)).toMatchObject({
+      success: false,
+      failedGroup: 0,
+      error,
+      groups: [{ status: "failed", sql: [], executed: [], error }],
+    });
   });
 
   it("reports the routine a definition creates, for the tab's next save", async () => {

@@ -1,3 +1,4 @@
+import { ES_ARRAY_PROJECTION } from "@/features/drivers/elasticsearch/cellValues";
 import { fromPlain, toText } from "@/features/drivers/elasticsearch/json";
 import type { Value } from "../../../bindings/Value";
 import type { ValueKind } from "../../../bindings/ValueKind";
@@ -5,6 +6,7 @@ import type { ValueKind } from "../../../bindings/ValueKind";
 /** The mock's cells as the backend makes them (`values.rs`, `catalog::kind_of`). */
 
 export const MISSING: Value = { t: "other", v: { ty: "missing", text: "" } };
+export const ARRAY_COLUMN_TYPE = "array";
 
 /** The value kind of a mapping type (`catalog::kind_of`). */
 export function kindOf(type: string): ValueKind {
@@ -51,4 +53,32 @@ export function at(source: Record<string, unknown>, path: string): unknown {
     }
   }
   return undefined;
+}
+
+export function arrayAncestor(source: Record<string, unknown>, path: string): string | undefined {
+  for (let i = path.indexOf("."); i >= 0; i = path.indexOf(".", i + 1)) {
+    const prefix = path.slice(0, i);
+    if (Array.isArray(at(source, prefix))) return prefix;
+  }
+}
+
+function collect(value: unknown, path: string): unknown[] {
+  if (Array.isArray(value)) return value.flatMap((item: unknown) => collect(item, path));
+  if (value === null || typeof value !== "object") return [];
+  const source = value as Record<string, unknown>;
+  const found = Object.hasOwn(source, path) ? [source[path]] : [];
+  for (let i = path.indexOf("."); i >= 0; i = path.indexOf(".", i + 1)) {
+    found.push(...collect(source[path.slice(0, i)], path.slice(i + 1)));
+  }
+  return found;
+}
+
+export function browseCell(source: Record<string, unknown>, path: string, type: string): Value {
+  const value = at(source, path);
+  if (type === ARRAY_COLUMN_TYPE) return Array.isArray(value) ? cellOf(value, type) : MISSING;
+  if (arrayAncestor(source, path) !== undefined) {
+    const text = toText(fromPlain(collect(source, path)));
+    return { t: "other", v: { ty: ES_ARRAY_PROJECTION, text } };
+  }
+  return cellOf(value, type);
 }

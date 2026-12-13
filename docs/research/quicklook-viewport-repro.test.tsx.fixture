@@ -1,0 +1,24 @@
+import { act, render } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { QuickLook } from "./QuickLook";
+
+it("observes detached placement through resize and reopening", () => {
+  const originalWidth = window.innerWidth;
+  const setWidth = (width: number) => Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+  const column = { id: "id", name: "id", kind: "int" as const, dataType: "integer", nullable: false, isPk: true, hasDefault: false, isAutoInc: false, editable: false, align: "right" as const };
+  const makePanel = () => <QuickLook column={column} value={{ t: "int", v: 1 }} onClose={vi.fn()} detached />;
+  try {
+    setWidth(1280);
+    const view = render(makePanel());
+    const panel = () => document.querySelector<HTMLElement>('[data-quick-look="detached"]')!;
+    expect(panel().style.left).toBe("796px");
+    act(() => { setWidth(620); window.dispatchEvent(new Event("resize")); });
+    expect(panel().style.left).toBe("796px");
+    expect(parseInt(panel().style.left, 10)).toBeGreaterThan(window.innerWidth);
+    view.unmount();
+    const reopened = render(makePanel());
+    expect(panel().style.left).toBe("796px");
+    expect(parseInt(panel().style.left, 10)).toBeGreaterThan(window.innerWidth);
+    reopened.unmount();
+  } finally { setWidth(originalWidth); }
+});

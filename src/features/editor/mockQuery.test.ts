@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type QueryEvent } from "@/lib/ipc";
 import { resetMockQueryState } from "@/lib/ipc/mock/query";
 
@@ -21,6 +21,37 @@ async function run(sql: string, options = {}) {
   );
   return { events, results };
 }
+
+it.each(["Run", "Explain Analyze"] as const)(
+  "refuses %s on a different database with the same connection ID",
+  async (command) => {
+    const opening = await ipc.connections.connect("p-local-pg");
+    const id = opening.connectionId;
+    const events: QueryEvent[] = [];
+    const submit = (database: string | null) => {
+      const queryId = crypto.randomUUID();
+      const expected = { database };
+      return command === "Run"
+        ? ipc.query.run(id, queryId, "select 42", {}, (e) => events.push(e), expected)
+        : ipc.query.explain(id, "select 42", "analyze", queryId, undefined, expected);
+    };
+    try {
+      const switched = await ipc.connections.switchDatabase(id, "qa_query_target_other");
+      expect(switched.currentDatabase).not.toBe(opening.currentDatabase);
+      await expect(submit(opening.currentDatabase)).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+        message: expect.stringContaining("The database changed"),
+      });
+      expect(events).toEqual([]);
+      expect(await ipc.history.list()).toEqual([]);
+
+      await expect(submit(switched.currentDatabase)).resolves.toBeDefined();
+      expect(await ipc.history.list()).toMatchObject([{ database: switched.currentDatabase }]);
+    } finally {
+      await ipc.connections.disconnect(id);
+    }
+  },
+);
 
 describe("mock run_sql", () => {
   it("streams table rows in chunks with spans and a done event", async () => {
@@ -102,15 +133,93 @@ describe("mock run_sql", () => {
   it("cancels a sleeping statement", async () => {
     const queryId = crypto.randomUUID();
     const events: QueryEvent[] = [];
-    const pending = ipc.query.run(connectionId, queryId, "select pg_sleep(5); select 2", {}, (e) =>
-      events.push(e),
+    let started!: () => void;
+    const registered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const pending = ipc.query.run(
+      connectionId,
+      queryId,
+      "select pg_sleep(5); select 2",
+      {},
+      (e) => {
+        events.push(e);
+        if (e.event === "started") started();
+      },
     );
-    await new Promise((r) => setTimeout(r, 30));
+    await registered;
     await ipc.query.cancel(connectionId, queryId);
     const results = await pending;
     expect(results).toHaveLength(1);
     expect(results[0]?.error).toMatchObject({ code: "CANCELLED", sqlstate: "57014" });
     expect(events.at(-1)?.event).toBe("done");
+  });
+
+  it("consumes an early Cancel once for its exact connection and query ID", async () => {
+    const other = (await ipc.connections.connect("p-local-pg")).connectionId;
+    const queryId = crypto.randomUUID();
+    try {
+      await ipc.query.cancel(connectionId, queryId, true);
+      await ipc.query.cancel(connectionId, queryId, true);
+      await expect(ipc.query.run(other, queryId, "select 1", {}, () => {})).resolves.toMatchObject([
+        { error: null },
+      ]);
+      const events: QueryEvent[] = [];
+      await expect(
+        ipc.query.run(connectionId, queryId, "select 1", {}, (event) => events.push(event)),
+      ).rejects.toMatchObject({ payload: { code: "CANCELLED" } });
+      expect(events).toEqual([]);
+      await expect(ipc.query.explain(connectionId, "select 1", "plan", queryId)).resolves.toEqual(
+        expect.objectContaining({ durationMs: expect.any(Number) }),
+      );
+    } finally {
+      await ipc.connections.disconnect(other);
+    }
+  });
+
+  it("only remembers an absent Cancel when requested for a UUID query ID", async () => {
+    const absent = crypto.randomUUID();
+    await ipc.query.cancel(connectionId, absent);
+    await ipc.query.cancel(connectionId, "legacy-query", true);
+    for (const id of [absent, "legacy-query"]) {
+      await expect(
+        ipc.query.run(connectionId, id, "select 1", {}, () => {}),
+      ).resolves.toMatchObject([{ error: null }]);
+    }
+  });
+
+  it("honours a remembered Cancel before looking up the connection", async () => {
+    const missing = crypto.randomUUID();
+    const queryId = crypto.randomUUID();
+    await ipc.query.cancel(missing, queryId, true);
+    await expect(ipc.query.explain(missing, "select 1", "plan", queryId)).rejects.toMatchObject({
+      payload: { code: "CANCELLED" },
+    });
+  });
+
+  it("bounds remembered cancellations and lets their entries expire", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const ids = Array.from({ length: 256 }, () => crypto.randomUUID());
+      await Promise.all(ids.map((id) => ipc.query.cancel(connectionId, id, true)));
+      vi.setSystemTime(Date.now() + 59_000);
+      await ipc.query.cancel(connectionId, ids[0]!, true);
+      const overflow = crypto.randomUUID();
+      await expect(ipc.query.cancel(connectionId, overflow, true)).rejects.toThrow();
+
+      vi.setSystemTime(Date.now() + 1_000);
+      await ipc.query.cancel(connectionId, overflow, true);
+      await expect(
+        ipc.query.run(connectionId, ids[0]!, "select 1", {}, () => {}),
+      ).resolves.toMatchObject([{ error: null }]);
+      await expect(
+        ipc.query.explain(connectionId, "select 1", "plan", overflow),
+      ).rejects.toMatchObject({
+        payload: { code: "CANCELLED" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("records history, searchable, deletable and clearable", async () => {

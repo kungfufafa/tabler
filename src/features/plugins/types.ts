@@ -109,8 +109,8 @@ export interface LoadedFile {
 export interface RunHooks {
   /** Pauses the run's time-out while the user answers something (Safe Mode). */
   userWait: <T>(p: Promise<T>) => Promise<T>;
-  /** A query started for the run (cancelled when the run is stopped). */
-  onQuery: (connectionId: string, queryId: string) => void;
+  /** Tracks a dispatched query and returns a cleanup to call when it settles. */
+  onQuery: (connectionId: string, queryId: string) => () => void;
   /** Tags the dialogs the run opens: they are dismissed when it ends. */
   runId: number;
   /**

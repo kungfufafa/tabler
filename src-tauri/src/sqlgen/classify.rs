@@ -242,7 +242,7 @@ fn word_at(chars: &[char], i: usize, word: &str) -> bool {
 /// `\XXXX` and `\+XXXXXX` are code points (a high and a low surrogate together make one), `\\` is
 /// a backslash. None when the server would refuse the text (a stray backslash, bad digits, a
 /// lone surrogate).
-fn unicode_escaped_name(raw: &[char]) -> Option<Vec<char>> {
+pub(super) fn unicode_escaped_name(raw: &[char]) -> Option<Vec<char>> {
     // The code point and the length of the escape that starts at the backslash at `i`.
     let escape = |i: usize| -> Option<(u32, usize)> {
         let (digits, len) = match raw.get(i + 1)? {

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   ClipboardCopy,
   FileText,
@@ -18,6 +19,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { answerPluginPrompt, usePluginsStore, type PluginPrompt } from "./store";
+import { openNativePrompt, supportsNativePromptWindows } from "@/features/dialogs/nativePrompt";
 
 /** What a third-party plugin can do once enabled (the permission prompt lists it). */
 const PLUGIN_CAPABILITIES = [
@@ -112,6 +114,65 @@ const CONFIRM: Record<PluginPrompt["kind"], string> = {
 /** The plugins' dialogs, one at a time: `context.alert`, permission prompts, opening links. */
 export function PluginPrompts() {
   const prompt = usePluginsStore((s) => s.prompts[0]?.prompt ?? null);
+  const [failedId, setFailedId] = useState<number | null>(null);
+  const native = supportsNativePromptWindows() && failedId !== prompt?.id;
+
+  useEffect(() => {
+    if (!prompt || !native) return;
+    let active = true;
+    const controller = new AbortController();
+    const message =
+      prompt.kind === "alert"
+        ? `${prompt.message ?? ""}\n\nFrom the plugin “${prompt.plugin}”.`
+        : prompt.kind === "permission"
+          ? `${prompt.plugin.author ? `By ${prompt.plugin.author}. ` : ""}Third-party plugins are not reviewed by Tabler. While enabled, this plugin can:\n\n${PLUGIN_CAPABILITIES.map(({ text }) => `• ${text}`).join("\n")}`
+          : `The plugin “${prompt.plugin}” wants to open:\n\n${prompt.url}\n\nA link’s address can carry data from your database. Tabler will not ask again for this plugin.`;
+    const buttons =
+      prompt.kind === "alert"
+        ? [{ id: "ok", label: "OK" }]
+        : prompt.kind === "permission"
+          ? [
+              { id: "cancel", label: "Cancel", variant: "outline" as const },
+              { id: "enable", label: "Enable" },
+            ]
+          : [
+              { id: "cancel", label: "Cancel", variant: "outline" as const },
+              { id: "open", label: "Open Link" },
+            ];
+    const confirmId =
+      prompt.kind === "alert" ? "ok" : prompt.kind === "permission" ? "enable" : "open";
+    void openNativePrompt(
+      {
+        title:
+          prompt.kind === "alert"
+            ? prompt.title || prompt.plugin
+            : prompt.kind === "permission"
+              ? `Enable “${prompt.plugin.name}”?`
+              : "Open this link?",
+        message,
+        width: prompt.kind === "permission" ? 650 : 590,
+        height: prompt.kind === "permission" ? 460 : 340,
+        defaultButtonId: prompt.kind === "alert" ? "ok" : "cancel",
+        buttons,
+      },
+      controller.signal,
+    )
+      .then((result) => {
+        const choice = result?.buttonId;
+        if (active)
+          answerPluginPrompt(prompt.id, prompt.kind === "alert" ? true : choice === confirmId);
+      })
+      .catch((error: unknown) => {
+        console.warn("[plugin-prompt] native window unavailable", error);
+        if (active) setFailedId(prompt.id);
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [prompt, native]);
+
+  if (native) return null;
   if (!prompt) return null;
   return (
     <AlertDialog

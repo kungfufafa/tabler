@@ -17,6 +17,7 @@ import type { ColumnDef } from "../bindings/ColumnDef";
 import type { ColumnMeta } from "../bindings/ColumnMeta";
 import type { ConnectionInfo } from "../bindings/ConnectionInfo";
 import type { DdlOp } from "../bindings/DdlOp";
+import type { DatabaseTarget } from "../bindings/DatabaseTarget";
 import type { DdlPlan } from "../bindings/DdlPlan";
 import type { DdlResult } from "../bindings/DdlResult";
 import type { Driver } from "../bindings/Driver";
@@ -32,6 +33,7 @@ import type { TableSummary } from "../bindings/TableSummary";
 import type { TriggerMeta } from "../bindings/TriggerMeta";
 import type { Value } from "../bindings/Value";
 import type { ValueKind } from "../bindings/ValueKind";
+import { OBJECT_PLAN_CHANGED, sameDdlPlan } from "../ddlPlan";
 // handlers.ts registers the base get_table / list_tables; it must run before the overrides below.
 import { mockLaneSession } from "./handlers";
 import { TABLE_COLUMNS, tableMetaFor, tablesFor } from "./fixtures";
@@ -71,11 +73,20 @@ export function resetMockDdl(): void {
   overlays.clear();
 }
 
-async function connectionOf(connectionId: unknown): Promise<ConnectionInfo> {
+async function connectionOf(
+  connectionId: unknown,
+  target?: DatabaseTarget,
+): Promise<ConnectionInfo> {
   const all = await mockInvoke<ConnectionInfo[]>("list_connections", {});
-  return (
-    all.find((c) => c.connectionId === connectionId) ?? mockError("NOT_CONNECTED", "not connected")
-  );
+  const connection =
+    all.find((c) => c.connectionId === connectionId) ?? mockError("NOT_CONNECTED", "not connected");
+  if (target != null && connection.currentDatabase !== target.database) {
+    mockError(
+      "INVALID_INPUT",
+      "The database changed. Reopen the table dialog in the database you want to change.",
+    );
+  }
+  return connection;
 }
 
 const schemaOf = (t: TableRef) => t.schema ?? "public";
@@ -1298,8 +1309,8 @@ function rebuildStatements(d: Driver, w: Work): string[] {
   return out;
 }
 
-registerMock("preview_ddl", async ({ connectionId, table, ops }) => {
-  const c = await connectionOf(connectionId);
+registerMock("preview_ddl", async ({ connectionId, table, ops, databaseTarget }) => {
+  const c = await connectionOf(connectionId, databaseTarget as DatabaseTarget | undefined);
   const { statements, warnings, transactional } = plan(
     c.driver,
     (table as TableRef | null) ?? null,
@@ -1750,13 +1761,16 @@ function applyToCatalog(d: Driver, table: TableRef | null, ops: DdlOp[]) {
   }
 }
 
-registerMock("apply_ddl", async ({ connectionId, table, ops }) => {
-  const c = await connectionOf(connectionId);
+registerMock("apply_ddl", async ({ connectionId, table, ops, databaseTarget, expectedPlan }) => {
+  const c = await connectionOf(connectionId, databaseTarget as DatabaseTarget | undefined);
   if (c.readOnly) mockError("UNSUPPORTED", "this connection is read-only");
   const started = performance.now();
   const t = (table as TableRef | null) ?? null;
   const list = ops as DdlOp[];
   const p = plan(c.driver, t, list);
+  if (expectedPlan != null && !sameDdlPlan(expectedPlan as DdlPlan, p)) {
+    mockError(OBJECT_PLAN_CHANGED.code, OBJECT_PLAN_CHANGED.message);
+  }
   const elapsed = () => Math.max(2, Math.round(performance.now() - started)) + 9;
   // The first statement that fails: an unknown type, or a table name that is already taken.
   const failures: Array<{ at: number; error: ErrorPayload }> = [];
@@ -1893,6 +1907,15 @@ registerMock("get_table_ddl", async ({ connectionId, table }) => {
     )}\nFROM ${qt(c.driver, { schema: meta.table.schema, name: "users" })}\nWHERE is_active;`;
   }
   return createTableText(c.driver, meta);
+});
+
+registerMock("get_table_select_top_100", async ({ connectionId, table }) => {
+  const c = await connectionOf(connectionId);
+  const t = table as TableRef;
+  if (mockLaneSession(c.connectionId))
+    return mockError("UNSUPPORTED", "unsupported: Select Top 100");
+  const meta = metaOf(c.driver, t) ?? mockError("NOT_FOUND", `table ${t.name}`);
+  return `SELECT *\nFROM ${qt(c.driver, meta.table)}\nLIMIT 100;`;
 });
 
 // --- get_structure_choices -----------------------------------------------------------------------

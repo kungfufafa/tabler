@@ -2,10 +2,12 @@ import { RotateCcw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { comboFromEvent } from "@/lib/keys/combo";
 import { cn } from "@/lib/utils";
 import { isFontFamily, MAX_FONT_FAMILY_LENGTH } from "./appearancePrefs";
 import { colorToHex, colorToOpaqueHex, parseColor, toHex } from "./color";
 import { normalizeHexInput, parseDecimal } from "./inputs";
+import type { ThemeColorDraftChange } from "./themeColorDrafts";
 
 /**
  * One colour of a theme: a swatch (the system colour picker), a hex field (`#rrggbb`, or
@@ -19,6 +21,7 @@ export function ColorField({
   overridden = false,
   onChange,
   onReset,
+  onThemeDraftChange,
 }: {
   id: string;
   label: string;
@@ -26,6 +29,7 @@ export function ColorField({
   overridden?: boolean;
   onChange: (hex: string) => void;
   onReset?: () => void;
+  onThemeDraftChange?: ThemeColorDraftChange;
 }) {
   const hex = colorToHex(value);
   const [draft, setDraft] = useState<string | null>(null);
@@ -33,13 +37,20 @@ export function ColorField({
   const update = (next: string | null) => {
     draftRef.current = next;
     setDraft(next);
+    onThemeDraftChange?.(
+      id,
+      next === null ? null : { valid: normalizeHexInput(next) !== null, reset: () => update(null) },
+    );
   };
-  const commit = () => {
+  useEffect(() => () => onThemeDraftChange?.(id, null), [id, onThemeDraftChange]);
+  const commit = (keepInvalid = false): boolean => {
     const pending = draftRef.current;
-    if (pending === null) return;
-    update(null);
+    if (pending === null) return true;
     const next = normalizeHexInput(pending);
+    if (!next && keepInvalid) return false;
+    update(null);
     if (next && next !== hex) onChange(next);
+    return true;
   };
   const alpha = parseColor(value)?.a ?? 1;
   return (
@@ -55,7 +66,10 @@ export function ColorField({
         onChange={(e) => {
           // The picker is opaque: a translucent tint keeps its own alpha.
           const picked = parseColor(e.target.value);
-          if (picked) onChange(toHex({ ...picked, a: alpha }));
+          if (picked) {
+            if (onThemeDraftChange) update(null);
+            onChange(toHex({ ...picked, a: alpha }));
+          }
         }}
         className="border-border h-6 w-7 shrink-0 cursor-pointer rounded border bg-transparent p-0.5"
       />
@@ -66,11 +80,14 @@ export function ColorField({
         aria-labelledby={`${id}-label`}
         aria-invalid={draft !== null && normalizeHexInput(draft) === null ? true : undefined}
         onChange={(e) => update(e.target.value)}
-        onBlur={commit}
+        onBlur={() => commit(!!onThemeDraftChange)}
         onKeyDown={(e) => {
+          if (e.defaultPrevented || e.nativeEvent.isComposing) return;
           if (e.key === "Enter") {
-            e.preventDefault();
-            commit();
+            const saveShortcut = comboFromEvent(e.nativeEvent) === "Mod+Enter";
+            const committed = commit(saveShortcut || !!onThemeDraftChange);
+            // The theme form can reveal an invalid draft when handling its save shortcut.
+            if (!saveShortcut || (!committed && !onThemeDraftChange)) e.preventDefault();
           } else if (e.key === "Escape" && draftRef.current !== null) {
             e.stopPropagation();
             update(null);

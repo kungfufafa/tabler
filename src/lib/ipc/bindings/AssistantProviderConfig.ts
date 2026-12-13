@@ -11,7 +11,7 @@ export type AssistantProviderConfig = { provider: AssistantProvider, model: stri
  */
 baseUrl?: string | null, 
 /**
- * Claude Code / Codex: the executable chosen in Settings (None: found on PATH).
+ * Claude Code / Codex / Copilot: the executable chosen in Settings (None: found on PATH).
  */
 cliPath?: string | null, 
 /**

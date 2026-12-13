@@ -7,7 +7,7 @@ export type BrowsePage = { columns: Array<ColumnMeta>, rows: Array<Array<Value>>
 /**
  * Parallel to `rows` when `identity == Rowid`.
  */
-rowIds: Array<number> | null, offset: number, limit: number, 
+rowIds: Array<number | string> | null, offset: number, limit: number, 
 /**
  * The SELECT that was executed (placeholders inlined for display).
  */

@@ -11,6 +11,7 @@ use crate::drivers::postgres::decode::text_to_value;
 use crate::drivers::{Session, TxStatement};
 use crate::error::{AppError, ErrorPayload};
 use crate::sqlgen::SqlDialect;
+use crate::sqlgen::dialect::DialectRef;
 use crate::sqlgen::mutate::ordered;
 use crate::sqlgen::sql::{self, ColumnForm, Narrowing, TableTarget};
 use crate::state::{AppState, Connection};
@@ -22,7 +23,7 @@ use crate::types::query::ExecOutcome;
 use crate::types::schema::{ColumnMeta, TableMeta};
 use crate::types::value::Value;
 
-/// A request planned against the table's cached metadata: its statements in execution order,
+/// A request planned against the table's metadata: its statements in execution order,
 /// each with the index of the change it came from.
 pub struct PlannedRows {
     pub statements: Vec<(usize, TxStatement)>,
@@ -154,6 +155,20 @@ pub fn change_features(req: &ApplyRequest) -> Vec<Feature> {
     out
 }
 
+fn staged_primary_key(change: &StagedChange) -> Option<&BTreeMap<String, Value>> {
+    match change {
+        StagedChange::Update {
+            key: RowKey::Pk(key),
+            ..
+        }
+        | StagedChange::Delete {
+            key: RowKey::Pk(key),
+            ..
+        } => Some(key),
+        _ => None,
+    }
+}
+
 /// Plans a request on a connection (refused on a read-only one, and before anything is read
 /// when the session lacks a feature the changes need). Rows are asked back only from a session
 /// that can return them (`Returning`); the others apply the same changes without.
@@ -166,8 +181,28 @@ pub async fn plan_rows(conn: &Connection, req: &ApplyRequest) -> Result<PlannedR
     caps.require_all(&change_features(req))?;
     let returning = req.returning && caps.has(Feature::Returning);
     let narrowing = Narrowing::for_caps(&caps);
-    let meta = cached_meta(conn, &req.table).await?;
     let dialect = session.dialect();
+    let primary_keys = || req.changes.iter().filter_map(staged_primary_key);
+    let meta =
+        if matches!(dialect.resolve(), DialectRef::Core(_)) && primary_keys().next().is_some() {
+            // DDL from another connection can leave our cache and staged keys out of date. An
+            // old key can still match exactly one row, so the affected-row check is not enough.
+            let fresh = session.table_meta(&req.table).await?;
+            let columns = &fresh.primary_key;
+            if columns.is_empty()
+                || primary_keys().any(|key| {
+                    key.len() != columns.len() || !columns.iter().all(|name| key.contains_key(name))
+                })
+            {
+                return Err(AppError::InvalidInput(
+                "The table's primary key changed. Refresh the data and stage the changes again."
+                    .into(),
+            ));
+            }
+            Arc::new(fresh)
+        } else {
+            cached_meta(conn, &req.table).await?
+        };
     let target = TableTarget {
         table: &meta.table,
         columns: &meta.columns,
@@ -209,8 +244,8 @@ pub async fn plan_native(
 }
 
 /// The preview text of a store's plan, in its order.
-fn native_preview(plan: &NativePlan) -> Vec<String> {
-    plan.preview.iter().map(|(_, text)| text.clone()).collect()
+fn native_preview(plan: &NativePlan) -> impl Iterator<Item = &String> {
+    plan.preview.iter().map(|(_, text)| text)
 }
 
 #[tauri::command]
@@ -231,8 +266,9 @@ pub(crate) async fn preview_changes_on(
     let conn = state.connection(connection_id).await?;
     if let Session::Native(store) = conn.any_session().await {
         let (_, plan) = plan_native(&conn, store.as_ref(), req).await?;
-        return Ok(native_preview(&plan));
+        return Ok(native_preview(&plan).cloned().collect());
     }
+    let _pinned_session = conn.hold_editor_session()?;
     Ok(plan_rows(&conn, req).await?.sql())
 }
 
@@ -265,8 +301,9 @@ pub async fn apply_changes(
     state: State<'_, AppState>,
     connection_id: Uuid,
     req: ApplyRequest,
+    expected_sql: Option<Vec<String>>,
 ) -> Result<ApplyResult, AppError> {
-    apply_changes_on(&state, connection_id, req).await
+    apply_changes_on(&state, connection_id, req, expected_sql.as_deref()).await
 }
 
 /// Applies a request on a store that speaks no SQL: the store reports each change's outcome, so
@@ -275,14 +312,18 @@ async fn apply_native(
     conn: &Connection,
     store: &dyn NativeSession,
     req: &ApplyRequest,
+    expected_sql: Option<&[String]>,
 ) -> Result<ApplyResult, AppError> {
     let started = Instant::now();
     let (meta, plan) = plan_native(conn, store, req).await?;
+    if expected_sql.is_some_and(|expected| !native_preview(&plan).eq(expected)) {
+        return Err(AppError::WorkspacePlanChanged);
+    }
     if req.changes.is_empty() {
         return Ok(ApplyResult {
             success: true,
             results: vec![],
-            sql: native_preview(&plan),
+            sql: native_preview(&plan).cloned().collect(),
             error: None,
             duration_ms: 0,
         });
@@ -302,14 +343,19 @@ pub(crate) async fn apply_changes_on(
     state: &AppState,
     connection_id: Uuid,
     req: ApplyRequest,
+    expected_sql: Option<&[String]>,
 ) -> Result<ApplyResult, AppError> {
     let conn = state.connection(connection_id).await?;
     if let Session::Native(store) = conn.any_session().await {
-        return apply_native(&conn, store.as_ref(), &req).await;
+        return apply_native(&conn, store.as_ref(), &req, expected_sql).await;
     }
+    let _pinned_session = conn.hold_editor_session()?;
     let started = Instant::now();
     let planned = plan_rows(&conn, &req).await?;
     let sql = planned.sql();
+    if expected_sql.is_some_and(|expected| expected != sql.as_slice()) {
+        return Err(AppError::WorkspacePlanChanged);
+    }
     if planned.statements.is_empty() {
         return Ok(ApplyResult {
             success: true,

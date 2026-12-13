@@ -10,7 +10,8 @@ import {
   type KeymapOverrides,
 } from "./overrides";
 
-export type Scope = "global" | "sidebar" | "grid" | "grid-edit" | "filter" | "editor" | "dialog";
+export type Scope =
+  "global" | "sidebar" | "grid" | "grid-edit" | "filter" | "find" | "editor" | "dialog";
 
 export interface ShortcutDef {
   id: ActionId;
@@ -36,9 +37,8 @@ export interface ShortcutDef {
    */
   editorCommand?: boolean;
   /**
-   * The binding on Windows and Linux when `keys` holds ⌃ (alone or with ⌘): there the Ctrl key is
-   * Mod, so such a combo never fires (see `platformKeymap`). The rule: ⌃⌘X becomes Ctrl+Alt+X and
-   * ⌃X becomes Ctrl+X, unless that is taken.
+   * A Windows/Linux-specific binding when the same macOS key does not match that platform, or
+   * Ctrl means the platform's Mod (see `platformKeymap`).
    */
   nonMacKeys?: string;
 }
@@ -53,7 +53,7 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
     id: "tab.new-query",
     keys: "Mod+T",
     scope: "global",
-    label: "New Query Tab",
+    label: "New Tab",
     allowInEditor: true,
   },
   // TablePlus: ⌘E opens a SQL editor, from the SQL editor too (Explain is ⌥⌘E, editor scope).
@@ -82,14 +82,7 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
     allowInDialog: true,
   },
   {
-    id: "tab.close-all",
-    keys: "Mod+Shift+W",
-    scope: "global",
-    label: "Close All Tabs",
-    allowInEditor: true,
-  },
-  {
-    id: "tab.reopen",
+    id: "tab.reopen-closed",
     keys: "Mod+Shift+T",
     scope: "global",
     label: "Reopen Closed Tab",
@@ -113,17 +106,17 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
     label: "Previous Tab",
     allowInEditor: true,
   },
-  // TablePlus: ⇧⌘] / ⇧⌘[ select the next / previous pane (Keymap ▸ Navigate).
+  // TablePlus Windows 27.2: Ctrl+Alt+] / Ctrl+Alt+[ select the next / previous pane.
   {
     id: "ui.next-pane",
-    keys: "Mod+Shift+]",
+    keys: "Mod+Alt+]",
     scope: "global",
     label: "Select Next Pane",
     allowInEditor: true,
   },
   {
     id: "ui.prev-pane",
-    keys: "Mod+Shift+[",
+    keys: "Mod+Alt+[",
     scope: "global",
     label: "Select Previous Pane",
     allowInEditor: true,
@@ -157,16 +150,10 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
     allowInEditor: true,
   },
   { id: "settings.open", keys: "Mod+,", scope: "global", label: "Settings", allowInEditor: true },
+  // TablePlus uses ⌘0 for the sidebar; ⌘B stays scoped to filter check/uncheck below.
   {
     id: "ui.toggle-sidebar",
     keys: "Mod+0",
-    scope: "global",
-    label: "Toggle Sidebar",
-    allowInEditor: true,
-  },
-  {
-    id: "ui.toggle-sidebar",
-    keys: "Mod+B",
     scope: "global",
     label: "Toggle Sidebar",
     allowInEditor: true,
@@ -180,7 +167,8 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
   },
   {
     id: "ui.toggle-console",
-    keys: "Mod+Shift+C",
+    keys: "Mod+Ctrl+C",
+    nonMacKeys: "Mod+Shift+C",
     scope: "global",
     label: "Toggle Console Log",
     allowInEditor: true,
@@ -214,7 +202,7 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
   {
     id: "view.data",
     keys: "Mod+Ctrl+[",
-    nonMacKeys: "Mod+Alt+[",
+    nonMacKeys: "Mod+Alt+Shift+[",
     scope: "global",
     label: "Show Data",
     notWhileEditing: true,
@@ -222,17 +210,17 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
   {
     id: "view.structure",
     keys: "Mod+Ctrl+]",
-    nonMacKeys: "Mod+Alt+]",
+    nonMacKeys: "Mod+Alt+Shift+]",
     scope: "global",
     label: "Show Structure",
     notWhileEditing: true,
   },
-  // TablePlus: ⌘N opens a new window; File ▸ New Connection… has no key.
+  // TablePlus: ⌘N / Ctrl+N opens a fresh connection workspace from File ▸ New Workspace.
   {
     id: "window.new",
     keys: "Mod+N",
     scope: "global",
-    label: "New Window",
+    label: "New Workspace",
     allowInEditor: true,
   },
   {
@@ -240,6 +228,13 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
     keys: "Mod+Shift+R",
     scope: "global",
     label: "Reconnect",
+    allowInEditor: true,
+  },
+  {
+    id: "connection.disconnect",
+    keys: "Mod+Alt+.",
+    scope: "global",
+    label: "Disconnect",
     allowInEditor: true,
   },
   // Inside the SQL editor ⌘. stays "Cancel running query" (editor scope wins); allowInEditor lets
@@ -283,8 +278,20 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
   // Opens the filter bar (Esc closes it) on the last applied filter's value.
   { id: "grid.filter", keys: "Mod+F", scope: "grid", label: "Filter Rows" },
   { id: "grid.columns", keys: "Mod+Alt+F", scope: "global", label: "Show / Hide Columns" },
+  {
+    id: "grid.jump-column",
+    keys: "Mod+L",
+    scope: "grid",
+    label: "Jump to Column or Row",
+  },
   { id: "grid.new-row", keys: "Mod+I", scope: "grid", label: "New Row" },
-  { id: "grid.delete-rows", keys: "Mod+Backspace", scope: "grid", label: "Delete Selected Rows" },
+  {
+    id: "grid.delete-rows",
+    keys: "Backspace",
+    nonMacKeys: "Delete",
+    scope: "grid",
+    label: "Delete Selected Rows",
+  },
   { id: "grid.duplicate-row", keys: "Mod+D", scope: "grid", label: "Duplicate Row" },
   { id: "grid.set-null", keys: "Mod+Shift+N", scope: "grid", label: "Set NULL" },
   // Tabler's own key; ⇧⌘D is TablePlus's Split Right. macOS keeps ⌥⌘D for Show / Hide Dock (turn
@@ -296,16 +303,38 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
   { id: "grid.redo", keys: "Mod+Shift+Z", scope: "grid", label: "Redo Staged Change" },
   { id: "grid.toggle-detail", keys: "Space", scope: "grid", label: "Toggle Row Detail" },
   { id: "grid.copy", keys: "Mod+C", scope: "grid", label: "Copy Selected Rows" },
-  { id: "grid.copy-as", keys: "Mod+Alt+C", scope: "grid", label: "Copy Rows As…" },
-  // ⇧⌘C is two things in TablePlus's own docs: the console log, and Copy Cell Value. Scope settles
-  // it: in a grid it copies the focused cell's value, everywhere else it toggles the console.
-  { id: "grid.copy-cell", keys: "Mod+Shift+C", scope: "grid", label: "Copy Cell Value" },
+  // TablePlus: ⇧⌘C copies the cell range; on Windows the grid takes priority over the console key.
+  {
+    id: "grid.copy-selected-cells",
+    keys: "Mod+Shift+C",
+    scope: "grid",
+    label: "Copy Selected Cells",
+  },
   { id: "grid.paste", keys: "Mod+V", scope: "grid", label: "Paste" },
+  {
+    id: "grid.paste-selected",
+    keys: "Mod+Shift+V",
+    scope: "grid",
+    label: "Paste to Selected Cells",
+  },
   // In a grid ⌘↩ is Quick Look (TablePlus); elsewhere it keeps its own meaning.
   { id: "grid.quick-look", keys: "Mod+Enter", scope: "grid", label: "Quick Look Editor" },
   { id: "grid.set-value", keys: "Alt+Enter", scope: "grid", label: "Set Value…" },
-  { id: "grid.prev-page", keys: "Mod+Left", scope: "grid", label: "Previous Page" },
-  { id: "grid.next-page", keys: "Mod+Right", scope: "grid", label: "Next Page" },
+  // TablePlus on Windows uses Ctrl+arrows to jump between the first and last columns.
+  {
+    id: "grid.prev-page",
+    keys: "Mod+Left",
+    nonMacKeys: "Mod+PageUp",
+    scope: "grid",
+    label: "Previous Page",
+  },
+  {
+    id: "grid.next-page",
+    keys: "Mod+Right",
+    nonMacKeys: "Mod+PageDown",
+    scope: "grid",
+    label: "Next Page",
+  },
   // The filter bar above the grid (TablePlus's keys); ↩ in a value applies too.
   { id: "filter.apply", keys: "Mod+Enter", scope: "filter", label: "Apply All Filters" },
   { id: "filter.duplicate", keys: "Mod+I", scope: "filter", label: "Duplicate Filter" },
@@ -342,7 +371,7 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
     label: "Toggle Result Pane",
     allowInEditor: true,
   },
-  { id: "query.history", keys: "Mod+H", scope: "editor", label: "Query History" },
+  // ⌘H is the native macOS Hide shortcut in TablePlus; Query History stays on the editor toolbar.
   { id: "query.save", keys: "Mod+S", scope: "editor", label: "Save Query to File" },
   {
     id: "export.open",
@@ -398,16 +427,14 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
   },
   {
     id: "workspace.next",
-    keys: "Mod+Ctrl+Right",
-    nonMacKeys: "Mod+Alt+Right",
+    keys: "Mod+Shift+]",
     scope: "global",
     label: "Select Next Workspace",
     allowInEditor: true,
   },
   {
     id: "workspace.prev",
-    keys: "Mod+Ctrl+Left",
-    nonMacKeys: "Mod+Alt+Left",
+    keys: "Mod+Shift+[",
     scope: "global",
     label: "Select Previous Workspace",
     allowInEditor: true,
@@ -422,7 +449,7 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
     allowInEditor: true,
     allowInDialog: true,
   },
-  // Plugins ▸ Manage Plugins… (TablePlus ⌘L; ⇧⌘F stays Search for item) and the built-in SQL
+  // Tools ▸ Manage Plugins… (TablePlus ⌘L; ⇧⌘F stays Search for item) and the built-in SQL
   // Formatter plugin's Plugins ▸ SQL Format (⌃I in the SQL editor).
   {
     id: "plugins.manage",
@@ -460,8 +487,8 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
 ];
 
 /**
- * The built-in keymap of one platform: off macOS every binding with `nonMacKeys` takes it (⌃⌘]
- * Show structure is Ctrl+Alt+] on Windows, ⌃- Go back is Alt+←).
+ * The built-in keymap of one platform: off macOS every binding with `nonMacKeys` takes it (Show
+ * Structure is Ctrl+Alt+Shift+] on Windows, and ⌃- Go back is Alt+←).
  */
 export function platformKeymap(defs: readonly ShortcutDef[], mac: boolean): ShortcutDef[] {
   return defs.map(({ nonMacKeys, ...def }) =>
@@ -496,6 +523,7 @@ const SCOPE_CHAIN: Record<Scope, Scope[]> = {
   grid: ["grid", "global"],
   "grid-edit": ["grid-edit", "global"],
   filter: ["filter", "global"],
+  find: ["find", "global"],
   editor: ["editor", "global"],
   dialog: ["dialog", "global"],
 };

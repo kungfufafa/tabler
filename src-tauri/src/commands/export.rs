@@ -127,12 +127,15 @@ impl<'a> RunningExport<'a> {
         token: CancellationToken,
     ) -> Result<RunningExport<'a>, AppError> {
         let mut exports = state.exports.lock().unwrap_or_else(|p| p.into_inner());
-        if exports.contains_key(id) {
+        if exports.running.contains_key(id) {
             return Err(AppError::InvalidInput(format!(
                 "export \"{id}\" is already running"
             )));
         }
-        exports.insert(id.to_string(), token);
+        if exports.early_cancels.take(id) {
+            return Err(AppError::Cancelled);
+        }
+        exports.running.insert(id.to_string(), token);
         Ok(RunningExport {
             state,
             id: id.to_string(),
@@ -146,6 +149,7 @@ impl Drop for RunningExport<'_> {
             .exports
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .running
             .remove(&self.id);
     }
 }
@@ -175,7 +179,34 @@ pub(crate) async fn export_data_on(
     let token = CancellationToken::new();
     let _running = RunningExport::register(state, &req.export_id, token.clone())?;
     let conn = state.connection(connection_id).await?;
-    let session = conn.session().await?;
+    let database_target = match &req.source {
+        ExportSource::Sql {
+            database_target, ..
+        } => database_target.as_ref(),
+        _ => None,
+    };
+    let _session_lease = database_target
+        .map(|_| conn.hold_editor_session())
+        .transpose()?;
+    let session = match database_target {
+        Some(target) => {
+            let (session, info) = tokio::select! {
+                biased;
+                () = token.cancelled() => return Err(AppError::Cancelled),
+                snapshot = conn.query_snapshot() => snapshot,
+            };
+            if info.current_database != target.database {
+                return Err(AppError::InvalidInput(
+                    "The result's database changed. Review the export and try again.".into(),
+                ));
+            }
+            session.sql()?
+        }
+        None => conn.session().await?,
+    };
+    if token.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
     // Refused before the table is read (`run_export` asks again).
     export_dialect(session.as_ref(), &req.format)?;
     let meta = match &req.source {
@@ -236,6 +267,9 @@ pub(crate) async fn export_tables_on(
     let conn = state.connection(connection_id).await?;
     // Refused before anything is read or another database is opened.
     conn.session_for(Feature::ExportTables).await?;
+    if token.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
     export_dialect(conn.session().await?.as_ref(), &req.format)?;
     let (session, temporary) = database_session(state, &conn, req.database.as_deref()).await?;
     log::info!(
@@ -297,11 +331,20 @@ pub async fn export_results(
     req: ExportResultsRequest,
     on_progress: Channel<ExportTablesProgress>,
 ) -> Result<ExportResultsResult, AppError> {
+    export_results_on(&state, connection_id, req, on_progress).await
+}
+
+pub(crate) async fn export_results_on(
+    state: &AppState,
+    connection_id: Uuid,
+    req: ExportResultsRequest,
+    on_progress: Channel<ExportTablesProgress>,
+) -> Result<ExportResultsResult, AppError> {
     if req.export_id.trim().is_empty() {
         return Err(AppError::InvalidInput("exportId is required".into()));
     }
     let token = CancellationToken::new();
-    let _running = RunningExport::register(&state, &req.export_id, token.clone())?;
+    let _running = RunningExport::register(state, &req.export_id, token.clone())?;
     let conn = state.connection(connection_id).await?;
     let session = conn.session().await?;
     log::info!(
@@ -334,17 +377,26 @@ pub async fn export_results(
     result
 }
 
-/// Stops a running export (its file is removed). Unknown ids are ignored.
+/// Stops an export, or records an explicit Cancel that arrived before its start.
 #[tauri::command]
-pub async fn cancel_export(state: State<'_, AppState>, export_id: String) -> Result<(), AppError> {
-    let token = state
-        .exports
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&export_id)
-        .cloned();
-    if let Some(token) = token {
+pub async fn cancel_export(
+    state: State<'_, AppState>,
+    export_id: String,
+    before_start: Option<bool>,
+) -> Result<(), AppError> {
+    cancel_export_on(&state, &export_id, before_start.unwrap_or_default())
+}
+
+pub(crate) fn cancel_export_on(
+    state: &AppState,
+    id: &str,
+    before_start: bool,
+) -> Result<(), AppError> {
+    let mut exports = state.exports.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(token) = exports.running.get(id) {
         token.cancel();
+    } else if before_start {
+        exports.early_cancels.remember(id)?;
     }
     Ok(())
 }

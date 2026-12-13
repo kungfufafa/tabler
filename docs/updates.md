@@ -26,11 +26,14 @@ build of its own channel, downloads it, checks its signature and restarts into i
   before anything else happens.
 - **Install and Restart** replaces the app and restarts it. It is refused while a tab or another
   window holds unsaved work, the same way a restart from Settings ▸ Locations is.
-- **At launch** the app checks quietly, a few seconds after the first window opens. It says
-  nothing unless there is a newer build, and then only shows a notice with an **Update…**
-  button. A failed check (offline, a release being published) is not shown.
-  Settings ▸ General ▸ Application ▸ **Automatically check for updates** turns this off; the
-  menu item always works. The same row names the running build and has **Check Now**.
+  If the publisher replaces the signed installer while the dialog is open, review the new offer
+  and confirm again, even if the version number stays the same.
+- **At launch** the app checks quietly a few seconds after the first window opens. When a newer
+  build is available, Windows Welcome shows one green download button above the logo. Clicking
+  it starts the download. A workspace can show an **Update…** notice. On Windows, the amber info
+  button reopens the known offer, including after **Later**. A failed launch check stays in the log.
+  Settings ▸ General ▸ Application ▸ **Automatically check for updates** turns off the launch
+  check. The same row names the running build and has **Check Now**.
 - **About Tabler** shows the version and, in parentheses, the commit the build was made from:
   `Version 0.1.7 (1a2b3c4)`.
 
@@ -196,7 +199,11 @@ them needs the private key, and CI turns it on.
 ## What protects an update
 
 - **The signature.** The download is verified against the public key built into the app before
-  it is installed. A file that is not signed by the release key is discarded.
+  it is installed. A file that is not signed by the release key is discarded. If a check finds a
+  different signature for an already downloaded version, the new package requires a fresh download
+  before installation. The Windows build checks for both installer formats before upload and
+  verifies their signatures when signing is enabled. The release job verifies their signed metadata
+  against the release key before writing the updater manifest or reserving a release tag.
 - **The signed version** (`requireSignedVersion`). `tauri build` records the version in the
   signature. `latest.json` itself is not signed, so without this a tampered `latest.json` could
   announce "version 9.9.9" and point at an old, validly signed build to force a downgrade. With
@@ -244,9 +251,9 @@ asks for an administrator password during Install and Restart.
 
 ## Trying an update between two local builds
 
-Two release builds with different versions, a local `latest.json`, and a throwaway key (never the
-release key). Everything stays in a scratch folder; the test builds use their own identifier so
-they do not touch the real app's data.
+Use two release builds with different versions, a local `latest.json`, and a throwaway key. The
+test builds use their own identifier and store their data in a scratch location. The first example
+uses macOS.
 
 ```bash
 mkdir -p /tmp/tabler-update && cd /tmp/tabler-update
@@ -286,6 +293,96 @@ node dev/scripts/updater-manifest.mjs --dir /tmp/tabler-update/serve --version 0
 
 Serve the folder (`python3 -m http.server 8765 --directory /tmp/tabler-update/serve`), open the
 installed copy and use Check for Updates…. Afterwards delete the folder, the test key included.
+
+### Windows installer and updater test
+
+Use a disposable Windows x64 VM with WebView2 available. Take a clean snapshot before installing the
+first build. MSI installs per machine, so a second user account shares the installer registrations
+and file associations. A private identifier separates App Data, but both installers still register
+the `Tabler.*` file handlers and `tabler://` protocol. Test NSIS and MSI on separate restores of the
+clean snapshot, or use a fresh hosted Windows runner per format. Record the registrations and file
+associations before installing the first build.
+
+From the repository root, make a scratch directory and generate a key for the test.
+
+```powershell
+$qaRoot = Join-Path $env:TEMP ('tabler-updater-qa-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path "$qaRoot\old", "$qaRoot\serve" | Out-Null
+pnpm tauri signer generate --ci -p test -w "$qaRoot\test.key"
+```
+
+Create `$qaRoot\old.json` and `$qaRoot\new.json` from the example above, using versions `0.1.9001`
+and `0.1.9002`. Use the same private `identifier`, `productName` such as `Tabler Updater QA`,
+contents of `test.key.pub`, and loopback endpoint in both overrides. Set `bundle.targets` to
+`["nsis", "msi"]` and keep `createUpdaterArtifacts` enabled. Build the lower version first, copy both
+installers to the `old` directory, and then build the higher version from the same checkout.
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY = "$qaRoot\test.key"
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = 'test'
+pnpm tauri build --bundles nsis,msi --config "$qaRoot\old.json"
+# Copy both installers to the folder for the lower version before building again.
+pnpm tauri build --bundles nsis,msi --config "$qaRoot\new.json"
+```
+
+Copy both higher-version installers and their `.sig` files to the serving directory. Use the test
+build's updater public key to verify both packages when generating the manifest.
+
+```powershell
+$env:TABLER_UPDATER_SIGNED = 'true'
+node dev/scripts/updater-manifest.mjs --dir "$qaRoot\serve" --version 0.1.9002 `
+  --base-url http://127.0.0.1:8765 --verify-windows --tauri-config "$qaRoot\new.json"
+if ($LASTEXITCODE -ne 0) { throw 'Windows updater fixtures did not pass signature verification' }
+```
+
+#### Automated installer checks
+
+Keep both signatures with the lower-version installers as well. Use PowerShell 7 to verify both
+versions with the same QA key. This preflight can run on the build machine without installing
+anything.
+
+```powershell
+$fixtures = @{
+    OldDirectory = "$qaRoot\old"
+    NewDirectory = "$qaRoot\serve"
+    OldConfig = "$qaRoot\old.json"
+    NewConfig = "$qaRoot\new.json"
+}
+& dev/scripts/windows-installer-lifecycle.ps1 -Format MSI @fixtures -PreflightOnly
+```
+
+On a clean disposable Windows x64 runner, pass a closed synthetic `tabler.sqlite` from a separate QA
+session. Create it with the lower build and save a connection to a scratch database before closing
+the app. Use an elevated PowerShell 7 session for MSI and a fresh snapshot for NSIS.
+
+```powershell
+& dev/scripts/windows-installer-lifecycle.ps1 -Format MSI @fixtures -DisposableRunner `
+  -ProfileDatabase "$qaRoot\qa-profile.sqlite"
+```
+
+The script records installer versions, executable hashes, profile database preservation, and
+Open With and protocol registrations before install, after upgrade, and after uninstall. Keep the
+reported JSON receipt and installer logs. Repeat with `-Format NSIS` on the clean snapshot.
+
+#### Interactive update checks
+
+Serve the directory on loopback port 8765 with an HTTP server that logs requests. The example uses
+Python 3.
+
+```powershell
+python -m http.server 8765 --bind 127.0.0.1 --directory "$qaRoot\serve"
+```
+
+For each installer format, install the lower version, record its installed version and file
+associations, and save a profile pointing at a local test database. Start Tabler with update checks
+enabled and watch the loopback server log. Startup should request the manifest and show one green
+download button above the logo. Verify that there are no installer requests at startup and that one
+click requests only the matching installer format. The app should remain on the lower version until
+you choose **Install and Restart**. Before launching Tabler yourself, verify that the updater started
+a process at the higher version. Confirm that the saved profile is still available and that the
+registered installer format is the one you started with. Uninstall through Windows Settings and
+compare the installer registration and file associations against the clean snapshot. Restore the
+snapshot before trying the other format.
 
 ## Where the code is
 

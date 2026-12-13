@@ -2,7 +2,7 @@
 //! sort and filter, LIMIT/OFFSET paging.
 
 use crate::error::AppError;
-use crate::sqlgen::mutate::{TableSpec, row_key_where};
+use crate::sqlgen::mutate::{TableSpec, all_columns_predicate, row_key_where};
 use crate::sqlgen::narrow::{Narrowing, big_integer_projection, holds_integers};
 use crate::sqlgen::quote::Dialect;
 use crate::types::browse::{
@@ -577,24 +577,39 @@ pub fn build_where_within(
     Ok(sql)
 }
 
-/// `table`, when given, qualifies each column: a select whose list reads a column under its own
-/// name as another expression (`big_integer_projection`) would otherwise sort by that alias.
+/// Qualify sorts when a projected alias can mask the column's native value, and use the row
+/// identity to break ties between pages.
 fn order_by(
     dialect: Dialect,
     columns: &[ColumnMeta],
     sort: &[SortSpec],
     pk: &[String],
-    identity: RowIdentity,
+    sqlite_rowid: Option<&str>,
     table: Option<&str>,
+    break_ties: bool,
 ) -> Result<String, AppError> {
     let column = |name: &str| match table {
         Some(t) => format!("{t}.{}", dialect.quote_ident(name)),
         None => dialect.quote_ident(name),
     };
+    let order_expr = |col: &ColumnMeta| {
+        let ident = column(&col.name);
+        // Some PostgreSQL types have no ordering operator (e.g. json or xml). Sort their text
+        // representations in both the grid and exports, even when the column is hidden.
+        if dialect == Dialect::Postgres
+            && (matches!(
+                col.kind,
+                ValueKind::Json | ValueKind::Geometry | ValueKind::Array | ValueKind::Other
+            ) || col.cast_type() == "xml")
+        {
+            format!("{ident}::text")
+        } else {
+            ident
+        }
+    };
     let mut terms: Vec<String> = Vec::new();
     for s in sort {
-        find_column(columns, &s.column)?;
-        let ident = column(&s.column);
+        let ident = order_expr(find_column(columns, &s.column)?);
         let dir = match s.dir {
             SortDir::Asc => "ASC",
             SortDir::Desc => "DESC",
@@ -614,12 +629,24 @@ fn order_by(
             (_, None) => terms.push(format!("{ident} {dir}")),
         }
     }
-    if terms.is_empty() {
-        // Stable paging needs a deterministic order: fall back to the primary key / rowid.
+    if break_ties || terms.is_empty() {
         if !pk.is_empty() {
-            terms.extend(pk.iter().map(|c| format!("{} ASC", column(c))));
-        } else if identity == RowIdentity::Rowid && dialect == Dialect::Sqlite {
-            terms.push("rowid ASC".into());
+            terms.extend(
+                pk.iter()
+                    .filter(|c| !sort.iter().any(|s| &s.column == *c))
+                    .map(|c| format!("{} ASC", column(c))),
+            );
+        } else if break_ties && let Some(alias) = sqlite_rowid {
+            terms.push(format!("{alias} ASC"));
+        } else if break_ties {
+            // Keyless pages use the source columns in schema order. Export fields only change
+            // the projection, and can omit or reorder the columns that settle these ties.
+            terms.extend(
+                columns
+                    .iter()
+                    .filter(|c| !sort.iter().any(|s| s.column == c.name))
+                    .map(|c| format!("{} ASC", order_expr(c))),
+            );
         }
     }
     Ok(if terms.is_empty() {
@@ -640,6 +667,28 @@ pub fn build_select(spec: &SelectSpec<'_>) -> Result<BuiltSql, AppError> {
 pub fn build_select_narrowed(
     spec: &SelectSpec<'_>,
     narrowing: &Narrowing,
+) -> Result<BuiltSql, AppError> {
+    let sqlite_rowid = if spec.dialect == Dialect::Sqlite && spec.identity == RowIdentity::Rowid {
+        crate::sqlgen::sqlite_rowid_alias(spec.columns)
+    } else {
+        None
+    };
+    build_select_with_order(spec, narrowing, true, sqlite_rowid)
+}
+
+/// Paged exports share the grid's ordering while projecting only the fields to write.
+pub(crate) fn build_select_for_export(
+    spec: &SelectSpec<'_>,
+    sqlite_rowid: Option<&str>,
+) -> Result<BuiltSql, AppError> {
+    build_select_with_order(spec, &Narrowing::of(spec.dialect), false, sqlite_rowid)
+}
+
+fn build_select_with_order(
+    spec: &SelectSpec<'_>,
+    narrowing: &Narrowing,
+    browsing: bool,
+    sqlite_rowid: Option<&str>,
 ) -> Result<BuiltSql, AppError> {
     let d = spec.dialect;
     let cols: Vec<&ColumnMeta> = match spec.selected {
@@ -663,9 +712,14 @@ pub fn build_select_narrowed(
             }
         })
         .collect();
-    if spec.identity == RowIdentity::Rowid && d == Dialect::Sqlite {
-        select_list.push(format!("rowid AS {}", d.quote_ident(ROWID_ALIAS)));
-    }
+    let rowid_alias_collision = if browsing && let Some(alias) = sqlite_rowid {
+        select_list.push(format!("{alias} AS {}", d.quote_ident(ROWID_ALIAS)));
+        spec.columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(ROWID_ALIAS))
+    } else {
+        false
+    };
     let mut params = Vec::new();
     let where_sql = build_where_within(
         d,
@@ -675,15 +729,17 @@ pub fn build_select_narrowed(
         narrowing.max_params,
     )?;
     let from = d.qualify(spec.table.schema.as_deref(), &spec.table.name);
-    // SQLite resolves a bare ORDER BY name to the select's alias first: sort by the table's
-    // column, not by the CASE that reads big integers as text (text sorts after every number).
+    // Text cells, full-value aliases, and the synthetic rowid can mask source-column sorts.
+    let qualify_order =
+        big_integers || d == Dialect::Postgres || !browsing || rowid_alias_collision;
     let order = order_by(
         d,
         spec.columns,
         spec.sort,
         spec.pk,
-        spec.identity,
-        big_integers.then_some(from.as_str()),
+        sqlite_rowid,
+        qualify_order.then_some(from.as_str()),
+        browsing || spec.limit != u32::MAX || spec.offset != 0,
     )?;
     let mut sql = format!("SELECT {}\nFROM {from}", select_list.join(", "));
     if let Some(w) = where_sql {
@@ -738,8 +794,7 @@ pub fn build_count_within(
 ///   declared type cannot decide whether to hex-encode it.
 ///
 /// A fetch is read-only, so an all-columns key (no primary key, e.g. a view) becomes a plain
-/// predicate list. `row_key_where`'s `ctid` / `rowid` subqueries exist to pin exactly one row for
-/// UPDATE/DELETE — and views have neither column.
+/// predicate list. The single-row mutation guards in `row_key_where` apply to UPDATE/DELETE.
 pub fn build_fetch_cell(
     spec: &TableSpec<'_>,
     column: &ColumnMeta,
@@ -758,7 +813,38 @@ pub fn build_fetch_cell(
         }
     };
     let mut params = Vec::new();
+    let target = d.qualify(spec.table.schema.as_deref(), &spec.table.name);
     let (condition, suffix) = match key {
+        RowKey::AllColumns(map) if loads_truncated_binary_cell(key, &column.name) => {
+            let mut exact = std::collections::BTreeMap::new();
+            for (name, value) in map {
+                if matches!(value, Value::Bytes(bytes) if bytes.truncated) {
+                    find_column(spec.columns, name)?;
+                } else {
+                    // The predicate builder still rejects truncated values inside arrays.
+                    exact.insert(name.clone(), value.clone());
+                }
+            }
+            if exact.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "The full binary value cannot be loaded without other values that identify its row."
+                        .into(),
+                ));
+            }
+            let condition = all_columns_predicate(spec, &exact, &mut params)?;
+            // MySQL has positional placeholders, so the subquery needs its own bind values.
+            let count_condition = if d == Dialect::Mysql {
+                all_columns_predicate(spec, &exact, &mut params)?
+            } else {
+                condition.clone()
+            };
+            (
+                format!(
+                    "{condition} AND (SELECT count(*) FROM (SELECT 1 FROM {target} WHERE {count_condition} LIMIT 2) AS tabler_candidates) = 1"
+                ),
+                String::new(),
+            )
+        }
         RowKey::AllColumns(map) => (
             all_columns_predicate(spec, map, &mut params)?,
             String::new(),
@@ -769,43 +855,16 @@ pub fn build_fetch_cell(
         }
     };
     let limit = if suffix.is_empty() { " LIMIT 1" } else { "" };
-    let sql = format!(
-        "SELECT {expr} FROM {} WHERE {condition}{suffix}{limit}",
-        d.qualify(spec.table.schema.as_deref(), &spec.table.name),
-    );
+    let sql = format!("SELECT {expr} FROM {target} WHERE {condition}{suffix}{limit}");
     Ok((sql, params))
 }
 
-/// `col1 <null-safe => ? AND …` for every key column — the same comparisons `row_key_where` uses
-/// for an all-columns key, without its single-row subquery.
-fn all_columns_predicate(
-    spec: &TableSpec<'_>,
-    map: &std::collections::BTreeMap<String, Value>,
-    params: &mut Vec<Value>,
-) -> Result<String, AppError> {
-    if map.is_empty() {
-        return Err(AppError::InvalidInput("row key is empty".into()));
-    }
-    let d = spec.dialect;
-    let mut sink = ParamSink::new(d, params);
-    let mut parts = Vec::with_capacity(map.len());
-    for (name, v) in map {
-        find_column(spec.columns, name)?;
-        let ident = d.quote_ident(name);
-        parts.push(match d {
-            // Compare textual forms: works for every type, including json and arrays.
-            Dialect::Postgres => {
-                let ph = sink.push(
-                    v.as_text().map(Value::Text).unwrap_or(Value::Null),
-                    Some("text"),
-                );
-                format!("{ident}::text IS NOT DISTINCT FROM {ph}")
-            }
-            Dialect::Mysql => format!("{ident} <=> {}", sink.push(v.clone(), None)),
-            Dialect::Sqlite => format!("{ident} IS {}", sink.push(v.clone(), None)),
-        });
-    }
-    Ok(parts.join(" AND "))
+/// A keyless whole-cell load may use the remaining values if they match exactly one row.
+pub(crate) fn loads_truncated_binary_cell(key: &RowKey, column: &str) -> bool {
+    let RowKey::AllColumns(values) = key else {
+        return false;
+    };
+    matches!(values.get(column), Some(Value::Bytes(bytes)) if bytes.truncated)
 }
 
 /// Renders a `Value` as a SQL literal for display (Preview SQL). Never used for execution.
@@ -1004,7 +1063,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             built.sql,
-            "SELECT \"id\"::text AS \"id\", \"name\"::text AS \"name\", \"age\"::text AS \"age\", \"status\"::text AS \"status\"\nFROM \"public\".\"users\"\nWHERE (\"status\" = $1::user_status AND \"age\" >= $2::integer) OR \"name\"::text LIKE $3 ORDER BY \"name\" DESC NULLS LAST\nLIMIT 200 OFFSET 400"
+            "SELECT \"id\"::text AS \"id\", \"name\"::text AS \"name\", \"age\"::text AS \"age\", \"status\"::text AS \"status\"\nFROM \"public\".\"users\"\nWHERE (\"status\" = $1::user_status AND \"age\" >= $2::integer) OR \"name\"::text LIKE $3 ORDER BY \"public\".\"users\".\"name\" DESC NULLS LAST, \"public\".\"users\".\"id\" ASC\nLIMIT 200 OFFSET 400"
         );
         assert_eq!(
             built.params,
@@ -1059,7 +1118,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             built.sql,
-            "SELECT `id`, `name`\nFROM `app`.`users` ORDER BY (`age` IS NULL) ASC, `age` ASC\nLIMIT 100 OFFSET 0"
+            "SELECT `id`, `name`\nFROM `app`.`users` ORDER BY (`age` IS NULL) ASC, `age` ASC, `id` ASC\nLIMIT 100 OFFSET 0"
         );
         let built = build_select(&SelectSpec {
             dialect: Dialect::Mysql,
@@ -1079,15 +1138,66 @@ mod tests {
 
     #[test]
     fn sqlite_rowid_identity_adds_rowid_column() {
-        let cols = vec![col("a", "TEXT", ValueKind::Text, false)];
+        let cols = [col("a", "TEXT", ValueKind::Text, false)];
         let table = TableRef::new(Some("main"), "audit_log");
-        let built = build_select(&SelectSpec {
+        let spec = SelectSpec {
             dialect: Dialect::Sqlite,
             table: &table,
             columns: &cols,
             selected: None,
             filter: None,
-            sort: &[],
+            sort: &[SortSpec {
+                column: "a".into(),
+                dir: SortDir::Desc,
+                nulls: None,
+            }],
+            limit: 50,
+            offset: 0,
+            pk: &[],
+            identity: RowIdentity::Rowid,
+        };
+        let built = build_select(&spec).unwrap();
+        assert_eq!(
+            built.sql,
+            "SELECT \"a\", rowid AS \"_tabler_rowid\"\nFROM \"main\".\"audit_log\" ORDER BY \"a\" DESC, rowid ASC\nLIMIT 50 OFFSET 0"
+        );
+
+        let shadowed = [
+            cols[0].clone(),
+            col("RoWiD", "TEXT", ValueKind::Text, false),
+            col("_RoWiD_", "TEXT", ValueKind::Text, false),
+        ];
+        let spec = SelectSpec {
+            columns: &shadowed,
+            ..spec
+        };
+        let built = build_select(&spec).unwrap();
+        assert!(built.sql.contains("oid AS \"_tabler_rowid\""));
+        assert!(built.sql.ends_with(", oid ASC\nLIMIT 50 OFFSET 0"));
+        let export =
+            crate::sqlgen::transfer::export_select(&spec, crate::types::schema::TableKind::Table)
+                .unwrap();
+        assert!(!export.sql.contains("AS \"_tabler_rowid\""));
+        assert!(export.sql.ends_with(", oid ASC\nLIMIT 50 OFFSET 0"));
+    }
+
+    #[test]
+    fn sqlite_sorts_by_the_source_column_named_like_a_synthetic_rowid() {
+        let columns = [
+            col("note", "TEXT", ValueKind::Text, false),
+            col("_Tabler_Rowid", "INTEGER", ValueKind::Int, false),
+        ];
+        let built = build_select(&SelectSpec {
+            dialect: Dialect::Sqlite,
+            table: &TableRef::new(Some("main"), "audit_log"),
+            columns: &columns,
+            selected: Some(&["note".into()]),
+            filter: None,
+            sort: &[SortSpec {
+                column: "_Tabler_Rowid".into(),
+                dir: SortDir::Asc,
+                nulls: None,
+            }],
             limit: 50,
             offset: 0,
             pk: &[],
@@ -1096,7 +1206,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             built.sql,
-            "SELECT \"a\", rowid AS \"_tabler_rowid\"\nFROM \"main\".\"audit_log\" ORDER BY rowid ASC\nLIMIT 50 OFFSET 0"
+            "SELECT \"note\", rowid AS \"_tabler_rowid\"\nFROM \"main\".\"audit_log\" ORDER BY \"main\".\"audit_log\".\"_Tabler_Rowid\" ASC, rowid ASC\nLIMIT 50 OFFSET 0"
         );
     }
 
@@ -1707,6 +1817,59 @@ mod tests {
                 assert!(!sql.contains("(SELECT"), "{sql}");
             }
         }
+    }
+
+    #[test]
+    fn loading_a_truncated_binary_cell_requires_a_unique_exact_match_in_the_read() {
+        use std::collections::BTreeMap;
+        let payload = Value::from_bytes(&vec![0; crate::types::value::BYTES_PREVIEW_CAP + 1]);
+        let key = RowKey::AllColumns(BTreeMap::from([
+            ("data".into(), payload.clone()),
+            ("id".into(), Value::Int(7)),
+        ]));
+        for (dialect, needle, expected_params) in [
+            (
+                Dialect::Postgres,
+                "\"id\"::text IS NOT DISTINCT FROM $1::text",
+                vec![Value::Text("7".into())],
+            ),
+            (
+                Dialect::Mysql,
+                "`id` <=> ?",
+                vec![Value::Int(7), Value::Int(7)],
+            ),
+            (Dialect::Sqlite, "\"id\" IS ?1", vec![Value::Int(7)]),
+        ] {
+            let (sql, params) = fetch_sql(dialect, "data", &key);
+            assert_eq!(sql.matches(needle).count(), 2, "{sql}");
+            assert!(
+                sql.contains("LIMIT 2) AS tabler_candidates) = 1 LIMIT 1"),
+                "{sql}"
+            );
+            assert_eq!(params, expected_params);
+        }
+
+        let columns = blob_table();
+        let table = TableRef::new(None, "v");
+        let spec = TableSpec {
+            dialect: Dialect::Sqlite,
+            table: &table,
+            columns: &columns,
+        };
+        let no_exact_values =
+            RowKey::AllColumns(BTreeMap::from([("data".into(), payload.clone())]));
+        assert!(matches!(
+            build_fetch_cell(&spec, &columns[2], &no_exact_values),
+            Err(AppError::InvalidInput(_))
+        ));
+        let nested = RowKey::AllColumns(BTreeMap::from([
+            ("data".into(), payload.clone()),
+            ("id".into(), Value::Array(vec![payload])),
+        ]));
+        assert!(matches!(
+            build_fetch_cell(&spec, &columns[2], &nested),
+            Err(AppError::InvalidInput(reason)) if reason.contains("truncated binary")
+        ));
     }
 
     #[test]

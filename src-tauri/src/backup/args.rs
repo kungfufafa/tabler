@@ -10,6 +10,8 @@ use crate::types::backup::{
 };
 use crate::types::profile::{Driver, SslMode};
 
+use super::discover::without_exe_suffix;
+
 /// Environment variables of the user's shell that would change what the binary connects to or
 /// how; removed before ours are set. `PGPASSFILE` / `~/.pgpass` and option files stay usable.
 pub const CLEARED_ENV: &[&str] = &[
@@ -89,7 +91,7 @@ impl ToolInfo {
     fn label(&self) -> String {
         self.path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(|name| without_exe_suffix(&name.to_string_lossy()).to_owned())
             .unwrap_or_else(|| self.tool.name().to_string())
     }
 }
@@ -117,7 +119,7 @@ pub enum StdoutSink {
 pub struct Invocation {
     pub program: PathBuf,
     pub tool: DumpTool,
-    /// The binary's file name (`pg_dump`, `mariadb-dump`…), for messages.
+    /// The binary's name without its platform executable suffix, for messages.
     pub label: String,
     pub args: Vec<String>,
     /// Set after [`CLEARED_ENV`] is removed; holds the password.
@@ -401,6 +403,20 @@ fn pg_connection(
     env.push(("PGAPPNAME".into(), "tabler".into()));
 }
 
+/// libpq accepts connection strings in --dbname. Quote names that would otherwise override
+/// the saved endpoint or other connection settings, using libpq's conninfo value syntax.
+fn pg_database_arg(database: &str) -> String {
+    if database.contains('=')
+        || database.starts_with("postgres://")
+        || database.starts_with("postgresql://")
+    {
+        let literal = database.replace('\\', "\\\\").replace('\'', "\\'");
+        format!("--dbname=dbname='{literal}'")
+    } else {
+        format!("--dbname={database}")
+    }
+}
+
 /// Options that MySQL / MariaDB clients only accept as the very first arguments.
 fn is_defaults_option(word: &str) -> bool {
     [
@@ -535,7 +551,34 @@ pub fn build_backup(
     flags: &[String],
     gzip: bool,
 ) -> Result<Invocation, AppError> {
-    let user = user_args(tool.tool, flags)?;
+    build_backup_for_tables(tool, conn, flags, gzip, None)
+}
+
+/// An explicit MySQL table selection is passed as positional arguments after the database.
+pub fn build_backup_for_tables(
+    tool: &ToolInfo,
+    conn: &ConnParams,
+    flags: &[String],
+    gzip: bool,
+    mysql_table_names: Option<&[String]>,
+) -> Result<Invocation, AppError> {
+    if let Some(tables) = mysql_table_names {
+        if tool.tool != DumpTool::Mysqldump {
+            return Err(AppError::InvalidInput(
+                "An explicit MySQL table list requires a MySQL backup.".into(),
+            ));
+        }
+        if tables.is_empty()
+            || tables
+                .iter()
+                .any(|name| name.is_empty() || name.contains('\0'))
+        {
+            return Err(AppError::InvalidInput(
+                "Choose at least one valid MySQL table for the backup.".into(),
+            ));
+        }
+    }
+    let mut user = user_args(tool.tool, flags)?;
     let mut env = Vec::new();
     let mut notes = Vec::new();
     match conn.driver {
@@ -551,7 +594,7 @@ pub fn build_backup(
             let mut args = Vec::new();
             pg_connection(tool, conn, &mut args, &mut env);
             args.extend(user);
-            args.push(format!("--dbname={db}"));
+            args.push(pg_database_arg(db));
             let gzip_output = gzip && format == PgFormat::Plain;
             if gzip && !gzip_output {
                 notes.push(match format {
@@ -569,13 +612,46 @@ pub fn build_backup(
         Driver::Mysql => {
             check_tool(tool, &[DumpTool::Mysqldump], "A MySQL backup")?;
             let all = has_any(&user, &["--all-databases"]) || user.iter().any(|w| w == "-A");
+            if mysql_table_names.is_some()
+                && (all
+                    || has_any(&user, &["--databases"])
+                    || user
+                        .iter()
+                        .any(|word| word == "-B" || word == "--" || !word.starts_with('-')))
+            {
+                return Err(AppError::InvalidInput(
+                    "The backup options conflict with the selected MySQL tables.".into(),
+                ));
+            }
+            // Scoped dumps do not need permission to read MySQL 9.7's server-wide masking policies.
+            if !all
+                && tool.version.as_ref().is_some_and(|version| {
+                    version.flavor == VersionFlavor::Mysql
+                        && (version.major, version.minor) >= (9, 7)
+                })
+                && !has_any(&user, &["--masking-policies", "--skip-masking-policies"])
+            {
+                user.push("--skip-masking-policies".into());
+            }
             let db = if all {
                 None
             } else {
                 Some(require_database(conn)?.to_string())
             };
             let mut args = mysql_connection(tool, conn, user, &mut notes, &mut env);
+            if mysql_table_names.is_some() {
+                // Force table mode even if an option file enabled --databases or --all-databases.
+                // The separator makes leading hyphens in identifiers literal.
+                args.extend([
+                    "--skip-all-databases".into(),
+                    "--tables".into(),
+                    "--".into(),
+                ]);
+            }
             args.extend(db);
+            if let Some(tables) = mysql_table_names {
+                args.extend_from_slice(tables);
+            }
             let mut inv = invocation(tool, args, env);
             inv.stdout = StdoutSink::File { gzip };
             inv.notes = notes;
@@ -624,7 +700,7 @@ pub fn build_restore(
                 args.push("--no-psqlrc".into());
             }
             args.extend(user);
-            args.push(format!("--dbname={db}"));
+            args.push(pg_database_arg(&db));
             let mut inv;
             if archive && !file.gzip {
                 // pg_restore reads the archive itself (it can seek in a file).
@@ -648,7 +724,7 @@ pub fn build_restore(
             }
             check_tool(tool, &[DumpTool::Mysql], "A MySQL restore")?;
             let mut args = mysql_connection(tool, conn, user, &mut notes, &mut env);
-            args.push(db);
+            args.extend(["--".into(), db]);
             let mut inv = invocation(tool, args, env);
             inv.stdin = StdinSource::File {
                 path,
@@ -755,6 +831,18 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn backup_messages_preserve_the_tool_alias_without_the_executable_suffix() {
+        let mut tool = my_tool(DumpTool::Mysqldump, VersionFlavor::Mariadb);
+        tool.path.set_file_name(format!(
+            "mariadb-dump{}",
+            std::env::consts::EXE_SUFFIX.to_ascii_uppercase()
+        ));
+        let inv = build_backup(&tool, &conn(Driver::Mysql), &[], false).unwrap();
+        assert_eq!(inv.label, "mariadb-dump");
+        assert_eq!(inv.program, tool.path);
     }
 
     #[test]
@@ -979,6 +1067,109 @@ mod tests {
     }
 
     #[test]
+    fn mysql_selected_backup_only_passes_exact_table_arguments() {
+        let tables = s(&["table with spaces", "spare'row", "--all-databases"]);
+        let expected = s(&[
+            "--skip-all-databases",
+            "--tables",
+            "--",
+            "app_db",
+            "table with spaces",
+            "spare'row",
+            "--all-databases",
+        ]);
+        for flavor in [VersionFlavor::Mysql, VersionFlavor::Mariadb] {
+            let tool = my_tool(DumpTool::Mysqldump, flavor);
+            let inv = build_backup_for_tables(
+                &tool,
+                &conn(Driver::Mysql),
+                &s(&["--single-transaction"]),
+                false,
+                Some(&tables),
+            )
+            .unwrap();
+            assert!(inv.args.ends_with(&expected));
+            assert!(!inv.args.iter().any(|arg| arg.starts_with("--ignore-table")));
+        }
+    }
+
+    #[test]
+    fn mysql_selected_backup_rejects_empty_and_conflicting_scopes() {
+        let tool = my_tool(DumpTool::Mysqldump, VersionFlavor::Mysql);
+        let conn = conn(Driver::Mysql);
+        let tables = s(&["selected"]);
+        for flag in [
+            "--all-databases",
+            "--databases",
+            "-A",
+            "-B",
+            "--",
+            "--tables unexpected",
+        ] {
+            assert!(
+                build_backup_for_tables(&tool, &conn, &s(&[flag]), false, Some(&tables)).is_err()
+            );
+        }
+        assert!(build_backup_for_tables(&tool, &conn, &[], false, Some(&[])).is_err());
+    }
+
+    #[test]
+    fn mysql_9_7_schema_dumps_skip_server_wide_masking_policies_by_default() {
+        let older = my_tool(DumpTool::Mysqldump, VersionFlavor::Mysql);
+        let mut tool = older.clone();
+        tool.version = Some(ParsedVersion {
+            flavor: VersionFlavor::Mysql,
+            text: "9.7.1".into(),
+            major: 9,
+            minor: 7,
+        });
+        let conn = conn(Driver::Mysql);
+        let skip_masking = "--skip-masking-policies";
+        let inv = build_backup(
+            &tool,
+            &conn,
+            &s(&["--single-transaction", "--defaults-extra-file=/x.cnf"]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(inv.args[0], "--defaults-extra-file=/x.cnf");
+        assert!(inv.args.ends_with(&s(&[skip_masking, "app_db"])));
+
+        for option in ["--masking-policies", "--masking-policies=OFF", skip_masking] {
+            let inv = build_backup(&tool, &conn, &s(&[option]), false).unwrap();
+            let masking_flags: Vec<_> = inv
+                .args
+                .iter()
+                .filter(|arg| arg.contains("masking-policies"))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(masking_flags, [option]);
+        }
+
+        for option in ["--all-databases", "-A"] {
+            let inv = build_backup(&tool, &conn, &s(&[option]), false).unwrap();
+            assert_eq!(inv.args.last().map(String::as_str), Some(option));
+            assert!(!inv.args.iter().any(|arg| arg == skip_masking));
+        }
+
+        let mut mariadb = my_tool(DumpTool::Mysqldump, VersionFlavor::Mariadb);
+        mariadb.version = Some(ParsedVersion {
+            flavor: VersionFlavor::Mariadb,
+            text: "12.1.2".into(),
+            major: 12,
+            minor: 1,
+        });
+        let unknown = ToolInfo {
+            version: None,
+            ..tool
+        };
+        for compatible in [older, mariadb, unknown] {
+            let inv = build_backup(&compatible, &conn, &[], false).unwrap();
+            assert!(!inv.args.iter().any(|arg| arg == skip_masking));
+        }
+    }
+
+    #[test]
     fn mysql_tls_modes() {
         let tool = my_tool(DumpTool::Mysqldump, VersionFlavor::Mysql);
         let mut c = conn(Driver::Mysql);
@@ -1087,7 +1278,40 @@ mod tests {
             size: 100,
             kind,
             gzip,
+            revision: None,
         }
+    }
+
+    #[test]
+    fn postgres_command_lines_preserve_literal_database_names() {
+        let mut c = conn(Driver::Postgres);
+        c.database = r"host=example user='backup\operator'".into();
+        let dump = build_backup(&pg_tool(DumpTool::PgDump, 17), &c, &[], false).unwrap();
+        let restore = build_restore(
+            &pg_tool(DumpTool::Psql, 17),
+            &c,
+            &[],
+            &file(RestoreFileKind::Sql, false),
+        )
+        .unwrap();
+        for invocation in [dump, restore] {
+            let database_argument = invocation
+                .args
+                .iter()
+                .find(|arg| arg.starts_with("--dbname="));
+            assert_eq!(
+                database_argument.map(String::as_str),
+                Some(r"--dbname=dbname='host=example user=\'backup\\operator\''")
+            );
+        }
+        assert_eq!(
+            pg_database_arg("postgresql://example"),
+            "--dbname=dbname='postgresql://example'"
+        );
+        assert_eq!(
+            pg_database_arg("name with spaces"),
+            "--dbname=name with spaces"
+        );
     }
 
     #[test]

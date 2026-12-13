@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tauri::State;
 use uuid::Uuid;
 
-use crate::commands::connections::{connect_password, connect_timeout};
+use crate::commands::connections::{connect_password, connect_timeout, lock_idle_editor};
 use crate::conn_options::{MYSQL_DEFAULT_CHARSET, effective_read_only};
 use crate::drivers::{self, ConnectTarget, DbSession};
 use crate::error::AppError;
@@ -137,19 +137,16 @@ pub(crate) async fn set_connection_encoding_on(
     encoding: Option<String>,
 ) -> Result<ConnectionInfo, AppError> {
     let conn = state.connection(connection_id).await?;
+    let _change = state.lock_session_change(&conn).await?;
     // The new session opens before the old one closes: a driver whose engine opens a file once
     // per process grants this only when that second session shares the instance
     // (`drivers::sharing`).
-    conn.caps().await.require(Feature::Encoding)?;
+    let current = conn.any_session_for(Feature::Encoding).await?;
     if !conn.profile.driver.descriptor().encoding {
         return Err(no_encoding(conn.profile.driver));
     }
-    // A new session would drop the SQL editor's open transaction.
-    if conn.session().await?.in_transaction() == Some(true) {
-        return Err(AppError::InvalidInput(
-            "The SQL editor has an open transaction: commit or roll it back first".into(),
-        ));
-    }
+    let current = current.sql()?;
+    let _editor = lock_idle_editor(current.as_ref()).await?;
     let mut profile = conn.profile.clone();
     if let Some(enc) = encoding
         .map(|e| e.trim().to_string())
@@ -196,23 +193,18 @@ pub(crate) async fn set_connection_encoding_on(
         Some(t) => t.explain_error(e, attempt),
         None => e,
     })?;
-    let capabilities = session.capabilities();
-    let old = std::mem::replace(&mut *conn.session.write().await, session.into());
+    // The profile clone carries the new encoding (or the profile's own after a reset): a session
+    // that is not UTF-8 is read-only, the profile's own setting otherwise.
+    let (old, info) = conn
+        .replace_session(session.into(), server, effective_read_only(&profile))
+        .await;
     old.close().await;
     conn.invalidate(None).await;
     log::info!(
         "connection {connection_id} now uses the encoding {}",
         profile.options.encoding().unwrap_or("of its profile")
     );
-    let mut info = conn.info.write().await;
-    info.server_version = server.version;
-    info.current_database = server.current_database;
-    info.current_user = server.current_user;
-    // The profile clone carries the new encoding (or the profile's own after a reset): a session
-    // that is not UTF-8 is read-only, the profile's own setting otherwise.
-    info.read_only = effective_read_only(&profile);
-    info.capabilities = Some(capabilities);
-    Ok(info.clone())
+    Ok(info)
 }
 
 #[cfg(test)]

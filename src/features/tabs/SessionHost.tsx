@@ -17,10 +17,13 @@ import { MAIN_WINDOW, windowLabel } from "./windowHandoff";
 export function SessionHost() {
   const qc = useQueryClient();
   const openProfile = useOpenProfile();
+  const restoreProfile = useOpenProfile(false, { foreground: false });
   const openRef = useRef(openProfile);
+  const restoreRef = useRef(restoreProfile);
   useEffect(() => {
     openRef.current = openProfile;
-  }, [openProfile]);
+    restoreRef.current = restoreProfile;
+  }, [openProfile, restoreProfile]);
 
   useEffect(() => {
     let cancelled = false;
@@ -34,7 +37,10 @@ export function SessionHost() {
           openProfile: (profileId: string) => openRef.current(profileId),
           prefsLoaded: loadPrefs,
         };
-        void restoreAtStartup(startupDeps)
+        void restoreAtStartup({
+          ...startupDeps,
+          openProfile: (profileId) => restoreRef.current(profileId),
+        })
           .then(() => {
             if (!cancelled) return openStartupConnection(startupDeps);
           })

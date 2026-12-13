@@ -13,9 +13,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+use tokio_util::sync::CancellationToken;
 
 use crate::error::AppError;
+
+mod rollback;
+#[cfg(test)]
+mod rollback_tests;
 
 /// Suffix of every temporary export file.
 const TMP_SUFFIX: &str = ".tabler-export";
@@ -31,6 +37,8 @@ const MAX_LINKS: usize = 40;
 
 /// Temporary files of the exports running in this process.
 static LIVE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Serializes publication and recovery across this process's exports.
+static PUBLISH: Mutex<()> = Mutex::new(());
 
 fn live() -> MutexGuard<'static, HashSet<PathBuf>> {
     LIVE.lock().unwrap_or_else(|p| p.into_inner())
@@ -305,13 +313,83 @@ fn copy_access(file: &File, existing: &std::fs::Metadata) {
     }
 }
 
+fn metadata_stamp(metadata: &std::fs::Metadata) -> io::Result<(u64, SystemTime)> {
+    Ok((metadata.len(), metadata.modified()?))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DestinationStamp {
+    identity: same_file::Handle,
+    size_and_modified: (u64, SystemTime),
+}
+
+impl DestinationStamp {
+    fn read(path: &Path) -> io::Result<(Self, std::fs::Metadata)> {
+        let mut options = OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // Keep the original identity alive without requesting data access. This preserves
+            // concurrent edits and the sharing modes used by publication and rollback.
+            options.access_mode(0);
+        }
+        #[cfg(not(windows))]
+        options.write(true);
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        let stamp = Self {
+            size_and_modified: metadata_stamp(&metadata)?,
+            identity: same_file::Handle::from_file(file)?,
+        };
+        Ok((stamp, metadata))
+    }
+}
+
 /// A temporary file next to the destination. Dropping it without `commit` deletes it.
 #[derive(Debug)]
 pub struct TempTarget {
     tmp: PathBuf,
     /// The file the export replaces: the destination, or the file a symbolic link there names.
     dest: PathBuf,
+    original: Option<DestinationStamp>,
+    preserve_existing: bool,
     committed: bool,
+}
+
+fn destination_exists(dest: &Path) -> AppError {
+    AppError::Io(format!(
+        "Export destination \"{}\" already exists. Start a new export to choose a different destination.",
+        dest.display()
+    ))
+}
+
+/// Publishes an absent path without replacing anything that appears after verification.
+fn persist_unoccupied(source: &Path, dest: &Path) -> io::Result<()> {
+    // tempfile passes its paths directly to Win32. Resolve the common parent of long paths,
+    // without following a symbolic link at either filename.
+    #[cfg(windows)]
+    let canonical = {
+        use std::os::windows::ffi::OsStrExt;
+        (source.as_os_str().encode_wide().count() >= 260
+            || dest.as_os_str().encode_wide().count() >= 260)
+            .then(|| {
+                let parent = dest.parent()?.canonicalize().ok()?;
+                Some((
+                    parent.join(source.file_name()?),
+                    parent.join(dest.file_name()?),
+                ))
+            })
+            .flatten()
+    };
+    #[cfg(windows)]
+    let (source, dest) = canonical
+        .as_ref()
+        .map(|(source, dest)| (source.as_path(), dest.as_path()))
+        .unwrap_or((source, dest));
+    let mut path = tempfile::TempPath::try_from_path(source)?;
+    // TempTarget owns cleanup, including after a failed publication.
+    path.disable_cleanup(true);
+    path.persist_noclobber(dest).map_err(|error| error.error)
 }
 
 impl TempTarget {
@@ -319,7 +397,18 @@ impl TempTarget {
     /// linked file when the destination is a symbolic link). An existing destination must be
     /// writable; its permissions carry over to the new file.
     pub fn create(dest: &Path) -> Result<(TempTarget, File), AppError> {
-        let dest = resolve_links(dest)?;
+        Self::create_with_policy(dest, false)
+    }
+
+    pub(super) fn create_with_policy(
+        dest: &Path,
+        preserve_existing: bool,
+    ) -> Result<(TempTarget, File), AppError> {
+        let dest = if preserve_existing {
+            dest.to_path_buf()
+        } else {
+            resolve_links(dest)?
+        };
         let dir = dest
             .parent()
             .ok_or_else(|| AppError::InvalidInput("the export path has no folder".into()))?;
@@ -327,14 +416,15 @@ impl TempTarget {
             .file_name()
             .ok_or_else(|| AppError::InvalidInput("the export path has no file name".into()))?
             .to_string_lossy();
-        let existing = match std::fs::metadata(&dest) {
+        let (original, existing) = match std::fs::symlink_metadata(&dest) {
+            Ok(_) if preserve_existing => return Err(destination_exists(&dest)),
             Ok(meta) if meta.is_dir() => {
                 return Err(AppError::InvalidInput(format!(
                     "\"{}\" is a folder",
                     dest.display()
                 )));
             }
-            Ok(meta) => {
+            Ok(meta) if meta.is_file() => {
                 // Opening for writing (no truncation) changes nothing, but tells whether the
                 // user may modify the file: a read-only file is not silently replaced.
                 if let Err(e) = OpenOptions::new().write(true).open(&dest) {
@@ -343,9 +433,24 @@ impl TempTarget {
                         dest.display()
                     )));
                 }
-                Some(meta)
+                let (stamp, meta) = DestinationStamp::read(&dest).map_err(|e| {
+                    AppError::Io(format!("cannot inspect \"{}\": {e}", dest.display()))
+                })?;
+                (Some(stamp), Some(meta))
             }
-            Err(_) => None,
+            Ok(_) => {
+                return Err(AppError::InvalidInput(format!(
+                    "\"{}\" is not a regular file",
+                    dest.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
+            Err(e) => {
+                return Err(AppError::Io(format!(
+                    "cannot inspect \"{}\": {e}",
+                    dest.display()
+                )));
+            }
         };
         let prefix = tmp_prefix(&name);
         sweep_leftovers(dir, &prefix);
@@ -360,6 +465,8 @@ impl TempTarget {
         let target = TempTarget {
             tmp,
             dest,
+            original,
+            preserve_existing,
             committed: false,
         };
         if let Some(meta) = &existing {
@@ -379,19 +486,60 @@ impl TempTarget {
 
     /// Moves the finished file over the destination (replacing an existing file).
     pub fn commit(mut self) -> Result<(), AppError> {
-        std::fs::rename(&self.tmp, &self.dest)
-            .map_err(|e| AppError::Io(format!("cannot write \"{}\": {e}", self.dest.display())))?;
+        self.publish()
+    }
+
+    fn verify_destination(&self) -> Result<(), AppError> {
+        let inspect_error = |error: io::Error| {
+            AppError::Io(format!(
+                "cannot inspect export destination \"{}\": {error}",
+                self.dest.display()
+            ))
+        };
+        match (&self.original, std::fs::symlink_metadata(&self.dest)) {
+            (_, Ok(_)) if self.preserve_existing => return Err(destination_exists(&self.dest)),
+            (Some(original), Ok(meta)) if meta.is_file() => {
+                let (current, _) = DestinationStamp::read(&self.dest).map_err(inspect_error)?;
+                if &current == original {
+                    return Ok(());
+                }
+            }
+            (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            (_, Err(error)) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(inspect_error(error));
+            }
+            _ => {}
+        }
+        Err(AppError::Io(format!(
+            "Export destination \"{}\" changed while the export was running. Choose a file and retry.",
+            self.dest.display()
+        )))
+    }
+
+    fn publish(&mut self) -> Result<(), AppError> {
+        self.verify_destination()?;
+        let saved = if self.preserve_existing {
+            persist_unoccupied(&self.tmp, &self.dest)
+        } else {
+            std::fs::rename(&self.tmp, &self.dest)
+        };
+        saved.map_err(|error| {
+            if self.preserve_existing && error.kind() == io::ErrorKind::AlreadyExists {
+                destination_exists(&self.dest)
+            } else {
+                AppError::Io(format!("cannot write \"{}\": {error}", self.dest.display()))
+            }
+        })?;
+        if self.preserve_existing {
+            // On Unix, creating the final link can succeed even if removing the temporary name fails.
+            self.remove_temp();
+        }
         self.committed = true;
         live().remove(&self.tmp);
         Ok(())
     }
-}
 
-impl Drop for TempTarget {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
+    fn remove_temp(&self) {
         if let Err(e) = std::fs::remove_file(&self.tmp)
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -400,13 +548,78 @@ impl Drop for TempTarget {
                 self.tmp.display()
             );
         }
-        live().remove(&self.tmp);
+    }
+}
+
+impl Drop for TempTarget {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.remove_temp();
+            live().remove(&self.tmp);
+        }
+    }
+}
+
+/// Makes the cancellation decision after finishing and syncing all temporary files. Once the
+/// first rename begins, finish installing the batch so a late cancel cannot split it.
+pub(super) fn commit_targets(
+    targets: impl IntoIterator<Item = TempTarget>,
+    cancel: &CancellationToken,
+) -> Result<(), AppError> {
+    let _publish = PUBLISH.lock().unwrap_or_else(|p| p.into_inner());
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let mut targets = targets.into_iter();
+    match (targets.next(), targets.next()) {
+        (None, _) => Ok(()),
+        (Some(target), None) => target.commit(),
+        (Some(first), Some(second)) => {
+            rollback::publish([first, second].into_iter().chain(targets), cancel)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserve_existing_refuses_a_file_created_after_destination_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("retry.csv");
+        let (staged, mut file) = TempTarget::create_with_policy(&dest, true).unwrap();
+        file.write_all(b"export data").unwrap();
+        drop(file);
+        staged.verify_destination().unwrap();
+
+        std::fs::write(&dest, "new file after verification").unwrap();
+        let error = persist_unoccupied(staged.tmp_path(), &dest).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "new file after verification"
+        );
+        assert_eq!(std::fs::read(staged.tmp_path()).unwrap(), b"export data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserve_existing_refuses_to_follow_a_destination_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("retry.csv");
+        let linked = dir.path().join("linked.csv");
+        std::os::unix::fs::symlink(&linked, &dest).unwrap();
+        let error = TempTarget::create_with_policy(&dest, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("retry.csv") && error.contains("already exists"),
+            "{error}"
+        );
+        assert!(std::fs::symlink_metadata(dest).unwrap().is_symlink());
+        assert!(!linked.exists());
+    }
 
     #[test]
     fn counts_bytes() {
@@ -452,6 +665,30 @@ mod tests {
         target.commit().unwrap();
         assert!(!tmp.exists());
         assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cancel_before_publish_preserves_existing_outputs_and_removes_staged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.csv");
+        let absent = dir.path().join("new.csv");
+        std::fs::write(&existing, b"original").unwrap();
+        let targets = [&existing, &absent].map(|path| {
+            let (target, mut file) = TempTarget::create(path).unwrap();
+            file.write_all(b"completed export").unwrap();
+            file.sync_all().unwrap();
+            target
+        });
+        let token = CancellationToken::new();
+        token.cancel();
+
+        assert!(matches!(
+            commit_targets(targets, &token),
+            Err(AppError::Cancelled)
+        ));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        assert!(!absent.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

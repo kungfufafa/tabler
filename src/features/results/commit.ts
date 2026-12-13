@@ -1,12 +1,14 @@
 import { toast } from "sonner";
 import { refreshOpenTableTabs } from "@/features/commit/refreshTables";
-import type { RunState } from "@/features/editor/runModel";
+import { replayScopeOf, type RunState } from "@/features/editor/runModel";
+import { runSchemaOf } from "@/features/editor/runSchema";
 import { charToUtf16 } from "@/features/editor/offsets";
 import { skippedSpans, type SqlDialect } from "@/features/editor/scanner";
-import { canRedo, discardAll, dropApplied, redo, setRowError } from "@/features/staging/model";
+import { discardAll, dropApplied, setRowError } from "@/features/staging/model";
 import type { StagingState } from "@/features/staging/types";
 import { dialectFor } from "@/lib/caps";
-import type { ApplyRequest, RowResult } from "@/lib/ipc";
+import type { ApplyRequest, DatabaseTarget, RowResult } from "@/lib/ipc";
+import { sameConnectionTarget, useConnectionsStore } from "@/stores/connections";
 import { getQueryTab } from "@/stores/queryTabs";
 import { resultData } from "@/stores/resultData";
 import { useTabsStore } from "@/stores/tabs";
@@ -14,7 +16,7 @@ import { applyCommitted, bufferIndex, bufferKey, toResultChanges } from "./chang
 import { TARGET_CHANGED, sameTarget, type ResultEditTarget } from "./editability";
 import {
   dirtyResultOf,
-  setResultStaging,
+  settleResultStaging,
   stagedTargetOf,
   stagingOf,
   useResultsStore,
@@ -33,7 +35,7 @@ export interface Rerun {
   baseOffset: number;
 }
 
-type RerunHandler = (tabId: string, sub: Rerun) => void;
+type RerunHandler = (tabId: string, sub: Rerun & { databaseTarget: DatabaseTarget }) => void;
 let rerunHandler: RerunHandler | null = null;
 
 /** Set by the results pane (which may import the editor controller; this module must not). */
@@ -56,12 +58,14 @@ export interface PlannedResult {
   resultId: string;
   connectionId: string;
   target: ResultEditTarget;
+  staging: StagingState;
   req: ApplyRequest;
 }
 
 /** A tab's part of the workspace commit, or why it cannot be committed. */
 export type ResultPlan =
-  { ok: true; planned: PlannedResult } | { ok: false; problem: string; detail?: string };
+  | { ok: true; planned: PlannedResult }
+  | { ok: false; problem: string; detail?: string; recovery?: string };
 
 /**
  * What committing the tab's dirty result would send; null when it has nothing. The edits go to
@@ -75,16 +79,27 @@ export function planResultCommit(tabId: string): ResultPlan | null {
   const connectionId = connectionOf(tabId);
   if (!resultId || !connectionId) return null;
   const editability = st.editability[resultId];
-  if (editability?.kind !== "editable")
+  const openResult = "Open the result with staged edits to check its source table.";
+  if (editability?.connectionId !== connectionId)
+    return {
+      ok: false,
+      problem: "The result's source table has not been verified on this session",
+      recovery: openResult,
+    };
+  if (editability.kind === "pending")
+    return { ok: false, problem: "The result's source table is still loading" };
+  if (editability.kind === "readOnly")
     return {
       ok: false,
       problem: "These changes cannot be committed",
-      detail: "The result's source table is no longer known. Discard them.",
+      detail: editability.reason,
+      recovery: openResult,
     };
   const target = stagedTargetOf(st, resultId);
   if (!target || !sameTarget(target, editability.target))
     return { ok: false, problem: TARGET_CHANGED };
-  const changes = toResultChanges(stagingOf(st, resultId), target);
+  const staging = stagingOf(st, resultId);
+  const changes = toResultChanges(staging, target);
   if (changes.length === 0) return null;
   return {
     ok: true,
@@ -93,6 +108,7 @@ export function planResultCommit(tabId: string): ResultPlan | null {
       resultId,
       connectionId,
       target,
+      staging,
       req: { table: target.table, changes, returning: true },
     },
   };
@@ -122,7 +138,7 @@ export function isReadOnlyQuery(sql: string, dialect: SqlDialect): boolean {
 
 /** After a failed commit: the failed rows carry their error. */
 export function failResultCommit(p: PlannedResult, rows: readonly RowResult[]): void {
-  setResultStaging(p.tabId, p.resultId, (s) =>
+  settleResultStaging(p.tabId, p.resultId, (s) =>
     rows.reduce((acc, r) => (r.error ? setRowError(acc, r.rowId, r.error.message) : acc), s),
   );
 }
@@ -154,7 +170,7 @@ export function settlePartialResultCommit(
   rows: readonly RowResult[],
   applied: ReadonlySet<string>,
 ): void {
-  const staging = stagingOf(useResultsStore.getState(), p.resultId);
+  const { staging } = p;
   const done: StagingState = {
     ...staging,
     changes: new Map([...staging.changes].filter(([key]) => applied.has(key))),
@@ -166,7 +182,7 @@ export function settlePartialResultCommit(
     .filter(([, change]) => change.status === "deleted")
     .flatMap(([key]) => bufferIndex(key) ?? []);
   const errors = new Map(rows.flatMap((r) => (r.error ? [[r.rowId, r.error.message]] : [])));
-  setResultStaging(p.tabId, p.resultId, (s) =>
+  settleResultStaging(p.tabId, p.resultId, (s) =>
     shiftedStaging(dropApplied(s, applied, errors), removed),
   );
   refreshOpenTableTabs(p.connectionId, p.target.table);
@@ -177,25 +193,48 @@ export function settlePartialResultCommit(
  * ones appended), the staged edits gone; re-running a plain read is offered.
  */
 export function finishResultCommit(p: PlannedResult, rows: RowResult[]): void {
-  const staging = stagingOf(useResultsStore.getState(), p.resultId);
   const current = resultData.get(p.resultId)?.rows ?? [];
-  resultData.replaceRows(p.resultId, applyCommitted(current, staging, p.target, rows));
-  setResultStaging(p.tabId, p.resultId, () => discardAll());
+  resultData.replaceRows(p.resultId, applyCommitted(current, p.staging, p.target, rows));
+  settleResultStaging(p.tabId, p.resultId, () => discardAll());
   // The table was written: its open table tabs (a split view, another tab) reload too.
   refreshOpenTableTabs(p.connectionId, p.target.table);
   // The session's core dialect, as result editing reads it (none for a Redshift session).
   const dialect = dialectFor(p.connectionId, "postgres");
+  const run = getQueryTab(p.tabId).run;
+  const scope = run?.scope;
   const rerun =
-    p.resultId.startsWith("pin:") || !dialect
-      ? null
-      : rerunOf(getQueryTab(p.tabId).run, p.resultId, dialect);
-  if (rerun && rerunHandler)
+    p.resultId.startsWith("pin:") || !dialect ? null : rerunOf(run, p.resultId, dialect);
+  if (rerun && rerunHandler && run && scope) {
+    const result = run.results.find((item) => item.id === p.resultId);
+    const replay = result && replayScopeOf(run, result.statementIndex);
+    // Editor replay prepends the sidebar schema. A script can set an exact namespace order.
+    if (replay === null || replay?.searchPath !== undefined) {
+      toast.message("The result's rows were updated in place", {
+        description: "Review and run the original script in the editor to use its search path.",
+      });
+      return;
+    }
     toast.message("The result's rows were updated in place", {
-      action: { label: "Re-run", onClick: () => rerunHandler?.(p.tabId, rerun) },
+      action: {
+        label: "Re-run",
+        onClick: () => {
+          const current = useConnectionsStore.getState().byId[p.connectionId];
+          if (
+            connectionOf(p.tabId) !== p.connectionId ||
+            getQueryTab(p.tabId).run?.id !== run.id ||
+            !sameConnectionTarget(scope.connection, current) ||
+            current.switchingDatabase ||
+            runSchemaOf(current) !== scope.schema
+          ) {
+            toast.message("This result can no longer be re-run", {
+              description:
+                "Run the query again from the editor after checking its database and schema.",
+            });
+            return;
+          }
+          rerunHandler?.(p.tabId, { ...rerun, databaseTarget: scope.databaseTarget });
+        },
+      },
     });
-}
-
-/** ⇧⌘Z in a result grid: redoes the last undone edit of the tab's dirty result. */
-export function redoResultEdit(tabId: string, resultId: string): void {
-  setResultStaging(tabId, resultId, (s) => (canRedo(s) ? redo(s) : s));
+  }
 }

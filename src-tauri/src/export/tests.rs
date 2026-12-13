@@ -8,13 +8,13 @@ use async_trait::async_trait;
 
 use super::*;
 use crate::drivers::{
-    CancelHandle, RowChunker, ServerInfo, StatementOutcome, TxStatement, arm_cancel,
+    CancelHandle, CollectSink, RowChunker, ServerInfo, StatementOutcome, TxStatement, arm_cancel,
     cancel_requested,
 };
 use crate::sqlgen::SqlDialect;
 use crate::sqlgen::dialect::testing::override_spec;
 use crate::sqlgen::portable::testing::TSQL_LIKE_TEST;
-use crate::types::browse::SortSpec;
+use crate::types::browse::{BrowseRequest, SortSpec};
 use crate::types::caps::SessionCaps;
 use crate::types::export::{
     CsvQuote, ExportLayout, ExportResultItem, ExportResultsRequest, ExportTablesRequest,
@@ -36,6 +36,8 @@ struct FakeSession {
     meta: Option<TableMeta>,
     /// Never delivers anything; waits until the cancel slot is cancelled.
     block_until_cancel: bool,
+    /// Driver cancels that fail before the blocked statement can stop.
+    cancel_failures: usize,
     /// After the sink stops the stream, keeps "draining" the statement for this long (as the
     /// drivers do with a statement `cancel_safe_on_stop` refuses) unless it is cancelled.
     drain_after_stop: Option<Duration>,
@@ -59,6 +61,7 @@ impl FakeSession {
             sets,
             meta: None,
             block_until_cancel: false,
+            cancel_failures: 0,
             drain_after_stop: None,
             zone: None,
             caps: None,
@@ -172,7 +175,12 @@ impl DbSession for FakeSession {
         let _armed = arm_cancel(&cancel, CancelHandle::Mysql { conn_id: 1 })?;
         if self.block_until_cancel {
             loop {
-                if cancel_requested(&cancel) {
+                let stopped = if self.cancel_failures == 0 {
+                    cancel_requested(&cancel)
+                } else {
+                    self.cancels.load(Ordering::SeqCst) > self.cancel_failures
+                };
+                if stopped {
                     return Err(AppError::Cancelled);
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -206,7 +214,9 @@ impl DbSession for FakeSession {
         Ok(total)
     }
     async fn cancel(&self, _handle: CancelHandle) -> Result<(), AppError> {
-        self.cancels.fetch_add(1, Ordering::SeqCst);
+        if self.cancels.fetch_add(1, Ordering::SeqCst) < self.cancel_failures {
+            return Err(AppError::Connect("temporary cancel failure".into()));
+        }
         Ok(())
     }
     fn in_transaction(&self) -> Option<bool> {
@@ -319,7 +329,12 @@ fn request(
 }
 
 fn sql_source(sql: &str) -> ExportSource {
-    ExportSource::Sql { sql: sql.into() }
+    ExportSource::Sql {
+        sql: sql.into(),
+        schema: None,
+        search_path: None,
+        database_target: None,
+    }
 }
 
 fn table_source(name: &str) -> ExportSource {
@@ -680,7 +695,7 @@ async fn postgres_table_export_decodes_text_cells() {
         "{sql}"
     );
     assert!(
-        sql.ends_with("FROM \"public\".\"t\" ORDER BY \"id\" ASC"),
+        sql.ends_with("FROM \"public\".\"t\" ORDER BY \"public\".\"t\".\"id\" ASC"),
         "{sql}"
     );
 
@@ -961,7 +976,7 @@ async fn table_export_restores_large_blobs_from_hex() {
     assert_eq!(
         fake.last_sql(),
         format!(
-            "SELECT \"id\", \"data\", \"misc\", {}, {}, {}\nFROM \"main\".\"blobs\" ORDER BY \"id\" ASC",
+            "SELECT \"id\", \"data\", \"misc\", {}, {}, {}\nFROM \"main\".\"blobs\" ORDER BY \"main\".\"blobs\".\"id\" ASC",
             hex_of("id", 0),
             hex_of("data", 1),
             hex_of("misc", 2)
@@ -993,7 +1008,7 @@ fn mysql_table_query_adds_hex_for_blobs_only() {
     assert_eq!(
         q.sql,
         "SELECT `id`, `name`, `body`, CASE WHEN LENGTH(`body`) > 65536 THEN HEX(`body`) END AS \
-         `_tabler_hex_0`\nFROM `app`.`files` ORDER BY `id` ASC\nLIMIT 10 OFFSET 0"
+         `_tabler_hex_0`\nFROM `app`.`files` ORDER BY `app`.`files`.`id` ASC\nLIMIT 10 OFFSET 0"
     );
     assert_eq!(q.blob_hex, vec![2]);
     let q = table_query(
@@ -1009,7 +1024,7 @@ fn mysql_table_query_adds_hex_for_blobs_only() {
     .unwrap();
     assert_eq!(
         q.sql,
-        "SELECT `name`, `id`\nFROM `app`.`files` ORDER BY `id` ASC"
+        "SELECT `name`, `id`\nFROM `app`.`files` ORDER BY `app`.`files`.`id` ASC"
     );
     assert!(q.blob_hex.is_empty());
     assert_eq!(q.columns.unwrap()[0].name, "name");
@@ -1159,6 +1174,35 @@ async fn cancel_while_the_statement_runs_uses_the_cancel_handle() {
     assert!(matches!(err, AppError::Cancelled));
     assert!(fake.seen.lock().unwrap().is_empty());
     assert!(files_in(dir.path()).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn export_retries_a_failed_cancel_until_the_worker_finishes() {
+    let mut fake = FakeSession::new(Dialect::Mysql, vec![]);
+    fake.block_until_cancel = true;
+    fake.cancel_failures = 1;
+    let query = ExportQuery {
+        sql: "SELECT SLEEP(60)".into(),
+        params: Vec::new(),
+        schema: None,
+        search_path: None,
+        columns: None,
+        blob_hex: Vec::new(),
+        identity_always: false,
+    };
+    let cancel = CancellationToken::new();
+    let mut sink = CollectSink::default();
+    let stream = tokio::time::timeout(
+        CANCEL_GRACE + CANCEL_RETRY + Duration::from_secs(1),
+        stream_export(&fake, &query, &mut sink, &cancel, "retry-cancel"),
+    );
+    let (result, ()) = tokio::join!(stream, async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cancel.cancel();
+    });
+    assert!(matches!(result, Ok(Err(AppError::Cancelled))), "{result:?}");
+    tokio::time::advance(CANCEL_RETRY * 2).await;
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -1933,7 +1977,139 @@ fn tables_request(
         encoding: Default::default(),
         database: None,
         create_folder: false,
+        preserve_existing: false,
+        file_names: None,
+        table_scripts: None,
     }
+}
+
+#[tokio::test]
+async fn retry_preserves_a_newcomer_at_the_original_table_export_path() {
+    use crate::export::tables::run_export_tables;
+
+    for layout in [ExportLayout::SingleFile, ExportLayout::FilePerTable] {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join("completed.sql");
+        std::fs::write(&previous, "already exported by the previous group").unwrap();
+        let folder = dir.path().join("remaining");
+        std::fs::create_dir(&folder).unwrap();
+        let occupied = match layout {
+            ExportLayout::SingleFile => folder.join("planned.sql"),
+            ExportLayout::FilePerTable => folder.join("parent.json"),
+        };
+        std::fs::write(&occupied, "writable newcomer").unwrap();
+        let (target, format) = match layout {
+            ExportLayout::SingleFile => (&occupied, script(true, true, true, false)),
+            ExportLayout::FilePerTable => (&folder, json_format()),
+        };
+        let mut req = tables_request(&["child", "parent"], format, layout, target);
+        req.preserve_existing = true;
+        let metas = vec![
+            Arc::new(lite_meta("child", Some("parent"))),
+            Arc::new(lite_meta("parent", None)),
+        ];
+        let fake = FakeSession::new(Dialect::Sqlite, vec![lite_set(2)]);
+        let error = run_export_tables(&fake, &req, &metas, |_| {}, CancellationToken::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(occupied.to_string_lossy().as_ref()),
+            "{error}"
+        );
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&occupied).unwrap(),
+            "writable newcomer"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&previous).unwrap(),
+            "already exported by the previous group"
+        );
+        assert_eq!(
+            files_in(&folder),
+            [occupied.file_name().unwrap().to_string_lossy().into_owned()]
+        );
+
+        std::fs::remove_file(&occupied).unwrap();
+        let fresh = FakeSession::new(Dialect::Sqlite, vec![lite_set(2)]);
+        let result = run_export_tables(&fresh, &req, &metas, |_| {}, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(result.paths.iter().any(|path| Path::new(path) == occupied));
+        assert_eq!(
+            std::fs::read_to_string(previous).unwrap(),
+            "already exported by the previous group"
+        );
+    }
+}
+
+/// The table tree's Structure / Drop / Data columns: each table of a script has its own.
+#[tokio::test]
+async fn sql_script_follows_per_table_choices() {
+    use crate::export::tables::run_export_tables;
+    use crate::types::export::TableScriptFlags;
+    let dir = tempfile::tempdir().unwrap();
+    let metas = vec![
+        Arc::new(lite_meta("child", Some("parent"))),
+        Arc::new(lite_meta("parent", None)),
+    ];
+    let file = dir.path().join("mixed.sql");
+    let fake = FakeSession::new(Dialect::Sqlite, vec![lite_set(2)]);
+    let mut req = tables_request(
+        &["child", "parent"],
+        script(true, true, true, false),
+        ExportLayout::SingleFile,
+        &file,
+    );
+    req.table_scripts = Some(vec![
+        // child: structure only
+        TableScriptFlags {
+            drop_table: false,
+            structure: true,
+            content: false,
+        },
+        // parent: drop and rows, no CREATE
+        TableScriptFlags {
+            drop_table: true,
+            structure: false,
+            content: true,
+        },
+    ]);
+    run_export_tables(&fake, &req, &metas, |_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("CREATE TABLE child"), "{text}");
+    assert!(!text.contains("CREATE TABLE parent"), "{text}");
+    assert!(text.contains("DROP TABLE IF EXISTS \"parent\""), "{text}");
+    assert!(!text.contains("DROP TABLE IF EXISTS \"child\""), "{text}");
+    assert!(text.contains("INSERT INTO \"parent\""), "{text}");
+    assert!(!text.contains("INSERT INTO \"child\""), "{text}");
+
+    // The counts must match, and a script of nothing is refused.
+    req.table_scripts = Some(vec![TableScriptFlags {
+        drop_table: false,
+        structure: true,
+        content: true,
+    }]);
+    let err = run_export_tables(&fake, &req, &metas, |_| {}, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("count"), "{err}");
+    req.table_scripts = Some(vec![
+        TableScriptFlags {
+            drop_table: false,
+            structure: false,
+            content: false,
+        };
+        2
+    ]);
+    assert!(
+        run_export_tables(&fake, &req, &metas, |_| {}, CancellationToken::new())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -2235,14 +2411,17 @@ fn script_layout_orders_like_pg_dump_and_loads_partitions_once() {
     // requested: the partition, the referencing table, then the partitioned one
     let tables = [
         ScriptTable {
+            flags: None,
             meta: &events_2024,
             context: child_context,
         },
         ScriptTable {
+            flags: None,
             meta: &audit,
             context: PgTableContext::default(),
         },
         ScriptTable {
+            flags: None,
             meta: &events,
             context: events_context,
         },
@@ -2427,10 +2606,12 @@ fn script_layout_recreates_the_own_indexes_and_triggers_of_partitions() {
     };
     let tables = [
         ScriptTable {
+            flags: None,
             meta: &events,
             context: events_context,
         },
         ScriptTable {
+            flags: None,
             meta: &events_2024,
             context: child_context,
         },
@@ -2509,6 +2690,7 @@ fn script_layout_creates_and_resets_a_shared_sequence_once() {
     let notes = table_meta("public", "notes", vec![serial("id", "notes_id_seq")]);
     let tables = [
         ScriptTable {
+            flags: None,
             meta: &invoices,
             context: PgTableContext {
                 sequences: vec![sequence("id", "doc_seq", false)],
@@ -2516,6 +2698,7 @@ fn script_layout_creates_and_resets_a_shared_sequence_once() {
             },
         },
         ScriptTable {
+            flags: None,
             meta: &orders,
             context: PgTableContext {
                 sequences: vec![sequence("id", "doc_seq", true)],
@@ -2523,6 +2706,7 @@ fn script_layout_creates_and_resets_a_shared_sequence_once() {
             },
         },
         ScriptTable {
+            flags: None,
             meta: &notes,
             context: PgTableContext {
                 sequences: vec![sequence("id", "notes_id_seq", true)],
@@ -2927,6 +3111,95 @@ fn asc(column: &str) -> SortSpec {
 }
 
 #[test]
+fn postgres_page_export_sorts_hidden_json_and_xml_with_the_numeric_key_as_tie_break() {
+    let mut meta = page_meta(Dialect::Postgres, true);
+    meta.columns
+        .push(mcol("xml_doc", "xml", ValueKind::Text, false));
+    let query = table_query(
+        Dialect::Postgres,
+        &meta,
+        Some(&["id".into(), "name".into()]),
+        None,
+        &[asc("doc"), asc("xml_doc")],
+        Some(3),
+        3,
+        false,
+    )
+    .unwrap();
+    let (projection, order) = query.sql.split_once(" ORDER BY ").unwrap();
+    assert_eq!(
+        projection,
+        "SELECT \"id\"::text AS \"_tabler_c0\", \"name\"::text AS \"_tabler_c1\"\nFROM \"app\".\"items\""
+    );
+    assert_eq!(
+        order.replace("\"app\".\"items\".", ""),
+        "\"doc\"::text ASC, \"xml_doc\"::text ASC, \"id\" ASC\nLIMIT 3 OFFSET 3"
+    );
+}
+
+#[test]
+fn keyless_postgres_and_mysql_page_order_does_not_depend_on_exported_fields() {
+    for dialect in [Dialect::Postgres, Dialect::Mysql] {
+        let mut meta = page_meta(dialect, false);
+        meta.columns
+            .push(mcol("_tabler_c0", "integer", ValueKind::Int, false));
+        let sort = [asc("name")];
+        let browse = sql::select(
+            dialect,
+            &SelectQuery {
+                table: &meta.table,
+                columns: &meta.columns,
+                selected: None,
+                filter: None,
+                sort: &sort,
+                limit: 2,
+                offset: 1,
+                pk: &[],
+                identity: RowIdentity::None,
+            },
+        )
+        .unwrap();
+        let order = |statement: &str| {
+            statement
+                .split_once(" ORDER BY ")
+                .unwrap()
+                .1
+                .replace(&format!("{}.", dialect.qualify(Some("app"), "items")), "")
+        };
+        let browse_order = order(&browse.sql);
+        let name = dialect.quote_ident("name");
+        let id = dialect.quote_ident("id");
+        let doc = dialect.quote_ident("doc");
+        assert!(browse_order.starts_with(&format!("{name} ASC, {id} ASC")));
+        let doc_order = if dialect == Dialect::Postgres {
+            format!("{doc}::text ASC")
+        } else {
+            format!("{doc} ASC")
+        };
+        assert!(browse_order.contains(&doc_order), "{browse_order}");
+
+        for fields in [vec!["doc".into(), "id".into()], vec!["doc".into()]] {
+            let export = table_query(
+                dialect,
+                &meta,
+                Some(&fields),
+                None,
+                &sort,
+                Some(2),
+                1,
+                false,
+            )
+            .unwrap();
+            assert_eq!(order(&export.sql), browse_order);
+            // An export alias can also be a real column name in the source.
+            let source = dialect.qualify(Some("app"), "items");
+            let column = dialect.quote_ident("_tabler_c0");
+            assert!(export.sql.contains(&format!("{source}.{column} ASC")));
+        }
+    }
+}
+
+#[test]
 fn table_query_starts_at_an_offset_with_a_deterministic_order() {
     let names = ["id".to_string(), "name".to_string()];
     // The key orders a page; the offset follows the limit.
@@ -2942,8 +3215,9 @@ fn table_query_starts_at_an_offset_with_a_deterministic_order() {
     )
     .unwrap();
     assert!(
-        q.sql
-            .ends_with("FROM \"app\".\"items\" ORDER BY \"id\" ASC\nLIMIT 10 OFFSET 10"),
+        q.sql.ends_with(
+            "FROM \"app\".\"items\" ORDER BY \"app\".\"items\".\"id\" ASC\nLIMIT 10 OFFSET 10",
+        ),
         "{}",
         q.sql
     );
@@ -2961,8 +3235,9 @@ fn table_query_starts_at_an_offset_with_a_deterministic_order() {
     )
     .unwrap();
     assert!(
-        q.sql
-            .ends_with("ORDER BY `name` ASC, `id` ASC\nLIMIT 10 OFFSET 20"),
+        q.sql.ends_with(
+            "ORDER BY `app`.`items`.`name` ASC, `app`.`items`.`id` ASC\nLIMIT 10 OFFSET 20",
+        ),
         "{}",
         q.sql
     );
@@ -2979,7 +3254,8 @@ fn table_query_starts_at_an_offset_with_a_deterministic_order() {
     )
     .unwrap();
     assert!(
-        q.sql.contains("ORDER BY `id` ASC\nLIMIT 10 OFFSET 20"),
+        q.sql
+            .contains("ORDER BY `app`.`items`.`id` ASC\nLIMIT 10 OFFSET 20"),
         "{}",
         q.sql
     );
@@ -2996,7 +3272,7 @@ fn table_query_starts_at_an_offset_with_a_deterministic_order() {
     )
     .unwrap();
     assert!(q.sql.ends_with("LIMIT 4294967295 OFFSET 10"), "{}", q.sql);
-    // No key: SQLite orders by rowid, the others by the selected columns (by position).
+    // No key: SQLite tables order by rowid; PostgreSQL orders by the source columns.
     let q = table_query(
         Dialect::Sqlite,
         &page_meta(Dialect::Sqlite, false),
@@ -3026,7 +3302,7 @@ fn table_query_starts_at_an_offset_with_a_deterministic_order() {
     .unwrap();
     assert!(
         q.sql
-            .contains("ORDER BY \"name\" ASC, rowid ASC\nLIMIT 5 OFFSET 5"),
+            .contains("ORDER BY \"main\".\"items\".\"name\" ASC, rowid ASC\nLIMIT 5 OFFSET 5"),
         "{}",
         q.sql
     );
@@ -3042,7 +3318,9 @@ fn table_query_starts_at_an_offset_with_a_deterministic_order() {
     )
     .unwrap();
     assert!(
-        q.sql.contains(" ORDER BY 1, 2, 3\nLIMIT 5 OFFSET 5"),
+        q.sql
+            .replace("\"app\".\"items\".", "")
+            .contains(" ORDER BY \"id\" ASC, \"name\" ASC, \"doc\"::text ASC\nLIMIT 5 OFFSET 5"),
         "{}",
         q.sql
     );
@@ -3063,6 +3341,98 @@ fn table_query_starts_at_an_offset_with_a_deterministic_order() {
         "{}",
         q.sql
     );
+}
+
+#[tokio::test]
+async fn keyless_sqlite_view_exports_the_same_sorted_page_when_fields_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = serde_json::from_value(serde_json::json!({
+        "id": uuid::Uuid::new_v4(),
+        "name": "keyless export test",
+        "driver": "sqlite",
+        "sqlitePath": dir.path().join("keyless.sqlite"),
+    }))
+    .unwrap();
+    let session = crate::drivers::sqlite::LiteSession::open(&profile)
+        .await
+        .unwrap();
+    for statement in [
+        "CREATE TABLE src (_tabler_hex_0 INTEGER, cohort INTEGER, note TEXT)",
+        "INSERT INTO src VALUES (30,1,'z'),(2,1,'a'),(10,1,'m'),(1,1,'scope')",
+        "CREATE VIEW current_rows AS SELECT _tabler_hex_0, cohort, note FROM src",
+    ] {
+        session.execute(statement, &[]).await.unwrap();
+    }
+    let table = TableRef::new(Some("main"), "current_rows");
+    let meta = session.table_meta(&table).await.unwrap();
+    assert_eq!(meta.kind, TableKind::View);
+    assert!(meta.primary_key.is_empty());
+    let browse = BrowseRequest {
+        table: table.clone(),
+        columns: None,
+        filter: None,
+        sort: vec![asc("cohort")],
+        limit: 2,
+        offset: 1,
+        cursor: None,
+    };
+    let page = crate::commands::browse::browse_page(&session, &meta, &browse, None)
+        .await
+        .unwrap();
+    assert_eq!(page.rows.len(), 2);
+
+    // The real tie column shares its name with the export's generated blob-hex alias.
+    for (file, fields) in [
+        ("id-note.csv", &[(0, "_tabler_hex_0"), (2, "note")][..]),
+        ("note-id.csv", &[(2, "note"), (0, "_tabler_hex_0")][..]),
+        ("note.csv", &[(2, "note")][..]),
+    ] {
+        let dest = dir.path().join(file);
+        let source = ExportSource::Table {
+            table: table.clone(),
+            filter: None,
+            sort: browse.sort.clone(),
+            columns: Some(fields.iter().map(|(_, name)| (*name).to_owned()).collect()),
+            offset: Some(browse.offset),
+        };
+        let req = request(source, csv_format(), &dest, Some(u64::from(browse.limit)));
+        run_export(
+            &session,
+            &req,
+            Some(&meta),
+            |_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mut csv = csv::Reader::from_path(&dest).unwrap();
+        let expected_headers: Vec<_> = fields.iter().map(|(_, name)| *name).collect();
+        assert_eq!(
+            csv.headers().unwrap().iter().collect::<Vec<_>>(),
+            expected_headers
+        );
+        let values: Vec<Vec<String>> = csv
+            .records()
+            .map(|row| row.unwrap().iter().map(str::to_owned).collect())
+            .collect();
+        let expected: Vec<Vec<String>> = page
+            .rows
+            .iter()
+            .map(|row| {
+                fields
+                    .iter()
+                    .map(|(index, _)| row[*index].as_text().unwrap())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(values, expected, "{file}");
+    }
+    let ids: Vec<_> = page
+        .rows
+        .iter()
+        .map(|row| row[0].as_text().unwrap())
+        .collect();
+    assert_eq!(ids, ["2", "10"]);
 }
 
 #[tokio::test]
@@ -3101,7 +3471,7 @@ async fn a_table_export_reads_the_page_after_its_offset() {
         "{sql}"
     );
     assert!(
-        sql.ends_with("ORDER BY `id` ASC\nLIMIT 10 OFFSET 10"),
+        sql.ends_with("ORDER BY `app`.`items`.`id` ASC\nLIMIT 10 OFFSET 10"),
         "{sql}"
     );
     assert_eq!(
@@ -3122,6 +3492,15 @@ fn result_item(label: &str, table: Option<&str>, n: i64) -> ExportResultItem {
         rows,
         table: table.map(str::to_string),
     }
+}
+
+fn result_item_with_origin(label: &str, table: &str, schema: &str) -> ExportResultItem {
+    let mut item = result_item(label, Some(table), 1);
+    for column in &mut item.columns {
+        column.table = Some(table.to_string());
+        column.origin = crate::types::query::ColumnOrigin::from_names(schema, table, &column.name);
+    }
+    item
 }
 
 fn results_request(
@@ -3249,6 +3628,37 @@ async fn all_results_of_csv_and_json_go_into_a_file_each() {
 }
 
 #[tokio::test]
+async fn all_results_in_a_folder_preserve_existing_files_without_publishing_a_partial_export() {
+    use crate::export::results::run_export_results;
+    let fake = FakeSession::new(Dialect::Sqlite, vec![]);
+    for (format, extension) in [(csv_format(), "csv"), (json_format(), "json")] {
+        let dir = tempfile::tempdir().unwrap();
+        let existing_name = format!("result-2.{extension}");
+        let existing = dir.path().join(&existing_name);
+        std::fs::write(&existing, b"keep the earlier export").unwrap();
+        let req = results_request(
+            vec![
+                result_item("First", None, 2),
+                result_item("Second", None, 1),
+            ],
+            format,
+            ExportLayout::FilePerTable,
+            dir.path(),
+        );
+
+        let error = run_export_results(&fake, &req, |_| {}, CancellationToken::new())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains(&existing_name), "{error}");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(existing).unwrap(), b"keep the earlier export");
+        assert_eq!(files_in(dir.path()), [existing_name]);
+    }
+}
+
+#[tokio::test]
 async fn all_results_of_html_and_sql_go_into_one_file() {
     use crate::export::results::run_export_results;
     let dir = tempfile::tempdir().unwrap();
@@ -3259,6 +3669,7 @@ async fn all_results_of_html_and_sql_go_into_one_file() {
     ];
     // HTML: one page, a heading and a table per result.
     let page = dir.path().join("all.html");
+    std::fs::write(&page, b"explicitly replace this file").unwrap();
     let req = results_request(
         items.clone(),
         ExportFormat::Html,
@@ -3322,6 +3733,142 @@ async fn all_results_of_html_and_sql_go_into_one_file() {
     assert!(sql.contains("INSERT INTO `untitled`"), "{sql}");
     assert!(sql.ends_with("SET TIME_ZONE=@OLD_TIME_ZONE;\n"), "{sql}");
     assert_eq!(sql.matches("SET TIME_ZONE='").count(), 1);
+}
+
+#[tokio::test]
+async fn all_results_sql_qualifies_only_confirmed_cross_schema_target_collisions() {
+    use crate::export::results::run_export_results;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("all.sql");
+    let table = "Event.\"`Log";
+    let archive = "Old\"`Data";
+    let current = "New\"`Data";
+    let mut aliased = result_item_with_origin("Aliased result", table, current);
+    aliased.columns[0].origin.as_mut().unwrap().column = "original_id".into();
+    let mut partially_known = result_item_with_origin("Partially known result", table, current);
+    partially_known.columns[1].origin = None;
+    let mut no_target = result_item_with_origin("No target", table, archive);
+    no_target.table = None;
+    let mut override_target = result_item_with_origin("Explicit override", table, current);
+    override_target.table = Some("copy_here".into());
+    let mut inferred_collision = result_item_with_origin("Aliased peer", "single_origin", current);
+    inferred_collision.columns[0]
+        .origin
+        .as_mut()
+        .unwrap()
+        .column = "other".into();
+    let items = vec![
+        result_item_with_origin("Old data", table, archive),
+        result_item_with_origin("New data", table, current),
+        result_item_with_origin("Repeated old data", table, archive),
+        result_item_with_origin("Portable 1", "portable", archive),
+        result_item_with_origin("Portable 2", "portable", archive),
+        result_item_with_origin("Quoted uppercase", "Accounts", archive),
+        result_item_with_origin("Quoted lowercase", "accounts", current),
+        aliased,
+        partially_known,
+        no_target,
+        override_target,
+        result_item_with_origin("Only known origin", "single_origin", archive),
+        inferred_collision,
+    ];
+    for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite] {
+        let fake = FakeSession::new(dialect, vec![]);
+        let req = results_request(
+            items.clone(),
+            insert_format("ignored_for_all_results", 10),
+            ExportLayout::SingleFile,
+            &path,
+        );
+        run_export_results(&fake, &req, |_| {}, CancellationToken::new())
+            .await
+            .unwrap();
+        let sql = std::fs::read_to_string(&path).unwrap();
+        let inserted: Vec<_> = sql
+            .lines()
+            .filter_map(|line| line.strip_prefix("INSERT INTO ")?.split_once(" ("))
+            .map(|(target, _)| target)
+            .collect();
+        let (old_target, new_target) = match dialect {
+            Dialect::Postgres | Dialect::Sqlite => (
+                r#""Old""`Data"."Event.""`Log""#,
+                r#""New""`Data"."Event.""`Log""#,
+            ),
+            Dialect::Mysql => (
+                "`Old\"``Data`.`Event.\"``Log`",
+                "`New\"``Data`.`Event.\"``Log`",
+            ),
+        };
+        let portable = dialect.quote_ident("portable");
+        let bare = dialect.quote_ident(table);
+        let known_only = dialect.quote_ident("single_origin");
+        assert_eq!(
+            inserted,
+            [
+                old_target,
+                new_target,
+                old_target,
+                &portable,
+                &portable,
+                &dialect.quote_ident("Accounts"),
+                &dialect.quote_ident("accounts"),
+                &bare,
+                &bare,
+                &dialect.quote_ident("untitled"),
+                &dialect.quote_ident("copy_here"),
+                &known_only,
+                &known_only,
+            ],
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sql_export_refuses_duplicate_result_columns_without_replacing_the_file() {
+    use crate::export::results::run_export_results;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("results.sql");
+    let previous = b"existing SQL export";
+    std::fs::write(&file, previous).unwrap();
+    let mut duplicate = id_name_set(2);
+    duplicate.0[1].name = "id".into();
+    let fake = FakeSession::new(Dialect::Sqlite, vec![duplicate.clone()]);
+    let is_duplicate_error = |error: &AppError| matches!(error, AppError::InvalidInput(message) if message.contains("unique column aliases"));
+
+    for source in [
+        rows_source(duplicate.clone(), None),
+        sql_source("SELECT 1 AS id, 2 AS id"),
+    ] {
+        let req = request(source, insert_format("", 10), &file, None);
+        let error = run_export(&fake, &req, None, |_| {}, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(is_duplicate_error(&error), "{error}");
+        assert_eq!(std::fs::read(&file).unwrap(), previous);
+        assert_eq!(files_in(dir.path()), ["results.sql"]);
+    }
+
+    let bad = ExportResultItem {
+        label: "Result 2".into(),
+        columns: duplicate.0,
+        rows: duplicate.1,
+        table: None,
+    };
+    let req = results_request(
+        vec![result_item("Result 1", None, 1), bad],
+        insert_format("", 10),
+        ExportLayout::SingleFile,
+        &file,
+    );
+    let error = run_export_results(&fake, &req, |_| {}, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(is_duplicate_error(&error), "{error}");
+    assert_eq!(std::fs::read(&file).unwrap(), previous);
+    assert_eq!(files_in(dir.path()), ["results.sql"]);
 }
 
 #[tokio::test]

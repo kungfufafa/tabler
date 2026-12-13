@@ -1,8 +1,10 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::types::profile::ConnectionProfile;
+
 /// Position of an error inside a statement (0-based character offset plus 1-based line/column).
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ErrorPos {
@@ -36,7 +38,7 @@ impl ErrorPos {
 }
 
 /// What the renderer receives for every failed command.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ErrorPayload {
@@ -88,14 +90,66 @@ pub enum AppError {
     },
     #[error("not connected")]
     NotConnected,
+    #[error("The saved connection settings changed. Open a new connection to use them.")]
+    ReconnectSourceChanged,
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("This role changed on the server. Review the current role before applying changes.")]
+    RoleReplaced,
     #[error("keychain: {0}")]
     Secrets(String),
+    #[error(
+        "The connection details were saved, but the credentials could not be saved. Retry Save to save the credentials."
+    )]
+    ProfileSaveCredentialsFailed {
+        saved_profile: Box<ConnectionProfile>,
+        #[source]
+        source: Box<AppError>,
+    },
     #[error("app database: {0}")]
     AppDb(String),
     #[error("io: {0}")]
     Io(String),
+    #[error("The SQL file changed or was removed on disk. Reopen it or save a copy.")]
+    SqlFileChanged,
+    #[error(
+        "This PostgreSQL dump contains COPY FROM stdin on line {line}. No SQL was executed. Choose this file in File ▸ Restore…."
+    )]
+    SqlDumpRequiresRestore { line: u64 },
+    #[error(
+        "This PostgreSQL dump can change standard_conforming_strings on line {line}. No SQL was executed. Choose this file in File ▸ Restore…."
+    )]
+    SqlDumpLegacyStrings { line: u64 },
+    #[error(
+        "The PostgreSQL import session does not use standard string quoting. Choose this file in File ▸ Restore… to run it with psql."
+    )]
+    SqlDumpSessionStringMode,
+    #[error(
+        "This PostgreSQL dump streams COPY TO STDOUT on line {line}. No SQL was executed. Run the script with psql, or use Export to save table data."
+    )]
+    SqlDumpRequiresPsql { line: u64 },
+    #[error(
+        "This SQL preview cannot replace its source file. Choose a different file to save the copy."
+    )]
+    SqlPreviewSource,
+    #[error("The CSV header changed since the preview. Review a fresh preview before importing.")]
+    CsvHeaderChanged,
+    #[error("The source file changed since the preview. Refresh the preview before importing.")]
+    ImportSourceChanged,
+    #[error(
+        "The selected dump changed or is no longer available. Choose it again before restoring."
+    )]
+    RestoreSourceChanged,
+    #[error("The gzip dump {0} is damaged or incomplete. Choose a valid dump before restoring.")]
+    RestoreSourceCorrupt(String),
+    #[error("{0}")]
+    SyncRestoreScope(String),
+    #[error("The destination primary key changed. Review the table and approve the import again.")]
+    ImportUpsertKeyChanged,
+    #[error("The SQL preview changed. Review the new preview and confirm again.")]
+    ObjectPlanChanged,
+    #[error("The SQL preview changed. Review the new preview and confirm again.")]
+    WorkspacePlanChanged,
     #[error("{0}")]
     InvalidInput(String),
     #[error("unsupported: {0}")]
@@ -124,10 +178,27 @@ impl AppError {
             AppError::HostKey { changed: false, .. } => "SSH_HOST_KEY_UNKNOWN",
             AppError::HostKey { changed: true, .. } => "SSH_HOST_KEY_CHANGED",
             AppError::NotConnected => "NOT_CONNECTED",
+            AppError::ReconnectSourceChanged => "RECONNECT_SOURCE_CHANGED",
             AppError::NotFound(_) => "NOT_FOUND",
+            AppError::RoleReplaced => "ROLE_REPLACED",
             AppError::Secrets(_) => "SECRETS",
+            AppError::ProfileSaveCredentialsFailed { source, .. } => source.code(),
             AppError::AppDb(_) => "APP_DB",
             AppError::Io(_) => "IO",
+            AppError::SqlFileChanged => "SQL_FILE_CHANGED",
+            AppError::SqlDumpRequiresRestore { .. }
+            | AppError::SqlDumpLegacyStrings { .. }
+            | AppError::SqlDumpSessionStringMode => "SQL_DUMP_REQUIRES_RESTORE",
+            AppError::SqlDumpRequiresPsql { .. } => "SQL_DUMP_REQUIRES_PSQL",
+            AppError::SqlPreviewSource => "SQL_PREVIEW_SOURCE",
+            AppError::CsvHeaderChanged => "CSV_HEADER_CHANGED",
+            AppError::ImportSourceChanged => "IMPORT_SOURCE_CHANGED",
+            AppError::RestoreSourceChanged => "RESTORE_SOURCE_CHANGED",
+            AppError::RestoreSourceCorrupt(_) => "RESTORE_SOURCE_CORRUPT",
+            AppError::SyncRestoreScope(_) => "SYNC_RESTORE_SCOPE",
+            AppError::ImportUpsertKeyChanged => "IMPORT_UPSERT_KEY_CHANGED",
+            AppError::ObjectPlanChanged => "OBJECT_PLAN_CHANGED",
+            AppError::WorkspacePlanChanged => "WORKSPACE_PLAN_CHANGED",
             AppError::InvalidInput(_) => "INVALID_INPUT",
             AppError::Unsupported(_) => "UNSUPPORTED",
             AppError::Internal(_) => "INTERNAL",
@@ -191,6 +262,9 @@ impl AppError {
             }
             AppError::QueryTimeout { .. } => {
                 payload.hint = Some(QUERY_TIMEOUT_HINT.into());
+            }
+            AppError::ProfileSaveCredentialsFailed { saved_profile, .. } => {
+                payload.data = Some(serde_json::json!({ "savedProfile": saved_profile }));
             }
             AppError::HostKey {
                 host,

@@ -1,5 +1,5 @@
 import { Gauge } from "lucide-react";
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 import { useAction } from "@/features/palette/actions";
 import { registerToolTab } from "@/features/tabs/toolTabs";
 import { allowFeature } from "@/lib/caps";
@@ -12,6 +12,7 @@ import {
   openMetricsBoard,
   type MetricsParams,
 } from "./open";
+import { clearConnectionRuntime } from "./store";
 
 registerToolTab<MetricsParams>(METRICS_TOOL, {
   component: MetricsBoardTab,
@@ -23,7 +24,7 @@ registerToolTab<MetricsParams>(METRICS_TOOL, {
 
 /**
  * App-wide host of the Metrics Board: the `metrics.open` action (toolbar Metrics Board,
- * View ▸ Metrics Board, ⌘P "Metrics Board") opens the active connection's board tab.
+ * Tools ▸ Metrics Board, ⌘P "Metrics Board") opens the active connection's board tab.
  */
 export function MetricsHost() {
   const activeId = useConnectionsStore((s) => s.activeId);
@@ -32,5 +33,12 @@ export function MetricsHost() {
     if (id && allowFeature(id, "metrics")) openMetricsBoard(id);
   }, []);
   useAction("metrics.open", activeId ? open : null);
+  useEffect(
+    () =>
+      useConnectionsStore.subscribe((next, previous) => {
+        for (const id of previous.order) if (!next.byId[id]) clearConnectionRuntime(id);
+      }),
+    [],
+  );
   return null;
 }

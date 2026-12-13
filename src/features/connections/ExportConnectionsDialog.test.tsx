@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc } from "@/lib/ipc";
+import * as nativePrompt from "@/features/dialogs/nativePrompt";
+import { ipc, type ConnectionProfile, type ConnectionsFilePreview } from "@/lib/ipc";
 import {
   DEMO_TABLEPLUS_PASSWORD,
   DEMO_TABLEPLUS_PATH,
@@ -13,6 +14,7 @@ import { SEED_PROFILES } from "@/lib/ipc/mock/fixtures";
 import { resetMockSettings } from "@/lib/ipc/mock/settings";
 import { ExportConnectionsDialog } from "./ExportConnectionsDialog";
 import { ImportConnectionsDialog } from "./ImportConnectionsDialog";
+import * as io from "./ioStore";
 import type { ExportScope } from "./ioStore";
 
 vi.mock("sonner", () => ({
@@ -27,9 +29,38 @@ const SCOPE: ExportScope = {
 };
 const PATH = "/Users/me/Downloads/Staging.tablerconnections";
 
-function wrap(ui: React.ReactNode) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
+function wrap(
+  ui: React.ReactNode,
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
+  return render(ui, {
+    wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>,
+  });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+}
+
+function connectionFile(id: string, name: string): ConnectionsFilePreview {
+  return {
+    source: "tabler",
+    encrypted: false,
+    needsPassword: false,
+    groups: [],
+    skipped: [],
+    connections: [
+      {
+        profile: { ...SEED_PROFILES.find((profile) => profile.id === "p-local-pg")!, id, name },
+        duplicateName: false,
+        hasPassword: false,
+        hasSshSecrets: false,
+        notes: [],
+      },
+    ],
+  };
 }
 
 beforeAll(async () => {
@@ -50,6 +81,7 @@ describe("ExportConnectionsDialog", () => {
     wrap(<ExportConnectionsDialog scope={SCOPE} onClose={onClose} />);
     const dialog = await screen.findByRole("dialog", { name: "Export “Staging”" });
     expect(dialog).toHaveTextContent("2 connections");
+    expect(dialog).toHaveTextContent("Bootstrap shell scripts stay on this device.");
     expect(within(dialog).getByLabelText("File password")).toBeInTheDocument();
 
     await user.click(within(dialog).getByRole("checkbox", { name: "Include database passwords" }));
@@ -88,6 +120,47 @@ describe("ExportConnectionsDialog", () => {
     await user.click(within(dialog).getByRole("button", { name: "Export…" }));
     expect(run).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("ignores a save picker that returns after the same export dialog is reopened", async () => {
+    const picking = deferred<string | null>();
+    const pick = vi.spyOn(io, "pickExportPath").mockReturnValueOnce(picking.promise);
+    const run = vi.spyOn(ipc.profiles, "exportConnections").mockResolvedValue(2);
+    const onClose = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = render(<ExportConnectionsDialog scope={SCOPE} onClose={onClose} />);
+
+    const exportButton = screen.getByRole("button", { name: "Export…" });
+    await user.dblClick(exportButton);
+    expect(pick).toHaveBeenCalledTimes(1);
+    expect(exportButton).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    rerender(<ExportConnectionsDialog scope={null} onClose={onClose} />);
+    rerender(<ExportConnectionsDialog scope={SCOPE} onClose={onClose} />);
+
+    await act(async () => picking.resolve(PATH));
+    expect(run).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Export…" })).toBeEnabled();
+  });
+
+  it("reports a completed export without closing a newer dialog", async () => {
+    const exporting = deferred<number>();
+    vi.spyOn(window, "prompt").mockReturnValue(PATH);
+    const run = vi.spyOn(ipc.profiles, "exportConnections").mockReturnValueOnce(exporting.promise);
+    const onClose = vi.fn();
+    const user = userEvent.setup();
+    const next = { ...SCOPE, title: "Export “New selection”", profileIds: ["p-shop-mysql"] };
+    const { rerender } = render(<ExportConnectionsDialog scope={SCOPE} onClose={onClose} />);
+
+    await user.click(screen.getByRole("button", { name: "Export…" }));
+    expect(run).toHaveBeenCalledTimes(1);
+    rerender(<ExportConnectionsDialog scope={next} onClose={onClose} />);
+
+    await act(async () => exporting.resolve(2));
+    expect(toast.success).toHaveBeenCalledWith("Exported 2 connections", { description: PATH });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: next.title })).toBeInTheDocument();
   });
 
   it("round-trips through the import dialog: password, preview and duplicate names", async () => {
@@ -171,6 +244,64 @@ describe("ExportConnectionsDialog", () => {
     await vi.waitFor(() =>
       expect(importConnections).toHaveBeenCalledWith(PATH, null, ["f-plain"], []),
     );
+  });
+
+  it("describes startup commands by driver in the import preview", async () => {
+    const base = SEED_PROFILES.find((profile) => profile.id === "p-local-pg")!;
+    const examples = [
+      {
+        driver: "redis",
+        name: "Cache",
+        value: "PING",
+        label: "Startup commands",
+        message: "Runs startup commands on connect",
+      },
+      {
+        driver: "cassandra",
+        name: "Cluster",
+        value: "DESCRIBE KEYSPACES",
+        label: "Startup CQL",
+        message: "Runs startup CQL on connect",
+      },
+      {
+        driver: "clickhouse",
+        name: "Warehouse",
+        value: "SELECT 1;",
+        label: "Stored startup commands",
+        message: "Stored startup commands are inactive for this driver",
+      },
+    ] as const;
+    vi.spyOn(ipc.profiles, "inspectConnectionsFile").mockResolvedValue({
+      encrypted: false,
+      source: "tabler",
+      needsPassword: false,
+      groups: [],
+      connections: examples.map(({ driver, name, value }) => ({
+        profile: {
+          ...base,
+          id: driver,
+          driver,
+          name,
+          options: { ...base.options, startupSql: value },
+        },
+        duplicateName: false,
+        hasPassword: false,
+        hasSshSecrets: false,
+        notes: [],
+      })),
+      skipped: [],
+    });
+    wrap(<ImportConnectionsDialog path={PATH} onClose={() => {}} />);
+
+    const list = await screen.findByRole("list", { name: "Connections in the file" });
+    const items = within(list).getAllByRole("listitem");
+    for (const [index, example] of examples.entries()) {
+      const item = items[index]!;
+      expect(item).toHaveTextContent(example.message);
+      expect(within(item).getByLabelText(`${example.label} of ${example.name}`)).toHaveTextContent(
+        example.value,
+      );
+    }
   });
 
   // Regression: a file could carry a password command (run through the shell on Connect / Test)
@@ -404,5 +535,180 @@ describe("ExportConnectionsDialog", () => {
     const dialog = await screen.findByRole("dialog", { name: "Import Connections" });
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(/No such file/);
     expect(within(dialog).getByRole("button", { name: "Import" })).toBeDisabled();
+  });
+});
+
+describe("Import Connections after reopening", () => {
+  it("offers only relevant choices in the native import preview", async () => {
+    vi.spyOn(nativePrompt, "supportsNativePromptWindows").mockReturnValue(true);
+    const update = vi.fn<(spec: nativePrompt.NativePromptSpec) => void>();
+    vi.spyOn(nativePrompt, "openNativePrompt").mockImplementation((_spec, signal, handlers) => {
+      handlers?.onSession?.({ update });
+      return new Promise((resolve) => {
+        signal?.addEventListener("abort", () => resolve(null), { once: true });
+      });
+    });
+    const file = connectionFile("local", "Local database");
+    const inspect = vi.spyOn(ipc.profiles, "inspectConnectionsFile").mockResolvedValue(file);
+    const { rerender } = wrap(<ImportConnectionsDialog path={PATH} onClose={() => {}} />);
+    await waitFor(() => expect(update.mock.lastCall?.[0].message).toContain("1 connection"));
+    const plain = update.mock.lastCall![0];
+    expect(plain.message).not.toContain("keychain");
+    expect(plain.fields).toMatchObject([{ id: "selected", type: "multiSelect" }]);
+
+    const item = file.connections[0]!;
+    const withCommand = {
+      ...item,
+      hasSshSecrets: true,
+      profile: {
+        ...item.profile,
+        options: { ...item.profile.options, passwordCommand: "synthetic-example" },
+      },
+    };
+    inspect.mockResolvedValue({ ...file, connections: [withCommand] });
+    rerender(
+      <ImportConnectionsDialog path="C:/QA/with-command.tablerconnections" onClose={() => {}} />,
+    );
+    await waitFor(() =>
+      expect(update.mock.lastCall?.[0].fields).toMatchObject([
+        { id: "selected", type: "multiSelect" },
+        { id: "keepCommands", type: "multiSelect", value: "[]" },
+      ]),
+    );
+    expect(update.mock.lastCall?.[0].message).toContain("keychain");
+  });
+
+  it.each(["inline", "native"] as const)(
+    "imports with the password that opened the %s preview when the draft changes while reading",
+    async (surface) => {
+      const preview = {
+        ...connectionFile("reviewed-connection", "Reviewed connection"),
+        encrypted: true,
+      };
+      const unlocked = deferred<ConnectionsFilePreview>();
+      const inspect = vi
+        .spyOn(ipc.profiles, "inspectConnectionsFile")
+        .mockResolvedValueOnce({ ...preview, needsPassword: true, connections: [] })
+        .mockReturnValueOnce(unlocked.promise);
+      const run = vi.spyOn(ipc.profiles, "importConnections").mockResolvedValue([]);
+      const onClose = vi.fn();
+      const user = userEvent.setup();
+      const send = vi.fn<(spec: nativePrompt.NativePromptSpec) => void>();
+      const open = vi.spyOn(nativePrompt, "openNativePrompt");
+      if (surface === "native") {
+        vi.spyOn(nativePrompt, "supportsNativePromptWindows").mockReturnValue(true);
+        open.mockImplementation((_spec, signal, handlers) => {
+          handlers?.onSession?.({ update: send });
+          return new Promise((resolve) => {
+            signal?.addEventListener("abort", () => resolve(null), { once: true });
+          });
+        });
+      }
+      wrap(<ImportConnectionsDialog path={PATH} onClose={onClose} />);
+
+      if (surface === "inline") {
+        const password = await screen.findByLabelText("File password");
+        await user.type(password, "reviewed{Enter}");
+        await user.clear(password);
+        await user.type(password, "later");
+      } else {
+        await waitFor(() =>
+          expect(send).toHaveBeenLastCalledWith(
+            expect.objectContaining({ fields: [expect.objectContaining({ id: "password" })] }),
+          ),
+        );
+        const handlers = open.mock.calls[0]![2]!;
+        act(() => {
+          handlers.onValuesChange?.({ password: "reviewed" });
+          handlers.onAction?.("continue", { password: "reviewed" });
+          handlers.onValuesChange?.({ password: "later" });
+        });
+      }
+      expect(inspect).toHaveBeenLastCalledWith(PATH, "reviewed");
+      await act(async () => unlocked.resolve(preview));
+
+      if (surface === "inline") {
+        await user.click(await screen.findByRole("button", { name: "Import" }));
+      } else {
+        expect(send.mock.lastCall?.[0].fields?.map(({ id }) => id)).toContain("selected");
+        await act(async () => {
+          open.mock.calls[0]![2]!.onAction?.("import", { selected: '["reviewed-connection"]' });
+        });
+      }
+      expect(run).toHaveBeenCalledExactlyOnceWith(PATH, "reviewed", ["reviewed-connection"], []);
+      expect(onClose).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("ignores an old password preview while the reopened file is still being read", async () => {
+    const previous = deferred<ConnectionsFilePreview>();
+    const current = deferred<ConnectionsFilePreview>();
+    const ready = {
+      ...connectionFile("current-connection", "Current connection"),
+      encrypted: true,
+    };
+    const encrypted = { ...ready, needsPassword: true, connections: [] };
+    const inspect = vi
+      .spyOn(ipc.profiles, "inspectConnectionsFile")
+      .mockImplementation(async (_path, password) => {
+        if (!password) return encrypted;
+        return password === "old" ? previous.promise : current.promise;
+      });
+    const onClose = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = wrap(<ImportConnectionsDialog path={PATH} onClose={onClose} />);
+
+    await user.type(await screen.findByLabelText("File password"), "old{Enter}");
+    expect(inspect).toHaveBeenCalledWith(PATH, "old");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    rerender(<ImportConnectionsDialog path={null} onClose={onClose} />);
+    rerender(<ImportConnectionsDialog path={PATH} onClose={onClose} />);
+    const password = await screen.findByLabelText("File password");
+    expect(password).toHaveValue("");
+    await user.type(password, "current{Enter}");
+
+    await act(async () =>
+      previous.resolve({ ...connectionFile("old-connection", "Old connection"), encrypted: true }),
+    );
+    expect(
+      screen.queryByRole("checkbox", { name: "Import Old connection" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+    await act(async () => current.resolve(ready));
+    expect(screen.getByRole("checkbox", { name: "Import Current connection" })).toBeChecked();
+  });
+
+  it("refreshes saved connections without selecting an old result or closing the next import", async () => {
+    const previous = connectionFile("old-connection", "Old connection");
+    const current = connectionFile("current-connection", "Current connection");
+    const importing = deferred<ConnectionProfile[]>();
+    const nextPath = "/Users/me/Downloads/Next.tablerconnections";
+    vi.spyOn(ipc.profiles, "inspectConnectionsFile").mockImplementation(async (path) =>
+      path === PATH ? previous : current,
+    );
+    const run = vi.spyOn(ipc.profiles, "importConnections").mockReturnValueOnce(importing.promise);
+    const qc = new QueryClient();
+    const invalidate = vi.spyOn(qc, "invalidateQueries");
+    const onClose = vi.fn();
+    const onImported = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = wrap(
+      <ImportConnectionsDialog path={PATH} onClose={onClose} onImported={onImported} />,
+      qc,
+    );
+    await screen.findByRole("checkbox", { name: "Import Old connection" });
+    await user.dblClick(screen.getByRole("button", { name: "Import" }));
+    expect(run).toHaveBeenCalledExactlyOnceWith(PATH, null, ["old-connection"], []);
+    rerender(<ImportConnectionsDialog path={nextPath} onClose={onClose} onImported={onImported} />);
+    await screen.findByRole("checkbox", { name: "Import Current connection" });
+
+    await act(async () => importing.resolve([previous.connections[0]!.profile]));
+    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(toast.success).toHaveBeenCalledWith("Imported 1 connection", {
+      description: "Staging.tablerconnections",
+    });
+    expect(onImported).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("checkbox", { name: "Import Current connection" })).toBeChecked();
   });
 });

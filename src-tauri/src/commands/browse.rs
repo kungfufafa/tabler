@@ -4,21 +4,24 @@ use std::time::{Duration, Instant};
 use tauri::State;
 use uuid::Uuid;
 
-use super::query::{query_limited, query_time_limit, timed_out_as_error, with_timeout_by};
+use super::connections::connect_timeout;
+use super::query::{
+    ActiveQuery, query_limited_by, query_time_limit, timed_out_as_error, with_timeout_by,
+};
 use crate::drivers::postgres::decode::text_to_value;
-use crate::drivers::{CancelSlot, DbSession, Session};
+use crate::drivers::{CancelSlot, DbSession, Session, cancel_requested};
 use crate::error::AppError;
-use crate::sqlgen::SqlDialect;
 use crate::sqlgen::narrow::big_integer_from_text;
-use crate::sqlgen::select::ROWID_ALIAS;
+use crate::sqlgen::select::{ROWID_ALIAS, loads_truncated_binary_cell};
 use crate::sqlgen::sql::{self, ColumnForm, FetchForm, Narrowing, SelectQuery, TableTarget};
+use crate::sqlgen::{SqlDialect, sqlite_rowid_alias};
 use crate::state::{AppState, Connection};
 use crate::types::browse::{
     BrowsePage, BrowseRequest, FilterGroup, RowCount, RowIdentity, RowKey, TracedSql,
 };
 use crate::types::caps::Feature;
 use crate::types::profile::Driver;
-use crate::types::schema::{ColumnMeta, TableMeta, TableRef};
+use crate::types::schema::{ColumnMeta, DatabaseTarget, TableMeta, TableRef};
 use crate::types::value::{Value, decode_hex};
 
 /// Table metadata from the per-connection cache (fetching it on a miss).
@@ -34,10 +37,50 @@ pub async fn cached_meta(conn: &Connection, table: &TableRef) -> Result<Arc<Tabl
     Ok(meta)
 }
 
+/// A detached preview checks the session it will use, as a database switch can leave both the
+/// connection info and its metadata cache temporarily pointing at the previous database.
+async fn browse_source(
+    conn: &Connection,
+    table: &TableRef,
+    target: Option<&DatabaseTarget>,
+    slot: &CancelSlot,
+) -> Result<(Session, Arc<TableMeta>), AppError> {
+    let session = conn.any_session_for(Feature::StructureView).await?;
+    let Some(target) = target else {
+        return Ok((session, cached_meta(conn, table).await?));
+    };
+    if cancel_requested(slot) {
+        return Err(AppError::Cancelled);
+    }
+    let meta = tokio::time::timeout(connect_timeout(&conn.profile), async {
+        let current = session.server_info().await?.current_database;
+        if cancel_requested(slot) {
+            return Err(AppError::Cancelled);
+        }
+        if current != target.database {
+            return Err(AppError::InvalidInput(
+                "The active database changed. Reopen Quick Look from the current table.".into(),
+            ));
+        }
+        session
+            .table_meta_at_verified_database(table, current.as_deref())
+            .await
+    })
+    .await
+    .map_err(|_| AppError::Timeout)??;
+    if cancel_requested(slot) {
+        return Err(AppError::Cancelled);
+    }
+    Ok((session, Arc::new(meta)))
+}
+
 fn identity_for(driver: Driver, meta: &TableMeta) -> RowIdentity {
     if !meta.primary_key.is_empty() {
         RowIdentity::Pk
-    } else if driver.descriptor().rowid && meta.kind == crate::types::schema::TableKind::Table {
+    } else if driver.descriptor().rowid
+        && meta.kind == crate::types::schema::TableKind::Table
+        && sqlite_rowid_alias(&meta.columns).is_some()
+    {
         RowIdentity::Rowid
     } else {
         RowIdentity::None
@@ -82,13 +125,17 @@ fn decode_rows(
 
 /// Loads a page of a table's rows. The load runs under the query time out (Settings ▸ Connections;
 /// `timeout_secs` overrides it, 0 = no limit): a statement still running past it is cancelled on
-/// the server and the call fails with `QUERY_TIMEOUT`.
+/// the server and the call fails with `QUERY_TIMEOUT`. With a `query_id` the load is registered
+/// like an editor run: `cancel_query` stops it (`CANCELLED`), which the grid does when the page
+/// is abandoned or the user presses Stop.
 #[tauri::command]
 pub async fn browse_table(
     state: State<'_, AppState>,
     connection_id: Uuid,
     req: BrowseRequest,
     timeout_secs: Option<u32>,
+    query_id: Option<String>,
+    database_target: Option<DatabaseTarget>,
 ) -> Result<BrowsePage, AppError> {
     if req.limit == 0 || req.limit > 10_000 {
         return Err(AppError::InvalidInput(
@@ -97,16 +144,43 @@ pub async fn browse_table(
     }
     let conn = state.connection(connection_id).await?;
     let limit = query_time_limit(&state.appdb, timeout_secs);
-    browse_rows(&conn, &req, limit).await
+    let slot = CancelSlot::default();
+    let _active = register_load(&state, connection_id, query_id, &slot)?;
+    browse_rows_by(&conn, &req, limit, &slot, database_target.as_ref()).await
 }
 
-/// The body of [`browse_table`] on an open connection, under `limit`.
+/// Registers a table load's cancel slot under its query id (none: not cancellable by id); the
+/// registration ends when the guard is dropped.
+fn register_load<'a>(
+    state: &'a AppState,
+    connection_id: Uuid,
+    query_id: Option<String>,
+    slot: &CancelSlot,
+) -> Result<Option<ActiveQuery<'a>>, AppError> {
+    query_id
+        .map(|id| ActiveQuery::register(state, connection_id, id, slot.clone()))
+        .transpose()
+}
+
+/// The body of [`browse_table`] on an open connection, under `limit` (no cancel handle: tests).
+#[cfg(test)]
 pub(crate) async fn browse_rows(
     conn: &Connection,
     req: &BrowseRequest,
     limit: Option<Duration>,
 ) -> Result<BrowsePage, AppError> {
-    let session = conn.any_session_for(Feature::StructureView).await?;
+    browse_rows_by(conn, req, limit, &CancelSlot::default(), None).await
+}
+
+/// [`browse_rows`] whose statement `slot` can cancel.
+pub(crate) async fn browse_rows_by(
+    conn: &Connection,
+    req: &BrowseRequest,
+    limit: Option<Duration>,
+    slot: &CancelSlot,
+    target: Option<&DatabaseTarget>,
+) -> Result<BrowsePage, AppError> {
+    let (session, meta) = browse_source(conn, &req.table, target, slot).await?;
     log::debug!(
         "browse_table {}.{} limit={} offset={}",
         req.table.schema.as_deref().unwrap_or(""),
@@ -114,28 +188,31 @@ pub(crate) async fn browse_rows(
         req.limit,
         req.offset
     );
-    let meta = cached_meta(conn, &req.table).await?;
     // A store (or an engine) that reads its rows through its own API, by offset or by cursor.
     if let Some(source) = session.table_source() {
-        return source_limited(&session, limit, |slot| source.browse(&meta, req, slot)).await;
+        return source_limited(&session, limit, slot, |slot| {
+            source.browse(&meta, req, slot)
+        })
+        .await;
     }
-    browse_page(session.sql()?.as_ref(), &meta, req, limit).await
+    browse_page_by(session.sql()?.as_ref(), &meta, req, limit, Some(slot)).await
 }
 
 /// A read of a `TableSource` under the query time out, like `query_limited`: past `limit` it is
-/// cancelled through the session and fails with `QueryTimeout`.
+/// cancelled through the session and fails with `QueryTimeout`. `slot` is also what the user's
+/// Stop fires (`cancel_query`).
 async fn source_limited<T, F>(
     session: &Session,
     limit: Option<Duration>,
+    slot: &CancelSlot,
     read: impl FnOnce(CancelSlot) -> F,
 ) -> Result<T, AppError>
 where
     F: std::future::Future<Output = Result<T, AppError>>,
 {
-    let slot = CancelSlot::default();
     let (result, expired) = with_timeout_by(
         |handle| session.cancel(handle),
-        &slot,
+        slot,
         limit,
         read(slot.clone()),
     )
@@ -147,10 +224,23 @@ where
 /// all their columns: the first attempt only, and only when the server's message is about the
 /// rowid (a table without one reports `no such column: rowid`). Any other failure would fail the
 /// same way and, for a statement that ran into the query time out, wait for the limit again.
-fn retry_by_all_columns(identity: RowIdentity, attempt: u32, error: &AppError) -> bool {
-    identity == RowIdentity::Rowid
-        && attempt == 1
-        && matches!(error, AppError::Db { message, .. } if message.to_lowercase().contains("rowid"))
+fn retry_by_all_columns(
+    identity: RowIdentity,
+    attempt: u32,
+    alias: &str,
+    error: &AppError,
+) -> bool {
+    if identity != RowIdentity::Rowid || attempt != 1 {
+        return false;
+    }
+    let AppError::Db { message, .. } = error else {
+        return false;
+    };
+    message
+        .to_ascii_lowercase()
+        .split_once("no such column: ")
+        .and_then(|(_, missing)| missing.split_whitespace().next())
+        == Some(alias)
 }
 
 /// `browse_table` without Tauri state: one page of `meta`'s table, loaded under `limit`.
@@ -160,9 +250,21 @@ pub async fn browse_page(
     req: &BrowseRequest,
     limit: Option<Duration>,
 ) -> Result<BrowsePage, AppError> {
+    browse_page_by(session, meta, req, limit, None).await
+}
+
+/// [`browse_page`] whose statement `cancel` (the slot of the load's query id) can stop.
+pub async fn browse_page_by(
+    session: &dyn DbSession,
+    meta: &TableMeta,
+    req: &BrowseRequest,
+    limit: Option<Duration>,
+    cancel: Option<&CancelSlot>,
+) -> Result<BrowsePage, AppError> {
     let driver = session.driver();
     let dialect = session.dialect();
     let narrowing = Narrowing::for_caps(&session.capabilities());
+    let sqlite_rowid = sqlite_rowid_alias(&meta.columns);
     let mut identity = identity_for(driver, meta);
 
     let selected: Vec<&ColumnMeta> = match &req.columns {
@@ -197,26 +299,46 @@ pub async fn browse_page(
                 identity,
             },
         )?;
-        match query_limited(session, &built.sql, &built.params, limit).await {
+        match query_limited_by(session, &built.sql, &built.params, limit, cancel).await {
             Ok(rs) => {
                 let mut rows = rs.rows;
-                let mut row_ids = None;
-                if identity == RowIdentity::Rowid {
-                    // The synthetic rowid column is last; split it off.
-                    let idx = rs.columns.iter().position(|c| c.name == ROWID_ALIAS);
-                    if let Some(idx) = idx {
-                        let mut ids = Vec::with_capacity(rows.len());
-                        for row in &mut rows {
-                            let v = row.remove(idx);
-                            ids.push(match v {
-                                Value::Int(i) => i,
-                                Value::BigInt(s) => s.parse().unwrap_or(0),
-                                _ => 0,
-                            });
-                        }
-                        row_ids = Some(ids);
+                let row_ids = if identity == RowIdentity::Rowid {
+                    // The builder appends the hidden ID. An ordinary column can have the same name.
+                    let column_count = selected.len() + 1;
+                    if rs.columns.len() != column_count
+                        || rs
+                            .columns
+                            .last()
+                            .is_none_or(|column| column.name != ROWID_ALIAS)
+                    {
+                        return Err(AppError::internal(
+                            "SQLite did not return the expected row ID column",
+                        ));
                     }
-                }
+                    let mut ids = Vec::with_capacity(rows.len());
+                    for row in &mut rows {
+                        if row.len() != column_count {
+                            return Err(AppError::internal(
+                                "SQLite returned a row with unexpected columns",
+                            ));
+                        }
+                        let id = match row.pop() {
+                            Some(Value::Int(id)) => id,
+                            Some(Value::BigInt(id)) => id.parse().map_err(|_| {
+                                AppError::internal("SQLite returned an invalid row ID")
+                            })?,
+                            _ => {
+                                return Err(AppError::internal(
+                                    "SQLite returned an invalid row ID",
+                                ));
+                            }
+                        };
+                        ids.push(id);
+                    }
+                    Some(ids)
+                } else {
+                    None
+                };
                 let rows = decode_rows(&narrowing, dialect, &selected, rows);
                 return Ok(BrowsePage {
                     columns: selected.iter().map(|c| (*c).clone()).collect(),
@@ -232,7 +354,10 @@ pub async fn browse_page(
                 });
             }
             // WITHOUT ROWID tables have no rowid: retry addressing rows by all columns.
-            Err(e) if retry_by_all_columns(identity, attempt, &e) => {
+            Err(e)
+                if sqlite_rowid
+                    .is_some_and(|alias| retry_by_all_columns(identity, attempt, alias, &e)) =>
+            {
                 log::debug!("rowid select failed ({e}); falling back to all-columns identity");
                 identity = RowIdentity::None;
             }
@@ -264,6 +389,7 @@ fn estimated_count(
 /// rows (default 500,000) reports the planner estimate, unless `exact` is set. The count runs
 /// under the query time out (see `browse_table`).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // the command's own arguments, as the renderer sends them
 pub async fn count_table_rows(
     state: State<'_, AppState>,
     connection_id: Uuid,
@@ -272,23 +398,28 @@ pub async fn count_table_rows(
     exact: Option<bool>,
     estimate_above: Option<i64>,
     timeout_secs: Option<u32>,
+    query_id: Option<String>,
 ) -> Result<RowCount, AppError> {
     let conn = state.connection(connection_id).await?;
     let limit = query_time_limit(&state.appdb, timeout_secs);
-    count_rows(
+    let slot = CancelSlot::default();
+    let _active = register_load(&state, connection_id, query_id, &slot)?;
+    count_rows_by(
         &conn,
         &table,
         filter.as_ref(),
         exact.unwrap_or(false),
         estimate_above.unwrap_or(DEFAULT_ESTIMATE_ABOVE),
         limit,
+        &slot,
     )
     .await
 }
 
 /// The body of [`count_table_rows`] on an open connection, under `limit`. An exact count (asked
 /// for, or with no estimate to give) needs `ExactCount`: on some engines it scans, and bills, the
-/// whole table.
+/// whole table. (No cancel handle: tests.)
+#[cfg(test)]
 pub(crate) async fn count_rows(
     conn: &Connection,
     table: &TableRef,
@@ -296,6 +427,28 @@ pub(crate) async fn count_rows(
     exact: bool,
     estimate_above: i64,
     limit: Option<Duration>,
+) -> Result<RowCount, AppError> {
+    count_rows_by(
+        conn,
+        table,
+        filter,
+        exact,
+        estimate_above,
+        limit,
+        &CancelSlot::default(),
+    )
+    .await
+}
+
+/// [`count_rows`] whose statement `slot` can cancel.
+pub(crate) async fn count_rows_by(
+    conn: &Connection,
+    table: &TableRef,
+    filter: Option<&FilterGroup>,
+    exact: bool,
+    estimate_above: i64,
+    limit: Option<Duration>,
+    slot: &CancelSlot,
 ) -> Result<RowCount, AppError> {
     let any = conn.any_session().await;
     // A filtered count is never estimated. Otherwise whether there is an estimate to give is
@@ -306,7 +459,10 @@ pub(crate) async fn count_rows(
     let meta = cached_meta(conn, table).await?;
     // A source counts its own way: an estimate of its own unless asked for an exact count.
     if let Some(source) = any.table_source() {
-        return source_limited(&any, limit, |slot| source.count(&meta, filter, exact, slot)).await;
+        return source_limited(&any, limit, slot, |slot| {
+            source.count(&meta, filter, exact, slot)
+        })
+        .await;
     }
     if let Some(estimate) = estimated_count(&meta, filter.is_some(), exact, estimate_above) {
         return Ok(estimate);
@@ -321,7 +477,14 @@ pub(crate) async fn count_rows(
         &meta.columns,
         filter,
     )?;
-    let rs = query_limited(session.as_ref(), &built.sql, &built.params, limit).await?;
+    let rs = query_limited_by(
+        session.as_ref(),
+        &built.sql,
+        &built.params,
+        limit,
+        Some(slot),
+    )
+    .await?;
     let count = match rs.rows.first().and_then(|r| r.first()) {
         Some(Value::Int(i)) => *i,
         Some(Value::BigInt(s)) | Some(Value::Decimal(s)) | Some(Value::Text(s)) => {
@@ -354,8 +517,12 @@ fn hex_text(v: Value) -> Option<String> {
 }
 
 /// Fetches one full cell (the inspector's "Load full value" for blobs beyond the preview cap),
-/// under the query time out (see `browse_table`).
+/// under the query time out (see `browse_table`). With a `query_id` the fetch is registered like
+/// an editor run: `cancel_query` stops it (`CANCELLED`), which the inspector does when the value
+/// is no longer wanted. A table source (document and key-value engines) has no cancel handle for
+/// a single fetch: there the cancel is best-effort and the renderer stops waiting on its own.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // the command's own arguments, as the renderer sends them
 pub async fn fetch_cell(
     state: State<'_, AppState>,
     connection_id: Uuid,
@@ -363,13 +530,27 @@ pub async fn fetch_cell(
     key: RowKey,
     column: String,
     timeout_secs: Option<u32>,
+    query_id: Option<String>,
+    database_target: Option<DatabaseTarget>,
 ) -> Result<Value, AppError> {
     let conn = state.connection(connection_id).await?;
     let limit = query_time_limit(&state.appdb, timeout_secs);
-    fetch_cell_on(&conn, &table, &key, &column, limit).await
+    let slot = CancelSlot::default();
+    let _active = register_load(&state, connection_id, query_id, &slot)?;
+    fetch_cell_by(
+        &conn,
+        &table,
+        &key,
+        &column,
+        limit,
+        &slot,
+        database_target.as_ref(),
+    )
+    .await
 }
 
-/// The body of [`fetch_cell`] on an open connection, under `limit`.
+/// The body of [`fetch_cell`] on an open connection, under `limit` (no cancel handle: tests).
+#[cfg(test)]
 pub(crate) async fn fetch_cell_on(
     conn: &Connection,
     table: &TableRef,
@@ -377,8 +558,29 @@ pub(crate) async fn fetch_cell_on(
     column: &str,
     limit: Option<Duration>,
 ) -> Result<Value, AppError> {
-    let session = conn.any_session_for(Feature::StructureView).await?;
-    let meta = cached_meta(conn, table).await?;
+    fetch_cell_by(
+        conn,
+        table,
+        key,
+        column,
+        limit,
+        &CancelSlot::default(),
+        None,
+    )
+    .await
+}
+
+/// [`fetch_cell_on`] whose statement `slot` can cancel.
+pub(crate) async fn fetch_cell_by(
+    conn: &Connection,
+    table: &TableRef,
+    key: &RowKey,
+    column: &str,
+    limit: Option<Duration>,
+    slot: &CancelSlot,
+    target: Option<&DatabaseTarget>,
+) -> Result<Value, AppError> {
+    let (session, meta) = browse_source(conn, table, target, slot).await?;
     if let Some(source) = session.table_source() {
         // A source's fetch takes no cancel handle: past the limit it is dropped.
         let fetch = source.fetch_cell(&meta, key, column);
@@ -393,7 +595,15 @@ pub(crate) async fn fetch_cell_on(
             None => fetch.await,
         };
     }
-    fetch_cell_limited(session.sql()?.as_ref(), &meta, column, key, limit).await
+    fetch_cell_limited_by(
+        session.sql()?.as_ref(),
+        &meta,
+        column,
+        key,
+        limit,
+        Some(slot),
+    )
+    .await
 }
 
 /// The statements the connection's session ran for the app since the last call (introspection,
@@ -429,6 +639,18 @@ pub async fn fetch_cell_limited(
     key: &RowKey,
     limit: Option<Duration>,
 ) -> Result<Value, AppError> {
+    fetch_cell_limited_by(session, meta, column, key, limit, None).await
+}
+
+/// [`fetch_cell_limited`] whose statement `cancel` can stop.
+pub async fn fetch_cell_limited_by(
+    session: &dyn DbSession,
+    meta: &TableMeta,
+    column: &str,
+    key: &RowKey,
+    limit: Option<Duration>,
+    cancel: Option<&CancelSlot>,
+) -> Result<Value, AppError> {
     let col = meta
         .columns
         .iter()
@@ -441,8 +663,15 @@ pub async fn fetch_cell_limited(
     };
     let narrowing = Narrowing::for_caps(&session.capabilities());
     let (query, params) = sql::fetch_cell_on(&narrowing, dialect, &target, col, key)?;
-    let rs = query_limited(session, &query, &params, limit).await?;
-    fetched_value(dialect, col, rs.rows.into_iter().next().unwrap_or_default())
+    let rs = query_limited_by(session, &query, &params, limit, cancel).await?;
+    let row = rs.rows.into_iter().next();
+    if row.is_none() && loads_truncated_binary_cell(key, column) {
+        return Err(AppError::InvalidInput(
+            "The full binary value cannot be loaded because the other values do not identify exactly one row."
+                .into(),
+        ));
+    }
+    fetched_value(dialect, col, row.unwrap_or_default())
 }
 
 /// Decodes the row of a `sql::fetch_cell` query built for `dialect` (its `fetch_form`). A blob
@@ -488,7 +717,9 @@ mod tests {
     use super::*;
     use crate::drivers::{ConnectTarget, connect};
     use crate::sqlgen::Dialect;
-    use crate::types::profile::{ConnectionProfile, ProfileOptions, SslMode};
+    use crate::types::profile::{
+        ConnStatus, ConnectionInfo, ConnectionProfile, ProfileOptions, SslMode,
+    };
     use crate::types::schema::{TableKind, ValueKind};
     use crate::types::value::BYTES_PREVIEW_CAP;
 
@@ -530,8 +761,8 @@ mod tests {
         (open_sqlite(&path).await, dir)
     }
 
-    async fn open_sqlite(path: &std::path::Path) -> Arc<dyn DbSession> {
-        let profile = ConnectionProfile {
+    fn sqlite_profile(path: &std::path::Path) -> ConnectionProfile {
+        ConnectionProfile {
             id: Uuid::new_v4(),
             name: "fetch".into(),
             color: None,
@@ -550,7 +781,11 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             last_connected_at: None,
-        };
+        }
+    }
+
+    async fn open_sqlite(path: &std::path::Path) -> Arc<dyn DbSession> {
+        let profile = sqlite_profile(path);
         connect(ConnectTarget {
             profile: &profile,
             password: None,
@@ -558,6 +793,91 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn targeted_reads_reject_a_replaced_session_and_skip_old_metadata() {
+        let (session, dir) = sqlite_session().await;
+        let profile = sqlite_profile(&dir.path().join("fetch.sqlite"));
+        let next = open_sqlite(&dir.path().join("other.sqlite")).await;
+        next.execute(
+            "CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT, marker INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+        next.execute("INSERT INTO files VALUES (1, 'b', 42)", &[])
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let original = DatabaseTarget {
+            database: session.server_info().await.unwrap().current_database,
+        };
+        let replacement = DatabaseTarget {
+            database: next.server_info().await.unwrap().current_database,
+        };
+        assert_ne!(original.database, replacement.database);
+        let conn = Connection {
+            id,
+            info: tokio::sync::RwLock::new(ConnectionInfo {
+                connection_id: id,
+                profile_id: profile.id,
+                name: profile.name.clone(),
+                color: None,
+                driver: profile.driver,
+                server_version: String::new(),
+                current_database: original.database.clone(),
+                current_user: None,
+                tunnel: None,
+                read_only: false,
+                capabilities: Some(session.capabilities()),
+            }),
+            profile,
+            source_profile: None,
+            session_change: Default::default(),
+            session: tokio::sync::RwLock::new(session.into()),
+            schema_cache: tokio::sync::RwLock::default(),
+            status: tokio::sync::watch::channel(ConnStatus::Connected).0,
+            tunnel: None,
+        };
+        let req = BrowseRequest {
+            table: TableRef::new(Some("main"), "files"),
+            columns: None,
+            filter: None,
+            sort: Vec::new(),
+            limit: 1,
+            offset: 0,
+            cursor: None,
+        };
+        let key = RowKey::Pk(BTreeMap::from([("id".into(), Value::Int(1))]));
+        let slot = CancelSlot::default();
+        let page = |target| browse_rows_by(&conn, &req, None, &slot, target);
+        let cell = |target| fetch_cell_by(&conn, &req.table, &key, "name", None, &slot, target);
+        // Fill the unscoped cache with the original database's schema.
+        let previous = page(None).await.unwrap();
+        assert_eq!(previous.columns[2].name, "data");
+        assert_eq!(
+            cell(Some(&original)).await.unwrap(),
+            Value::Text("a".into())
+        );
+
+        // This is the intermediate state of switch_database_on, before the original session
+        // closes and the connection's advertised database and table cache are updated.
+        *conn.session.write().await = next.into();
+        for result in [
+            page(Some(&original)).await.unwrap_err(),
+            cell(Some(&original)).await.unwrap_err(),
+        ] {
+            assert_eq!(result.code(), "INVALID_INPUT");
+            assert!(result.to_string().contains("database changed"));
+        }
+        let current = page(Some(&replacement)).await.unwrap();
+        assert_eq!(current.columns[2].name, "marker");
+        assert_eq!(current.rows[0][2], Value::Int(42));
+        assert_eq!(
+            cell(Some(&replacement)).await.unwrap(),
+            Value::Text("b".into())
+        );
     }
 
     async fn meta(session: &dyn DbSession, name: &str) -> TableMeta {
@@ -570,6 +890,27 @@ mod tests {
     fn assert_full(v: &Value) {
         assert_eq!(*v, Value::from_bytes_uncapped(&big_blob()));
         assert!(matches!(v, Value::Bytes(b) if !b.truncated));
+    }
+
+    /// "Load full value" under a slot that `cancel_query` already fired (the inspector let go of
+    /// the cell while the fetch was still reading metadata): the statement does not run, and the
+    /// same fetch under a fresh slot still works.
+    #[tokio::test]
+    async fn a_cancelled_fetch_fails_with_cancelled() {
+        let (session, _dir) = sqlite_session().await;
+        let files = meta(session.as_ref(), "files").await;
+        let key = RowKey::Pk(BTreeMap::from([("id".to_string(), Value::Int(1))]));
+        let slot = CancelSlot::default();
+        assert!(crate::drivers::request_cancel(&slot).is_none());
+        let err = fetch_cell_limited_by(session.as_ref(), &files, "data", &key, None, Some(&slot))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Cancelled), "{err:?}");
+        let fresh = CancelSlot::default();
+        let ok = fetch_cell_limited_by(session.as_ref(), &files, "data", &key, None, Some(&fresh))
+            .await
+            .unwrap();
+        assert_full(&ok);
     }
 
     /// Views have no primary key, rowid or ctid: the renderer keys them by every non-blob column,
@@ -599,6 +940,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(null, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_keyless_binary_cell_loads_only_when_other_values_match_one_row() {
+        let (session, _dir) = sqlite_session().await;
+        let mut values = BTreeMap::from([
+            ("id".into(), Value::Int(1)),
+            ("name".into(), Value::Text("a".into())),
+            ("data".into(), Value::from_bytes(&big_blob())),
+        ]);
+        let view = meta(session.as_ref(), "files_v").await;
+        let key = RowKey::AllColumns(values.clone());
+        let full = fetch_cell_inner(session.as_ref(), &view, "data", &key)
+            .await
+            .unwrap();
+        assert_full(&full);
+
+        session
+            .execute(
+                "CREATE VIEW duplicate_files_v AS SELECT id, name, data FROM files \
+                 UNION ALL SELECT id, name, zeroblob(1) FROM files WHERE id = 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        let duplicate = meta(session.as_ref(), "duplicate_files_v").await;
+        let error = fetch_cell_inner(session.as_ref(), &duplicate, "data", &key)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::InvalidInput(_)));
+
+        values.insert("id".into(), Value::Int(999));
+        let missing = RowKey::AllColumns(values);
+        let error = fetch_cell_inner(session.as_ref(), &view, "data", &missing)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::InvalidInput(_)));
     }
 
     /// SQLite is dynamically typed: a blob in an untyped or TEXT column must also load whole, and a
@@ -721,11 +1099,24 @@ mod tests {
     #[test]
     fn only_a_missing_rowid_on_the_first_attempt_retries_by_all_columns() {
         use RowIdentity::{None as NoKey, Pk, Rowid};
-        assert!(retry_by_all_columns(Rowid, 1, &db_error()));
+        assert!(retry_by_all_columns(Rowid, 1, "rowid", &db_error()));
+        assert!(retry_by_all_columns(
+            Rowid,
+            1,
+            "oid",
+            &AppError::db("no such column: oid")
+        ));
+        assert!(!retry_by_all_columns(Rowid, 1, "oid", &db_error()));
+        assert!(!retry_by_all_columns(
+            Rowid,
+            1,
+            "rowid",
+            &AppError::db("no such column: rowid_count")
+        ));
         // Not twice, and not for a table that was never addressed by its rowid.
-        assert!(!retry_by_all_columns(Rowid, 2, &db_error()));
-        assert!(!retry_by_all_columns(Pk, 1, &db_error()));
-        assert!(!retry_by_all_columns(NoKey, 1, &db_error()));
+        assert!(!retry_by_all_columns(Rowid, 2, "rowid", &db_error()));
+        assert!(!retry_by_all_columns(Pk, 1, "rowid", &db_error()));
+        assert!(!retry_by_all_columns(NoKey, 1, "rowid", &db_error()));
         // A statement stopped by the query time out (or by a cancel, a lost connection…) would run
         // into the limit again, and any other failure of the select fails the same way.
         for e in [
@@ -737,7 +1128,7 @@ mod tests {
             AppError::db("database is locked"),
             AppError::db("no such table: main.t"),
         ] {
-            assert!(!retry_by_all_columns(Rowid, 1, &e), "{e:?}");
+            assert!(!retry_by_all_columns(Rowid, 1, "rowid", &e), "{e:?}");
         }
     }
 
@@ -840,6 +1231,282 @@ mod tests {
         assert_eq!(page.identity, RowIdentity::Rowid);
         assert_eq!(page.row_ids, Some(vec![1, 2, 3]));
         assert_eq!(page.rows.len(), 3);
+    }
+
+    fn change_note(meta: &TableMeta, key: RowKey) -> Result<crate::drivers::TxStatement, AppError> {
+        let (statement, expected) = sql::change(
+            Dialect::Sqlite,
+            &TableTarget {
+                table: &meta.table,
+                columns: &meta.columns,
+            },
+            &crate::types::mutate::StagedChange::Update {
+                row_id: "selected".into(),
+                key,
+                changes: BTreeMap::from([("note".into(), Value::Text("edited".into()))]),
+                exprs: None,
+            },
+            false,
+        )?;
+        assert_eq!(expected, Some(1));
+        Ok(crate::drivers::TxStatement::new(statement.sql, statement.params).expecting(1))
+    }
+
+    #[tokio::test]
+    async fn sqlite_row_identity_updates_the_displayed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("row-identity.sqlite");
+        let outside = rusqlite::Connection::open(&path).unwrap();
+        outside
+            .execute_batch(
+                "CREATE TABLE synthetic (_tabler_rowid INTEGER, note TEXT);
+                 INSERT INTO synthetic VALUES (2, 'first'), (1, 'second');
+                 CREATE TABLE shadowed (RoWiD INTEGER, _ROWID_ INTEGER, note TEXT);
+                 INSERT INTO shadowed VALUES (NULL, NULL, 'first'), (0, 0, 'second');
+                 CREATE TABLE wide (note TEXT);
+                 INSERT INTO wide (rowid, note) VALUES
+                     (9007199254740992, 'first'), (9007199254740993, 'second');",
+            )
+            .unwrap();
+        let session = open_sqlite(&path).await;
+        for (table, alias, ids, selected) in [
+            ("synthetic", "rowid", [1, 2], 0),
+            ("shadowed", "oid", [1, 2], 0),
+            (
+                "wide",
+                "rowid",
+                [9_007_199_254_740_992, 9_007_199_254_740_993],
+                1,
+            ),
+        ] {
+            let meta = meta(session.as_ref(), table).await;
+            let page = browse_page(session.as_ref(), &meta, &page_request(table), None)
+                .await
+                .unwrap();
+            let wire = serde_json::to_value(&page).unwrap();
+            let key: RowKey = serde_json::from_value(serde_json::json!({
+                "kind": "rowid",
+                "value": wire["rowIds"][selected],
+            }))
+            .unwrap();
+            session
+                .transaction(vec![change_note(&meta, key.clone()).unwrap()])
+                .await
+                .unwrap();
+            let notes = outside
+                .prepare(&format!("SELECT note FROM {table} ORDER BY {alias}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                notes,
+                if selected == 0 {
+                    ["edited", "second"]
+                } else {
+                    ["first", "edited"]
+                },
+                "{table}"
+            );
+            assert_eq!(page.row_ids.as_deref(), Some(ids.as_slice()), "{table}");
+            assert_eq!(
+                page.rows[0].last(),
+                Some(&Value::Text("first".into())),
+                "{table}"
+            );
+            assert_eq!(
+                page.rows[1].last(),
+                Some(&Value::Text("second".into())),
+                "{table}"
+            );
+            assert_eq!(page.identity, RowIdentity::Rowid, "{table}");
+            assert_eq!(
+                fetch_cell_inner(session.as_ref(), &meta, "note", &key)
+                    .await
+                    .unwrap(),
+                Value::Text("edited".into())
+            );
+            if table == "synthetic" {
+                let mut request = page_request(table);
+                request.columns = Some(vec!["note".into()]);
+                request.sort = vec![crate::types::browse::SortSpec {
+                    column: "_tabler_rowid".into(),
+                    dir: crate::types::browse::SortDir::Asc,
+                    nulls: None,
+                }];
+                let sorted = browse_page(session.as_ref(), &meta, &request, None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    sorted.rows,
+                    [
+                        vec![Value::Text("second".into())],
+                        vec![Value::Text("edited".into())]
+                    ]
+                );
+                assert_eq!(sorted.row_ids, Some(vec![2, 1]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_row_identity_matches_one_row_when_every_alias_is_shadowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-rowid-alias.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE shadowed (rowid INTEGER, _rowid_ INTEGER, oid INTEGER, note TEXT);
+             INSERT INTO shadowed VALUES (7, 8, 9, 'unique'), (7, 8, 9, 'tied'), (7, 8, 9, 'tied');",
+        )
+        .unwrap();
+        let session = open_sqlite(&path).await;
+        let meta = meta(session.as_ref(), "shadowed").await;
+        let page = browse_page(session.as_ref(), &meta, &page_request("shadowed"), None)
+            .await
+            .unwrap();
+        assert_eq!(page.identity, RowIdentity::None);
+        assert_eq!(page.row_ids, None);
+        assert_eq!(page.rows.len(), 3);
+        let key = |note: &str| {
+            RowKey::AllColumns(BTreeMap::from([
+                ("rowid".into(), Value::Int(7)),
+                ("_rowid_".into(), Value::Int(8)),
+                ("oid".into(), Value::Int(9)),
+                ("note".into(), Value::Text(note.into())),
+            ]))
+        };
+        assert!(
+            session
+                .transaction(vec![change_note(&meta, key("tied")).unwrap()])
+                .await
+                .is_err()
+        );
+        session
+            .transaction(vec![change_note(&meta, key("unique")).unwrap()])
+            .await
+            .unwrap();
+        let notes = db
+            .prepare("SELECT note FROM shadowed ORDER BY note")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(notes, ["edited", "tied", "tied"]);
+    }
+
+    #[tokio::test]
+    async fn sqlite_row_identity_preserves_keys_or_rejects_lossy_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key-values.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE binary_keys (rowid INTEGER, _rowid_ INTEGER, oid INTEGER, payload TEXT, note TEXT);
+             CREATE TABLE boolean_keys (flag BOOLEAN PRIMARY KEY, note TEXT);
+             INSERT INTO boolean_keys VALUES (1, 'first'), (2, 'second');
+             CREATE TABLE text_keys (key TEXT PRIMARY KEY, note TEXT);
+             INSERT INTO text_keys VALUES (CAST(X'FF' AS TEXT), 'invalid'), (CAST(X'EFBFBD' AS TEXT), 'valid');",
+        )
+        .unwrap();
+        let prefix = vec![42u8; BYTES_PREVIEW_CAP];
+        let mut large = prefix.clone();
+        large.push(43);
+        db.execute(
+            "INSERT INTO binary_keys VALUES (1, 2, 3, ?1, 'same'), (1, 2, 3, ?2, 'same')",
+            [&prefix, &large],
+        )
+        .unwrap();
+        let session = open_sqlite(&path).await;
+
+        let binary = meta(session.as_ref(), "binary_keys").await;
+        let page = browse_page(
+            session.as_ref(),
+            &binary,
+            &page_request("binary_keys"),
+            None,
+        )
+        .await
+        .unwrap();
+        let truncated = page
+            .rows
+            .iter()
+            .find(|row| matches!(&row[3], Value::Bytes(bytes) if bytes.truncated))
+            .unwrap();
+        let key = RowKey::AllColumns(
+            page.columns
+                .iter()
+                .map(|c| c.name.clone())
+                .zip(truncated.iter().cloned())
+                .collect(),
+        );
+        assert!(matches!(
+            change_note(&binary, key.clone()),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            fetch_cell_inner(session.as_ref(), &binary, "note", &key).await,
+            Err(AppError::InvalidInput(_))
+        ));
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM binary_keys WHERE note = 'same'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+
+        let boolean = meta(session.as_ref(), "boolean_keys").await;
+        let page = browse_page(
+            session.as_ref(),
+            &boolean,
+            &page_request("boolean_keys"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.rows[0][0], Value::Bool(true));
+        assert_eq!(page.rows[1][0], Value::Int(2));
+        let key = RowKey::Pk(BTreeMap::from([("flag".into(), page.rows[1][0].clone())]));
+        session
+            .transaction(vec![change_note(&boolean, key).unwrap()])
+            .await
+            .unwrap();
+        let notes = db
+            .prepare("SELECT note FROM boolean_keys ORDER BY flag")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(notes, ["first", "edited"]);
+
+        let text = meta(session.as_ref(), "text_keys").await;
+        let page = browse_page(session.as_ref(), &text, &page_request("text_keys"), None)
+            .await
+            .unwrap();
+        let unreadable = page
+            .rows
+            .iter()
+            .find(|row| row[1] == Value::Text("invalid".into()))
+            .unwrap();
+        assert!(matches!(unreadable[0], Value::Other(_)));
+        let key = RowKey::Pk(BTreeMap::from([("key".into(), unreadable[0].clone())]));
+        assert!(matches!(
+            change_note(&text, key),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert_eq!(
+            db.query_row(
+                "SELECT note FROM text_keys WHERE hex(key) = 'EFBFBD'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "valid"
+        );
     }
 
     fn column(kind: ValueKind, data_type: &str) -> ColumnMeta {

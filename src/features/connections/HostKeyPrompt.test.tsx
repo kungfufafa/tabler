@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { ipc } from "@/lib/ipc";
 import { mockFingerprint, mockKnownHosts, resetMockHostKeys } from "@/lib/ipc/mock/export";
 import { SEED_PROFILES } from "@/lib/ipc/mock/fixtures";
+import { mockProfiles } from "@/lib/ipc/mock/handlers";
 import { useConnectionsStore } from "@/stores/connections";
 import { useUiStore } from "@/stores/ui";
 import { ConnectionDialog } from "./ConnectionDialog";
@@ -51,6 +52,8 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  // Each connection form opens the seed revision, and Test saves before it probes SSH.
+  mockProfiles.set(STAGING.id, STAGING);
   resetMockHostKeys();
   useHostKeyPromptStore.setState({ queue: [] });
   useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
@@ -111,6 +114,46 @@ describe("SSH host-key prompt", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(useConnectionsStore.getState().order).toHaveLength(0);
   });
+
+  it.each([
+    { changed: false, safeAction: "Cancel" },
+    { changed: true, safeAction: "Close" },
+  ])(
+    "focuses $safeAction when the next queued host key appears",
+    async ({ changed, safeAction }) => {
+      const user = userEvent.setup();
+      render(<HostKeyPromptHost />);
+      const firstHost = {
+        host: "bastion.example.com",
+        port: 22,
+        keyType: "ssh-ed25519",
+        fingerprint: BASTION_FP,
+        changed: false,
+        profileId: STAGING.id,
+        purpose: "connect" as const,
+        label: null,
+      };
+      const first = requestHostKeyDecision(firstHost);
+      const second = requestHostKeyDecision({
+        ...firstHost,
+        host: "backup.example.com",
+        fingerprint: mockFingerprint("backup.example.com"),
+        changed,
+      });
+      const dialog = await screen.findByRole("alertdialog", { name: "Unknown SSH host" });
+      await user.click(within(dialog).getByRole("button", { name: "Trust and Connect" }));
+      await expect(first).resolves.toEqual({ persist: false });
+
+      const next = await screen.findByRole("alertdialog", {
+        name: changed ? "SSH host key has changed" : "Unknown SSH host",
+      });
+      expect(next).toHaveTextContent("backup.example.com:22");
+      expect(within(next).getByRole("button", { name: safeAction })).toHaveFocus();
+      await user.keyboard("{Enter}");
+      await expect(second).resolves.toBeNull();
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    },
+  );
 
   it("changed key → man-in-the-middle warning with no way to trust it", async () => {
     const user = userEvent.setup();

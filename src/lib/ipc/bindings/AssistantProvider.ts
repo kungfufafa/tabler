@@ -3,4 +3,4 @@
 /**
  * Where chat requests go.
  */
-export type AssistantProvider = "anthropic" | "openai" | "ollama" | "claudeCode" | "codex";
+export type AssistantProvider = "anthropic" | "openai" | "ollama" | "claudeCode" | "codex" | "copilot";

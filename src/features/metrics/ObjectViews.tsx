@@ -23,7 +23,7 @@ import {
   valueKey,
 } from "./results";
 import { compareValues } from "./sort";
-import { setInputText, setVariable, useMetricsStore, runKey } from "./store";
+import { boardRuntime, setInputText, setVariable, useMetricsStore, type BoardScope } from "./store";
 
 /**
  * A scoreboard (stat tile): the label, one number (grouped, compact from 10,000), and its change
@@ -178,36 +178,34 @@ export function DataTableView({ result }: { result: MetricsResult | null }) {
   );
 }
 
-/** Debounce of a typed input before its variable changes (ms). */
+/** Debounce of the refresh fired by a typed input (ms). */
 const TYPE_DELAY = 400;
 
 /** An input field (text / number / date) that sets its variable and fires its event. */
 export function InputView({
-  boardId,
+  scope,
   object,
   disabled,
   onChange,
 }: {
-  boardId: string;
+  scope: BoardScope;
   object: BoardObject;
   disabled: boolean;
   onChange: () => void;
 }) {
-  const stored = useMetricsStore((s) => s.texts[runKey(boardId, object.id)]);
+  const stored = useMetricsStore((s) => boardRuntime(s, scope).texts[object.id]);
   const text = stored ?? object.defaultValue;
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
       if (timer.current) clearTimeout(timer.current);
     },
-    [],
+    [scope, object.variable],
   );
-  const commit = (value: string) => {
+  const fire = () => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
-    if (!object.variable) return;
-    setVariable(boardId, object.variable, inputValue(object.inputType, value));
-    onChange();
+    if (object.variable) onChange();
   };
   return (
     <label className="flex h-full min-h-0 flex-col justify-center gap-1 px-3">
@@ -222,13 +220,20 @@ export function InputView({
         className="h-7 rounded-md text-xs md:text-xs"
         onChange={(e) => {
           const value = e.target.value;
-          setInputText(boardId, object.id, value);
-          if (object.inputType === "date") return commit(value);
+          setInputText(
+            scope,
+            object.id,
+            value,
+            object.variable
+              ? { name: object.variable, value: inputValue(object.inputType, value) }
+              : undefined,
+          );
+          if (object.inputType === "date") return fire();
           if (timer.current) clearTimeout(timer.current);
-          timer.current = setTimeout(() => commit(value), TYPE_DELAY);
+          timer.current = setTimeout(fire, TYPE_DELAY);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter") commit(e.currentTarget.value);
+          if (e.key === "Enter") fire();
         }}
       />
     </label>
@@ -237,14 +242,14 @@ export function InputView({
 
 /** A dropdown: its options (static or from its SQL) set its variable and fire its event. */
 export function DropdownView({
-  boardId,
+  scope,
   object,
   result,
   running,
   disabled,
   onChange,
 }: {
-  boardId: string;
+  scope: BoardScope;
   object: BoardObject;
   result: MetricsResult | null;
   running: boolean;
@@ -252,7 +257,7 @@ export function DropdownView({
   onChange: () => void;
 }) {
   const current = useMetricsStore((s) =>
-    object.variable ? s.vars[boardId]?.[object.variable] : undefined,
+    object.variable ? boardRuntime(s, scope).vars[object.variable] : undefined,
   );
   const options = useMemo(() => dropdownOptions(object, result), [object, result]);
   const byKey = useMemo(() => new Map(options.map((o) => [valueKey(o.value), o])), [options]);
@@ -268,7 +273,7 @@ export function DropdownView({
         onValueChange={(key) => {
           const option = byKey.get(key);
           if (!option || !object.variable) return;
-          setVariable(boardId, object.variable, option.value);
+          setVariable(scope, object.variable, option.value);
           onChange();
         }}
       >

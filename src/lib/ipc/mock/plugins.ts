@@ -1,4 +1,4 @@
-// Mock handlers for Plugins ▸ Manage Plugins…: plugins_list, plugins_install, plugins_remove,
+// Mock handlers for Tools ▸ Manage Plugins…: plugins_list, plugins_install, plugins_remove,
 // plugins_read_script, plugins_reveal_folder, plugins_set_menu. Mirrors `src-tauri/src/plugins.rs`
 // with an in-memory Plugins folder holding two sample plugins and one broken folder.
 import type { InstalledPlugin } from "../bindings/InstalledPlugin";

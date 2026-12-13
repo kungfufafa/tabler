@@ -1,3 +1,4 @@
+import { forceParsing } from "@codemirror/language";
 import { EditorView } from "@codemirror/view";
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -31,6 +32,19 @@ const SQL = "SELECT \"my col\", `back tick`, 'plain' FROM t";
 const quoted = (root: ParentNode, kind: keyof typeof QUOTE_CLASS) =>
   [...root.querySelectorAll(`.${QUOTE_CLASS[kind]}`)].map((el) => el.textContent);
 
+function expectQuoteColors(root: HTMLElement) {
+  const editor = root.matches(".cm-editor") ? root : root.querySelector<HTMLElement>(".cm-editor");
+  const view = editor && EditorView.findFromDOM(editor);
+  if (!view) throw new Error("Expected a mounted CodeMirror editor");
+
+  // Finish the real parse without waiting for CodeMirror's idle work in a layout-free test.
+  act(() => {
+    expect(forceParsing(view, view.state.doc.length, 1_000)).toBe(true);
+  });
+  expect(quoted(root, "double")).toEqual(['"my col"']);
+  expect(quoted(root, "backtick")).toEqual(["`back tick`"]);
+}
+
 describe("the shared SQL editor theme", () => {
   it("is the chrome plus the syntax colours plus the quote kind marks", () => {
     expect(Array.isArray(sqlEditorTheme)).toBe(true);
@@ -51,8 +65,7 @@ describe("the double-quote and backtick colours reach the other CodeMirror edito
         onRun={() => {}}
       />,
     );
-    expect(quoted(container, "double")).toEqual(['"my col"']);
-    expect(quoted(container, "backtick")).toEqual(["`back tick`"]);
+    expectQuoteColors(container);
   });
 
   it("the Structure tab's SQL editor", () => {
@@ -65,8 +78,7 @@ describe("the double-quote and backtick colours reach the other CodeMirror edito
         label="Definition"
       />,
     );
-    expect(quoted(container, "double")).toEqual(['"my col"']);
-    expect(quoted(container, "backtick")).toEqual(["`back tick`"]);
+    expectQuoteColors(container);
   });
 
   it("the connection's bootstrap commands editor", () => {
@@ -79,17 +91,14 @@ describe("the double-quote and backtick colours reach the other CodeMirror edito
         onSave={() => {}}
       />,
     );
-    const editor = screen.getByTestId("bootstrap-editor");
-    expect(quoted(editor, "double")).toEqual(['"my col"']);
-    expect(quoted(editor, "backtick")).toEqual(["`back tick`"]);
+    expectQuoteColors(screen.getByTestId("bootstrap-editor"));
   });
 
   it("the SQL Viewer, and so the query tab: both are built from the same editor extensions", () => {
     const state = createViewerState("viewer-quotes", SQL, "mysql");
     const view = new EditorView({ parent: document.body, state });
     views.push(view);
-    expect(quoted(view.dom, "double")).toEqual(['"my col"']);
-    expect(quoted(view.dom, "backtick")).toEqual(["`back tick`"]);
+    expectQuoteColors(view.dom);
   });
 
   it("the query tab's own extension list", () => {
@@ -104,8 +113,6 @@ describe("the double-quote and backtick colours reach the other CodeMirror edito
       }),
     });
     views.push(view);
-    act(() => undefined);
-    expect(quoted(view.dom, "double")).toEqual(['"my col"']);
-    expect(quoted(view.dom, "backtick")).toEqual(["`back tick`"]);
+    expectQuoteColors(view.dom);
   });
 });

@@ -11,6 +11,7 @@ export interface PlanState {
   /** UTF-16 offset of `sql` in the document. */
   baseOffset: number;
   status: "running" | "done" | "error" | "cancelled";
+  cancelling: boolean;
   result: ExplainResult | null;
   error: ErrorPayload | null;
   startedAt: number;
@@ -24,11 +25,16 @@ export interface QueryTabState {
   run: RunState | null;
   plan: PlanState | null;
   pane: ResultPane;
+  /** The user selected or interacted with a pane during this run. */
+  paneSelectedByUser: boolean;
   /** File the buffer was opened from / saved to; the tab is titled after it. */
   filePath: string | null;
+  /** Revision of the associated file observed by the last complete read or write. */
+  fileRevision?: string | null;
+  /** Original file protected from replacement by a preview copy. */
+  headOf?: string | null;
   /**
-   * Set when the buffer holds only the head of a big file ("Showing the first 5 MB of x.sql;
-   * saving here will not overwrite the file"): the tab is then not linked to the file
+   * Set when the buffer holds the head of a big file: the tab is then not linked to the file
    * (`filePath` null) and the editor shows this notice.
    */
   headNotice: string | null;
@@ -54,6 +60,7 @@ export const EMPTY_QUERY_TAB: Readonly<QueryTabState> = Object.freeze({
   run: null,
   plan: null,
   pane: "messages",
+  paneSelectedByUser: false,
   filePath: null,
   headNotice: null,
   historyOpen: false,

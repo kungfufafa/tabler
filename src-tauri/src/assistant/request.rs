@@ -322,7 +322,7 @@ pub fn build_with_tools(
         AssistantProvider::Anthropic => anthropic(config, api_key.unwrap_or(""), system, messages)?,
         AssistantProvider::Openai => openai(config, api_key, system, messages)?,
         AssistantProvider::Ollama => ollama(config, system, messages)?,
-        AssistantProvider::ClaudeCode | AssistantProvider::Codex => {
+        AssistantProvider::ClaudeCode | AssistantProvider::Codex | AssistantProvider::Copilot => {
             return Err("This provider runs as a command-line agent, not over HTTP".into());
         }
     };
@@ -463,7 +463,7 @@ pub fn test_request(
                 body: Json::Null,
             })
         }
-        AssistantProvider::ClaudeCode | AssistantProvider::Codex => {
+        AssistantProvider::ClaudeCode | AssistantProvider::Codex | AssistantProvider::Copilot => {
             Err("This provider runs as a command-line agent, not over HTTP".into())
         }
     }

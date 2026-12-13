@@ -1,10 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { save } from "@tauri-apps/plugin-dialog";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mockSchemaRelations } from "@/lib/ipc/mock/diagram";
 import { ipc } from "@/lib/ipc";
 import { buildSvg, exportBounds, pathBounds, resolvePalette } from "./export";
 import { shopSchema } from "./fixtures.test-utils";
 import { autoLayout, boundsOf } from "./layout";
 import { LIVE_PALETTE, type ScenePalette } from "./scene";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ save: vi.fn() }));
+vi.mock("@/lib/ipc", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ipc")>()),
+  isMock: false,
+}));
 
 const PALETTE: ScenePalette = {
   canvas: "#ffffff",
@@ -67,6 +74,83 @@ describe("SVG export", () => {
     // jsdom computes literal colours only (no var()); the browser resolves the theme's.
     const palette = resolvePalette(document.body, { ...LIVE_PALETTE, card: "rgb(1, 2, 3)" });
     expect(palette.card).toBe("rgb(1, 2, 3)");
+  });
+});
+
+describe("diagram export destination", () => {
+  const saveDialog = vi.mocked(save);
+  const directoryPreference = "tabler.diagram.export.lastDir";
+
+  beforeEach(() => {
+    localStorage.removeItem(directoryPreference);
+    saveDialog.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.removeItem(directoryPreference);
+  });
+
+  it("reuses a folder chosen in a Windows save dialog for the next format", async () => {
+    const { pickDiagramPath } = await import("./export");
+    saveDialog
+      .mockResolvedValueOnce("C:\\QA Exports\\main-diagram.svg")
+      .mockResolvedValueOnce(null);
+
+    await expect(pickDiagramPath("main-diagram.svg", "svg")).resolves.toBe(
+      "C:\\QA Exports\\main-diagram.svg",
+    );
+    await expect(pickDiagramPath("main-diagram.png", "png")).resolves.toBeNull();
+    expect(saveDialog).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ defaultPath: "C:\\QA Exports\\main-diagram.png" }),
+    );
+  });
+
+  it("keeps the saved drive root after opening a fresh Diagram window and canceling export", async () => {
+    const first = await import("./export");
+    saveDialog.mockResolvedValueOnce("D:\\main-diagram.svg").mockResolvedValue(null);
+    await expect(first.pickDiagramPath("main-diagram.svg", "svg")).resolves.toBe(
+      "D:\\main-diagram.svg",
+    );
+
+    // A fresh renderer runs a new module instance while sharing its browser storage.
+    const reopenedModule = "./export.ts?reopened-diagram";
+    const reopened: typeof first = await import(reopenedModule);
+    expect(reopened.pickDiagramPath).not.toBe(first.pickDiagramPath);
+    const writeText = vi.spyOn(ipc.files, "writeText");
+    const writeBinaryFile = vi.spyOn(ipc.diagram, "writeBinaryFile");
+    const input = { tables: [], relations: [], positions: {}, lineStyle: "curved" as const };
+    await expect(reopened.exportDiagram(input, "png", "main-diagram")).resolves.toBeNull();
+    expect(saveDialog).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ defaultPath: "D:\\main-diagram.png" }),
+    );
+    expect(writeText).not.toHaveBeenCalled();
+    expect(writeBinaryFile).not.toHaveBeenCalled();
+
+    await expect(reopened.pickDiagramPath("main-diagram.svg", "svg")).resolves.toBeNull();
+    expect(saveDialog).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({ defaultPath: "D:\\main-diagram.svg" }),
+    );
+  });
+
+  it("opens the picker without a stored folder when browser storage is blocked", async () => {
+    const { pickDiagramPath } = await import("./export");
+    const denied = () => {
+      throw new Error("Storage unavailable");
+    };
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(denied);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(denied);
+    saveDialog.mockResolvedValueOnce("C:\\QA Exports\\main-diagram.svg");
+
+    await expect(pickDiagramPath("main-diagram.svg", "svg")).resolves.toBe(
+      "C:\\QA Exports\\main-diagram.svg",
+    );
+    expect(saveDialog).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ defaultPath: "main-diagram.svg" }),
+    );
   });
 });
 

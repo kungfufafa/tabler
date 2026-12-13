@@ -283,6 +283,25 @@ export function fileKindLabel(file: RestoreFileInfo): string {
   return `${KIND_LABEL[file.kind]}${file.gzip ? " (gzip)" : ""}`;
 }
 
+/** Matches the native reservation scope for plain SQL and archives using pg_restore --create. */
+export function wholeRestoreProfile(kind: RestoreFileKind, flags: readonly string[]): boolean {
+  if (kind === "sql") return true;
+  for (const flag of flags) {
+    const words = flag.matchAll(/(?:[^\s"'\\]|"(?:[^"\\]|\\.)*"|'[^']*'|\\.)+/gs);
+    for (const [word] of words) {
+      const arg = word.replace(
+        /"((?:[^"\\]|\\.)*)"|'([^']*)'|\\(.)/gs,
+        (_, double, single, escaped) => double?.replace(/\\(.)/gs, "$1") ?? single ?? escaped,
+      );
+      if (arg.startsWith("--")) {
+        const name = arg.slice(2).split("=", 1)[0]!;
+        if (name && "create".startsWith(name)) return true;
+      } else if (arg.startsWith("-") && arg.includes("C")) return true;
+    }
+  }
+  return false;
+}
+
 /** Why `file` cannot be restored into a `driver` database, or null. */
 export function restoreFileProblem(
   driver: DumpDriver,
@@ -350,8 +369,11 @@ const strings = (v: unknown): string[] | null =>
         .filter((x) => x !== "")
         .slice(0, 64)
     : null;
+const isAbsolutePath = (value: string): boolean =>
+  value.startsWith("/") || /^[a-z]:[\\/]/i.test(value) || /^\\\\[^\\]+\\[^\\]+/.test(value);
+
 const pathOrNull = (v: unknown): string | null =>
-  typeof v === "string" && v.startsWith("/") ? v : null;
+  typeof v === "string" && isAbsolutePath(v) ? v : null;
 
 function readStored(storage: StorageLike | null): Stored {
   const empty: Stored = { backup: {}, restore: {}, lastDir: null };

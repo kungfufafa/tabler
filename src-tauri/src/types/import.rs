@@ -31,6 +31,10 @@ pub struct CsvFormat {
     pub encoding: Option<TextEncoding>,
     /// "First line is header".
     pub header: bool,
+    /// Read blank data lines in a one-column file as empty unquoted fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub include_blank_lines: Option<bool>,
 }
 
 /// Column type of a table the CSV import creates (detected, editable in the wizard).
@@ -91,9 +95,17 @@ pub struct CsvPreview {
     pub path: String,
     pub file_name: String,
     pub size: u64,
+    /// Opaque revision of the source sampled for the preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_revision: Option<String>,
     /// The delimiter used (detected when the request left it open).
     pub delimiter: String,
     pub encoding: TextEncoding,
+    /// The decoded header in file order, including empty names and whitespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_header: Option<Vec<String>>,
     pub columns: Vec<CsvColumn>,
     /// Up to 100 data rows; `None` = an empty unquoted field (NULL with "Empty unquoted field
     /// as NULL"). Rows may be shorter or longer than `columns`.
@@ -142,8 +154,16 @@ pub struct CsvImportRequest {
     /// Chosen by the renderer; `cancel_import` takes the same id.
     pub import_id: String,
     pub path: String,
+    /// The source revision used for the preview and mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_revision: Option<String>,
     /// Delimiter and encoding resolved (as the preview showed them).
     pub format: CsvFormat,
+    /// The decoded header this positional mapping was chosen against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_header: Option<Vec<String>>,
     pub target: ImportTarget,
     /// For each CSV column by position: the table column it goes into, or `None` ("Do not
     /// import"). CSV columns past the end are not imported.
@@ -202,6 +222,10 @@ pub struct CsvImportReport {
     pub single_transaction: bool,
     /// The new table exists afterwards ("Create new table").
     pub created_table: bool,
+    /// Persistent catalog identity verified on the workers that committed the rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub canonical_target: Option<TableRef>,
     pub cancelled: bool,
     pub failure: Option<CsvImportFailure>,
     /// Rows left out by "Replace" / "Update on duplicate" (STOP ON ERROR stops at the first one
@@ -247,6 +271,46 @@ pub struct JsonPreviewRequest {
     pub encoding: Option<TextEncoding>,
 }
 
+/// Reads every object to discover keys without writing to a database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct JsonScanRequest {
+    /// Chosen by the renderer; `cancel_import` takes the same id.
+    pub import_id: String,
+    pub path: String,
+    pub encoding: Option<TextEncoding>,
+    /// Revision of the quick preview whose mapping will be kept after the scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct JsonScanProgress {
+    #[ts(type = "number")]
+    pub bytes: u64,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    #[ts(type = "number")]
+    pub rows_read: u64,
+}
+
+/// One bounded example for a key that first appears beyond the displayed rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct JsonKeyExample {
+    pub key: String,
+    #[ts(type = "number")]
+    pub row: u64,
+    #[ts(type = "number")]
+    pub line: u64,
+    pub value: Option<String>,
+}
+
 /// The first objects of a JSON file: every key seen in them is a column.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -255,10 +319,14 @@ pub struct JsonPreview {
     pub path: String,
     pub file_name: String,
     pub size: u64,
+    /// Opaque revision of the source sampled for the preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_revision: Option<String>,
     pub encoding: TextEncoding,
     /// `None` for a file without any object.
     pub layout: Option<JsonLayout>,
-    /// The keys of the sampled objects in the order first seen (the import reads these).
+    /// The keys seen in first-seen order (sampled or fully scanned).
     pub keys: Vec<String>,
     /// One column per key (`column_<n>` for an empty key), with the type detected.
     pub columns: Vec<CsvColumn>,
@@ -269,6 +337,13 @@ pub struct JsonPreview {
     pub sampled_rows: u32,
     /// The file has more objects than `rows`.
     pub more: bool,
+    /// True when the parser reached the end of the file and discovered all keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub keys_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub key_examples: Option<Vec<JsonKeyExample>>,
 }
 
 /// Imports a JSON array of objects, or NDJSON, through the CSV wizard's machinery: each key is
@@ -280,6 +355,10 @@ pub struct JsonImportRequest {
     /// Chosen by the renderer; `cancel_import` takes the same id.
     pub import_id: String,
     pub path: String,
+    /// The source revision used for the preview and mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_revision: Option<String>,
     /// As the preview resolved it.
     pub encoding: Option<TextEncoding>,
     /// The preview's keys: the columns read from each object, in this order.
@@ -297,7 +376,7 @@ pub struct SqlDumpPreviewRequest {
     pub path: String,
 }
 
-/// The start of a SQL dump, before "Continue".
+/// The start of a SQL dump, before "Import".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -307,11 +386,17 @@ pub struct SqlDumpPreview {
     /// Size of the file (compressed size for `.gz`).
     pub size: u64,
     pub compressed: bool,
+    /// Revision checked when importing the previewed file.
+    pub source_revision: String,
     pub encoding: TextEncoding,
+    /// The first 100,000 decoded characters, as plain SQL text.
+    pub preview: String,
     /// The first statements, each cut to a few lines.
     pub statements: Vec<String>,
     /// The file has more statements than `statements`.
     pub more: bool,
+    /// The raw text preview ends at the 100,000 character limit.
+    pub preview_more: bool,
     /// Byte sequences of the previewed text that are not UTF-8 (decoded as Windows-1252).
     pub invalid_utf8: u64,
     /// Line of the first of them.
@@ -324,6 +409,10 @@ pub struct SqlDumpPreview {
 pub struct SqlImportRequest {
     pub import_id: String,
     pub path: String,
+    /// The preview's revision when the import was approved from a preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_revision: Option<String>,
     /// "Stop on error": the first failing statement ends the import.
     pub stop_on_error: bool,
 }

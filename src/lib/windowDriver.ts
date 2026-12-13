@@ -1,6 +1,8 @@
+import type { Window as NativeWindow } from "@tauri-apps/api/window";
 import { isTauri } from "@/lib/ipc/transport";
 import { windowsChrome } from "@/lib/platform";
 import {
+  fitsWorkspace,
   loadSavedShape,
   planReshape,
   type Reshape,
@@ -20,18 +22,20 @@ export interface WindowDriver {
   readonly label: string;
   /** Where the window is now (logical pixels). */
   frame(): Promise<WindowFrame>;
-  /** Its monitor's work area, without the taskbar (logical pixels; null: not known). */
-  workArea(): Promise<WindowFrame | null>;
+  /** Work-area origin, available client size and scale on the remembered or current monitor. */
+  workArea(frame?: WindowFrame): Promise<WindowFrame | null>;
   isFullscreen(): Promise<boolean>;
   isMaximized(): Promise<boolean>;
+  isMinimized(): Promise<boolean>;
   isVisible(): Promise<boolean>;
+  onResized(listener: () => void): Promise<() => void>;
   unmaximize(): Promise<void>;
   maximize(): Promise<void>;
   hide(): Promise<void>;
   /** Shows the window and gives it the focus. */
   reveal(): Promise<void>;
-  setSize(width: number, height: number): Promise<void>;
-  setPosition(x: number, y: number): Promise<void>;
+  setSize(width: number, height: number, scaleFactor?: number): Promise<void>;
+  setPosition(x: number, y: number, scaleFactor?: number): Promise<void>;
   center(): Promise<void>;
   setResizable(resizable: boolean): Promise<void>;
   setMaximizable(maximizable: boolean): Promise<void>;
@@ -42,11 +46,47 @@ export interface WindowDriver {
 const SETTLE_MS = 80;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** Whether `frame` can be a workspace window's (not the Welcome window's, not a broken one). */
-const fitsWorkspace = (frame: WindowFrame | null): frame is WindowFrame =>
-  frame !== null &&
-  frame.width >= WORKSPACE_SIZE.minWidth &&
-  frame.height >= WORKSPACE_SIZE.minHeight;
+/** Reads the outer origin and the client size in logical pixels on their current display. */
+export async function readWindowFrame(
+  win: Pick<NativeWindow, "outerPosition" | "innerSize" | "scaleFactor">,
+): Promise<WindowFrame> {
+  const [pos, size, scale] = await Promise.all([
+    win.outerPosition(),
+    win.innerSize(),
+    win.scaleFactor(),
+  ]);
+  return {
+    x: pos.x / scale,
+    y: pos.y / scale,
+    width: size.width / scale,
+    height: size.height / scale,
+    scaleFactor: scale,
+  };
+}
+
+function fitRememberedFrame(
+  frame: WindowFrame,
+  area: WindowFrame | null,
+  currentScale: number | undefined,
+): WindowFrame {
+  if (!area) return frame;
+  const targetScale = area.scaleFactor ?? currentScale ?? 1;
+  const originScale = (frame.scaleFactor ?? currentScale ?? targetScale) / targetScale;
+  const width = Math.min(frame.width, area.width);
+  const height = Math.min(frame.height, area.height);
+  const x = Math.min(Math.max(frame.x * originScale, area.x), area.x + area.width - width);
+  const y = Math.min(Math.max(frame.y * originScale, area.y), area.y + area.height - height);
+  const scaleFactor = area.scaleFactor ?? frame.scaleFactor;
+  if (
+    width === frame.width &&
+    height === frame.height &&
+    x === frame.x &&
+    y === frame.y &&
+    scaleFactor === frame.scaleFactor
+  )
+    return frame;
+  return { x, y, width, height, ...(scaleFactor === undefined ? {} : { scaleFactor }) };
+}
 
 /**
  * macOS: a zoomed window on screen stays a workspace window (the list is drawn inside it).
@@ -67,47 +107,97 @@ export async function applyShape(
   driver: WindowDriver,
   onSized: (shape: WindowShape) => void = () => undefined,
   pause: (ms: number) => Promise<void> = sleep,
-  { keepZoomed = KEEP_ZOOMED }: { keepZoomed?: boolean } = {},
+  {
+    keepZoomed = KEEP_ZOOMED,
+    currentShape,
+    restoringDeferred = false,
+    onDeferred,
+  }: {
+    keepZoomed?: boolean;
+    currentShape?: WindowShape | null;
+    restoringDeferred?: boolean;
+    onDeferred?: () => void;
+  } = {},
 ): Promise<WindowShape> {
   const saved = loadSavedShape(driver.label);
-  const visible = await driver.isVisible();
-  /** Hidden before anything else: a maximized window is restored out of sight. */
-  let hiddenFirst = false;
-  let maximized = false;
-  if (to === "welcome" && (saved?.shape ?? "workspace") === "workspace") {
-    if (await driver.isFullscreen()) {
-      // Built hidden and restored full screen: it keeps that shape, and shows.
-      if (!visible) await driver.reveal();
-      return "workspace";
-    }
-    if (await driver.isMaximized()) {
-      if (visible && keepZoomed) return "workspace";
-      if (visible) {
-        await driver.hide();
-        hiddenFirst = true;
-      }
-      await driver.unmaximize();
-      // Also a zoomed macOS window found hidden (startup): zoomed again as a workspace window.
-      maximized = true;
-    }
-  }
-  const current = await driver.frame().catch(() => null);
-  const plan = planReshape(saved, to, fitsWorkspace(current) ? current : null, maximized);
-  storeSavedShape(driver.label, plan.saved);
-  // A workspace window found at less than its minimum (the saved geometry was the Welcome
-  // window's, e.g. after a crash) takes the default size.
-  const change: Reshape =
-    to === "workspace" && plan.change.kind === "keep" && !fitsWorkspace(current)
-      ? { kind: "toWorkspace", frame: plan.saved.frame }
-      : plan.change;
-  const hidden = hiddenFirst || (change.kind !== "keep" && visible);
-  if (hidden && !hiddenFirst) await driver.hide();
+  let hidden = false;
+  let deferred = false;
   try {
+    const visible = await driver.isVisible();
+    let maximized: boolean | undefined;
+    const enteringWelcome =
+      to === "welcome" && ((saved?.shape ?? "workspace") === "workspace" || restoringDeferred);
+    const enteringWorkspace =
+      to === "workspace" && (saved?.shape === "welcome" || restoringDeferred);
+    // A restored full-screen window keeps its workspace shape.
+    if (enteringWelcome && (await driver.isFullscreen())) return "workspace";
+    const minimized =
+      (to === "welcome" || enteringWorkspace) &&
+      (await driver.isMinimized().catch(() => to === "welcome" && visible));
+    if (enteringWelcome && !minimized) {
+      const zoomed = await driver.isMaximized();
+      if (zoomed) {
+        if (visible && keepZoomed) return "workspace";
+        if (visible) {
+          // Restore and resize out of sight, but re-show if either step fails.
+          await driver.hide();
+          hidden = true;
+        }
+        await driver.unmaximize();
+      }
+      // Before the renderer shapes it, the startup window may show before restoring maximize.
+      if (zoomed || (visible && currentShape === "workspace")) maximized = zoomed;
+    }
+    // Windows can report a minimized window's parked position rather than its workspace frame.
+    const current = minimized ? null : await driver.frame().catch(() => null);
+    const plan = planReshape(saved, to, fitsWorkspace(current) ? current : null, maximized);
+    storeSavedShape(driver.label, plan.saved);
+    if (minimized) {
+      // A native resize of a minimized window leaves its normal size unchanged on Windows.
+      deferred = true;
+      onDeferred?.();
+      return to;
+    }
+    if (
+      to === "workspace" &&
+      visible &&
+      plan.change.kind === "keep" &&
+      ((await driver.isFullscreen()) || (await driver.isMaximized()))
+    ) {
+      // Updating the minimum makes Windows reapply the inner size, which restores a maximized window.
+      onSized(to);
+      return to;
+    }
+    // The saved shape can already say Workspace while the native window still has its old frame.
+    const change: Reshape =
+      to === "workspace" &&
+      plan.change.kind === "keep" &&
+      (restoringDeferred || !fitsWorkspace(current))
+        ? {
+            kind: "toWorkspace",
+            frame: plan.saved.frame,
+            maximized: restoringDeferred && plan.saved.maximized === true,
+          }
+        : plan.change;
+    if (!hidden && change.kind !== "keep" && visible) {
+      await driver.hide();
+      hidden = true;
+    }
     if (to === "welcome") {
       await driver.setMinSize(null);
-      await driver.setSize(WELCOME_SIZE.width, WELCOME_SIZE.height);
+      const area = await driver.workArea().catch(() => null);
+      const width = Math.min(WELCOME_SIZE.width, area?.width ?? WELCOME_SIZE.width);
+      const height = Math.min(WELCOME_SIZE.height, area?.height ?? WELCOME_SIZE.height);
+      await driver.setSize(width, height, area?.scaleFactor);
       // A Welcome window built hidden is centred here too: it is placed before it has its size.
-      if (change.kind === "toWelcome" || !visible) await driver.center();
+      if (
+        change.kind === "toWelcome" ||
+        restoringDeferred ||
+        !visible ||
+        width < WELCOME_SIZE.width ||
+        height < WELCOME_SIZE.height
+      )
+        await driver.center();
       await driver.setResizable(false);
       await driver.setMaximizable(false);
     } else {
@@ -119,29 +209,38 @@ export async function applyShape(
           : !visible && (plan.saved.maximized === true || (await driver.isMaximized()));
       await driver.setResizable(true);
       await driver.setMaximizable(true);
+      const remembered =
+        change.kind === "toWorkspace" && fitsWorkspace(change.frame) ? change.frame : null;
+      const area = await driver.workArea(remembered ?? undefined).catch(() => null);
+      // Relax any constraints from the previous monitor before restoring the frame.
+      await driver.setMinSize({
+        width: Math.min(WORKSPACE_SIZE.minWidth, area?.width ?? WORKSPACE_SIZE.minWidth),
+        height: Math.min(WORKSPACE_SIZE.minHeight, area?.height ?? WORKSPACE_SIZE.minHeight),
+      });
       if (change.kind === "toWorkspace") {
         // The frame it gets here is where it goes when it is restored.
-        if (fitsWorkspace(change.frame)) {
-          await driver.setSize(change.frame.width, change.frame.height);
-          await driver.setPosition(change.frame.x, change.frame.y);
+        if (remembered) {
+          const frame = fitRememberedFrame(remembered, area, current?.scaleFactor);
+          await driver.setPosition(frame.x, frame.y, frame.scaleFactor);
+          await driver.setSize(frame.width, frame.height, frame.scaleFactor);
+          // A frame temporarily fitted below the normal minimum cannot replace the saved workspace.
+          if (frame !== remembered && fitsWorkspace(frame))
+            storeSavedShape(driver.label, { ...plan.saved, frame });
+          if (frame.width < remembered.width || frame.height < remembered.height) maximize = true;
         } else {
           // The default size; a screen too small for it (1280×820 is taller than a 768 px
           // screen's work area) gets a window that fits, maximized (`fit_to_work_area`).
-          const area = await driver.workArea().catch(() => null);
           const fits =
             !area || (WORKSPACE_SIZE.width <= area.width && WORKSPACE_SIZE.height <= area.height);
           await driver.setSize(
             fits ? WORKSPACE_SIZE.width : Math.min(WORKSPACE_SIZE.width, area.width),
             fits ? WORKSPACE_SIZE.height : Math.min(WORKSPACE_SIZE.height, area.height),
+            area?.scaleFactor,
           );
           await driver.center();
           if (!fits) maximize = true;
         }
       }
-      await driver.setMinSize({
-        width: WORKSPACE_SIZE.minWidth,
-        height: WORKSPACE_SIZE.minHeight,
-      });
       // Last, right before it shows: a hidden window is maximized only once it shows, and a
       // resize before that (the minimum size above) would drop it.
       if (maximize) await driver.maximize();
@@ -151,7 +250,8 @@ export async function applyShape(
     if (hidden || !visible) await pause(SETTLE_MS);
   } finally {
     // Whatever happened, the window is never left hidden.
-    if (hidden || !(await driver.isVisible().catch(() => false))) await driver.reveal();
+    if (!deferred && (hidden || !(await driver.isVisible().catch(() => false))))
+      await driver.reveal();
   }
   return to;
 }
@@ -162,39 +262,58 @@ let driver: Promise<WindowDriver | null> | null = null;
 export function windowDriver(): Promise<WindowDriver | null> {
   driver ??= (async (): Promise<WindowDriver | null> => {
     if (!isTauri()) return null;
-    const { currentMonitor, getCurrentWindow, LogicalPosition, LogicalSize } =
-      await import("@tauri-apps/api/window");
+    const {
+      currentMonitor,
+      getCurrentWindow,
+      LogicalPosition,
+      LogicalSize,
+      monitorFromPoint,
+      PhysicalPosition,
+      PhysicalSize,
+      primaryMonitor,
+    } = await import("@tauri-apps/api/window");
     const win = getCurrentWindow();
     return {
       label: win.label,
-      frame: async () => {
-        const [pos, size, scale] = await Promise.all([
-          win.outerPosition(),
-          win.innerSize(),
-          win.scaleFactor(),
-        ]);
-        return {
-          x: pos.x / scale,
-          y: pos.y / scale,
-          width: size.width / scale,
-          height: size.height / scale,
-        };
-      },
-      workArea: async () => {
-        const monitor = await currentMonitor();
+      frame: () => readWindowFrame(win),
+      workArea: async (frame) => {
+        // Use the scale at capture to find the original point on the physical desktop.
+        let monitor = null;
+        if (frame) {
+          const scale = frame.scaleFactor ?? (await win.scaleFactor());
+          monitor = await monitorFromPoint(
+            (frame.x + frame.width / 2) * scale,
+            (frame.y + frame.height / 2) * scale,
+          ).catch(() => null);
+        }
+        monitor ??= (await currentMonitor()) ?? (await primaryMonitor());
         if (!monitor) return null;
         const { position, size } = monitor.workArea;
-        const scale = monitor.scaleFactor;
+        const monitorScale = monitor.scaleFactor;
+        // Positions use the outer frame, but setSize takes the client size. Reserve room
+        // for the frame on the destination display, even when the window is at a different DPI.
+        const frameSize = await Promise.all([win.outerSize(), win.innerSize(), win.scaleFactor()])
+          .then(([outer, inner, currentScale]) => {
+            const scale = monitorScale / currentScale;
+            return {
+              width: Math.ceil(Math.max(0, outer.width - inner.width) * scale),
+              height: Math.ceil(Math.max(0, outer.height - inner.height) * scale),
+            };
+          })
+          .catch(() => ({ width: 0, height: 0 }));
         return {
-          x: position.x / scale,
-          y: position.y / scale,
-          width: size.width / scale,
-          height: size.height / scale,
+          x: position.x / monitorScale,
+          y: position.y / monitorScale,
+          width: Math.max(1, size.width - frameSize.width) / monitorScale,
+          height: Math.max(1, size.height - frameSize.height) / monitorScale,
+          scaleFactor: monitorScale,
         };
       },
       isFullscreen: () => win.isFullscreen(),
       isMaximized: () => win.isMaximized(),
+      isMinimized: () => win.isMinimized(),
       isVisible: () => win.isVisible(),
+      onResized: (listener) => win.onResized(listener),
       unmaximize: () => win.unmaximize(),
       maximize: () => win.maximize(),
       hide: () => win.hide(),
@@ -202,8 +321,18 @@ export function windowDriver(): Promise<WindowDriver | null> {
         await win.show();
         await win.setFocus();
       },
-      setSize: (width, height) => win.setSize(new LogicalSize(width, height)),
-      setPosition: (x, y) => win.setPosition(new LogicalPosition(x, y)),
+      setSize: (width, height, scaleFactor) =>
+        win.setSize(
+          scaleFactor === undefined
+            ? new LogicalSize(width, height)
+            : new PhysicalSize(Math.round(width * scaleFactor), Math.round(height * scaleFactor)),
+        ),
+      setPosition: (x, y, scaleFactor) =>
+        win.setPosition(
+          scaleFactor === undefined
+            ? new LogicalPosition(x, y)
+            : new PhysicalPosition(Math.round(x * scaleFactor), Math.round(y * scaleFactor)),
+        ),
       center: () => win.center(),
       setResizable: (resizable) => win.setResizable(resizable),
       setMaximizable: (maximizable) => win.setMaximizable(maximizable),
@@ -230,6 +359,8 @@ export async function focusWelcomeWindow(): Promise<boolean> {
       // Remembered as the Welcome window, but closed since: not listed.
       const other = await Window.getByLabel(label);
       if (!other) continue;
+      // Windows leaves a minimized window minimized on show and skips focusing it.
+      await other.unminimize();
       await other.show();
       await other.setFocus();
       return true;

@@ -44,14 +44,20 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { DialogConnectionNotice } from "@/features/connections/DialogConnectionNotice";
 import { compileSearch, isSearching } from "@/features/objects/search";
 import { useAction } from "@/features/palette/actions";
 import { useSchemas } from "@/features/sidebar/useSchemaTree";
 import { formatCombo, isMac } from "@/lib/keys/combo";
 import { cn } from "@/lib/utils";
-import { useConnectionsStore } from "@/stores/connections";
+import {
+  sameConnectionTarget,
+  useConnectionsStore,
+  type OpenConnection,
+} from "@/stores/connections";
 import { useTabsStore, type TableView } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
+import type { TableRef } from "@/lib/ipc";
 import { DiagramScene } from "./DiagramScene";
 import { copyDiagramSvg, exportDiagram, type ExportInput } from "./export";
 import type { LineStyle } from "./geometry";
@@ -81,6 +87,13 @@ import {
 const DRAG_THRESHOLD = 3;
 
 const EMPTY: ReadonlySet<string> = new Set();
+
+const CONNECTION_NOTICES = {
+  lost: "Connection lost. Refresh will be available after reconnecting.",
+  reconnecting: "Reconnecting…",
+  disconnected: "Connection closed. Reopen the diagram from a connected workspace.",
+  switching: "Switching database…",
+} as const;
 
 type Gesture =
   | {
@@ -120,22 +133,47 @@ const message = (e: unknown) =>
  */
 export function DiagramDialog({
   request,
+  openingConnection,
   onClose,
+  onTableOpen,
+  navigationError,
+  windowed = false,
+  checkConnection,
 }: {
   request: DiagramRequest;
+  /** The inline owner's target. Native children receive an already scoped connection mirror. */
+  openingConnection?: OpenConnection;
   onClose: () => void;
+  onTableOpen?: ((table: TableRef, view: TableView) => void) | null;
+  navigationError?: string | null;
+  windowed?: boolean;
+  checkConnection?: () => Promise<boolean>;
 }) {
   const { connectionId } = request;
-  const conn = useConnectionsStore((s) => s.byId[connectionId]);
-  const schemas = useSchemas(connectionId);
-  const schema =
+  const live = useConnectionsStore((s) => s.byId[connectionId]);
+  const [retired, setRetired] = useState(false);
+  // A database switch can reuse the session ID. Keep this opening on the source it displayed.
+  const sourceChanged = openingConnection && live && !sameConnectionTarget(openingConnection, live);
+  if (sourceChanged && !retired) setRetired(true);
+  const conn = retired || sourceChanged ? undefined : live;
+  const status = conn?.switchingDatabase ? "switching" : (conn?.status ?? "disconnected");
+  const available = status === "connected";
+  const schemas = useSchemas(conn ? connectionId : null);
+  const currentSchema =
     request.schema ??
     conn?.currentSchema ??
     schemas.data?.find((s) => s.isDefault)?.name ??
     schemas.data?.[0]?.name ??
     null;
-  const query = useDiagramSchema(connectionId, schema);
-  const data = query.data;
+  const [schema, setSchema] = useState(currentSchema);
+  if (schema === null && currentSchema !== null) setSchema(currentSchema);
+  const query = useDiagramSchema(connectionId, schema, available);
+  // The verified replacement loads a new schema snapshot. Keep the old scene visible until then.
+  const currentScene = conn ? query.data : undefined;
+  const [lastScene, setLastScene] = useState(currentScene);
+  if (currentScene !== undefined && currentScene !== lastScene) setLastScene(currentScene);
+  const data = currentScene ?? lastScene;
+  const refreshingScene = available && query.isPending && data !== undefined;
   const storageKey =
     schema !== null && conn
       ? positionsKey(conn.info.profileId, conn.info.currentDatabase, schema)
@@ -155,6 +193,12 @@ export function DiagramDialog({
   const [spaceHeld, setSpaceHeld] = useState(false);
 
   const canvasRef = useRef<HTMLDivElement>(null);
+  const [canvas, setCanvas] = useState<HTMLDivElement | null>(null);
+  const attachCanvas = useCallback((element: HTMLDivElement | null) => {
+    canvasRef.current = element;
+    // The dialog portal mounts its content after DiagramDialog's own first effects.
+    setCanvas(element);
+  }, []);
   const searchRef = useRef<HTMLInputElement>(null);
 
   // Tables and selection as they are now (the selection may name tables that are gone).
@@ -221,29 +265,29 @@ export function DiagramDialog({
 
   // The canvas size, for fitting.
   useLayoutEffect(() => {
-    const el = canvasRef.current;
-    if (!el) return;
+    if (!canvas) return;
     const measure = () => {
-      const r = el.getBoundingClientRect();
+      const r = canvas.getBoundingClientRect();
       setSize((s) => (s.w === r.width && s.h === r.height ? s : { w: r.width, h: r.height }));
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
-    ro.observe(el);
+    ro.observe(canvas);
     return () => ro.disconnect();
-  }, []);
+  }, [canvas]);
 
   const fitTo = useCallback((tables = latest.current.visible) => {
     const { positions: p, size: s } = latest.current;
-    if (!p || s.w === 0) return;
+    if (!p || s.w === 0 || s.h === 0) return;
     setView(fitView(boundsOf(tables, p), s));
   }, []);
 
   // Fit once the cards and the canvas size are known.
   const fitted = useRef(false);
   useEffect(() => {
-    if (fitted.current || !positions || size.w === 0 || visible.length === 0) return;
+    if (fitted.current || !positions || size.w === 0 || size.h === 0 || visible.length === 0)
+      return;
     fitted.current = true;
     setView(fitView(boundsOf(visible, positions), size));
   }, [positions, size, visible]);
@@ -257,14 +301,39 @@ export function DiagramDialog({
     saveLineStyle(style);
   };
 
+  const canRead = useCallback(() => {
+    const current = useConnectionsStore.getState().byId[connectionId];
+    return (
+      available &&
+      current?.status === "connected" &&
+      !current.switchingDatabase &&
+      (!openingConnection || sameConnectionTarget(openingConnection, current))
+    );
+  }, [available, connectionId, openingConnection]);
+  const refresh = () => {
+    if (schema !== null && !query.isFetching && canRead()) {
+      void query.refetch({ cancelRefetch: false });
+    }
+  };
+
   const openTable = useCallback(
     (name: string, kind: TableView) => {
-      if (schema === null) return;
-      useTabsStore.getState().openTable(connectionId, { schema, name }, kind);
+      if (
+        !canRead() ||
+        schema === null ||
+        !query.isSuccess ||
+        !query.data.tables.some((table) => table.ref.name === name)
+      )
+        return;
+      if (onTableOpen !== undefined) {
+        onTableOpen?.({ schema, name }, kind);
+        return;
+      }
+      if (!useTabsStore.getState().navigateTable(connectionId, { schema, name }, kind)) return;
       useUiStore.getState().setView("workspace");
       onClose();
     },
-    [connectionId, schema, onClose],
+    [canRead, connectionId, schema, onClose, onTableOpen, query.isSuccess, query.data],
   );
 
   // ⌘W closes the diagram (its handler stacks on the tab's while open).
@@ -272,8 +341,21 @@ export function DiagramDialog({
 
   // --- pointer: drag cards, pan the background ------------------------------------------------
 
-  const gesture = useRef<Gesture | null>(null);
+  const activeGesture = useRef<{
+    pointerId: number;
+    cancel: () => void;
+    detach: () => void;
+  } | null>(null);
   const suppressClick = useRef(false);
+  useLayoutEffect(() => () => activeGesture.current?.detach(), []);
+
+  const prepareGesture = useCallback((pointerId: number) => {
+    const active = activeGesture.current;
+    if (active && active.pointerId !== pointerId) return false;
+    // A second press from the same pointer means its previous release was missed.
+    active?.cancel();
+    return true;
+  }, []);
 
   const select = useCallback((name: string, additive: boolean) => {
     setSelection((prev) => {
@@ -286,57 +368,90 @@ export function DiagramDialog({
   }, []);
 
   const startGesture = useCallback(
-    (g: Gesture) => {
-      gesture.current = g;
+    (g: Gesture, { pointerId, pointerType, button }: PointerEvent) => {
       suppressClick.current = false;
+      const originKey = latest.current.storageKey;
+      const mouseButton = pointerType === "mouse" ? (button === 1 ? 4 : 1) : 0;
+      let movedCards: Positions | null = null;
       const move = (e: PointerEvent) => {
-        const cur = gesture.current;
-        if (!cur) return;
-        const dx = e.clientX - cur.startX;
-        const dy = e.clientY - cur.startY;
-        if (!cur.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
-        cur.moved = true;
-        if (cur.kind === "pan") {
+        if (e.pointerId !== pointerId) return;
+        if (mouseButton && !(e.buttons & mouseButton)) {
+          cancel();
+          return;
+        }
+        const dx = e.clientX - g.startX;
+        const dy = e.clientY - g.startY;
+        if (!g.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+        g.moved = true;
+        if (g.kind === "pan") {
           setPanning(true);
-          setView({ ...cur.origin, x: cur.origin.x + dx, y: cur.origin.y + dy });
+          setView({ ...g.origin, x: g.origin.x + dx, y: g.origin.y + dy });
         } else {
           const k = latest.current.view.k;
-          setPositions((prev) => {
-            if (!prev) return prev;
-            const next = { ...prev };
-            for (const [n, p] of Object.entries(cur.origin))
-              next[n] = { x: Math.round(p.x + dx / k), y: Math.round(p.y + dy / k) };
-            return next;
-          });
+          const next = Object.fromEntries(
+            Object.entries(g.origin).map(([name, p]) => [
+              name,
+              { x: Math.round(p.x + dx / k), y: Math.round(p.y + dy / k) },
+            ]),
+          );
+          movedCards = next;
+          setPositions((prev) => (prev ? { ...prev, ...next } : prev));
         }
       };
-      const up = () => {
+      const up = (e: PointerEvent) => {
+        if (e.pointerId !== pointerId) return;
+        if (mouseButton && e.button !== button) {
+          cancel();
+          return;
+        }
+        detach();
+        suppressClick.current = g.moved;
+        setPanning(false);
+        if (g.kind === "pan") {
+          // A click on the background clears the selection, unless it decides what is shown.
+          if (!g.moved && !g.additive && !latest.current.onlySelected) setSelection(EMPTY);
+          return;
+        }
+        if (!g.moved) {
+          select(g.name, g.additive);
+          return;
+        }
+        // Persist this drop before another gesture can change the displayed positions.
+        const { positions: p, storageKey: key } = latest.current;
+        if (p && key && key === originKey && movedCards)
+          savePositions(key, { ...p, ...movedCards });
+      };
+      const cancel = () => {
+        detach();
+        suppressClick.current = true;
+        setPanning(false);
+        const current = latest.current;
+        if (!g.moved || current.storageKey !== originKey) return;
+        // A new press can follow in the same React event, before the restored state renders.
+        if (g.kind === "pan") {
+          current.view = g.origin;
+          setView(g.origin);
+        } else {
+          const restore = (p: Positions | null) => (p ? { ...p, ...g.origin } : p);
+          current.positions = restore(current.positions);
+          setPositions(restore);
+        }
+      };
+      const cancelPointer = (e: PointerEvent) => {
+        if (e.pointerId === pointerId) cancel();
+      };
+      const detach = () => {
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
-        window.removeEventListener("pointercancel", up);
-        const cur = gesture.current;
-        gesture.current = null;
-        if (!cur) return;
-        suppressClick.current = cur.moved;
-        setPanning(false);
-        if (cur.kind === "pan") {
-          // A click on the background clears the selection, unless it decides what is shown.
-          if (!cur.moved && !cur.additive && !latest.current.onlySelected) setSelection(EMPTY);
-          return;
-        }
-        if (!cur.moved) {
-          select(cur.name, cur.additive);
-          return;
-        }
-        // Remember where the cards were dropped (after the last move's state update).
-        requestAnimationFrame(() => {
-          const { positions: p, storageKey: key } = latest.current;
-          if (p && key) savePositions(key, p);
-        });
+        window.removeEventListener("pointercancel", cancelPointer);
+        window.removeEventListener("blur", cancel);
+        activeGesture.current = null;
       };
+      activeGesture.current = { pointerId, cancel, detach };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
-      window.addEventListener("pointercancel", up);
+      window.addEventListener("pointercancel", cancelPointer);
+      window.addEventListener("blur", cancel);
     },
     [select],
   );
@@ -347,16 +462,19 @@ export function DiagramDialog({
   };
 
   const onCanvasPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 && e.button !== 1) return;
+    if ((e.button !== 0 && e.button !== 1) || !prepareGesture(e.pointerId)) return;
     focusCanvas();
-    startGesture({
-      kind: "pan",
-      origin: latest.current.view,
-      additive: e.metaKey || e.shiftKey || e.ctrlKey,
-      startX: e.clientX,
-      startY: e.clientY,
-      moved: false,
-    });
+    startGesture(
+      {
+        kind: "pan",
+        origin: latest.current.view,
+        additive: e.metaKey || e.shiftKey || e.ctrlKey,
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: false,
+      },
+      e.nativeEvent,
+    );
   };
 
   const handlers = useMemo<SceneHandlers>(
@@ -365,20 +483,24 @@ export function DiagramDialog({
         // Space + drag pans, even over a card.
         if (e.button !== 0 || latest.current.spaceHeld) return;
         e.stopPropagation();
+        if (!prepareGesture(e.pointerId)) return;
         focusCanvas();
         const { positions: p, selected: sel } = latest.current;
         if (!p) return;
         const moving = sel.has(name) ? [...sel].filter((n) => p[n]) : [name];
-        startGesture({
-          kind: "card",
-          name,
-          names: moving,
-          origin: Object.fromEntries(moving.map((n) => [n, p[n]!])),
-          additive: e.metaKey || e.shiftKey || e.ctrlKey,
-          startX: e.clientX,
-          startY: e.clientY,
-          moved: false,
-        });
+        startGesture(
+          {
+            kind: "card",
+            name,
+            names: moving,
+            origin: Object.fromEntries(moving.map((n) => [n, p[n]!])),
+            additive: e.metaKey || e.shiftKey || e.ctrlKey,
+            startX: e.clientX,
+            startY: e.clientY,
+            moved: false,
+          },
+          e.nativeEvent,
+        );
       },
       // A single click on a name only selects its card (the card's own press does that), so the
       // diagram stays open with its zoom, pan and filter: it is a canvas you work in.
@@ -390,16 +512,15 @@ export function DiagramDialog({
       },
       onRelationHover: setHovered,
     }),
-    [startGesture, openTable],
+    [prepareGesture, startGesture, openTable],
   );
 
   // Wheel: pan; with ⌘ (or a pinch, which arrives as ⌃-wheel) zoom at the pointer. WebKit
   // reports trackpad pinches as gesture events instead.
   useEffect(() => {
-    const el = canvasRef.current;
-    if (!el) return;
+    if (!canvas) return;
     const anchor = (e: { clientX: number; clientY: number }) => {
-      const r = el.getBoundingClientRect();
+      const r = canvas.getBoundingClientRect();
       return { x: e.clientX - r.left, y: e.clientY - r.top };
     };
     const onWheel = (e: WheelEvent) => {
@@ -425,15 +546,15 @@ export function DiagramDialog({
         zoomAt(v, target / v.k, anchor({ clientX: g.clientX ?? 0, clientY: g.clientY ?? 0 })),
       );
     };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    el.addEventListener("gesturestart", onGestureStart);
-    el.addEventListener("gesturechange", onGestureChange);
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    canvas.addEventListener("gesturestart", onGestureStart);
+    canvas.addEventListener("gesturechange", onGestureChange);
     return () => {
-      el.removeEventListener("wheel", onWheel);
-      el.removeEventListener("gesturestart", onGestureStart);
-      el.removeEventListener("gesturechange", onGestureChange);
+      canvas.removeEventListener("wheel", onWheel);
+      canvas.removeEventListener("gesturestart", onGestureStart);
+      canvas.removeEventListener("gesturechange", onGestureChange);
     };
-  }, []);
+  }, [canvas]);
 
   // Space held = pan mode.
   useEffect(() => {
@@ -612,12 +733,19 @@ export function DiagramDialog({
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent
         aria-label={title}
-        className="flex h-[calc(100dvh-2rem)] max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[calc(100%-2rem)]"
+        className={cn(
+          "flex h-[calc(100dvh-2rem)] max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-[calc(100%-2rem)]",
+          windowed && "h-dvh max-h-dvh w-dvw max-w-none rounded-none border-0 sm:max-w-none",
+        )}
         onOpenAutoFocus={(e) => {
           e.preventDefault();
           canvasRef.current?.focus({ preventScroll: true });
         }}
         onEscapeKeyDown={(e) => {
+          if (e.repeat || e.isComposing) {
+            e.preventDefault();
+            return;
+          }
           // ⎋ in a search field with text clears it first.
           if (document.activeElement === searchRef.current && search !== "") {
             e.preventDefault();
@@ -720,15 +848,40 @@ export function DiagramDialog({
             size="icon-sm"
             aria-label="Refresh"
             title="Refresh"
-            onClick={() => void query.refetch()}
-            disabled={query.isFetching || schema === null}
+            onClick={refresh}
+            disabled={!available || schema === null}
+            aria-disabled={query.isFetching}
+            className="aria-disabled:cursor-wait aria-disabled:opacity-50"
           >
             <RefreshCw />
           </Button>
         </DialogHeader>
 
+        {navigationError && (
+          <p role="alert" className="text-error shrink-0 border-b px-4 py-2 text-xs">
+            {navigationError}
+          </p>
+        )}
+        {!available && (
+          <DialogConnectionNotice
+            status={status}
+            message={
+              retired
+                ? "The workspace connection changed. Reopen the diagram from the workspace."
+                : CONNECTION_NOTICES[status]
+            }
+            checkConnection={checkConnection}
+            actionLabel={windowed && conn?.info.tunnel ? "Check connection" : "Reconnect"}
+          />
+        )}
+        {refreshingScene && (
+          <QuietStatus delay={300} className="shrink-0 border-b px-4">
+            Refreshing the diagram
+          </QuietStatus>
+        )}
+
         <div
-          ref={canvasRef}
+          ref={attachCanvas}
           role="application"
           aria-label="Diagram canvas"
           aria-roledescription="diagram"
@@ -760,15 +913,23 @@ export function DiagramDialog({
               </g>
             </svg>
           )}
-          {(query.isPending || (data && !positions)) && schema !== null && (
+          {((available && query.isPending && !data) || (data && !positions)) && schema !== null && (
             <div className="absolute inset-0 grid place-items-center">
               <QuietStatus />
             </div>
           )}
-          {query.isError && (
+          {available && query.isError && data && (
+            <div className="bg-popover border-border absolute top-3 left-3 flex items-center gap-3 rounded-md border px-3 py-2 text-xs shadow-sm">
+              <p role="alert">Could not refresh the diagram. {query.error.message}</p>
+              <Button size="xs" variant="outline" onClick={refresh}>
+                Try Again
+              </Button>
+            </div>
+          )}
+          {available && query.isError && !data && (
             <div role="alert" className="absolute inset-0">
               <EmptyState title="Could not load the schema" description={query.error.message}>
-                <Button size="sm" variant="outline" onClick={() => void query.refetch()}>
+                <Button size="sm" variant="outline" onClick={refresh}>
                   Try Again
                 </Button>
               </EmptyState>

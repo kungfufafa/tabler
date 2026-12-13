@@ -21,7 +21,7 @@ use crate::appdb::AppDb;
 use crate::commands::browse::{DEFAULT_ESTIMATE_ABOVE, browse_rows, count_rows, fetch_cell_on};
 use crate::commands::ddl::table_ddl_on;
 use crate::commands::lock::session_details_of;
-use crate::commands::mutate::apply_changes_on;
+use crate::commands::mutate::{apply_changes_on, preview_changes_on};
 use crate::commands::query::{explain_inner, query_limited};
 use crate::commands::safety::READ_ONLY_MESSAGE;
 use crate::drivers::native::CallKind;
@@ -94,6 +94,8 @@ async fn app_connection(
     let conn = Arc::new(AppConnection {
         id,
         profile: profile.clone(),
+        source_profile: None,
+        session_change: Default::default(),
         info: RwLock::new(ConnectionInfo {
             connection_id: id,
             profile_id: profile.id,
@@ -577,6 +579,7 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
             changes: vec![update("r1", 1, "Ada L."), update("r2", 99, "Nobody")],
             returning: false,
         },
+        None,
     )
     .await
     .unwrap();
@@ -609,6 +612,7 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
             }],
             returning: false,
         },
+        None,
     )
     .await;
     assert!(!matches!(&result, Ok(r) if r.success), "{result:?}");
@@ -669,6 +673,7 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
             ],
             returning: true,
         },
+        None,
     )
     .await
     .unwrap();
@@ -703,6 +708,77 @@ async fn the_grid_reads_counts_fetches_and_commits_through_the_commands() {
     assert!(ddl.contains("PRIMARY KEY"), "{ddl}");
     s.close().await;
     drop(dir);
+}
+
+#[tokio::test]
+async fn approval_is_required_again_when_the_portable_returning_columns_change() {
+    let profile = profile(json!({ "sqlitePath": ":memory:" }));
+    let session: Arc<dyn DbSession> = Arc::new(open(&profile, None, false).await);
+    session
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR)", &[])
+        .await
+        .unwrap();
+    session
+        .execute("INSERT INTO t VALUES (1, 'original')", &[])
+        .await
+        .unwrap();
+    let (state, conn) = app_connection(profile, Session::Sql(session.clone())).await;
+    assert!(!session.capabilities().has(Feature::WorkspaceCommit));
+    let request = ApplyRequest {
+        table: TableRef::new(Some("main"), "t"),
+        changes: vec![StagedChange::Update {
+            row_id: "r1".into(),
+            key: RowKey::Pk(BTreeMap::from([("id".into(), Value::Int(1))])),
+            changes: BTreeMap::from([("name".into(), text("updated"))]),
+            exprs: None,
+        }],
+        returning: true,
+    };
+    let approved = preview_changes_on(&state, conn.id, &request).await.unwrap();
+
+    // A query running on the editor can finish its DDL while Safe Mode is open for the
+    // table. The editor-run command invalidates this cache after a schema change.
+    let mut sink = CollectSink::default();
+    session
+        .run_statement(
+            "ALTER TABLE t ADD COLUMN note VARCHAR DEFAULT 'kept'",
+            10,
+            &mut sink,
+            CancelSlot::default(),
+        )
+        .await
+        .unwrap();
+    conn.invalidate(None).await;
+
+    let rejected = apply_changes_on(&state, conn.id, request.clone(), Some(&approved))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), "WORKSPACE_PLAN_CHANGED");
+    assert_eq!(
+        session
+            .query("SELECT name, note FROM t", &[])
+            .await
+            .unwrap()
+            .rows,
+        [vec![text("original"), text("kept")]]
+    );
+    let revised = preview_changes_on(&state, conn.id, &request).await.unwrap();
+    assert_ne!(approved, revised);
+    assert!(revised[0].contains("\"note\""), "{revised:?}");
+    let result = apply_changes_on(&state, conn.id, request, Some(&revised))
+        .await
+        .unwrap();
+    assert!(result.success, "{result:?}");
+    assert_eq!(result.sql, revised);
+    assert_eq!(
+        session
+            .query("SELECT name, note FROM t", &[])
+            .await
+            .unwrap()
+            .rows,
+        [vec![text("updated"), text("kept")]]
+    );
+    session.close().await;
 }
 
 #[tokio::test]
@@ -979,6 +1055,7 @@ async fn a_read_only_session_refuses_every_write_path() {
             }],
             returning: false,
         },
+        None,
     )
     .await;
     match e {

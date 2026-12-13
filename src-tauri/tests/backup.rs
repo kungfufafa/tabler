@@ -1,8 +1,7 @@
-//! Backup / restore through the real binaries found on this Mac (pg_dump + psql / pg_restore,
-//! mysqldump + mysql) against the servers in `.env`. Gated on `TABLER_TEST_PG_URL` /
-//! `TABLER_TEST_MYSQL_URL` (and on the binaries being installed): each test prints a skip notice
-//! and passes otherwise. The dump of `tabler_dev`'s schema is restored into a scratch database
-//! named `backup_it_<random>`, dropped again (also when an assertion fails).
+//! Backup / restore through the installed database tools against the servers in `.env`.
+//! Gated on `TABLER_TEST_PG_URL` / `TABLER_TEST_MYSQL_URL` and the binaries being installed.
+//! PostgreSQL restores a schema dump. MySQL creates a scratch source and restores both its schema
+//! and rows. Scratch databases are dropped even when an assertion fails.
 
 #![allow(clippy::result_large_err)]
 
@@ -100,7 +99,7 @@ fn scratch_name() -> String {
 }
 
 /// Runs a one-off statement with the restore client (psql -c / mysql -e).
-fn admin(client: &ToolInfo, driver: Driver, url: &Url, sql: &str) {
+fn admin(client: &ToolInfo, driver: Driver, url: &Url, sql: &str) -> std::process::Output {
     let mut cmd = std::process::Command::new(&client.path);
     match driver {
         Driver::Postgres => {
@@ -122,6 +121,8 @@ fn admin(client: &ToolInfo, driver: Driver, url: &Url, sql: &str) {
             cmd.arg(format!("--host={}", url.host))
                 .arg(format!("--port={}", url.port))
                 .arg("--protocol=TCP")
+                .arg("--batch")
+                .arg("--skip-column-names")
                 .arg("-e")
                 .arg(sql);
             if let Some(u) = &url.user {
@@ -138,6 +139,7 @@ fn admin(client: &ToolInfo, driver: Driver, url: &Url, sql: &str) {
         "{sql}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    out
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -279,18 +281,22 @@ async fn mysql_dump_and_restore_round_trip() {
     };
     let dir = tempfile::tempdir().unwrap();
     let scratch = scratch_name();
-    admin(
-        &client,
-        Driver::Mysql,
-        &url,
-        &format!("CREATE DATABASE {scratch}"),
-    );
+    let source = format!("{scratch}_source");
     let result = AssertUnwindSafe(async {
+        admin(
+            &client,
+            Driver::Mysql,
+            &url,
+            &format!(
+                "CREATE DATABASE {source}; CREATE DATABASE {scratch}; \
+                 CREATE TABLE {source}.sample (id INT PRIMARY KEY, note VARCHAR(30)); \
+                 INSERT INTO {source}.sample VALUES (1, 'O''Reilly'), (2, NULL)"
+            ),
+        );
         let inv = args::build_backup(
             &dump,
-            &conn(Driver::Mysql, &url, &url.database),
+            &conn(Driver::Mysql, &url, &source),
             &[
-                "--no-data".into(),
                 "--skip-lock-tables".into(),
                 // A GTID-enabled server refuses its own GTID_PURGED back.
                 "--set-gtid-purged=OFF".into(),
@@ -298,7 +304,7 @@ async fn mysql_dump_and_restore_round_trip() {
             true,
         )
         .unwrap();
-        let target = dir.path().join("schema.sql.gz");
+        let target = dir.path().join("backup.sql.gz");
         let (emit, _) = collector();
         let out = run::run(inv, Some(target.clone()), emit, CancellationToken::new())
             .await
@@ -312,6 +318,14 @@ async fn mysql_dump_and_restore_round_trip() {
         run::run(inv, None, emit, CancellationToken::new())
             .await
             .expect("mysql restore");
+        let restored = admin(
+            &client,
+            Driver::Mysql,
+            &url,
+            &format!("SELECT id, note FROM {scratch}.sample ORDER BY id"),
+        );
+        let rows = std::str::from_utf8(&restored.stdout).unwrap();
+        assert_eq!(rows.lines().collect::<Vec<_>>(), ["1\tO'Reilly", "2\tNULL"]);
     })
     .catch_unwind()
     .await;
@@ -319,7 +333,7 @@ async fn mysql_dump_and_restore_round_trip() {
         &client,
         Driver::Mysql,
         &url,
-        &format!("DROP DATABASE IF EXISTS {scratch}"),
+        &format!("DROP DATABASE IF EXISTS {scratch}; DROP DATABASE IF EXISTS {source}"),
     );
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);

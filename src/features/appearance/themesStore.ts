@@ -22,53 +22,105 @@ export const THEMES_KEY = "themes";
 export const THEMES_LOCAL_KEY = "tabler.themes";
 export const THEMES_SAVE_DEBOUNCE_MS = 300;
 
-function readLocal(): CustomTheme[] {
+interface ThemeMirror {
+  scope: string | null;
+  themes: CustomTheme[];
+}
+
+function settingsScope(): string | null {
+  return (
+    (globalThis as { __TABLER_SETTINGS_SESSION__?: string }).__TABLER_SETTINGS_SESSION__ ?? null
+  );
+}
+
+function readLocalValue(): string | null {
   try {
-    const raw = globalThis.localStorage?.getItem(THEMES_LOCAL_KEY);
-    return raw ? sanitizeThemes(JSON.parse(raw)) : [];
+    return globalThis.localStorage?.getItem(THEMES_LOCAL_KEY) ?? null;
   } catch {
-    return [];
+    return null;
   }
+}
+
+function parseMirror(raw: string | null): ThemeMirror | null {
+  if (raw === null) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    // Older versions and the browser mock use a plain array.
+    if (Array.isArray(value)) return { scope: null, themes: sanitizeThemes(value) };
+    if (value && typeof value === "object" && "scope" in value && "themes" in value) {
+      if (typeof value.scope === "string" && Array.isArray(value.themes))
+        return { scope: value.scope, themes: sanitizeThemes(value.themes) };
+    }
+  } catch {
+    // Invalid or unreadable mirror.
+  }
+  return null;
 }
 
 function writeLocal(themes: readonly CustomTheme[]): void {
   try {
-    globalThis.localStorage?.setItem(THEMES_LOCAL_KEY, JSON.stringify(themes));
+    const scope = settingsScope();
+    globalThis.localStorage?.setItem(
+      THEMES_LOCAL_KEY,
+      JSON.stringify(scope ? { scope, themes } : themes),
+    );
   } catch {
     // Storage unavailable or full: the app DB copy is the source of truth anyway.
   }
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let saveQueue: Promise<boolean> = Promise.resolve(true);
+let retryFailedSave = false;
 let loadPromise: Promise<void> | null = null;
-let editedBeforeLoad = false;
+let changedBeforeLoad = false;
 
-async function saveNow(): Promise<void> {
+async function saveNow(): Promise<boolean> {
   try {
     await ipc.settings.set(THEMES_KEY, useThemes.getState().themes);
+    return true;
   } catch (err) {
     console.warn("[themes] save failed", err);
     toast.error("Could not save themes", {
       id: "themes-save",
       description: err instanceof Error ? err.message : String(err),
     });
+    return false;
   }
+}
+
+function queueSave(): void {
+  // Read the theme list when its write starts, after earlier writes have finished.
+  const queued = saveQueue.then(saveNow);
+  saveQueue = queued;
+  retryFailedSave = false;
+  void queued.then((saved) => {
+    if (queued === saveQueue) retryFailedSave = !saved;
+  });
 }
 
 function scheduleSave(): void {
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    void saveNow();
+    queueSave();
   }, THEMES_SAVE_DEBOUNCE_MS);
 }
 
-/** Writes a pending (debounced) save right away, e.g. when the window is going away. */
-export function flushThemes(): Promise<void> {
-  if (saveTimer === null) return Promise.resolve();
-  clearTimeout(saveTimer);
-  saveTimer = null;
-  return saveNow();
+/** Finishes outstanding writes and skips the debounce for edits waiting to be saved. */
+export async function flushThemes(): Promise<boolean> {
+  // A later flush can retry once. Callers already waiting for a failed write see its failure.
+  if (saveTimer === null && retryFailedSave) queueSave();
+  for (;;) {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+      queueSave();
+    }
+    const queued = saveQueue;
+    const saved = await queued;
+    if (queued === saveQueue && saveTimer === null) return saved;
+  }
 }
 
 export interface ThemesState {
@@ -85,13 +137,13 @@ export interface ThemesState {
 
 export const useThemes = create<ThemesState>()((set, get) => {
   const commit = (themes: readonly CustomTheme[]) => {
-    if (!get().loaded) editedBeforeLoad = true;
+    if (!get().loaded) changedBeforeLoad = true;
     set({ themes });
     writeLocal(themes);
     scheduleSave();
   };
   return {
-    themes: readLocal(),
+    themes: parseMirror(readLocalValue())?.themes ?? [],
     loaded: false,
     add: (theme) => {
       const { themes } = get();
@@ -125,22 +177,34 @@ export const useThemes = create<ThemesState>()((set, get) => {
       if (themes.some((t) => t.id === id)) commit(themes.filter((t) => t.id !== id));
     },
     applyExternal: (raw) => {
-      const themes = sanitizeThemes(raw);
-      set({ themes });
-      writeLocal(themes);
+      if (!get().loaded) changedBeforeLoad = true;
+      set({ themes: sanitizeThemes(raw) });
     },
   };
 });
 
 export const getCustomThemes = (): readonly CustomTheme[] => useThemes.getState().themes;
 
+/** An already queued event can refer to an older value than the current shared mirror. */
+export function followThemeMirror(event: StorageEvent): void {
+  if (event.key !== THEMES_LOCAL_KEY || event.newValue === null) return;
+  try {
+    if (event.storageArea && event.storageArea !== globalThis.localStorage) return;
+    const mirror = parseMirror(event.storageArea ? readLocalValue() : event.newValue);
+    if (mirror) useThemes.getState().applyExternal(mirror.themes);
+  } catch {
+    // If the window cannot access storage, keep its last valid catalog.
+  }
+}
+
 /**
  * Reads the app DB copy once per session (later calls return the same promise). Edits made before
- * it resolves win over the stored copy; a localStorage-only copy (first run, or the in-memory mock
- * backend) is pushed to the app DB.
+ * it resolves win over the stored copy. A same-process mirror also carries edits from other
+ * windows while their durable write is pending. A new process still uses its app DB first.
  */
 export function loadThemes(): Promise<void> {
   loadPromise ??= (async () => {
+    const localAtStart = readLocalValue();
     let stored: unknown;
     try {
       stored = (await ipc.settings.get())[THEMES_KEY];
@@ -149,10 +213,19 @@ export function loadThemes(): Promise<void> {
       useThemes.setState({ loaded: true });
       return;
     }
+    const latestLocal = readLocalValue();
+    const mirror = parseMirror(latestLocal);
+    if (
+      mirror &&
+      (latestLocal !== localAtStart || (mirror.scope && mirror.scope === settingsScope()))
+    ) {
+      useThemes.setState({ themes: mirror.themes, loaded: true });
+      return;
+    }
     const { themes: local } = useThemes.getState();
-    if (editedBeforeLoad || stored === undefined || stored === null) {
+    if (changedBeforeLoad || stored === undefined || stored === null) {
       useThemes.setState({ loaded: true });
-      if (!editedBeforeLoad && local.length > 0) scheduleSave();
+      if (!changedBeforeLoad && local.length > 0) scheduleSave();
       return;
     }
     const themes = sanitizeThemes(stored);
@@ -166,8 +239,10 @@ export function loadThemes(): Promise<void> {
 export function resetThemesForTests(themes: readonly CustomTheme[] = []): void {
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = null;
+  saveQueue = Promise.resolve(true);
+  retryFailedSave = false;
   loadPromise = null;
-  editedBeforeLoad = false;
+  changedBeforeLoad = false;
   try {
     globalThis.localStorage?.removeItem(THEMES_LOCAL_KEY);
   } catch {

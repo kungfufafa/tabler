@@ -36,7 +36,7 @@ use crate::types::profile::{
     ConnStatus, ConnectionInfo, ConnectionProfile, Driver, ProfileOptions, SslMode,
 };
 use crate::types::query::{ExplainMode, RunOptions};
-use crate::types::schema::{TableMeta, TableRef};
+use crate::types::schema::{DatabaseTarget, TableMeta, TableRef};
 use crate::types::value::Value;
 
 /// One call of a command (or of the logic a command runs first) that needs a feature.
@@ -309,6 +309,8 @@ async fn fixture(caps: &SessionCaps) -> Fixture {
     let conn = Arc::new(Connection {
         id,
         profile: profile.clone(),
+        source_profile: None,
+        session_change: Default::default(),
         session: RwLock::new(session.into()),
         info: RwLock::new(ConnectionInfo {
             connection_id: id,
@@ -468,7 +470,7 @@ async fn run(call: Call, f: &Fixture) -> Result<(), AppError> {
         explain: Some(ExplainMode::Plan),
         ..RunOptions::default()
     };
-    let qid = || format!("caps-{call:?}");
+    let qid = || format!("caps-{id}-{call:?}");
     match call {
         Call::RunSql => query::run_sql_on(state, id, qid(), "SELECT 1".into(), None, sink())
             .await
@@ -538,7 +540,7 @@ async fn run(call: Call, f: &Fixture) -> Result<(), AppError> {
         Call::PreviewWorkspace => workspace_commit::preview_workspace_on(conn, &[])
             .await
             .map(drop),
-        Call::ApplyWorkspace => workspace_commit::apply_workspace_on(conn, &[])
+        Call::ApplyWorkspace => workspace_commit::apply_workspace_on(conn, &[], None)
             .await
             .map(drop),
         Call::Browse => browse::browse_rows(
@@ -557,19 +559,21 @@ async fn run(call: Call, f: &Fixture) -> Result<(), AppError> {
         Call::ItemOverview => crate::objects::item_overview(s, "s").await.map(drop),
         Call::RawDdl => ddl::plan_for(
             conn,
+            s,
             Some(&t),
             &ddl_op(json!({ "op": "rawSql", "sql": "ALTER TABLE t ADD c int" })),
+            None,
         )
         .await
         .map(drop),
         Call::StructureChoices => schema::structure_choices(s).await.map(drop),
-        // The object menu: `preview_object_op` is `plan_op`; `apply_object_op` plans and runs.
+        // The object menu: preview plans and apply plans and runs.
         Call::SetComment
         | Call::CloneTable
         | Call::DropTables
         | Call::TruncateTables
         | Call::DropRoutines
-        | Call::DropSequences => crate::objects::plan_op(s, &object_call(call))
+        | Call::DropSequences => objects_cmd::preview_object_op_on(s, &object_call(call), None)
             .await
             .map(drop),
         Call::ApplySetComment
@@ -577,46 +581,58 @@ async fn run(call: Call, f: &Fixture) -> Result<(), AppError> {
         | Call::ApplyDropTables
         | Call::ApplyTruncateTables
         | Call::ApplyDropRoutines
-        | Call::ApplyDropSequences => objects_cmd::apply_object_op_on(conn, &object_call(call))
-            .await
-            .map(drop),
+        | Call::ApplyDropSequences => {
+            objects_cmd::apply_object_op_on(conn, &object_call(call), None, None)
+                .await
+                .map(drop)
+        }
         Call::CreateTable => ddl::plan_for(
             conn,
+            s,
             None,
             &ddl_op(json!({
                 "op": "createTable", "table": t, "columns": [], "primaryKey": [],
                 "ifNotExists": false,
             })),
+            None,
         )
         .await
         .map(drop),
         Call::DropTable => ddl::plan_for(
             conn,
+            s,
             Some(&t),
             &ddl_op(json!({ "op": "dropTable", "table": t, "ifExists": false, "cascade": false })),
+            None,
         )
         .await
         .map(drop),
         Call::TruncateTable => ddl::plan_for(
             conn,
+            s,
             Some(&t),
             &ddl_op(json!({
                 "op": "truncateTable", "table": t, "restartIdentity": false, "cascade": false,
             })),
+            None,
         )
         .await
         .map(drop),
         Call::RenameTable => ddl::plan_for(
             conn,
+            s,
             Some(&t),
             &ddl_op(json!({ "op": "renameTable", "table": t, "newName": "u" })),
+            None,
         )
         .await
         .map(drop),
         Call::DropTrigger => ddl::plan_for(
             conn,
+            s,
             Some(&t),
             &ddl_op(json!({ "op": "dropTrigger", "table": t, "name": "tr" })),
+            None,
         )
         .await
         .map(drop),
@@ -758,17 +774,31 @@ async fn run(call: Call, f: &Fixture) -> Result<(), AppError> {
                 .await
                 .map(drop)
         }
-        Call::BackupInspect => backup::backup_inspect_target_on(state, f.profile.id)
+        Call::BackupInspect => backup::backup_inspect_target_on(state, f.profile.id, None)
             .await
             .map(drop),
-        Call::BackupRun => backup::backup_run_on(state, backup_job("backup", f.profile.id), sink())
-            .await
-            .map(drop),
-        Call::RestoreRun => {
-            backup::backup_run_on(state, backup_job("restore", f.profile.id), sink())
-                .await
-                .map(drop)
-        }
+        Call::BackupRun => backup::backup_run_on(
+            state,
+            backup_job("backup", f.profile.id),
+            sink(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map(drop),
+        Call::RestoreRun => backup::backup_run_on(
+            state,
+            backup_job("restore", f.profile.id),
+            sink(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map(drop),
         Call::GetEncoding => conn_extras::connection_encoding_on(state, id)
             .await
             .map(drop),
@@ -939,7 +969,7 @@ async fn object_operations_apply_on_a_flavor_without_the_structure_editor() {
         ),
     ] {
         let fake = f.use_session(cockroach.clone()).await;
-        let result = objects_cmd::apply_object_op_on(&f.conn, &object_call(call))
+        let result = objects_cmd::apply_object_op_on(&f.conn, &object_call(call), None, None)
             .await
             .unwrap();
         assert!(result.error.is_none(), "{call:?}: {:?}", result.error);
@@ -949,11 +979,148 @@ async fn object_operations_apply_on_a_flavor_without_the_structure_editor() {
             fake.calls()
         );
         let fake = f.use_session(cockroach.clone().without(&[feature])).await;
-        let err = objects_cmd::apply_object_op_on(&f.conn, &object_call(call))
+        let err = objects_cmd::apply_object_op_on(&f.conn, &object_call(call), None, None)
             .await
             .unwrap_err();
         assert_eq!(err.code(), "UNSUPPORTED", "{call:?}: {err}");
         assert_eq!(fake.calls(), Vec::<String>::new(), "{call:?}: sent");
+    }
+}
+
+#[tokio::test]
+async fn stale_object_operation_target_stops_preview_and_apply_before_planning() {
+    let caps = SessionCaps::for_driver(Driver::Postgres);
+    let f = fixture(&caps).await;
+    let fake = f.use_session(caps.clone()).await;
+    let op = from(json!({
+        "op": "dropTables", "tables": [
+            { "table": { "schema": "public", "name": "first" }, "kind": "table" },
+            { "table": { "schema": "public", "name": "second" }, "kind": "table" },
+        ], "cascade": false, "ignoreForeignKeys": false,
+    }));
+    // The connection still advertises `main`, while the selected session reports no database.
+    let stale = DatabaseTarget {
+        database: f.conn.info.read().await.current_database.clone(),
+    };
+    let matching = DatabaseTarget { database: None };
+
+    assert!(matches!(
+        objects_cmd::preview_object_op_on(fake.as_ref(), &op, Some(&stale)).await,
+        Err(AppError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        objects_cmd::apply_object_op_on(&f.conn, &op, Some(&stale), None).await,
+        Err(AppError::InvalidInput(_))
+    ));
+    assert_eq!(fake.calls(), ["server_info", "server_info"]);
+
+    for target in [Some(&matching), None] {
+        let fake = f.use_session(caps.clone()).await;
+        let plan = objects_cmd::preview_object_op_on(fake.as_ref(), &op, target)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.statements,
+            [r#"DROP TABLE "public"."first", "public"."second""#]
+        );
+        let result = objects_cmd::apply_object_op_on(&f.conn, &op, target, None)
+            .await
+            .unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.executed, plan.statements);
+        let calls = fake.calls();
+        assert!(calls.iter().any(|call| call.contains("pg_inherits")));
+        assert_eq!(
+            calls.iter().filter(|call| *call == "server_info").count(),
+            if target.is_some() { 2 } else { 0 }
+        );
+    }
+
+    let unsupported = f.use_session(caps.without(&[Feature::DropTable])).await;
+    assert!(matches!(
+        objects_cmd::preview_object_op_on(unsupported.as_ref(), &op, Some(&matching)).await,
+        Err(AppError::Unsupported(_))
+    ));
+    assert!(unsupported.calls().is_empty());
+}
+
+#[tokio::test]
+async fn object_clone_requires_the_full_approved_plan_after_a_schema_change() {
+    use crate::drivers::{ConnectTarget, connect};
+    use crate::types::ddl::DdlPlan;
+
+    let f = fixture(&SessionCaps::for_driver(Driver::Sqlite)).await;
+    let session = connect(ConnectTarget {
+        profile: &f.conn.profile,
+        password: None,
+        host_override: None,
+    })
+    .await
+    .unwrap();
+    *f.conn.session.write().await = session.clone().into();
+    let target = DatabaseTarget {
+        database: session.server_info().await.unwrap().current_database,
+    };
+    let copy = TableRef::new(Some("main"), "widgets_copy");
+    let op = ObjectOp::CloneTable {
+        source: TableRef::new(Some("main"), "widgets"),
+        new_name: copy.name.clone(),
+        with_data: false,
+    };
+    session
+        .execute("CREATE TABLE widgets (id INTEGER PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    let approved = objects_cmd::preview_object_op_on(session.as_ref(), &op, Some(&target))
+        .await
+        .unwrap();
+
+    session
+        .execute("ALTER TABLE widgets ADD COLUMN note TEXT", &[])
+        .await
+        .unwrap();
+    let revised = objects_cmd::preview_object_op_on(session.as_ref(), &op, Some(&target))
+        .await
+        .unwrap();
+    assert_ne!(approved.statements, revised.statements);
+
+    let with_old_warning = DdlPlan {
+        warnings: vec!["A warning from the previous preview.".into()],
+        ..revised.clone()
+    };
+    let with_old_transaction_mode = DdlPlan {
+        transactional: !revised.transactional,
+        ..revised.clone()
+    };
+    for stale in [&approved, &with_old_warning, &with_old_transaction_mode] {
+        let error = objects_cmd::apply_object_op_on(&f.conn, &op, Some(&target), Some(stale))
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, AppError::ObjectPlanChanged));
+        let payload = serde_json::to_value(error).unwrap();
+        assert_eq!(payload["code"], "OBJECT_PLAN_CHANGED");
+        assert_eq!(
+            payload["message"],
+            "The SQL preview changed. Review the new preview and confirm again."
+        );
+        assert!(matches!(
+            session.table_meta(&copy).await,
+            Err(AppError::NotFound(_))
+        ));
+    }
+
+    for expected in [Some(&revised), None] {
+        let result = objects_cmd::apply_object_op_on(&f.conn, &op, Some(&target), expected)
+            .await
+            .unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.executed, revised.statements);
+        let copied = session.table_meta(&copy).await.unwrap();
+        assert!(copied.columns.iter().any(|column| column.name == "note"));
+        session
+            .execute("DROP TABLE widgets_copy", &[])
+            .await
+            .unwrap();
     }
 }
 

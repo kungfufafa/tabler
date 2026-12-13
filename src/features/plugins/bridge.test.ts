@@ -123,7 +123,7 @@ describe("the plugin bridge", () => {
     });
     expect(mocks.run).toHaveBeenCalledWith(
       "c1",
-      expect.stringMatching(/^plugin-/),
+      expect.stringMatching(/^[a-f0-9-]{36}$/),
       "UPDATE t SET a = 1; SELECT count(*) AS n FROM t",
       // A plugin's run, which the session may refuse more of.
       { stopOnError: true, origin: "plugin" },
