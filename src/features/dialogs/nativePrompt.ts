@@ -1,7 +1,7 @@
 import type { WebviewWindow as TauriWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { Window as TauriWindow } from "@tauri-apps/api/window";
 import { isTauri } from "@/lib/ipc/transport";
-import { isWindows, windowsChrome } from "@/lib/platform";
+import { isLinux, isWindows, windowsChrome } from "@/lib/platform";
 import { NATIVE_PROMPT_WINDOW_PREFIX } from "@/lib/windowKind";
 import type { Dialect } from "@/lib/ipc";
 import type { ThemeBase } from "@/features/appearance/builtinThemes";
@@ -212,6 +212,7 @@ async function showNativePrompt(
     },
     complete: (value) => {
       if (settled || destroyed || signal?.aborted) return;
+      completedAction = true;
       childAnswered = true;
       finish(value);
     },
@@ -228,6 +229,7 @@ async function showNativePrompt(
   const nativeDestroyed = new Promise<true>((resolve) => (confirmDestroyed = resolve));
   let showRequested = false;
   let childAnswered = false;
+  let completedAction = false;
   let destroyedTimer: ReturnType<typeof setTimeout> | null = null;
   let child: InstanceType<typeof WebviewWindow> | null = null;
   let pendingCreation: Promise<void> | undefined;
@@ -340,14 +342,23 @@ async function showNativePrompt(
       cleanup();
     }
     const closing = child;
+    const shouldRestoreFocus = () => completedAction || !signal?.aborted;
     const childHadFocus =
       childAnswered &&
       showRequested &&
       disabled &&
       closing &&
       !destroyed &&
-      !signal?.aborted &&
+      shouldRestoreFocus() &&
       (await nativeWindowHasFocus(closing));
+    if (isWindows && disabled && completedAction && childHadFocus) {
+      // Keep the foreground in Tabler while Windows still has the focused child.
+      if (await restoreNativeOwnerInput(owner, getAllWindows)) {
+        disabled = false;
+        if (await nativeWindowHasFocus(closing))
+          await restoreNativeOwnerFocus(owner, label, getAllWindows, shouldRestoreFocus);
+      }
+    }
     let retired = destroyed;
     if (closing && !destroyed) {
       if (pendingCreation) {
@@ -358,9 +369,26 @@ async function showNativePrompt(
     }
     if (disabled) {
       const enabled = await restoreNativeOwnerInput(owner, getAllWindows);
-      if (enabled && (retired || destroyed) && childHadFocus && !signal?.aborted) {
-        // Destroying an owned window while its owner is disabled can leave neither focused.
-        await restoreNativeOwnerFocus(owner, label, getAllWindows, () => !signal?.aborted);
+      const restoreLinuxWebview = isLinux && completedAction;
+      if (enabled && (retired || destroyed) && shouldRestoreFocus()) {
+        // GTK can reactivate the owner before the closing child reports its focus state.
+        const ownerAlreadyFocused =
+          restoreLinuxWebview && !childHadFocus && (await nativeWindowHasFocus(owner));
+        if (childHadFocus || ownerAlreadyFocused) {
+          // Destroying an owned window while its owner is disabled can leave neither focused.
+          await restoreNativeOwnerFocus(
+            owner,
+            label,
+            getAllWindows,
+            shouldRestoreFocus,
+            restoreLinuxWebview
+              ? async () => {
+                  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+                  await getCurrentWebview().setFocus();
+                }
+              : undefined,
+          );
+        }
       }
     }
   }

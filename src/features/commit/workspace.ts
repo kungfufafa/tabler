@@ -886,6 +886,7 @@ async function settle(
   result: WorkspaceResult,
   origin: ReviewOrigin,
   partial = false,
+  onApplied?: () => void,
 ): Promise<boolean> {
   const committedOps: PendingObjectOp[] = [];
   const savedDefinitions: string[] = [];
@@ -930,6 +931,7 @@ async function settle(
     });
     const sheet = useCommitStore.getState().sheet;
     if (sheet === origin.sheet && sheet?.connectionId === connectionId) {
+      onApplied?.();
       closeWorkspaceSheet();
       if (stillShowingWorkspace(connectionId, origin)) sheet.onCommitted?.();
     }
@@ -996,6 +998,7 @@ async function settle(
 interface ReviewedWorkspacePlan {
   plan: WorkspacePlan;
   onPlanChanged: (replacement: WorkspacePlan | Pick<ErrorPayload, "message">) => void;
+  onApplied?: () => void;
 }
 
 /** The backend can reject the staged key during Apply's own planning, before executing any SQL. */
@@ -1113,6 +1116,7 @@ export async function applyWorkspace(
       result,
       origin,
       perTab && appliesPartially(txModeOf(connectionId)),
+      reviewed?.onApplied,
     );
   } catch (e) {
     const error = toIpcError(e);

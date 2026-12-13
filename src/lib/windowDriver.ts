@@ -1,4 +1,5 @@
 import type { Window as NativeWindow } from "@tauri-apps/api/window";
+import { afterWindowLayout } from "@/lib/afterWindowLayout";
 import { isTauri } from "@/lib/ipc/transport";
 import { windowsChrome } from "@/lib/platform";
 import {
@@ -318,6 +319,7 @@ export function windowDriver(): Promise<WindowDriver | null> {
       maximize: () => win.maximize(),
       hide: () => win.hide(),
       reveal: async () => {
+        await afterWindowLayout();
         await win.show();
         await win.setFocus();
       },

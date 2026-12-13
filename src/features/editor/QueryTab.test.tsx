@@ -484,6 +484,21 @@ describe("QueryTab", () => {
     });
   });
 
+  it("removes the stale gutter marker and its tooltip on a successful rerun", async () => {
+    const { id, type, view } = setup();
+    const sql = "select * from nope;";
+    type(sql);
+    await act(() => runQuery(id));
+    const marker = () => view().dom.querySelector(".cm-gutter-lint .cm-lint-marker-error");
+    expect(marker()).toHaveAttribute("title", 'relation "nope" does not exist');
+
+    act(() => view().dispatch({ changes: { from: 0, to: sql.length, insert: "select 1;" } }));
+    expect(marker()).toBeNull();
+    await act(() => runQuery(id));
+    expect(getQueryTab(id).run?.statements[0]?.status).toBe("ok");
+    expect(marker()).toBeNull();
+  });
+
   it("cancels a long-running statement with Stop", async () => {
     const { id, type, view } = setup();
     type("select pg_sleep(10)");

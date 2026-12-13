@@ -606,7 +606,9 @@ async function startRun(
       const diagnostics = runDiagnostics(run, s.doc.length, (r) =>
         toCurrentDoc(key, run.id, unsubstitute(r, sub), { unlessEdited: true }),
       );
-      return diagnostics.length > 0 ? setDiagnostics(s, diagnostics) : null;
+      return diagnostics.length > 0 || diagnosticCount(s) > 0
+        ? setDiagnostics(s, diagnostics)
+        : null;
     });
     if ((firstError(run) || run.results.length === 0) && !keepResultPane(tabId, getQueryTab(tabId)))
       updateQueryTab(tabId, { pane: "messages" });

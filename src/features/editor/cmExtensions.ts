@@ -25,7 +25,7 @@ import {
   indentUnit,
   LanguageSupport,
 } from "@codemirror/language";
-import { lintGutter, lintKeymap } from "@codemirror/lint";
+import { lintKeymap } from "@codemirror/lint";
 import {
   gotoLine,
   highlightSelectionMatches,
@@ -69,6 +69,7 @@ import { runShortcut } from "@/lib/keys/useShortcuts";
 import type { TableMeta, TableRef } from "@/lib/ipc";
 import type { EditorAcceptKey, Prefs } from "@/stores/prefs";
 import { sqlEditorTheme } from "./cmTheme";
+import { diagnosticGutter } from "./diagnosticGutter";
 import type { LaneLanguage } from "./language";
 import { splitStatements, statementAt, type SqlDialect, type StatementRange } from "./scanner";
 import {
@@ -570,7 +571,7 @@ export function editorExtensions(setup: EditorSetup): Extension[] {
     lineNumbers(),
     highlightActiveLineGutter(),
     foldGutter(),
-    lintGutter(),
+    diagnosticGutter,
     highlightSpecialChars(),
     history(),
     drawSelection(),

@@ -341,6 +341,25 @@ describe("StructureTab", () => {
     ]);
   });
 
+  it("reads back a committed SQLite column without manual Refresh", async () => {
+    const table = { schema: "main", name: "tags" };
+    const { connectionId, ops } = await setup("p-sample-sqlite", table);
+    const read = vi.spyOn(ipc.schema, "table");
+    vi.spyOn(ipc.schema, "invalidate").mockRejectedValueOnce(new Error("Invalidate failed"));
+    await act(() => actions.run("grid.new-row"));
+    expect(cell("n:0:name").value).toBe("column_1");
+
+    await act(() => actions.run("grid.preview"));
+    const { sheet, section } = await structureSection("tags");
+    expect(section).toHaveTextContent("ADD COLUMN");
+    commitSheet(sheet);
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(read).toHaveBeenCalledWith(connectionId, table, true);
+    expect(ops()).toEqual([]);
+    expect(cell("c:column_1:name").closest("tr")).not.toHaveClass("bg-inserted");
+  });
+
   it("adds a column (⌘N), drops another, undoes and discards", async () => {
     const { ops } = await setup();
     await act(() => actions.run("grid.new-row"));

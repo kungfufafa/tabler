@@ -24,6 +24,7 @@
     "core:window:allow-close",
     "core:window:allow-destroy",
     "core:window:allow-set-focus",
+    "core:webview:allow-set-webview-focus",
     "core:window:allow-set-enabled",
     "core:window:allow-unminimize",
     "core:window:allow-minimize",

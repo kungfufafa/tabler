@@ -1372,6 +1372,7 @@ pub fn run() {
                 }
                 // Built hidden (tauri.windows.conf.json, tauri.macos.conf.json,
                 // tauri.linux.conf.json): its renderer shows it.
+                #[cfg(not(target_os = "linux"))]
                 windows::reveal_if_still_hidden(main);
             }
             // The app lock: sleep and screen lock lock every window.

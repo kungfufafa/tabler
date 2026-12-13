@@ -3758,19 +3758,6 @@ fn on_desktop_page_load<R: Runtime>(
         return;
     }
     if payload.event() == tauri::webview::PageLoadEvent::Finished
-        && webview.label().starts_with(CONNECTION_FORM_PREFIX)
-    {
-        if let Some(window) = app.get_webview_window(webview.label()) {
-            if let Err(error) = window.show() {
-                log::warn!("could not show the connection form after loading: {error}");
-            }
-            if let Err(error) = window.set_focus() {
-                log::warn!("could not focus the connection form after loading: {error}");
-            }
-        }
-        return;
-    }
-    if payload.event() == tauri::webview::PageLoadEvent::Finished
         && webview.label().starts_with(QUICK_LOOK_WINDOW_PREFIX)
     {
         if let Some(window) = app.get_webview_window(webview.label()) {
@@ -4813,6 +4800,26 @@ async fn close_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_window_defaults_to_the_light_renderer_background() {
+        let (raw, _) = tauri::utils::config::parse::read_from(
+            tauri::utils::platform::Target::Linux,
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        )
+        .unwrap();
+        let config: tauri::utils::config::Config = serde_json::from_value(raw).unwrap();
+        let window = config
+            .app
+            .windows
+            .iter()
+            .find(|window| window.label == MAIN_WINDOW)
+            .unwrap();
+        assert_eq!(
+            window.background_color,
+            Some(tauri::utils::config::Color(250, 250, 249, 255))
+        );
+    }
 
     fn labels(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()

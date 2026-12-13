@@ -14,6 +14,8 @@ import {
 } from "./nativePrompt";
 
 const native = vi.hoisted(() => ({
+  linux: false,
+  webviewFocus: vi.fn(async () => undefined),
   owner: vi.fn<() => string>(),
   create: vi.fn<(label: string, options: ConstructorParameters<typeof WebviewWindow>[1]) => void>(),
   created: vi.fn((accept: () => void) => accept()),
@@ -43,7 +45,15 @@ const native = vi.hoisted(() => ({
 vi.mock("@/lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform")>()),
   windowsChrome: true,
-  isWindows: true,
+  get isWindows() {
+    return !native.linux;
+  },
+  get isLinux() {
+    return native.linux;
+  },
+}));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({ setFocus: native.webviewFocus }),
 }));
 vi.mock("@tauri-apps/api/window", async () => ({
   ...(await import("@tauri-apps/api/dpi")),
@@ -66,6 +76,7 @@ vi.mock("@tauri-apps/api/window", async () => ({
       isEnabled: native.ownerIsEnabled,
       isVisible: async () => true,
       isMinimized: async () => false,
+      isFocused: () => native.focused(label),
       setFocus: () => native.ownerFocus(label),
     };
   },
@@ -129,6 +140,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  native.linux = false;
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -461,15 +473,46 @@ it("destroys the child and restores owner focus after a completed stay-open acti
     expect(native.enabled.mock.calls).toEqual([[false]]);
 
     session.complete?.(answer);
+    // The successful workspace commit unmounts its prompt gate immediately.
+    controller.abort();
     await expect(opening).resolves.toEqual(answer);
     expect(native.destroy).toHaveBeenCalledExactlyOnceWith(label);
     expect(native.enabled.mock.calls).toEqual([[false], [true]]);
     expect(native.ownerFocus).toHaveBeenCalledExactlyOnceWith("workspace");
-    expect(native.destroy.mock.invocationCallOrder[0]!).toBeLessThan(
-      native.enabled.mock.invocationCallOrder[1]!,
-    );
     expect(native.enabled.mock.invocationCallOrder[1]!).toBeLessThan(
       native.ownerFocus.mock.invocationCallOrder[0]!,
+    );
+    expect(native.ownerFocus.mock.invocationCallOrder[0]!).toBeLessThan(
+      native.destroy.mock.invocationCallOrder[0]!,
+    );
+  } finally {
+    controller.abort();
+    child?.channel.close();
+    await opening.catch(() => undefined);
+  }
+});
+
+it("restores Linux webview focus even when the window manager already focused the owner", async () => {
+  native.linux = true;
+  let session!: NativePromptSession;
+  const controller = new AbortController();
+  const opening = openNativePrompt(spec, controller.signal, {
+    onSession: (current) => (session = current),
+  });
+  let child: ReturnType<typeof childReady> | undefined;
+  try {
+    await waitFor(() => expect(native.create).toHaveBeenCalledOnce());
+    child = childReady(0);
+    native.focused.mockImplementation(async (label) => label === "workspace");
+    await waitFor(() => expect(native.focus).toHaveBeenCalledOnce());
+    const answer = { buttonId: "create", values: {} };
+    session.complete?.(answer);
+    controller.abort();
+    await expect(opening).resolves.toEqual(answer);
+    expect(native.ownerFocus).not.toHaveBeenCalled();
+    expect(native.webviewFocus).toHaveBeenCalledOnce();
+    expect(native.enabled.mock.invocationCallOrder[1]!).toBeLessThan(
+      native.webviewFocus.mock.invocationCallOrder[0]!,
     );
   } finally {
     controller.abort();

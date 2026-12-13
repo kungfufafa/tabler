@@ -880,6 +880,7 @@ describe("the Preview SQL sheet's commit eligibility", () => {
     useConnection("mysql");
     const tabId = rowsTab();
     const apply = appliedChanges();
+    const complete = vi.fn(() => expect(useCommitStore.getState().sheet).not.toBeNull());
     const preview = previewStub(true).mockImplementation(async (_connectionId, groups) => ({
       atomic: true,
       groups: groups.map((group) => {
@@ -903,7 +904,7 @@ describe("the Preview SQL sheet's commit eligibility", () => {
       .mockImplementation((spec, _signal, handlers) => {
         latest = spec;
         action = handlers?.onAction;
-        handlers?.onSession?.({ update: (next) => (latest = next) });
+        handlers?.onSession?.({ update: (next) => (latest = next), complete });
         return new Promise(() => {});
       });
     const commitButton = () => latest?.buttons.find(({ label }) => label === "Commit");
@@ -927,15 +928,18 @@ describe("the Preview SQL sheet's commit eligibility", () => {
     // The child can still send an action from the old details while its spec update is in transit.
     await act(async () => action!(oldCommit, {}));
     expect(apply).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
     expect(preview).toHaveBeenCalledTimes(2);
     expect(pendingCount(useTableTabsStore.getState().slices[tabId]!.staging)).toBe(1);
 
-    await act(async () => action!(commitButton()!.id, {}));
+    const revisedCommit = commitButton()!.id;
+    await act(async () => action!(revisedCommit, {}));
     expect(apply).toHaveBeenCalledExactlyOnceWith(
       CONN,
       preview.mock.calls[1]![1],
       await preview.mock.results[1]!.value,
     );
+    expect(complete).toHaveBeenCalledExactlyOnceWith({ buttonId: revisedCommit, values: {} });
   });
 
   it("keeps a same-connection replacement open after the old native Cancel arrives", async () => {
