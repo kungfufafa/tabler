@@ -4801,6 +4801,26 @@ async fn close_connection(
 mod tests {
     use super::*;
 
+    #[test]
+    fn linux_window_defaults_to_the_light_renderer_background() {
+        let (raw, _) = tauri::utils::config::parse::read_from(
+            tauri::utils::platform::Target::Linux,
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        )
+        .unwrap();
+        let config: tauri::utils::config::Config = serde_json::from_value(raw).unwrap();
+        let window = config
+            .app
+            .windows
+            .iter()
+            .find(|window| window.label == MAIN_WINDOW)
+            .unwrap();
+        assert_eq!(
+            window.background_color,
+            Some(tauri::utils::config::Color(250, 250, 249, 255))
+        );
+    }
+
     fn labels(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()
     }
