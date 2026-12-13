@@ -1,7 +1,7 @@
 import type { WebviewWindow as TauriWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { Window as TauriWindow } from "@tauri-apps/api/window";
 import { isTauri } from "@/lib/ipc/transport";
-import { isWindows, windowsChrome } from "@/lib/platform";
+import { isLinux, isWindows, windowsChrome } from "@/lib/platform";
 import { NATIVE_PROMPT_WINDOW_PREFIX } from "@/lib/windowKind";
 import type { Dialect } from "@/lib/ipc";
 import type { ThemeBase } from "@/features/appearance/builtinThemes";
@@ -369,9 +369,26 @@ async function showNativePrompt(
     }
     if (disabled) {
       const enabled = await restoreNativeOwnerInput(owner, getAllWindows);
-      if (enabled && (retired || destroyed) && childHadFocus && shouldRestoreFocus()) {
-        // Destroying an owned window while its owner is disabled can leave neither focused.
-        await restoreNativeOwnerFocus(owner, label, getAllWindows, shouldRestoreFocus);
+      const restoreLinuxWebview = isLinux && completedAction;
+      if (enabled && (retired || destroyed) && shouldRestoreFocus()) {
+        // GTK can reactivate the owner before the closing child reports its focus state.
+        const ownerAlreadyFocused =
+          restoreLinuxWebview && !childHadFocus && (await nativeWindowHasFocus(owner));
+        if (childHadFocus || ownerAlreadyFocused) {
+          // Destroying an owned window while its owner is disabled can leave neither focused.
+          await restoreNativeOwnerFocus(
+            owner,
+            label,
+            getAllWindows,
+            shouldRestoreFocus,
+            restoreLinuxWebview
+              ? async () => {
+                  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+                  await getCurrentWebview().setFocus();
+                }
+              : undefined,
+          );
+        }
       }
     }
   }

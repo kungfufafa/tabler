@@ -139,17 +139,26 @@ export async function restoreNativeOwnerFocus(
   childLabel: string,
   getAllWindows: () => Promise<TauriWindow[]>,
   isCurrent: () => boolean,
+  restoreWebview?: () => Promise<void>,
 ): Promise<void> {
   if (!isCurrent()) return;
-  const canRestore = await tryWindowOperation(async () => {
+  const ownerState = await tryWindowOperation(async () => {
     const windows = (await getAllWindows()).filter((window) => window.label !== childLabel);
-    if (!windows.some((window) => window.label === owner.label)) return false;
-    const [visible, minimized, focused] = await Promise.all([
+    const liveOwner = windows.find((window) => window.label === owner.label);
+    if (!liveOwner) return null;
+    const [visible, minimized, focused, others] = await Promise.all([
       owner.isVisible(),
       owner.isMinimized(),
-      Promise.all(windows.map((window) => window.isFocused())),
+      liveOwner.isFocused(),
+      Promise.all(
+        windows
+          .filter((window) => window.label !== owner.label)
+          .map((window) => window.isFocused()),
+      ),
     ]);
-    return visible && !minimized && !focused.some(Boolean);
+    return visible && !minimized && !others.some(Boolean) ? { focused } : null;
   });
-  if (canRestore && isCurrent()) await tryWindowOperation(() => owner.setFocus());
+  if (!ownerState || !isCurrent()) return;
+  if (!ownerState.focused) await tryWindowOperation(() => owner.setFocus());
+  if (restoreWebview && isCurrent()) await tryWindowOperation(restoreWebview);
 }
