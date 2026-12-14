@@ -101,8 +101,8 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 
 - Standard focus ring: `outline-none focus-visible:ring-2 focus-visible:ring-ring/50`. Add `ring-inset` inside lists and clipped groups.
 - Thin chrome ring: the sidebar, tab strip, data grid and list rows use `focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring`. This is TablePlus's thin ring.
-- Never show focus as a fill. This affects QueriesPane, HistoryPane and WindowControls, which use `focus-visible:bg-*` today.
-- Every `role="listbox"` must be focusable and show a ring, either on the list (with `aria-activedescendant`) or on the row. UserManagement's users list and BoardList lack one.
+- Never show focus as a fill; use a visible ring. `SchemaTree.test.tsx` guards the schema tree against `focus-visible:bg-*` regressions.
+- Every `role="listbox"` must be focusable and show a ring, either on the list (with `aria-activedescendant`) or on the row. Use a plain list with focusable buttons when each item is an independent action; UserManagement's user list uses an active descendant and focus ring.
 - An `outline-none` with no replacement ring is a bug.
 
 ## 3. Dialogs
