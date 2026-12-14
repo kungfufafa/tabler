@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ipc, type ConnectionInfo, type Value } from "@/lib/ipc";
 import type { RedisKeyPage } from "@/lib/ipc/bindings/RedisKeyPage";
 import type { ObjectMenuContext, SidebarItemRef } from "../types";
 import lane from ".";
+import { ask } from "./ask";
 import { redisConsole } from "./console";
 import { flushCommand, redisObjectMenu, serverInfoText, slowLogText } from "./menu";
 import { newValueOf } from "./newKey";
@@ -189,6 +190,10 @@ describe("the inspector", () => {
 });
 
 describe("a database's menu", () => {
+  afterEach(async () => {
+    await waitFor(() => expect(document.body).toBeEmptyDOMElement());
+  });
+
   const item: SidebarItemRef = {
     table: { schema: null, name: "db2" },
     kind: "table",
@@ -359,4 +364,22 @@ describe("a database's menu", () => {
       value: { type: "stream", id: null },
     });
   });
+});
+
+it("does not unmount a dismissed prompt after its window is torn down", async () => {
+  const answer = ask({ title: "Redis prompt", confirmLabel: "Done" });
+  const done = await screen.findByRole("button", { name: "Done" });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    fireEvent.click(done);
+    expect(await answer).toBe("");
+    act(() => vi.advanceTimersByTime(199));
+    expect(document.body).not.toBeEmptyDOMElement();
+
+    vi.stubGlobal("window", undefined);
+    expect(() => vi.advanceTimersByTime(1)).not.toThrow();
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });
