@@ -168,6 +168,7 @@ import {
   type ConnectionFormValues,
 } from "./schema";
 import { openConnectionUrlDialog, useConnectionPickerPrefs } from "./store";
+import { badgeForeground } from "./badgeContrast";
 import { tagColorOf, tagLabel, useCustomTags, type CustomTag } from "./tags";
 import type { ParsedConnectionUrl } from "./url";
 import {
@@ -717,8 +718,11 @@ export function DriverPicker({
         >
           <span
             aria-hidden
-            className="flex size-[52px] shrink-0 items-center justify-center rounded-full text-[22px] font-medium text-white"
-            style={{ backgroundColor: PICKER_BADGE[d].color }}
+            className="flex size-[52px] shrink-0 items-center justify-center rounded-full text-[22px] font-medium"
+            style={{
+              backgroundColor: PICKER_BADGE[d].color,
+              color: badgeForeground(PICKER_BADGE[d].color),
+            }}
           >
             {PICKER_BADGE[d].text}
           </span>

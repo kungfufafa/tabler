@@ -85,7 +85,10 @@ describe("WorkspaceRail database icons", () => {
     const button = await within(rail()).findByRole("button", {
       name: "tabler_dev (Local PG), Production, read-only",
     });
-    expect(button.querySelector("[data-slot=rail-tag]")).toHaveTextContent("PROD");
+    const tag = button.querySelector("[data-slot=rail-tag]");
+    expect(tag).toHaveTextContent("PROD");
+    expect(tag).toHaveClass("bg-[var(--db-badge-bg)]", "dark:bg-[var(--db-badge-dark-bg)]");
+    expect(tag?.getAttribute("style")).toContain("--db-badge-bg");
     expect(button.querySelector("[data-slot=rail-read-only]")).not.toBeNull();
   });
 

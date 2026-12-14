@@ -81,6 +81,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
   - Placeholders use the primitive's plain muted colour.
 - **Disabled.** Use `opacity-50`, the primitives' value. Do not use 40, 45, 60 or 70.
 - Connection accent text and icons use `text-brand-foreground`, a theme-adaptive blend checked at 4.5:1 on built-in surfaces and tinted selection surfaces. Button labels use black or white at 4.5:1 or higher. Filled controls and indicator marks keep the connection's raw `brand` colour.
+- Filled database and tag badges use `badgeContrastStyle` or `badgeForeground` from `features/connections/badgeContrast.ts`; do not force white text over a user or driver colour.
 
 **State tokens.** Use one token for each role.
 
