@@ -71,58 +71,59 @@ function PluginRow({
 }) {
   return (
     <div
-      role="option"
-      aria-selected={selected}
-      tabIndex={0}
-      onClick={onSelect}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") onSelect();
-      }}
       className={cn(
-        "flex cursor-default items-start gap-2.5 rounded-md px-2.5 py-2 transition-colors outline-none",
-        "focus-visible:ring-ring/50 focus-visible:ring-2 focus-visible:ring-inset",
+        "flex items-start gap-2.5 rounded-md px-2.5 py-2 transition-colors",
         selected ? "bg-brand-soft" : "hover:bg-row-hover",
       )}
     >
-      <Puzzle
-        aria-hidden
-        className={cn(
-          "mt-px size-3.5 shrink-0",
-          enabled ? "text-brand-foreground" : "text-muted-foreground",
-        )}
-      />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5 text-xs">
-          <span className="truncate font-medium">{plugin.name}</span>
-          <span className="text-muted-foreground shrink-0 tabular-nums">{plugin.version}</span>
-          {plugin.author && (
-            <span className="text-muted-foreground truncate">· {plugin.author}</span>
+      <button
+        type="button"
+        aria-pressed={selected}
+        onClick={onSelect}
+        className="focus-visible:ring-ring/50 flex min-w-0 flex-1 cursor-default items-start gap-2.5 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset"
+      >
+        <Puzzle
+          aria-hidden
+          className={cn(
+            "mt-px size-3.5 shrink-0",
+            enabled ? "text-brand-foreground" : "text-muted-foreground",
           )}
-          {plugin.builtin && (
-            <span className="border-border text-muted-foreground inline-flex h-4 shrink-0 items-center rounded-sm border px-1 text-[10px] leading-none font-medium">
-              Built-in
+        />
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1.5 text-xs">
+            <span className="truncate font-medium">{plugin.name}</span>
+            <span className="text-muted-foreground shrink-0 tabular-nums">{plugin.version}</span>
+            {plugin.author && (
+              <span className="text-muted-foreground truncate">· {plugin.author}</span>
+            )}
+            {plugin.builtin && (
+              <span className="border-border text-muted-foreground inline-flex h-4 shrink-0 items-center rounded-sm border px-1 text-[10px] leading-none font-medium">
+                Built-in
+              </span>
+            )}
+          </span>
+          {plugin.description && (
+            <span className="text-muted-foreground mt-0.5 line-clamp-2 block text-xs">
+              {plugin.description}
             </span>
           )}
-        </div>
-        {plugin.description && (
-          <p className="text-muted-foreground mt-0.5 line-clamp-2 text-xs">{plugin.description}</p>
-        )}
-        <ul className="mt-1 flex flex-wrap gap-1">
-          {plugin.commands.map((c, i) => {
-            const key = commandKey(plugin, i);
-            return (
-              <li
-                key={`${c.name}-${i}`}
-                className="border-border text-muted-foreground inline-flex h-4 items-center gap-1 rounded-sm border px-1 text-[10px] leading-none font-medium"
-                title={`Offered in: ${c.contexts.map((x) => CONTEXT_LABELS[x] ?? x).join(", ")}`}
-              >
-                <span className="text-foreground">{c.name}</span>
-                {key && <span>{formatCombo(key)}</span>}
-              </li>
-            );
-          })}
-        </ul>
-      </div>
+          <span className="mt-1 flex flex-wrap gap-1">
+            {plugin.commands.map((c, i) => {
+              const key = commandKey(plugin, i);
+              return (
+                <span
+                  key={`${c.name}-${i}`}
+                  className="border-border text-muted-foreground inline-flex h-4 items-center gap-1 rounded-sm border px-1 text-[10px] leading-none font-medium"
+                  title={`Offered in: ${c.contexts.map((x) => CONTEXT_LABELS[x] ?? x).join(", ")}`}
+                >
+                  <span className="text-foreground">{c.name}</span>
+                  {key && <span>{formatCombo(key)}</span>}
+                </span>
+              );
+            })}
+          </span>
+        </span>
+      </button>
       <Switch
         size="sm"
         checked={enabled}
@@ -183,11 +184,7 @@ export function PluginManager() {
               trust.
             </DialogDescription>
           </DialogHeader>
-          <div
-            className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1"
-            role="listbox"
-            aria-label="Plugins"
-          >
+          <div className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1">
             <SectionLabel className="mb-1 px-1">Built-in</SectionLabel>
             {builtin.map(row)}
             <SectionLabel className="mt-3 mb-1 flex items-center gap-1.5 px-1">

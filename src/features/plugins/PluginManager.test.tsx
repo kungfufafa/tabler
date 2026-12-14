@@ -26,11 +26,12 @@ async function openManager() {
   await screen.findByText("Row Counter");
 }
 
-const rowOf = (name: string) => screen.getByText(name).closest<HTMLElement>("[role='option']")!;
+const rowOf = (name: string) => screen.getByRole("button", { name: new RegExp(`^${name}`) });
 
 describe("Manage Plugins…", () => {
   it("lists the built-in and installed plugins, the broken ones and the native features", async () => {
     await openManager();
+    expect(screen.queryByRole("listbox", { name: "Plugins" })).not.toBeInTheDocument();
     expect(within(rowOf("SQL Formatter")).getByText("Built-in")).toBeInTheDocument();
     expect(within(rowOf("SQL Formatter")).getByText("SQL Format")).toBeInTheDocument();
     expect(screen.getByText("Sandbox Demo")).toBeInTheDocument();
@@ -42,7 +43,7 @@ describe("Manage Plugins…", () => {
   it("asks for permission before enabling a third-party plugin", async () => {
     const user = userEvent.setup();
     await openManager();
-    const toggle = within(rowOf("Row Counter")).getByRole("switch");
+    const toggle = screen.getByRole("switch", { name: "Enable Row Counter" });
     expect(toggle).not.toBeChecked();
     await user.click(toggle);
     const ask = await screen.findByRole("alertdialog");
@@ -55,7 +56,23 @@ describe("Manage Plugins…", () => {
         granted: true,
       }),
     );
-    expect(within(rowOf("Row Counter")).getByRole("switch")).toBeChecked();
+    expect(screen.getByRole("switch", { name: "Disable Row Counter" })).toBeChecked();
+  });
+
+  it("separates plugin selection from its enabled toggle", async () => {
+    const user = userEvent.setup();
+    await openManager();
+    const select = rowOf("SQL Formatter");
+    expect(select).toHaveAttribute("aria-pressed", "false");
+    select.focus();
+    await user.keyboard("{Enter}");
+    expect(select).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(screen.getByRole("switch", { name: "Disable SQL Formatter" }));
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Enable SQL Formatter" })).not.toBeChecked(),
+    );
+    expect(select).toHaveAttribute("aria-pressed", "true");
   });
 
   it("removes only installed plugins, after a confirmation", async () => {
