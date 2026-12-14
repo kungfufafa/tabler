@@ -39,6 +39,7 @@ export const THEME_TOKENS = [
   { name: "primary-foreground", label: "Text on accent", group: "Accent and status" },
   { name: "error", label: "Error", group: "Accent and status" },
   { name: "success", label: "Success", group: "Accent and status" },
+  { name: "success-foreground", label: "Text on success", group: "Accent and status" },
   { name: "warning", label: "Warning", group: "Accent and status" },
   { name: "change-new", label: "New row", group: "Change markers" },
   { name: "change-modified", label: "Modified value", group: "Change markers" },

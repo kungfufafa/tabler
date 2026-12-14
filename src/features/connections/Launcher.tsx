@@ -1033,7 +1033,7 @@ export function Launcher() {
           size="icon-sm"
           aria-label={updateLabel}
           title={updateLabel}
-          className="rounded-full bg-emerald-600 text-white transition-colors hover:bg-emerald-700 hover:text-white"
+          className="bg-success text-success-foreground hover:bg-success/90 hover:text-success-foreground rounded-full transition-colors"
           onClick={() => {
             openAvailableUpdate();
             if (!availableUpdate.downloaded) void downloadUpdate(availableUpdate.offerId);

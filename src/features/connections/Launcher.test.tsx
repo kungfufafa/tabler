@@ -200,7 +200,7 @@ describe("Launcher", () => {
         expect(backups).toAppearBefore(update);
         for (const item of branding) expect(update).toAppearBefore(item);
         expect(screen.getAllByRole("button", { name: "Download update 0.1.3" })).toHaveLength(1);
-        expect(update).toHaveClass("bg-emerald-600");
+        expect(update).toHaveClass("bg-success", "text-success-foreground");
         expect(update.querySelector("svg")).toHaveClass("lucide-download");
         expect(screen.queryByRole("button", { name: "Sync Database" })).toBeNull();
         expect(useUpdaterStore.getState().phase.kind).toBe("closed");

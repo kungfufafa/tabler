@@ -150,6 +150,12 @@ function rowBackgrounds(theme: ReturnType<typeof builtinTheme>): Record<string, 
 }
 
 describe.each(BUILTIN_THEMES)("$label meets WCAG AA", (theme) => {
+  it("text on success fills (4.5:1)", () => {
+    expect(
+      contrastRatio(rgba(theme, "success-foreground"), opaque(rgba(theme, "success"))),
+    ).toBeGreaterThanOrEqual(AA);
+  });
+
   it("body text on every surface (4.5:1)", () => {
     const fg = rgba(theme, "foreground");
     for (const name of [

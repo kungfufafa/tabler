@@ -209,7 +209,7 @@ export function SyncTaskHistoryDialog({
                           run.status === "success"
                             ? "text-success"
                             : run.status === "failed"
-                              ? "text-destructive"
+                              ? "text-error"
                               : "text-warning",
                         )}
                       >

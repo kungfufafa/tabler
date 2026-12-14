@@ -156,7 +156,7 @@ export function BackupWindow() {
           {mode === "backup" ? "Backup database" : "Restore database"}
         </h1>
         <Button type="button" size="sm" variant="outline" onClick={() => void openSync()}>
-          <ArrowDownToLine className="text-emerald-600" /> Sync Database
+          <ArrowDownToLine className="text-success" /> Sync Database
         </Button>
       </header>
       {request ? (

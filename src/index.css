@@ -56,6 +56,7 @@
   --color-deleted: var(--deleted);
   --color-error: var(--error);
   --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
   --color-warning: var(--warning);
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
@@ -125,6 +126,7 @@
   --deleted: var(--change-deleted);
   --error: oklch(0.58 0.2 27);
   --success: oklch(0.6 0.15 150);
+  --success-foreground: #000000;
   --warning: oklch(0.72 0.16 75);
 
   /* SQL editor colours (Settings ▸ Appearance ▸ SQL editor). */
@@ -224,6 +226,7 @@
   --change-deleted: oklch(0.38 0.08 25 / 0.5);
   --error: oklch(0.7 0.18 27);
   --success: oklch(0.72 0.15 150);
+  --success-foreground: #000000;
   --warning: oklch(0.8 0.15 80);
 
   --syn-keyword: oklch(0.75 0.15 290);
@@ -279,6 +282,7 @@
   --null: #3a5058;
   --error: #c4302d;
   --success: #5f7400;
+  --success-foreground: #ffffff;
   --warning: #8a6d00;
   --change-new: #e3edc0;
   --change-modified: #fcdba0;
@@ -318,6 +322,7 @@
   --null: #b2bebe;
   --error: #f2605c;
   --success: #a0b800;
+  --success-foreground: #000000;
   --warning: #e0a800;
   --change-new: #2e9e5538;
   --change-modified: #e08a2c3a;

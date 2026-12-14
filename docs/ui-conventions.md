@@ -70,6 +70,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 | Error or warning tint                                         | `bg-error/10`, `bg-warning/10`                                                                                           |
 | Warning, success                                              | `text-warning`, `text-success` (replaces `amber-*` and `emerald-*`)                                                      |
 | Text on an error fill                                         | `text-primary-foreground` (replaces `text-white`)                                                                        |
+| Text or icons on a success fill                               | `text-success-foreground`                                                                                                |
 | Page, content, bars                                           | `bg-background`, `bg-surface`, `bg-surface-2` (toolbar, tab strip, bottom bar, editor bar, find and filter bars, tracks) |
 | Sidebar, overlays                                             | `bg-sidebar`, `bg-popover`                                                                                               |
 | Hairlines                                                     | `border-border`; grid lines `border-gridline`; an emphasised edge `border-border-strong`                                 |

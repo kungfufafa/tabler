@@ -2839,7 +2839,7 @@ export function SyncDialog({
                   </FormError>
                 )}
                 {targetReadOnly && (
-                  <p className="text-destructive mt-2 text-[10px]">
+                  <p className="text-error mt-2 text-[10px]">
                     This target connection is read-only.
                   </p>
                 )}
@@ -3104,7 +3104,7 @@ export function SyncDialog({
                     </div>
                   )}
                   {needsAcknowledgement && (
-                    <label className="border-destructive/30 bg-destructive/5 flex items-start gap-2 rounded-md border px-2 py-2 text-xs">
+                    <label className="border-error/30 bg-error/10 flex items-start gap-2 rounded-md border px-2 py-2 text-xs">
                       <Checkbox
                         checked={restoreApproved}
                         onCheckedChange={(value) =>
@@ -3180,7 +3180,7 @@ export function SyncDialog({
                               <span
                                 className={cn(
                                   "shrink-0 rounded px-1 py-0.5",
-                                  row.action === "Replace" && "bg-destructive/10 text-destructive",
+                                  row.action === "Replace" && "bg-error/10 text-error",
                                   (row.action === "Create" || row.action === "Copy") &&
                                     "bg-success/10 text-success",
                                   (row.action === "Skip" || row.action === "Kept") &&
@@ -3317,7 +3317,7 @@ export function SyncDialog({
                         </div>
                       )}
                       {needsAcknowledgement && (
-                        <label className="border-destructive/30 bg-destructive/5 mt-3 flex items-start gap-2 rounded-md border px-2 py-2 text-xs">
+                        <label className="border-error/30 bg-error/10 mt-3 flex items-start gap-2 rounded-md border px-2 py-2 text-xs">
                           <Checkbox
                             checked={acknowledged}
                             onCheckedChange={(value) =>

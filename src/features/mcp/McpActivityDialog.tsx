@@ -174,7 +174,7 @@ export function McpActivityDialog({
             <Button
               variant="ghost"
               size="sm"
-              className="text-destructive hover:text-destructive shrink-0"
+              className="text-error hover:text-error shrink-0"
               onClick={() => setConfirmClear(true)}
               disabled={entries.length === 0 || clear.isPending}
             >
@@ -184,7 +184,7 @@ export function McpActivityDialog({
           </div>
           {query.error ? (
             <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-5 text-center">
-              <p className="text-destructive text-xs">Could not load MCP activity</p>
+              <p className="text-error text-xs">Could not load MCP activity</p>
               <p className="text-muted-foreground max-w-lg text-xs">
                 {toIpcError(query.error).message}
               </p>
@@ -241,7 +241,7 @@ export function McpActivityDialog({
                           )}
                         </span>
                         <span className="text-muted-foreground flex items-center gap-2 text-[10px]">
-                          <span className={entry.success ? "text-success" : "text-destructive"}>
+                          <span className={entry.success ? "text-success" : "text-error"}>
                             {entry.success ? "Success" : "Failed"}
                           </span>
                           {entry.durationMs !== null && (
@@ -269,7 +269,7 @@ export function McpActivityDialog({
                     </div>
                     {selected.error && (
                       <div>
-                        <h3 className="text-destructive text-xs font-medium">Error</h3>
+                        <h3 className="text-error text-xs font-medium">Error</h3>
                         <p className="text-muted-foreground mt-1 text-xs whitespace-pre-wrap">
                           {selected.error}
                         </p>
