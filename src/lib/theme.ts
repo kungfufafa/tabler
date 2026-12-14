@@ -130,7 +130,7 @@ export function hexForeground(hex: string): string {
   const luminance = hexLuminance(hex);
   const black = (luminance + 0.05) / 0.05;
   const white = 1.05 / (luminance + 0.05);
-  return black >= white ? "oklch(0.2 0 0)" : "oklch(0.99 0 0)";
+  return black >= white ? "oklch(0 0 0)" : "oklch(1 0 0)";
 }
 
 /**

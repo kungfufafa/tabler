@@ -79,7 +79,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
   - The exceptions are `text-primary-foreground/80` on brand tiles, `text-error/80` for the second line of an error block, and the EmptyState icon (inside the component).
   - Placeholders use the primitive's plain muted colour.
 - **Disabled.** Use `opacity-50`, the primitives' value. Do not use 40, 45, 60 or 70.
-- Connection accent text and icons use `text-brand-foreground`, a theme-adaptive blend checked at 4.5:1 on built-in surfaces and tinted selection surfaces. Filled controls and indicator marks keep the connection's raw `brand` colour.
+- Connection accent text and icons use `text-brand-foreground`, a theme-adaptive blend checked at 4.5:1 on built-in surfaces and tinted selection surfaces. Button labels use black or white at 4.5:1 or higher. Filled controls and indicator marks keep the connection's raw `brand` colour.
 
 **State tokens.** Use one token for each role.
 

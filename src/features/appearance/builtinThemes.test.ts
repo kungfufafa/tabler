@@ -64,9 +64,11 @@ describe("index.css declares the built-in themes", () => {
     }
   });
 
-  it("keeps button text readable for every connection colour (3:1)", () => {
+  it("keeps connection button labels at WCAG AA contrast (4.5:1)", () => {
     const root = rules.get(":root")!;
     const issues: string[] = [];
+    const darkText = parseColor("#000000")!;
+    const lightText = parseColor("#ffffff")!;
     for (const name of ["red", "orange", "yellow", "green", "teal", "blue", "purple", "gray"]) {
       const accent = rules.get(`:root[data-accent="${name}"]`)!;
       const brand = parseColor(accent["--brand"]!);
@@ -74,7 +76,9 @@ describe("index.css declares the built-in themes", () => {
         accent["--primary-foreground"] ?? root["--primary-foreground"]!,
       );
       const ratio = contrastRatio(foreground!, brand!);
-      if (ratio < 3) issues.push(`${name}: ${ratio.toFixed(2)}:1`);
+      const best = Math.max(contrastRatio(darkText, brand!), contrastRatio(lightText, brand!));
+      if (ratio < 4.5)
+        issues.push(`${name}: current ${ratio.toFixed(2)}:1, best ${best.toFixed(2)}:1`);
     }
     expect(issues, "Text on connection accent presets").toEqual([]);
   });

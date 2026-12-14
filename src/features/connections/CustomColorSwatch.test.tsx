@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { contrastRatio, parseColor } from "@/features/appearance/color";
 import { accentColor, applyAccent, hexForeground, isHexColor } from "@/lib/theme";
 import { parseHex } from "./colors";
 import { CustomColorSwatch } from "./CustomColorSwatch";
@@ -21,9 +22,17 @@ describe("custom connection colours (colour picker + Hex)", () => {
     expect(accentColor("#12ab34")).toBe("#12ab34");
     expect(accentColor("red")).toMatch(/^oklch/);
     expect(accentColor("nope")).toBe(accentColor("blue"));
-    expect(hexForeground("#ffff00")).toMatch(/0\.2/);
-    expect(hexForeground("#ff8000")).toMatch(/0\.2/);
-    expect(hexForeground("#202060")).toMatch(/0\.99/);
+    expect(hexForeground("#ffff00")).toBe("oklch(0 0 0)");
+    expect(hexForeground("#ff8000")).toBe("oklch(0 0 0)");
+    expect(hexForeground("#202060")).toBe("oklch(1 0 0)");
+    for (const colour of ["#d43a2f", "#3875d7", "#8364bf", "#83ad00", "#0f7377"]) {
+      const background = parseColor(colour)!;
+      const foreground = parseColor(hexForeground(colour))!;
+      const black = contrastRatio(parseColor("#000000")!, background);
+      const white = contrastRatio(parseColor("#ffffff")!, background);
+      expect(contrastRatio(foreground, background), colour).toBeCloseTo(Math.max(black, white), 4);
+      expect(contrastRatio(foreground, background), colour).toBeGreaterThanOrEqual(4.5);
+    }
     const root = document.documentElement;
     applyAccent("#12ab34");
     expect(root.dataset.accent).toBe("custom");
