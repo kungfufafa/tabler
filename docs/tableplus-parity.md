@@ -372,6 +372,15 @@ Known items still to close:
   a 736×549 outer frame, and the same position and owner. Escape returned WebView focus to the same
   grid without changing the SQLite data. Paired detached-window resize, focus, and editing in
   TablePlus remain open. See the [Windows Quick Look replay](research/windows-dialog-real-qa-matrix.md#quick-look-dibuka-ulang-empat-kali-di-windows-2026-12-11).
+- In the native Windows workspace, returning from **Structure** to **Data** cleared the selected
+  row and the Details panel on `main.users`. The renderer integration test passes after editing,
+  discarding, and switching views. A TablePlus 27.2.0 (412) Windows run restores the `id = 6`
+  selection, scroll, and Details after the same transition, so this is a confirmed Tabler parity regression. The renderer now
+  saves the latest selection synchronously when the grid accepts it; `DataGrid.test.tsx` verifies
+  that selection survives an immediate view unmount (164/164 tests pass). Replay on the updated
+  native binary remains open. See the [native Data/Structure check](research/windows-dialog-real-qa-matrix.md#structure-ddl-dan-kembali-ke-data-native-tabler-windows-2026-12-14),
+  [TablePlus Structure](research/tableplus-windows-2026-11-06/screenshots/02-structure.jpeg), and
+  [TablePlus Data after return](research/tableplus-windows-2026-11-06/screenshots/03-data-after-structure.jpeg).
 - SQL import uses TablePlus's **Import** action, leaves **Ignore errors and continue** unchecked,
   previews up to 100,000 raw decoded characters and offers an encoding selector. The Windows live
   pass verified the Auto Detect (UTF-8) preview and executed a two-statement dump successfully;

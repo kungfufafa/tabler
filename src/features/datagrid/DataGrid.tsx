@@ -739,15 +739,32 @@ export function DataGrid({
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
   const bounds = useMemo(() => ({ rows: rowCount, cols: cols.length }), [rowCount, cols.length]);
+  // A Data/Structure switch can unmount this grid before its passive viewport effect runs.
+  const saveViewportSelection = useCallback(
+    (next: SelectionState) => {
+      if (!viewport) return;
+      if (viewport.scope !== viewportScope) {
+        viewport.scrollTop = scrollerRef.current?.scrollTop ?? 0;
+        viewport.scrollLeft = scrollerRef.current?.scrollLeft ?? 0;
+      }
+      viewport.scope = viewportScope;
+      viewport.selection = next;
+      viewport.selectionColumns = selectionColumns;
+      viewport.selectionRows = rememberSelectedRows(next, getRow);
+    },
+    [viewport, viewportScope, selectionColumns, getRow],
+  );
   const dispatch = useCallback(
     (action: SelectionAction): boolean => {
       if (waitingForViewportRows && action.type !== "clamp") setViewportRestore(null);
+      const next = selectionReducer(selectionRef.current, action, bounds);
       if (!onBeforeLeaveInspectedRow || action.type === "clamp") {
-        setSelection((s) => selectionReducer(s, action, bounds));
+        selectionRef.current = next;
+        if (!waitingForViewportRows || action.type !== "clamp") saveViewportSelection(next);
+        setSelection(next);
         return true;
       }
       const current = selectionRef.current;
-      const next = selectionReducer(current, action, bounds);
       const row = current.focus?.r;
       if (row !== undefined) {
         const entersBulk =
@@ -757,10 +774,11 @@ export function DataGrid({
         if ((next.focus?.r !== row || entersBulk) && !onBeforeLeaveInspectedRow()) return false;
       }
       selectionRef.current = next;
+      saveViewportSelection(next);
       setSelection(next);
       return true;
     },
-    [bounds, onBeforeLeaveInspectedRow, waitingForViewportRows],
+    [bounds, onBeforeLeaveInspectedRow, saveViewportSelection, waitingForViewportRows],
   );
   useEffect(() => {
     dispatch({ type: "clamp" });

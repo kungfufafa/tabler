@@ -401,6 +401,19 @@ describe("tab browsing context", () => {
     second.unmount();
   });
 
+  it("publishes the latest selection before the Data view unmounts", () => {
+    const viewport: GridViewport = {};
+    const first = setup(layout, { viewport, scrollResetKey: { offset: 0 } });
+
+    act(() => {
+      first.click(1, 1);
+      first.unmount();
+    });
+
+    expect(viewport.selection?.focus).toEqual({ r: 1, c: 1 });
+    expect(viewport.selectionRows).toEqual([{ index: 1, key: "pk:2" }]);
+  });
+
   it.each(["same row", "empty page"] as const)(
     "waits for the %s before restoring the inspector after a cache miss",
     (result) => {
