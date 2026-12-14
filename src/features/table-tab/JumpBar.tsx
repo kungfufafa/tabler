@@ -1,5 +1,5 @@
 import { Search, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -97,7 +97,8 @@ export function JumpBar({
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const listboxId = useId();
   const resumeSearch = useRef(false);
   const columnStrategy = useSidebarPrefs((state) => state.matchStrategy);
   const [query, setQuery] = useState("");
@@ -331,6 +332,12 @@ export function JumpBar({
       <input
         ref={inputRef}
         type="search"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-haspopup="listbox"
+        aria-expanded="true"
+        aria-controls={`${listboxId}-results`}
+        aria-activedescendant={results[active] ? `${listboxId}-option-${active}` : undefined}
         value={query}
         onChange={(event) => setQuery(event.target.value)}
         onKeyDown={onKeyDown}
@@ -338,7 +345,7 @@ export function JumpBar({
         aria-label="Jump to a column, row, or value"
         autoComplete="off"
         spellCheck={false}
-        className="text-foreground placeholder:text-muted-foreground h-7 min-w-0 flex-1 bg-transparent text-xs outline-none"
+        className="text-foreground placeholder:text-muted-foreground focus-visible:ring-ring/50 h-7 min-w-0 flex-1 bg-transparent text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset"
       />
       <DropdownMenu open={optionsOpen} onOpenChange={setOptionsOpen}>
         <DropdownMenuTrigger asChild>
@@ -415,6 +422,7 @@ export function JumpBar({
           : `${Math.min(active + 1, results.length)} of ${results.length}`}
       </span>
       <div
+        id={`${listboxId}-results`}
         role="listbox"
         aria-label="Jump results"
         className="border-border bg-popover text-popover-foreground absolute top-full right-2 z-50 max-h-72 w-[min(30rem,calc(100vw-1rem))] overflow-y-auto rounded-md border p-1 shadow-md"
@@ -423,16 +431,16 @@ export function JumpBar({
           <div className="text-muted-foreground px-2 py-1.5 text-xs">No matches</div>
         ) : (
           results.map((item, index) => (
-            <button
+            <div
               key={item.key}
+              id={`${listboxId}-option-${index}`}
               ref={(element) => {
                 itemRefs.current[index] = element;
               }}
-              type="button"
               role="option"
               aria-selected={index === active}
               className={cn(
-                "focus:bg-accent flex min-h-7 w-full items-center gap-2 rounded-sm px-2 text-left text-xs outline-none",
+                "flex min-h-7 w-full cursor-default items-center gap-2 rounded-sm px-2 text-left text-xs select-none",
                 index === active && "bg-accent",
               )}
               onPointerMove={() => setActiveKey(item.key)}
@@ -442,7 +450,7 @@ export function JumpBar({
               <span className="text-muted-foreground max-w-[55%] truncate text-[11px]">
                 {item.detail}
               </span>
-            </button>
+            </div>
           ))
         )}
       </div>

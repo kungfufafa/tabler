@@ -104,6 +104,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 - Never show focus as a fill; use a visible ring. `SchemaTree.test.tsx` guards the schema tree against `focus-visible:bg-*` regressions.
 - Every `role="listbox"` must be focusable and show a ring, either on the list (with `aria-activedescendant`) or on the row. Use a plain list with focusable buttons when each item is an independent action; UserManagement's user list uses an active descendant and focus ring.
 - Do not nest independent controls inside a `role="option"`; use a plain list with a selection button and sibling controls.
+- Search popups that keep focus in the input connect to the list with `aria-controls` and announce the active option with `aria-activedescendant`; their options are not extra tab stops.
 - An `outline-none` with no replacement ring is a bug.
 
 ## 3. Dialogs
