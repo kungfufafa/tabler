@@ -14,8 +14,9 @@ function open<T>(render: (done: (answer: T) => void) => ReactElement): Promise<T
     const root = createRoot(host);
     const done = (answer: T) => {
       resolve(answer);
-      // Unmounted after the closing animation's frame.
+      // Let the closing animation finish, unless the prompt's document has been torn down.
       setTimeout(() => {
+        if (typeof window === "undefined" || window.document !== host.ownerDocument) return;
         root.unmount();
         host.remove();
       }, 200);
