@@ -247,8 +247,8 @@ export function TableBottomBar(p: TableBottomBarProps) {
             BAR_HOVER,
             // A pressed toggle is a selection (docs/ui-conventions.md, State tokens).
             p.filtersVisible &&
-              "bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand dark:hover:bg-brand-soft",
-            filtered && "text-brand hover:text-brand",
+              "bg-brand-soft text-brand-foreground hover:bg-brand-soft hover:text-brand-foreground dark:hover:bg-brand-soft",
+            filtered && "text-brand-foreground hover:text-brand-foreground",
           )}
         >
           <Filter />

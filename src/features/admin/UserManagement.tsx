@@ -1263,7 +1263,7 @@ function UserListItem({
           )}
           {me && (
             <span
-              className="bg-brand-soft text-brand ml-auto inline-flex h-4 shrink-0 items-center rounded-sm px-1 text-[10px] leading-none font-medium"
+              className="bg-brand-soft text-brand-foreground ml-auto inline-flex h-4 shrink-0 items-center rounded-sm px-1 text-[10px] leading-none font-medium"
               title="This connection's account"
             >
               you

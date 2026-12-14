@@ -654,7 +654,8 @@ export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialec
             onClick={() => (findOpen ? closeFind(tabId) : openFindHere())}
             className={cn(
               "text-muted-foreground hover:text-foreground hover:bg-accent focus-visible:ring-ring/50 flex size-7 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50",
-              findOpen && "bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand",
+              findOpen &&
+                "bg-brand-soft text-brand-foreground hover:bg-brand-soft hover:text-brand-foreground",
             )}
           >
             <Search className="size-3.5" />

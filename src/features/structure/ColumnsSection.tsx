@@ -316,7 +316,7 @@ function ColumnRowView({
                   aria-label="Primary key"
                   className={cn(
                     "mr-1 size-3 shrink-0",
-                    r.meta && !r.meta.isPk ? "text-brand" : "text-warning",
+                    r.meta && !r.meta.isPk ? "text-brand-foreground" : "text-warning",
                   )}
                 />
               )}
@@ -706,7 +706,7 @@ function FkCell({
     >
       {/* TablePlus shows a muted EMPTY, so the blank cell reads as something to click. */}
       {fk ? (
-        <span className="text-brand truncate">{label}</span>
+        <span className="text-brand-foreground truncate">{label}</span>
       ) : canEdit ? (
         <span className="text-null truncate italic">EMPTY</span>
       ) : null}
@@ -798,7 +798,7 @@ function DetailsButton({
           aria-label="Column details"
           className={cn(
             "text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent",
-            r.changed.includes("collation") && "text-brand",
+            r.changed.includes("collation") && "text-brand-foreground",
           )}
         >
           <SlidersHorizontal />

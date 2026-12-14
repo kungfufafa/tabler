@@ -314,7 +314,7 @@ export function WorkspaceRail() {
             }}
             className={cn(
               "border-border text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring/50 flex size-8 items-center justify-center rounded-lg border border-dashed transition-colors outline-none focus-visible:ring-2",
-              launcher && "border-brand text-brand bg-brand-soft border-solid",
+              launcher && "border-brand text-brand-foreground bg-brand-soft border-solid",
             )}
           >
             <Plus className="size-4" />

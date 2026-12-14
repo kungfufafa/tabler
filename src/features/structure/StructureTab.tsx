@@ -1324,7 +1324,7 @@ function StructureTabView({
           <>
             {hasOps && (
               <span
-                className="bg-brand-soft text-brand inline-flex h-4 shrink-0 items-center rounded-sm px-1 text-[10px] leading-none font-medium whitespace-nowrap tabular-nums"
+                className="bg-brand-soft text-brand-foreground inline-flex h-4 shrink-0 items-center rounded-sm px-1 text-[10px] leading-none font-medium whitespace-nowrap tabular-nums"
                 title={`${plural(ops.length, "staged change")}`}
               >
                 {plural(ops.length, "change")}

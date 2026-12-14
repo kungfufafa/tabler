@@ -2681,9 +2681,9 @@ export function SyncDialog({
           <DialogHeader className="shrink-0 gap-1 border-b px-4 py-3 pr-12">
             <DialogTitle className="flex items-center gap-2 text-sm">
               {restoreMode ? (
-                <FileUp className="text-brand size-4" />
+                <FileUp className="text-brand-foreground size-4" />
               ) : (
-                <DatabaseBackup className="text-brand size-4" />
+                <DatabaseBackup className="text-brand-foreground size-4" />
               )}
               {restoreMode
                 ? "Restore dump files"

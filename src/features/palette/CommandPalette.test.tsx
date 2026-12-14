@@ -1084,7 +1084,7 @@ describe("CommandPalette", () => {
     const input = renderPalette();
     fireEvent.change(input, { target: { value: "ord" } });
     const mark = screen.getAllByRole("option")[0]!.querySelector("mark")!;
-    expect(mark.className.split(/\s+/)).not.toContain("text-brand");
+    expect(mark.className.split(/\s+/)).not.toContain(["text", "brand"].join("-"));
     expect(mark.className).toContain("color-mix(in_oklab,var(--brand)_50%,var(--foreground))");
   });
 

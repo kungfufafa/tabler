@@ -297,7 +297,7 @@ export function IndexesSection({
                     <div className="flex items-center">
                       {text("name")}
                       {r.primary && (
-                        <span className="bg-brand-soft text-brand mr-1 inline-flex h-4 shrink-0 items-center rounded-sm px-1 font-sans text-[10px] leading-none font-medium no-underline">
+                        <span className="bg-brand-soft text-brand-foreground mr-1 inline-flex h-4 shrink-0 items-center rounded-sm px-1 font-sans text-[10px] leading-none font-medium no-underline">
                           PRIMARY
                         </span>
                       )}
@@ -612,7 +612,7 @@ export function ForeignKeysSection({
                     <td className="truncate px-3 font-mono">
                       <button
                         type="button"
-                        className="text-brand hover:underline"
+                        className="text-brand-foreground hover:underline"
                         onClick={() => onOpenTable(r.refTable)}
                         title="Open structure"
                       >

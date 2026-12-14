@@ -72,7 +72,7 @@ function Questions({
     >
       <AlertDialogHeader>
         <AlertDialogTitle className="flex items-center gap-2 text-sm">
-          <KeyRound aria-hidden className="text-brand size-4 shrink-0" />
+          <KeyRound aria-hidden className="text-brand-foreground size-4 shrink-0" />
           {title}
         </AlertDialogTitle>
         <AlertDialogDescription className="text-xs">

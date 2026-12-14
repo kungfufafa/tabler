@@ -1384,7 +1384,10 @@ export function SchemaTree({
                 {row.pk ? (
                   <KeyRound aria-label="Primary key" className="text-warning size-3 shrink-0" />
                 ) : row.fk ? (
-                  <ArrowUpRight aria-label="Foreign key" className="text-brand size-3 shrink-0" />
+                  <ArrowUpRight
+                    aria-label="Foreign key"
+                    className="text-brand-foreground size-3 shrink-0"
+                  />
                 ) : (
                   <span aria-hidden className="size-3 shrink-0" />
                 )}

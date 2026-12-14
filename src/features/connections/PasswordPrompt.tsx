@@ -86,7 +86,7 @@ export function PasswordPrompt({
           >
             <DialogHeader>
               <DialogTitle className="flex min-w-0 items-center gap-2 text-sm">
-                <KeyRound aria-hidden className="text-brand size-4 shrink-0" />
+                <KeyRound aria-hidden className="text-brand-foreground size-4 shrink-0" />
                 <span className="truncate">{shown?.title}</span>
               </DialogTitle>
               {shown?.description ? (

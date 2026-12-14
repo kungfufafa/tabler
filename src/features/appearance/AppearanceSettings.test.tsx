@@ -309,6 +309,15 @@ describe("AppearanceSettings", () => {
     // The sample window follows the edits.
     const sample = within(dialog).getByRole("img", { name: "Theme preview" });
     expect(sample.style.getPropertyValue("--foreground")).toBe("#3b5159");
+    expect(sample.style.getPropertyValue("--null")).toBe("#3a5058");
+    expect(within(sample).getByText("NULL")).toHaveClass("text-null", "italic");
+
+    const nullColor = within(dialog).getByLabelText("NULL / DEFAULT placeholder", {
+      selector: "#theme-color-null",
+    });
+    await user.clear(nullColor);
+    await user.type(nullColor, "#123456{Enter}");
+    expect(sample.style.getPropertyValue("--null")).toBe("#123456");
 
     const text = within(dialog).getByLabelText("Text", { selector: "#theme-color-foreground" });
     await user.clear(text);

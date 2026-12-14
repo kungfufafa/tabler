@@ -86,7 +86,10 @@ function PluginRow({
     >
       <Puzzle
         aria-hidden
-        className={cn("mt-px size-3.5 shrink-0", enabled ? "text-brand" : "text-muted-foreground")}
+        className={cn(
+          "mt-px size-3.5 shrink-0",
+          enabled ? "text-brand-foreground" : "text-muted-foreground",
+        )}
       />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5 text-xs">

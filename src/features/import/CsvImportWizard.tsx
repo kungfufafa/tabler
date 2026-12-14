@@ -1407,7 +1407,7 @@ export function CsvImportWizard({
       >
         <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
           <DialogTitle className="flex items-center gap-2 text-sm">
-            <FileUp aria-hidden className="text-brand size-4 shrink-0" />
+            <FileUp aria-hidden className="text-brand-foreground size-4 shrink-0" />
             Import {kindLabel}
           </DialogTitle>
           <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">

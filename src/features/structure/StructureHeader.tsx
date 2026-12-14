@@ -183,7 +183,7 @@ export function StructureHeader({
           pressed={showTriggers}
           onPressedChange={onToggleTriggers}
           aria-label="Triggers"
-          className="hover:bg-accent aria-pressed:bg-brand-soft aria-pressed:text-brand data-[state=on]:bg-brand-soft data-[state=on]:text-brand h-6 gap-1 px-2 text-xs"
+          className="hover:bg-accent aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground data-[state=on]:bg-brand-soft data-[state=on]:text-brand-foreground h-6 gap-1 px-2 text-xs"
         >
           <Zap />
           Triggers

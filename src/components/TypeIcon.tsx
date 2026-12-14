@@ -33,7 +33,7 @@ export function TableIcon({ kind, className }: { kind: TableKind; className?: st
     <Icon
       className={cn(
         "size-3.5 shrink-0",
-        kind === "table" ? "text-brand" : "text-muted-foreground",
+        kind === "table" ? "text-brand-foreground" : "text-muted-foreground",
         className,
       )}
     />

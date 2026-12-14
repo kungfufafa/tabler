@@ -142,7 +142,7 @@ export function McpActivityDialog({
         >
           <DialogHeader className="shrink-0 border-b px-4 py-3 pr-12">
             <DialogTitle className="flex items-center gap-2 text-sm">
-              <Activity aria-hidden className="text-brand size-4" />
+              <Activity aria-hidden className="text-brand-foreground size-4" />
               MCP Activity
             </DialogTitle>
             <DialogDescription className="text-xs">

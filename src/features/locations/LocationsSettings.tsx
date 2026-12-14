@@ -209,7 +209,7 @@ export function LocationsSettings() {
                 </span>
               )}
               {data.pendingDataDir && (
-                <span className="text-brand mt-1 block">
+                <span className="text-brand-foreground mt-1 block">
                   {`After a restart: ${data.pendingDataDir}`}
                 </span>
               )}

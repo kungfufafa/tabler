@@ -3394,7 +3394,7 @@ export function ConnectionDialog({
                   }
                   className={cn(
                     sshEnabled &&
-                      "border-brand/50 bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand dark:border-brand/50 dark:bg-brand-soft",
+                      "border-brand/50 bg-brand-soft text-brand-foreground hover:bg-brand-soft hover:text-brand-foreground dark:border-brand/50 dark:bg-brand-soft",
                   )}
                 >
                   <Network aria-hidden /> {text("Over SSH")}

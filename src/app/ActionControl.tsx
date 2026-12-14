@@ -109,7 +109,7 @@ export function ActionControl() {
         {!none && (
           <span
             data-slot="pending-badge"
-            className="bg-brand-soft text-brand flex h-4 min-w-4 items-center justify-center rounded-sm px-1 text-[10px] leading-none font-medium tabular-nums"
+            className="bg-brand-soft text-brand-foreground flex h-4 min-w-4 items-center justify-center rounded-sm px-1 text-[10px] leading-none font-medium tabular-nums"
           >
             {pending > 999 ? "999+" : pending}
           </span>

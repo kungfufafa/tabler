@@ -82,7 +82,7 @@ export const GridCell = memo(function GridCell({
           tabIndex={-1}
           aria-label={fks.length > 1 ? "Open a referenced table" : `Open ${fks[0]!.table}`}
           title={fks.length > 1 ? `${fks.length} foreign keys: pick the table to open` : undefined}
-          className="text-brand hover:bg-brand-soft ml-auto hidden size-4 shrink-0 items-center justify-center rounded group-hover/row:flex"
+          className="text-brand-foreground hover:bg-brand-soft ml-auto hidden size-4 shrink-0 items-center justify-center rounded group-hover/row:flex"
         >
           <ArrowUpRight className="size-3" />
         </button>

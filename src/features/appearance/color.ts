@@ -164,6 +164,19 @@ function toOklab({ r, g, b }: Rgba): [number, number, number] {
   ];
 }
 
+/** Mix two opaque colours in OKLab, matching the interpolation space used by CSS `color-mix`. */
+export function mixOklab(first: Rgba, second: Rgba, firstWeight: number): Rgba {
+  const weight = clamp01(firstWeight);
+  const [l1, a1, b1] = toOklab(first);
+  const [l2, a2, b2] = toOklab(second);
+  const [r, g, b] = oklabToLinear(
+    l1 * weight + l2 * (1 - weight),
+    a1 * weight + a2 * (1 - weight),
+    b1 * weight + b2 * (1 - weight),
+  );
+  return { r: toSrgb(clamp01(r)), g: toSrgb(clamp01(g)), b: toSrgb(clamp01(b)), a: 1 };
+}
+
 /** Perceptual distance of two opaque colours: OKLab distance × 100 (1 is about a just-noticeable step). */
 export function colorDistance(a: Rgba, b: Rgba): number {
   const [l1, a1, b1] = toOklab(a);

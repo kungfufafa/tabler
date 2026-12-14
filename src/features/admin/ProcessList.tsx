@@ -556,7 +556,7 @@ function ProcessCells({
           >
             {c === "id" && row.own && (
               <span
-                className="bg-brand-soft text-brand mr-1 inline-flex h-4 items-center rounded-sm px-1 font-sans text-[10px] leading-none font-medium"
+                className="bg-brand-soft text-brand-foreground mr-1 inline-flex h-4 items-center rounded-sm px-1 font-sans text-[10px] leading-none font-medium"
                 title={
                   row.current
                     ? "The session listing these processes"

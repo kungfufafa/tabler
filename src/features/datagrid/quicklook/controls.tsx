@@ -70,7 +70,7 @@ export function Toggle({
       className={cn(
         "text-muted-foreground hover:text-foreground",
         pressed &&
-          "bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand dark:hover:bg-brand-soft",
+          "bg-brand-soft text-brand-foreground hover:bg-brand-soft hover:text-brand-foreground dark:hover:bg-brand-soft",
       )}
     >
       {children}

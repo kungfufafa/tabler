@@ -220,7 +220,7 @@ function AssistantChat({ connection, dialect }: { connection: OpenConnection; di
             Add your {PROVIDER_LABELS[provider.provider]} API key to use the assistant.{" "}
             <button
               type="button"
-              className="text-brand hover:underline"
+              className="text-brand-foreground hover:underline"
               onClick={openAssistantSettings}
             >
               Open Settings
@@ -274,7 +274,7 @@ function AgentNotice({ config }: { config: AssistantProviderConfig }) {
           : status.message}{" "}
         <button
           type="button"
-          className="text-brand hover:underline"
+          className="text-brand-foreground hover:underline"
           onClick={openAssistantSettings}
         >
           Open Settings
@@ -413,7 +413,7 @@ function FailureBox({ error }: { error: AssistantFailure }) {
       {SETTINGS_FAILURES.has(error.kind) && (
         <button
           type="button"
-          className="text-brand self-start hover:underline"
+          className="text-brand-foreground self-start hover:underline"
           onClick={openAssistantSettings}
         >
           Open Settings

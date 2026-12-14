@@ -22,6 +22,7 @@ describe("custom connection colours (colour picker + Hex)", () => {
     expect(accentColor("red")).toMatch(/^oklch/);
     expect(accentColor("nope")).toBe(accentColor("blue"));
     expect(hexForeground("#ffff00")).toMatch(/0\.2/);
+    expect(hexForeground("#ff8000")).toMatch(/0\.2/);
     expect(hexForeground("#202060")).toMatch(/0\.99/);
     const root = document.documentElement;
     applyAccent("#12ab34");

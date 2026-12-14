@@ -639,7 +639,7 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
               className={cn(
                 "focus-visible:ring-sidebar-ring flex size-6 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset",
                 filtering
-                  ? "bg-brand-soft text-brand"
+                  ? "bg-brand-soft text-brand-foreground"
                   : "text-muted-foreground hover:bg-accent hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground",
               )}
             >
@@ -705,7 +705,7 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
           className={cn(
             "focus-visible:ring-sidebar-ring flex size-6 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset",
             allConnections
-              ? "bg-brand-soft text-brand"
+              ? "bg-brand-soft text-brand-foreground"
               : "text-muted-foreground hover:bg-accent hover:text-foreground",
           )}
         >

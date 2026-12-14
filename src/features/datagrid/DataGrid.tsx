@@ -2552,7 +2552,7 @@ export function DataGrid({
                       col.align === "right" && "flex-row-reverse",
                       reorder?.id === col.id && "opacity-50",
                       jumpFlashId === col.id &&
-                        "bg-brand-soft text-brand ring-brand/50 ring-1 ring-inset",
+                        "bg-brand-soft text-brand-foreground ring-brand/50 ring-1 ring-inset",
                     )}
                     style={{ left: vc.start, width: vc.size }}
                   >
@@ -2571,7 +2571,7 @@ export function DataGrid({
                           role="img"
                           aria-label={t(s.dir === "asc" ? "Sorted ascending" : "Sorted descending")}
                           className={cn(
-                            "text-brand flex shrink-0 items-center tabular-nums",
+                            "text-brand-foreground flex shrink-0 items-center tabular-nums",
                             col.align === "right" && "order-first",
                           )}
                         >

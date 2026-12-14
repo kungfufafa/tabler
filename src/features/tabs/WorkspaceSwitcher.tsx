@@ -276,7 +276,10 @@ function Switcher({ onClose }: { onClose: () => void }) {
                   {tabCount(e.tabCount, text)}
                 </span>
                 {current && (
-                  <Check className="text-brand size-3.5 shrink-0" aria-label={text("Current")} />
+                  <Check
+                    className="text-brand-foreground size-3.5 shrink-0"
+                    aria-label={text("Current")}
+                  />
                 )}
                 {i < 9 && shortcut !== opener && (
                   <Kbd combo={shortcut} className="bg-transparent" />

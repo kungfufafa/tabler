@@ -406,7 +406,7 @@ export function OrderedPicker({
               onClick={() => onChange(on ? value.filter((_, i) => i !== pos) : [...value, name])}
               className={cn(
                 "border-border hover:bg-accent focus-visible:ring-ring/50 inline-flex h-6 items-center gap-1 rounded-md border px-1.5 font-mono text-xs transition-colors outline-none focus-visible:ring-2",
-                on && "border-brand/60 bg-brand-soft text-brand hover:bg-brand-soft",
+                on && "border-brand/60 bg-brand-soft text-brand-foreground hover:bg-brand-soft",
               )}
             >
               {on && (

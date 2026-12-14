@@ -791,7 +791,8 @@ export function DiagramDialog({
             onClick={toggleOnlySelected}
             title="Show only the selected tables and the tables related to them"
             className={cn(
-              onlySelected && "bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand",
+              onlySelected &&
+                "bg-brand-soft text-brand-foreground hover:bg-brand-soft hover:text-brand-foreground",
             )}
           >
             <Focus />

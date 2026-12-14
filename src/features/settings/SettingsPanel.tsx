@@ -198,7 +198,7 @@ export function SettingsPanel({
               >
                 <Icon
                   aria-hidden
-                  className="text-muted-foreground group-data-[state=active]:text-brand size-3.5 shrink-0"
+                  className="text-muted-foreground group-data-[state=active]:text-brand-foreground size-3.5 shrink-0"
                 />
                 <span className="flex-1 truncate">{label}</span>
                 <Kbd combo={combo} className="hidden group-hover:inline-flex" />

@@ -131,7 +131,7 @@ export function SyncTaskHistoryDialog({
         <DialogContent className="flex h-[min(38rem,calc(100dvh-3rem))] flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(680px,calc(100%-2rem))]">
           <DialogHeader className="shrink-0 border-b px-4 py-3 pr-12">
             <DialogTitle className="flex items-center gap-2 text-sm">
-              <History aria-hidden className="text-brand size-4" />
+              <History aria-hidden className="text-brand-foreground size-4" />
               Schedule Task History
             </DialogTitle>
             <DialogDescription className="text-xs">

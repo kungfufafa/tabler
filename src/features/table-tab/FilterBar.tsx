@@ -168,7 +168,7 @@ function SqlButton({
       className={cn(
         "focus-visible:ring-ring/50 rounded px-1.5 text-xs leading-5 transition-colors outline-none focus-visible:ring-2",
         view === id
-          ? "bg-brand-soft text-brand"
+          ? "bg-brand-soft text-brand-foreground"
           : "text-muted-foreground hover:bg-accent hover:text-foreground",
       )}
     >
@@ -720,7 +720,7 @@ export function FilterBar({
                     {i > 0 && (
                       <button
                         type="button"
-                        className="text-brand hover:bg-accent focus-visible:ring-ring/50 rounded px-1 font-mono text-xs leading-5 transition-colors outline-none focus-visible:ring-2"
+                        className="text-brand-foreground hover:bg-accent focus-visible:ring-ring/50 rounded px-1 font-mono text-xs leading-5 transition-colors outline-none focus-visible:ring-2"
                         title={t("Toggle AND / OR for all conditions")}
                         onClick={() => onChange(rows, conjunction === "and" ? "or" : "and")}
                       >

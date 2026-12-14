@@ -691,7 +691,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
     >
       <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
         <DialogTitle className="flex items-center gap-2 text-sm">
-          <FileDown aria-hidden className="text-brand size-4 shrink-0" />
+          <FileDown aria-hidden className="text-brand-foreground size-4 shrink-0" />
           {resultDialog ? "Export result" : "Export"}
         </DialogTitle>
         {resultDialog ? (

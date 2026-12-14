@@ -164,7 +164,7 @@ function OptionToggle({
       onPressedChange={onPressedChange}
       aria-label={label}
       title={label}
-      className="text-muted-foreground hover:bg-accent data-[state=on]:bg-brand-soft data-[state=on]:text-brand h-5 min-w-5 rounded px-0.5 [&_svg:not([class*='size-'])]:size-3.5"
+      className="text-muted-foreground hover:bg-accent data-[state=on]:bg-brand-soft data-[state=on]:text-brand-foreground h-5 min-w-5 rounded px-0.5 [&_svg:not([class*='size-'])]:size-3.5"
     >
       {children}
     </Toggle>
@@ -403,7 +403,7 @@ export function HistorySheet({
         <SheetHeader className="gap-1 border-b px-4 py-3">
           {/* pr-8 keeps the title clear of the sheet's close X; the search field runs full width. */}
           <SheetTitle className="flex items-center gap-2 pr-8 text-sm">
-            <History aria-hidden className="text-brand size-4 shrink-0" /> Query History
+            <History aria-hidden className="text-brand-foreground size-4 shrink-0" /> Query History
           </SheetTitle>
           <SheetDescription className="text-xs">
             Double-click or <Kbd combo="Enter" className="mx-0.5 align-middle" /> inserts at the
@@ -462,7 +462,7 @@ export function HistorySheet({
                 pressed={allConnections}
                 onPressedChange={setAllConnections}
                 aria-label="All connections"
-                className="data-[state=on]:bg-brand-soft data-[state=on]:text-brand ml-auto h-6 px-2 text-xs"
+                className="data-[state=on]:bg-brand-soft data-[state=on]:text-brand-foreground ml-auto h-6 px-2 text-xs"
               >
                 All connections
               </Toggle>

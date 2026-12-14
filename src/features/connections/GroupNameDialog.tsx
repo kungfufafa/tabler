@@ -78,7 +78,7 @@ export function GroupIconPicker({
             className={cn(
               "border-border text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring/50 flex h-9 items-center justify-center rounded-md border transition-colors outline-none focus-visible:ring-2",
               checked &&
-                "border-brand bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand",
+                "border-brand bg-brand-soft text-brand-foreground hover:bg-brand-soft hover:text-brand-foreground",
             )}
           >
             <Icon className="size-4" aria-hidden />

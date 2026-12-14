@@ -156,7 +156,7 @@ function SafeModeLock() {
             disabled={!active}
             className={cn(
               TOOLBAR_BUTTON,
-              "data-[level=safe]:text-brand data-[level=safeNonSelect]:text-brand relative",
+              "data-[level=safe]:text-brand-foreground data-[level=safeNonSelect]:text-brand-foreground relative",
             )}
           >
             <Icon {...TOOLBAR_ICON} />
@@ -214,7 +214,7 @@ function SafeModeLock() {
             data-slot="read-only-note"
             className="text-muted-foreground flex items-start gap-1.5 px-1.5 py-1 text-xs"
           >
-            <Lock className="text-brand mt-px size-3 shrink-0" aria-hidden />
+            <Lock className="text-brand-foreground mt-px size-3 shrink-0" aria-hidden />
             Read-only connection: edits and DDL are disabled.
           </p>
         )}

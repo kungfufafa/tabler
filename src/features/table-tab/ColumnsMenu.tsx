@@ -102,7 +102,7 @@ export function ColumnsMenu({
                 className={cn(
                   "text-muted-foreground hover:text-foreground transition-colors @max-sm:px-1",
                   BAR_HOVER,
-                  hidden.length > 0 && "text-brand hover:text-brand",
+                  hidden.length > 0 && "text-brand-foreground hover:text-brand-foreground",
                 )}
               >
                 <Columns3 />

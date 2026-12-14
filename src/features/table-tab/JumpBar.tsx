@@ -350,7 +350,7 @@ export function JumpBar({
             title="Search options"
             className={cn(
               "size-6",
-              (options.matchCase || options.wholeWord || options.regex) && "text-brand",
+              (options.matchCase || options.wholeWord || options.regex) && "text-brand-foreground",
             )}
           >
             <Search className="size-3.5" />

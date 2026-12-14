@@ -63,7 +63,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 | Primary text                                                  | `text-foreground`                                                                                                        |
 | Secondary text, meta, labels, icons                           | `text-muted-foreground`                                                                                                  |
 | NULL, DEFAULT and absent values                               | `text-null`                                                                                                              |
-| Link or accent text, title icons                              | `text-brand` (not `text-primary`)                                                                                        |
+| Link or accent text, title icons                              | `text-brand-foreground` (not `text-primary`)                                                                             |
 | Primary button, the selected tile, the Data/Structure segment | `bg-primary text-primary-foreground`                                                                                     |
 | Captions on a selected brand tile                             | `text-primary-foreground/80`                                                                                             |
 | Error text, icon, invalid field                               | `text-error` / `border-error`; write `text-error`, never `text-destructive` (same colour, one name)                      |
@@ -79,6 +79,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
   - The exceptions are `text-primary-foreground/80` on brand tiles, `text-error/80` for the second line of an error block, and the EmptyState icon (inside the component).
   - Placeholders use the primitive's plain muted colour.
 - **Disabled.** Use `opacity-50`, the primitives' value. Do not use 40, 45, 60 or 70.
+- Connection accent text and icons use `text-brand-foreground`, a theme-adaptive blend checked at 4.5:1 on built-in surfaces and tinted selection surfaces. Filled controls and indicator marks keep the connection's raw `brand` colour.
 
 **State tokens.** Use one token for each role.
 
@@ -90,7 +91,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 | Selected row, option or active palette or combobox item                                                      | `bg-brand-soft` (`bg-sidebar-accent` is the same colour in the sidebar)     | Selection is a brand role                                                                                       |
 | Selection while the pane is not focused                                                                      | `bg-accent`, which turns `bg-brand-soft` on focus                           | macOS inactive selection; ConnectionRow and SchemaTree already do this                                          |
 | Current item in the sidebar tree or Launcher                                                                 | `bg-brand-soft` plus the 2px brand `before:` bar                            | Only these two places                                                                                           |
-| Pressed or on toggle (Filters, find options, `data-[state=on]`)                                              | `bg-brand-soft text-brand`                                                  | A pressed toggle is a selection                                                                                 |
+| Pressed or on toggle (Filters, find options, `data-[state=on]`)                                              | `bg-brand-soft text-brand-foreground`                                       | A pressed toggle is a selection                                                                                 |
 | Drop target                                                                                                  | `bg-brand-soft ring-1 ring-inset ring-brand/50`                             | One recipe instead of three                                                                                     |
 | Brand hover                                                                                                  | Only for the FK jump arrow in a cell and the column resize handle           | Everywhere else hover is neutral                                                                                |
 
@@ -109,7 +110,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 | Part                          | Write                                                                                                                                                                                                           | Why                                                                                                                                |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | Title                         | `<DialogTitle className="text-sm">` (13px, medium)                                                                                                                                                              | Majority (46 of 83); dense                                                                                                         |
-| Title with icon               | `<DialogTitle className="flex items-center gap-2 text-sm">` with `<Icon aria-hidden className="size-4 shrink-0 text-brand" />`                                                                                  |                                                                                                                                    |
+| Title with icon               | `<DialogTitle className="flex items-center gap-2 text-sm">` with `<Icon aria-hidden className="size-4 shrink-0 text-brand-foreground" />`                                                                       |                                                                                                                                    |
 | Description                   | `<DialogDescription className="text-xs">`; do not restate `text-muted-foreground`                                                                                                                               | Majority (50 of 83)                                                                                                                |
 | Header, padded dialog         | `<DialogHeader>` with no class (gap 8px)                                                                                                                                                                        | Default                                                                                                                            |
 | Header bar, full-bleed dialog | `<DialogHeader className="gap-1 border-b px-4 py-3 pr-12">`                                                                                                                                                     | Majority bar; `pr-12` keeps the title clear of the close X                                                                         |
@@ -122,7 +123,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 
 **Title icons.**
 
-- Tool windows (Export, Import, Backup, Restore, History) and credential prompts use `text-brand`.
+- Tool windows (Export, Import, Backup, Restore, History) and credential prompts use `text-brand-foreground`.
 - Risk prompts (host key, deep-link filter, plugin permission) use `text-warning`.
 - A changed host key uses `text-error` on the icon only; the title text stays foreground.
 - A finished-run popup uses `text-success`.
@@ -277,7 +278,7 @@ These are the parity tiers (`tableplus-parity.md`).
 **Chips and badges.**
 
 - Neutral: `inline-flex h-4 items-center rounded-sm border border-border px-1 text-[10px] font-medium leading-none text-muted-foreground`.
-- State: `bg-brand-soft text-brand` with no border.
+- State: `bg-brand-soft text-brand-foreground` with no border.
 - Warning: `border-warning/50 text-warning`.
 - The text is the data or a sentence-case word, never CSS-uppercased.
 - This replaces 13 variants.

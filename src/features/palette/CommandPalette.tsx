@@ -661,7 +661,9 @@ function PaletteItemRow({
         {item.meta && (
           <span className="text-muted-foreground font-mono text-xs tabular-nums">{item.meta}</span>
         )}
-        {item.current && <Check className="text-brand size-3.5 shrink-0" aria-label="Current" />}
+        {item.current && (
+          <Check className="text-brand-foreground size-3.5 shrink-0" aria-label="Current" />
+        )}
         {item.combo && <Kbd combo={item.combo} />}
         {showKind && item.kind && (
           <span className="text-muted-foreground text-xs">{item.kind}</span>
@@ -699,9 +701,8 @@ function ItemIcon({ icon }: { icon: PaletteIcon }) {
 }
 
 /**
- * Matched characters: semibold, tinted towards the accent. Raw `text-brand` is too faint for 13px
- * text on the popover / selected row in dark mode and with light accents (down to ~2.3:1); half
- * brand, half foreground keeps every accent above 5:1 in both themes.
+ * Matched characters: semibold and tinted towards the accent. Search hits use a stronger accent
+ * mix than the general foreground-safe brand text to remain distinct in dense results.
  */
 const MATCH_CLASS =
   "bg-transparent font-semibold text-[color-mix(in_oklab,var(--brand)_50%,var(--foreground))]";

@@ -29,7 +29,7 @@ import {
 } from "./store";
 
 const CATEGORY: Record<ConsoleCategory, { label: string; className: string }> = {
-  data: { label: "Data", className: "bg-brand-soft text-brand" },
+  data: { label: "Data", className: "bg-brand-soft text-brand-foreground" },
   structure: { label: "Structure", className: "bg-warning/10 text-warning" },
   query: { label: "Query", className: "bg-success/10 text-success" },
 };

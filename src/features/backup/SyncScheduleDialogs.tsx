@@ -317,7 +317,7 @@ export function SyncScheduleForm({
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-sm">
-            <CalendarClock aria-hidden className="text-brand size-4" />
+            <CalendarClock aria-hidden className="text-brand-foreground size-4" />
             {initialSchedule ? "Review Sync Schedule" : "Schedule Sync Database"}
           </DialogTitle>
           <DialogDescription className="text-xs">
@@ -677,7 +677,7 @@ export function SyncSchedulesDialog({
         >
           <DialogHeader className="shrink-0 border-b px-4 py-3 pr-12">
             <DialogTitle className="flex items-center gap-2 text-sm">
-              <CalendarClock aria-hidden className="text-brand size-4" />
+              <CalendarClock aria-hidden className="text-brand-foreground size-4" />
               Schedules
             </DialogTitle>
             <DialogDescription className="text-xs">
