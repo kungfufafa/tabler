@@ -4,6 +4,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { HISTORY_SEARCH_OPTIONS_KEY } from "@/features/sidebar/historyEntry";
 import { ipc } from "@/lib/ipc";
 import { resetMockQueryState } from "@/lib/ipc/mock/query";
+import { DEFAULT_PREFS, resetPrefsForTests, setPref } from "@/stores/prefs";
 import { HISTORY_UNDO_MS, HistorySheet } from "./HistorySheet";
 import { HISTORY_KEY } from "./historyGroups";
 
@@ -31,7 +32,10 @@ beforeEach(() => {
   localStorage.removeItem(HISTORY_SEARCH_OPTIONS_KEY);
   resetMockQueryState();
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetPrefsForTests();
+});
 
 function setup() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -65,6 +69,19 @@ const ids = async () => (await ipc.history.list({ search: null, limit: 200 })).m
 const wait = (ms: number) => act(() => new Promise<void>((r) => setTimeout(r, ms)));
 
 describe("HistorySheet", () => {
+  it("updates the history confirmation and search labels when the UI language changes", async () => {
+    resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "en-US" });
+    setup();
+    await screen.findByText(NEWEST, { selector: "pre" });
+    fireEvent.click(screen.getByRole("button", { name: "Clear All…" }));
+    const confirm = await screen.findByRole("alertdialog");
+    act(() => setPref("uiLanguage", "id"));
+    expect(within(confirm).getByRole("button", { name: "Hapus Riwayat" })).toBeInTheDocument();
+    expect(within(confirm).getByText(/Semua pernyataan tercatat/)).toBeInTheDocument();
+    fireEvent.click(within(confirm).getByRole("button", { name: "Batal" }));
+    expect(await screen.findByRole("combobox", { name: "Cari riwayat" })).toBeInTheDocument();
+    expect(await screen.findByText(NEWEST, { selector: "pre" })).toBeInTheDocument();
+  });
   it("keeps the selected statement when the history refresh adds a newer entry", async () => {
     const base = await ipc.history.list({ search: null, limit: 200 });
     const newest = { ...base[0]!, id: 100, sql: "select 'new history entry'" };
@@ -126,6 +143,10 @@ describe("HistorySheet", () => {
     await act(() => qc.invalidateQueries({ queryKey: HISTORY_KEY }));
 
     expect(await screen.findByText("Could not load the history")).toBeVisible();
+    expect(screen.queryByRole("listbox", { name: "History" })).not.toBeInTheDocument();
+    expect(input()).not.toHaveAttribute("aria-controls");
+    expect(input()).toHaveAttribute("aria-expanded", "false");
+    expect(input()).not.toHaveAttribute("aria-activedescendant");
     expect(screen.queryByRole("option")).toBeNull();
     fireEvent.keyDown(input(), { key: "Enter", ctrlKey: true });
     fireEvent.keyDown(input(), { key: "Enter" });
@@ -254,6 +275,9 @@ describe("HistorySheet", () => {
 
     expect(input()).toHaveValue("posts");
     expect(await screen.findByText("No matches")).toBeVisible();
+    expect(screen.queryByRole("listbox", { name: "History" })).not.toBeInTheDocument();
+    expect(input()).not.toHaveAttribute("aria-controls");
+    expect(input()).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText(UPDATE, { selector: "pre" })).not.toBeInTheDocument();
     fireEvent.keyDown(input(), { key: "Enter", ctrlKey: true });
     expect(onRun).not.toHaveBeenCalled();
@@ -337,6 +361,37 @@ describe("HistorySheet", () => {
     expect(onRun).toHaveBeenCalledExactlyOnceWith(USERS);
   });
 
+  it("announces a literal search while no cached history entries match", async () => {
+    const { input, option } = setup();
+    await option(NEWEST);
+    const search = input();
+
+    fireEvent.change(search, { target: { value: "no matching statement" } });
+    expect(screen.getByRole("status")).toHaveTextContent("Searching history");
+    expect(screen.queryByRole("listbox", { name: "History" })).not.toBeInTheDocument();
+    expect(search).not.toHaveAttribute("aria-controls");
+    expect(search).toHaveAttribute("aria-expanded", "false");
+
+    expect(await screen.findByText("No matches")).toBeVisible();
+    expect(search).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("announces a slow initial history read without exposing an empty listbox", async () => {
+    const base = await ipc.history.list({ search: null, limit: 200 });
+    let finish!: (entries: typeof base) => void;
+    const pending = new Promise<typeof base>((resolve) => (finish = resolve));
+    const list = vi.spyOn(ipc.history, "list").mockReturnValueOnce(pending);
+    const { input, option } = setup();
+
+    expect(list).toHaveBeenCalledOnce();
+    expect(screen.getByRole("status")).toHaveTextContent("Loading history");
+    expect(screen.queryByRole("listbox", { name: "History" })).not.toBeInTheDocument();
+    expect(input()).not.toHaveAttribute("aria-controls");
+
+    await act(async () => finish(base));
+    expect(await option(NEWEST)).toBeInTheDocument();
+  });
+
   it("waits for the current server-filtered regex before inserting or running a history entry", async () => {
     const base = await ipc.history.list({ limit: 200 });
     const recent = base.find(({ sql }) => sql === UPDATE)!;
@@ -365,6 +420,9 @@ describe("HistorySheet", () => {
       expect(onRun).not.toHaveBeenCalled();
       expect(onOpenChange).not.toHaveBeenCalled();
       expect(screen.getByRole("status")).toHaveTextContent("Searching history");
+      expect(screen.queryByRole("listbox", { name: "History" })).not.toBeInTheDocument();
+      expect(search).not.toHaveAttribute("aria-controls");
+      expect(search).toHaveAttribute("aria-expanded", "false");
 
       await waitFor(() =>
         expect(list).toHaveBeenLastCalledWith(
@@ -624,6 +682,8 @@ describe("HistorySheet", () => {
     fireEvent.change(input(), { target: { value: "(" } });
     expect(await screen.findByText("Invalid regular expression")).toBeInTheDocument();
     expect(input()).toHaveAttribute("aria-invalid", "true");
+    expect(screen.queryByRole("listbox", { name: "History" })).not.toBeInTheDocument();
+    expect(input()).not.toHaveAttribute("aria-controls");
     expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ search: "(", regex: true }));
 
     // Remembered (shared with the pane through localStorage) and re-read when the sheet opens.
@@ -762,6 +822,10 @@ describe("HistorySheet", () => {
     it("lists another connection's entries only under All connections, and never runs them", async () => {
       const { onRun, onInsert } = scoped(other);
       expect(await screen.findByText("No history yet")).toBeInTheDocument();
+      expect(screen.queryByRole("listbox", { name: "History" })).not.toBeInTheDocument();
+      expect(screen.getByRole("combobox", { name: "Search history" })).not.toHaveAttribute(
+        "aria-controls",
+      );
       fireEvent.click(screen.getByRole("button", { name: "All connections" }));
       const entry = (await screen.findByText(UPDATE, { selector: "pre" })).closest<HTMLElement>(
         "[role=option]",

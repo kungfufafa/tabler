@@ -213,8 +213,8 @@ describe("sorting and empty groups", () => {
     expect(order("tag")).toEqual([
       "Local Postgres",
       "Tabler Sample",
-      "Shop MySQL",
       "Staging via SSH",
+      "Shop MySQL",
       "Production (read-only)",
       "Rotated host",
     ]);

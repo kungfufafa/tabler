@@ -36,6 +36,7 @@ import { RESTORE_BUSY_REASON } from "@/features/commit/store";
 import { parseFieldText } from "@/features/inspector/fields";
 import { actions, type ActionId } from "@/features/palette/actions";
 import { isCancelled, toIpcError, type Value } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { FormError } from "@/components/FormError";
 import { KbdHint } from "@/components/KbdHint";
 import { QuietStatus } from "@/components/QuietLoading";
@@ -43,7 +44,14 @@ import { formatCombo } from "@/lib/keys/combo";
 import { KEYMAP } from "@/lib/keys/keymap";
 import { capturePickerFocus } from "@/lib/pickerFocus";
 import { cn } from "@/lib/utils";
-import { cellDisplay, decodeBytesText, editText, formatBytes } from "@/lib/values";
+import {
+  cellDisplay,
+  decodeBytesText,
+  editText,
+  formatBytes,
+  isMissingValue,
+  MISSING_PLACEHOLDER,
+} from "@/lib/values";
 import { bytesHex } from "../cellText";
 import { jsonError, reformatJson } from "../editors/json";
 import { MapView } from "../geometry/GeometryView";
@@ -169,6 +177,7 @@ function TreeNode({ name, node, depth }: { name: string | null; node: JsonNode; 
 }
 
 function JsonTree({ text, sort }: { text: string; sort: boolean }) {
+  const t = useUiText();
   const tree = useMemo(() => {
     try {
       // Sorted for display only: the text itself (and the staged value) stays as it is.
@@ -181,7 +190,7 @@ function JsonTree({ text, sort }: { text: string; sort: boolean }) {
   return (
     <div
       role="tree"
-      aria-label="JSON tree"
+      aria-label={t("JSON tree")}
       className="border-border bg-surface selectable min-h-0 flex-1 overflow-auto rounded-md border p-2 font-mono text-[12px]"
     >
       <TreeNode name={null} node={tree.node} depth={0} />
@@ -273,6 +282,7 @@ function ReferencedBody({
   value: Value;
   onOpen?: () => void;
 }) {
+  const t = useUiText();
   const lacksFields = useLacksFields();
   const [attempt, setAttempt] = useState(0);
   const [loaded, setLoaded] = useState<{
@@ -352,7 +362,7 @@ function ReferencedBody({
       {data && first && (
         <div
           role="list"
-          aria-label="Referenced row"
+          aria-label={t("Referenced row")}
           className="border-border bg-surface min-h-0 flex-1 divide-y overflow-auto rounded-md border"
         >
           {data.columns.map((c, i) => {
@@ -447,6 +457,7 @@ function FloatingPanel({
   onFocusChange: (focused: boolean) => void;
   children: ReactNode;
 }) {
+  const t = useUiText();
   const [box, setBox] = useState(
     () => (floatPanel.box = fitFloatBox(floatPanel.box ?? initialFloatBox())),
   );
@@ -544,7 +555,7 @@ function FloatingPanel({
         onPointerCancel={endDrag}
       >
         <div className="min-w-0 flex-1 truncate">{title}</div>
-        <Button variant="ghost" size="icon-xs" aria-label="Close Quick Look" onClick={onClose}>
+        <Button variant="ghost" size="icon-xs" aria-label={t("Close Quick Look")} onClick={onClose}>
           <X />
         </Button>
       </div>
@@ -582,6 +593,7 @@ export function QuickLook({
   replacementRequestId,
   onReplacementReady,
 }: QuickLookProps) {
+  const t = useUiText();
   const lacksFields = useLacksFields();
   const restore = useRestoreEditGuard();
   const isRestoreHeld = restore.isHeld;
@@ -600,13 +612,14 @@ export function QuickLook({
    */
   const textOf = useCallback(
     (v: Value, prettyOn: boolean, sortOn: boolean): string => {
+      if (isMissingValue(v, lacksFields)) return "";
       if (v.t === "bytes") return v.v.truncated ? "" : bytesHex(v.v.base64, true);
       let t = editText(v);
       if (!json || jsonError(t) !== null) return t;
       if (sortOn) t = sortJsonKeys(t);
       return prettyOn ? reformatJson(t, 2) : t;
     },
-    [json],
+    [json, lacksFields],
   );
   const stored = shown.t === "bytes" ? textOf(shown, false, false) : editText(shown);
   const storedValid = json && jsonError(stored) === null;
@@ -692,7 +705,7 @@ export function QuickLook({
         .closest('[data-scope="grid-edit"]')
         ?.querySelector<HTMLElement>('[role="textbox"][contenteditable="true"]')
         ?.focus({ preventScroll: true });
-    const result = parseFieldText(column, text, shown);
+    const result = parseFieldText(column, text, shown, lacksFields);
     if (!result.ok) return setError(result.error);
     pendingEditorOperation.current = true;
     setSaving(true);
@@ -740,7 +753,7 @@ export function QuickLook({
         setError("This value cannot be edited.");
         return finish(false);
       }
-      const result = parseFieldText(column, text, shown);
+      const result = parseFieldText(column, text, shown, lacksFields);
       if (!result.ok) {
         setError(result.error);
         return finish(false);
@@ -784,6 +797,7 @@ export function QuickLook({
     pretty,
     sorted,
     textOf,
+    lacksFields,
     isRestoreHeld,
     isRestoreRefreshBlocked,
     restoreRefresh,
@@ -799,7 +813,7 @@ export function QuickLook({
     };
     let next = shown;
     if (dirty) {
-      const result = parseFieldText(column, text, shown);
+      const result = parseFieldText(column, text, shown, lacksFields);
       if (!result.ok) return setError(result.error);
       next = result.value;
     }
@@ -977,7 +991,7 @@ export function QuickLook({
       <span className="truncate font-mono">{column.name}</span>
       <span className="text-muted-foreground shrink-0 font-mono text-xs font-normal">
         {column.dataType}
-        {rowNumber !== undefined && ` · row ${rowNumber}`}
+        {rowNumber !== undefined && ` · ${t("row {row}", { row: String(rowNumber) })}`}
       </span>
     </span>
   );
@@ -1079,7 +1093,7 @@ export function QuickLook({
       )}
       {showsText && !bytes && (
         <Toggle pressed={wrap} onChange={setWrap} title="Wrap long lines">
-          Wrap
+          {t("Wrap")}
         </Toggle>
       )}
       {view === "value" && !bytes && (
@@ -1089,7 +1103,7 @@ export function QuickLook({
           onChange={toggleRaw}
           title="Show the stored value as it is: no formatting, colors, tree or map"
         >
-          Show raw
+          {t("Show raw")}
         </Toggle>
       )}
       {!detached && onDetach && (
@@ -1100,7 +1114,7 @@ export function QuickLook({
           onClick={onDetach}
           className="text-muted-foreground hover:text-foreground"
         >
-          <PictureInPicture2 /> Detach
+          <PictureInPicture2 /> {t("Detach")}
         </Button>
       )}
       {!detached && !windowMode && onOpenWindow && (
@@ -1112,7 +1126,7 @@ export function QuickLook({
           disabled={openingWindow || saving || (dirty && !editable) || (editable && editBlocked)}
           className="text-muted-foreground hover:text-foreground"
         >
-          <ExternalLink /> Open in Window
+          <ExternalLink /> {t("Open in Window")}
         </Button>
       )}
     </div>
@@ -1133,7 +1147,7 @@ export function QuickLook({
           readOnly={editBlocked}
           allowChange={() => !isEditBlocked()}
           wrap
-          label={`Hex bytes of ${column.name}`}
+          label={t("Hex bytes of {name}", { name: column.name })}
           autoFocus={!detached}
           className="min-h-16 font-mono"
         />
@@ -1151,12 +1165,13 @@ export function QuickLook({
     ) : (
       <CodeView
         text={text}
+        placeholder={isMissingValue(shown, lacksFields) ? MISSING_PLACEHOLDER : undefined}
         onChange={changeText}
         readOnly={!editable || editBlocked}
         allowChange={() => !isEditBlocked()}
         wrap={wrap}
         language={language}
-        label={`Value of ${column.name}`}
+        label={t("Value of {name}", { name: column.name })}
         autoFocus={!detached}
       />
     );
@@ -1172,30 +1187,33 @@ export function QuickLook({
   const status = (
     <p
       role={statusError ? "alert" : restoreMessage ? "status" : undefined}
-      title={statusText}
+      title={statusText ? t(statusText) : undefined}
       className={cn(
         "min-w-0 text-xs",
         restoreRefresh === "unavailable" ? "whitespace-normal" : "truncate",
         statusError ? "text-error" : "text-muted-foreground",
       )}
     >
-      {statusText ??
-        (isNull && view === "value" && !(bytes && !editable)
+      {statusText
+        ? t(statusText)
+        : isNull && view === "value" && !(bytes && !editable)
           ? "NULL"
           : dirty
             ? saving
-              ? "Saving…"
-              : "Edited — not staged yet"
-            : editable
-              ? ""
-              : "Read-only")}
+              ? t("Saving…")
+              : t("Edited — not staged yet")
+            : isMissingValue(shown, lacksFields)
+              ? t("Missing field")
+              : editable
+                ? ""
+                : t("Read-only")}
     </p>
   );
   const buttons = (
     <div className="flex shrink-0 gap-1.5">
       {!detached && !windowMode && (
         <Button variant="outline" size="sm" onClick={close}>
-          {editable ? "Cancel" : "Close"}
+          {t(editable ? "Cancel" : "Close")}
         </Button>
       )}
       {(detached || windowMode) && dirty && (
@@ -1203,17 +1221,17 @@ export function QuickLook({
           variant="outline"
           size="sm"
           disabled={saving}
-          title={
+          title={t(
             windowMode
               ? "Drop the edit and restore the value from when Quick Look opened"
-              : "Drop the edit; the panel follows the focused cell again"
-          }
+              : "Drop the edit; the panel follows the focused cell again",
+          )}
           onClick={() => {
             setText(base);
             setError(null);
           }}
         >
-          Discard
+          {t("Discard")}
         </Button>
       )}
       {editable && (
@@ -1222,7 +1240,7 @@ export function QuickLook({
           onClick={(event) => void save(event.currentTarget)}
           disabled={!dirty || saving || openingWindow || editBlocked}
         >
-          Save
+          {t("Save")}
           <KbdHint combo="Mod+Enter" />
         </Button>
       )}
@@ -1235,7 +1253,7 @@ export function QuickLook({
       <section
         data-scope="grid-edit"
         data-shortcut-scope="editor"
-        aria-label={`Quick Look: ${column.name}`}
+        aria-label={t("Quick Look: {name}", { name: column.name })}
         className="flex h-full min-h-0 flex-col gap-3 p-3"
         onKeyDownCapture={guardEscape}
         onKeyDown={onKeyDown}
@@ -1256,7 +1274,7 @@ export function QuickLook({
   if (detached)
     return (
       <FloatingPanel
-        label={`Quick Look: ${column.name}`}
+        label={t("Quick Look: {name}", { name: column.name })}
         title={titleText}
         onClose={close}
         onKeyDown={onKeyDown}
@@ -1278,7 +1296,7 @@ export function QuickLook({
         data-scope="grid-edit"
         // Its editor keeps the SQL editor's keyboard scope: the shield above takes those keys.
         data-shortcut-scope="editor"
-        aria-label={`Quick Look: ${column.name}`}
+        aria-label={t("Quick Look: {name}", { name: column.name })}
         className="flex h-[min(40rem,calc(100dvh-4rem))] flex-col sm:max-w-[min(56rem,calc(100%-2rem))]"
         onEscapeKeyDown={(e) => {
           if (e.repeat || e.isComposing) {
@@ -1300,8 +1318,9 @@ export function QuickLook({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-sm">{titleText}</DialogTitle>
           <DialogDescription className="sr-only">
-            The cell value in a larger editor. Save with {formatCombo("Mod+Enter")}, close with
-            Escape.
+            {t("The cell value in a larger editor. Save with {combo}, close with Escape.", {
+              combo: formatCombo("Mod+Enter"),
+            })}
           </DialogDescription>
         </DialogHeader>
         {toolbar}

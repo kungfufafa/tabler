@@ -781,20 +781,17 @@ describe("Toolbar", () => {
   });
 
   it.each([false, true])(
-    "on Windows: reopens the cached update after Later without checking again (downloaded: %s)",
+    "on Windows: shows the green update action only for a known release (downloaded: %s)",
     (downloaded) => {
       titleBar.overlay = false;
       titleBar.own = true;
       const check = spyAction("app.check-updates");
+      const download = vi.spyOn(ipc.updater, "download").mockReturnValue(new Promise(() => {}));
+      const install = vi.spyOn(ipc.updater, "install");
       useConnectionsStore.getState().add(info("a"));
       wrap(<Toolbar launcher={false} />);
-      const button = screen.getByRole("button", { name: "Check for updates" });
-      expect(button).toHaveClass("text-muted-foreground");
-      expect(button).not.toHaveClass("text-warning");
-      // It gives way in a narrow window.
-      expect(button.closest("[data-slot=toolbar-info]")).toHaveClass("@max-3xl/toolbar:hidden");
-      fireEvent.click(button);
-      expect(check).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("button", { name: /update/i })).toBeNull();
+      expect(screen.getByRole("button", { name: "Refresh" })).toBeVisible();
       const update = {
         state: "available" as const,
         version: "9.9.9",
@@ -805,17 +802,44 @@ describe("Toolbar", () => {
         downloaded,
       };
       act(() => useUpdaterStore.setState({ availableUpdate: update, phase: { kind: "closed" } }));
-      const availableButton = screen.getByRole("button", { name: "Update available" });
-      expect(availableButton).toHaveClass("text-warning");
-      fireEvent.click(availableButton);
-      expect(useUpdaterStore.getState().phase).toEqual({
-        kind: downloaded ? "ready" : "available",
-        update,
+      const availableButton = screen.getByRole("button", {
+        name: downloaded ? "Install update 9.9.9" : "Download update 9.9.9",
       });
-      expect(check).toHaveBeenCalledTimes(1);
+      expect(availableButton).toHaveClass("bg-success", "text-success-foreground");
+      fireEvent.click(availableButton);
+      expect(useUpdaterStore.getState().phase.kind).toBe(downloaded ? "ready" : "downloading");
+      expect(download).toHaveBeenCalledTimes(downloaded ? 0 : 1);
+      expect(install).not.toHaveBeenCalled();
+      expect(check).not.toHaveBeenCalled();
       act(() => resetUpdaterStore());
     },
   );
+
+  it("keeps the update action available when the status pill is removed", () => {
+    titleBar.overlay = false;
+    titleBar.own = true;
+    setPref("toolbarItems", ["sidebar", "refresh"]);
+    useConnectionsStore.getState().add(info("a"));
+    wrap(<Toolbar launcher={false} />);
+    expect(screen.queryByRole("button", { name: /update/i })).toBeNull();
+    act(() =>
+      useUpdaterStore.setState({
+        availableUpdate: {
+          state: "available",
+          version: "9.9.9",
+          offerId: "qa-update-offer",
+          currentVersion: "0.1.0",
+          notes: null,
+          date: null,
+          downloaded: false,
+        },
+      }),
+    );
+    expect(screen.getByRole("button", { name: "Download update 9.9.9" })).toBeVisible();
+    act(() => resetUpdaterStore());
+    expect(screen.queryByRole("button", { name: /update/i })).toBeNull();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeVisible();
+  });
 
   it("explains a greyed-out button in its tooltip", async () => {
     useConnectionsStore.getState().add(info("a", { driver: "sqlite" }));

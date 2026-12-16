@@ -79,6 +79,7 @@ export function GeneralSection() {
   const confirmCommit = usePrefs((p) => p.confirmCommit);
   const t = useUiText();
   const commitCombo = shortcutFor("grid.commit") ?? "Mod+S";
+  const themeName = themeLabel(themePref, customs);
   return (
     <SectionShell title="General">
       <SettingGroup title="Appearance">
@@ -86,21 +87,21 @@ export function GeneralSection() {
             stored preference is the same one, so what was picked here before still applies. */}
         <SettingRow
           label="Theme"
-          description={
-            <>
-              In use: {themeLabel(themePref, customs)}. Auto, Light, Dark, Solarized and your own
-              themes are chosen in Appearance.
-            </>
-          }
+          description={t(
+            "In use: {theme}. Auto, Light, Dark, Solarized and your own themes are chosen in Appearance.",
+            { theme: themePref.startsWith("custom:") ? themeName : t(themeName) },
+          )}
         >
           <Button variant="outline" size="xs" onClick={() => openSettings("appearance")}>
-            More Themes in Appearance
+            {t("More Themes in Appearance")}
           </Button>
         </SettingRow>
         <SettingRow
           id="pref-ui-font-size"
           label="Text size"
-          description={`Interface text, ${Object.values(UI_FONT_SIZES).join(" / ")} px.`}
+          description={t("Interface text, {sizes} px.", {
+            sizes: Object.values(UI_FONT_SIZES).join(" / "),
+          })}
         >
           <Segmented
             id="pref-ui-font-size"

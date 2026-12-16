@@ -230,6 +230,7 @@ function ModeSwitch({
   modes: ModeTab[];
   onChange: (mode: SidebarView) => boolean;
 }) {
+  const t = useUiText();
   const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     e.preventDefault();
@@ -243,7 +244,7 @@ function ModeSwitch({
   return (
     <div
       role="radiogroup"
-      aria-label="Sidebar view"
+      aria-label={t("Sidebar view")}
       className="flex min-w-0 items-center gap-[7px]"
     >
       {modes.map((m) => {
@@ -265,7 +266,7 @@ function ModeSwitch({
                 : "text-muted-foreground hover:bg-pill/50 hover:text-foreground",
             )}
           >
-            {m.label}
+            {t(m.label)}
           </button>
         );
       })}

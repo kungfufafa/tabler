@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { useUiText } from "@/lib/i18n/messages";
 import { openCreateDatabase, openCreateSchema } from "@/features/admin/store";
 import { useThemes } from "@/features/appearance/themesStore";
 import { connectionSummary } from "@/features/connections/schema";
@@ -100,6 +101,7 @@ export function usePaletteItems(
   commands: PaletteCommands,
   mode: PaletteMode = "all",
 ): PaletteData {
+  const t = useUiText();
   const active = useActiveConnection();
   const connectionId = active?.info.connectionId ?? null;
   const exportAvailable = useExportAvailable(connectionId);
@@ -428,7 +430,11 @@ export function usePaletteItems(
     };
     const hasAction = (id: ActionId) => available.has(id) && actionApplies(id, ctx);
     return [
-      ...keymapActionItems(KEYMAP, hasAction, commands.runAction),
+      ...keymapActionItems(KEYMAP, hasAction, commands.runAction).map((item) => ({
+        ...item,
+        label: t(item.label),
+        keywords: [item.label, ...(item.keywords ?? [])],
+      })),
       ...paletteCommandItems({
         themePref,
         customThemes,
@@ -455,6 +461,7 @@ export function usePaletteItems(
     activeName,
     schema,
     commands,
+    t,
   ]);
 
   const tablesLoading =

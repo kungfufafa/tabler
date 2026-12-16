@@ -25,6 +25,7 @@ import { ipc, tableKey, type ConnectionInfo, type CsvImportReport } from "@/lib/
 import * as ipcEvents from "@/lib/ipc/events";
 import { mockHandler, registerMock } from "@/lib/ipc/mock/transport";
 import { useConnectionsStore } from "@/stores/connections";
+import { getPrefs, resetPrefsForTests } from "@/stores/prefs";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore } from "@/stores/tabs";
 import { CsvImportWizard } from "./CsvImportWizard";
@@ -41,7 +42,11 @@ const toast = vi.hoisted(() => ({
 vi.mock("sonner", () => ({ toast }));
 vi.mock("@tauri-apps/api/window", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tauri-apps/api/window")>()),
-  getCurrentWindow: () => ({ onCloseRequested: async () => () => undefined }),
+  getCurrentWindow: () => ({
+    onCloseRequested: async () => () => undefined,
+    setTitle: async () => undefined,
+    destroy: async () => undefined,
+  }),
 }));
 const guard = vi.hoisted(() => vi.fn(async () => true));
 vi.mock("@/features/safety/guard", () => ({ guardExecution: guard }));
@@ -202,7 +207,10 @@ it.each([
   await user.click(start);
 
   if (report.cancelled) {
-    await waitFor(() => expect(closedWithInvalidatedCache).toHaveBeenCalledExactlyOnceWith(true));
+    expect(await dialog.findByRole("status")).toHaveTextContent(/Import canceled.*1 row/);
+    expect(closedWithInvalidatedCache).not.toHaveBeenCalled();
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(closedWithInvalidatedCache).toHaveBeenCalledExactlyOnceWith(true);
   } else {
     expect(await dialog.findByText(/Could not insert a row/)).toBeInTheDocument();
     expect(closedWithInvalidatedCache).not.toHaveBeenCalled();
@@ -267,6 +275,9 @@ it("ignores a delayed cancellation error while refreshing a finished native impo
   expect(toast.error).not.toHaveBeenCalled();
   expect(close).not.toHaveBeenCalled();
   await act(async () => finishRefresh());
+  expect(await screen.findByRole("status")).toHaveTextContent(/Import canceled.*1 row/);
+  expect(close).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(close).toHaveBeenCalledOnce();
 });
 
@@ -1466,6 +1477,75 @@ describe("reopening an import file", () => {
 });
 
 describe("SQL dump import", () => {
+  it("updates the inline SQL import labels and accessible controls when the language changes", async () => {
+    await setup();
+    const prefs = getPrefs();
+    try {
+      act(() => resetPrefsForTests({ ...prefs, uiLanguage: "id" }));
+      act(() =>
+        openImport({ connectionId: info.connectionId, kind: "sql", table: null }, "/tmp/dump.sql"),
+      );
+      expect(await screen.findByRole("heading", { name: "Impor dump SQL" })).toBeInTheDocument();
+      expect(await screen.findByRole("region", { name: "Pratinjau SQL" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Impor/ })).toBeEnabled();
+      expect(screen.getByText("Abaikan kesalahan dan lanjutkan")).toBeInTheDocument();
+      act(() => resetPrefsForTests({ ...prefs, uiLanguage: "en-US" }));
+      expect(screen.getByRole("heading", { name: "Import SQL Dump" })).toBeInTheDocument();
+      expect(screen.getByRole("region", { name: "SQL preview" })).toBeInTheDocument();
+    } finally {
+      act(() => resetPrefsForTests(prefs));
+    }
+  });
+
+  it("uses the selected language in the native SQL import and its report", async () => {
+    await setup();
+    const prefs = getPrefs();
+    vi.spyOn(nativePrompt, "supportsNativePromptWindows").mockReturnValue(true);
+    let spec!: nativePrompt.NativePromptSpec;
+    let finish!: (result: nativePrompt.NativePromptResult | null) => void;
+    vi.spyOn(nativePrompt, "openNativePrompt").mockImplementation(
+      (initial, signal, handlers) =>
+        new Promise((resolve) => {
+          spec = initial;
+          finish = resolve;
+          handlers?.onSession?.({ update: (next) => (spec = next) });
+          signal?.addEventListener("abort", () => resolve(null), { once: true });
+        }),
+    );
+    vi.spyOn(ipc.imports, "sql").mockResolvedValueOnce({
+      ...importedSql,
+      executed: 2,
+      cancelled: true,
+      rolledBack: 1,
+      notes: ["One statement was rolled back."],
+    });
+    try {
+      act(() => resetPrefsForTests({ ...prefs, uiLanguage: "id" }));
+      act(() =>
+        openImport({ connectionId: info.connectionId, kind: "sql", table: null }, "/tmp/dump.sql"),
+      );
+      await waitFor(() =>
+        expect(spec?.buttons.find((button) => button.id.startsWith("import:"))?.disabled).toBe(
+          false,
+        ),
+      );
+      expect(spec.title).toBe("Impor dump SQL");
+      expect(spec.fields).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ label: "Abaikan kesalahan dan lanjutkan" }),
+        ]),
+      );
+      const buttonId = spec.buttons.find((button) => button.id.startsWith("import:"))!.id;
+      await act(async () => finish({ buttonId, values: {} }));
+      await waitFor(() => expect(spec.title).toBe("Laporan impor SQL"));
+      expect(spec.message).toContain("2 pernyataan dijalankan");
+      expect(spec.message).toContain("Impor dibatalkan.");
+      expect(spec.buttons[0]?.label).toBe("Selesai");
+    } finally {
+      act(() => resetPrefsForTests(prefs));
+    }
+  });
+
   const importedSql = {
     executed: 1,
     failed: 0,

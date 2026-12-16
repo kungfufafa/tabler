@@ -25,7 +25,9 @@ import {
   placeholder as placeholderExtension,
 } from "@codemirror/view";
 import { useEffect, useRef } from "react";
+import { editorPhrases, editorPhrasesConf, localizeEditor } from "@/features/editor/cmPhrases";
 import { editorTheme } from "@/features/editor/cmTheme";
+import { useUiLocale } from "@/lib/i18n/messages";
 import type { Scope } from "@/lib/keys/keymap";
 import { windowsChrome } from "@/lib/platform";
 import { cn } from "@/lib/utils";
@@ -138,6 +140,10 @@ export function CodeView({
 }) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
+  const locale = useUiLocale();
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+  const appliedLocale = useRef(locale);
   const wrapping = useRef(new Compartment());
   const editable = useRef(new Compartment());
   const lang = useRef(new Compartment());
@@ -164,6 +170,7 @@ export function CodeView({
           highlightSelectionMatches(),
           EditorState.allowMultipleSelections.of(true),
           search({ top: true }),
+          editorPhrasesConf.of(editorPhrases(localeRef.current)),
           // Sees the key before CodeMirror's keymaps (a field's ⌘S / ⌘↩ / ⎋).
           Prec.highest(
             EditorView.domEventHandlers({
@@ -203,6 +210,7 @@ export function CodeView({
       }),
     });
     view.current = v;
+    appliedLocale.current = localeRef.current;
     if (autoFocus) v.focus();
     return () => {
       v.destroy();
@@ -211,6 +219,13 @@ export function CodeView({
     // The editor is created once; later prop changes are dispatched below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (view.current && appliedLocale.current !== locale) {
+      localizeEditor(view.current, locale);
+      appliedLocale.current = locale;
+    }
+  }, [locale]);
 
   useEffect(() => {
     const v = view.current;

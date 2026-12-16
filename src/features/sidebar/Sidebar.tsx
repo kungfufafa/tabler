@@ -25,6 +25,7 @@ import {
   type SidebarPaneId,
 } from "@/features/queries/sidebarPane";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { useUiText } from "@/lib/i18n/messages";
 import { cn } from "@/lib/utils";
 import { capsOf } from "@/lib/caps";
 import { useActiveConnection, type OpenConnection } from "@/stores/connections";
@@ -55,6 +56,7 @@ const PANES: Array<{ id: SidebarPaneId; label: string }> = [
  * active one on a small filled pill.
  */
 function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
+  const t = useUiText();
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.defaultPrevented || e.nativeEvent.isComposing) return;
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -70,7 +72,7 @@ function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
   return (
     <div
       role="radiogroup"
-      aria-label="Sidebar pane"
+      aria-label={t("Sidebar pane")}
       aria-orientation="horizontal"
       className="grid w-full grid-cols-3"
       onKeyDown={onKeyDown}
@@ -92,7 +94,7 @@ function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
-            {p.label}
+            {t(p.label)}
           </button>
         );
       })}
@@ -107,17 +109,18 @@ function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
  * empty list space to right-click.
  */
 function SidebarOptionsMenu({ entries }: { entries: () => MenuEntry[] }) {
+  const t = useUiText();
   return (
     <ObjectMenu kind="dropdown">
       <DropdownMenuTrigger
-        aria-label="Sidebar options"
-        title="Sidebar options"
+        aria-label={t("Sidebar options")}
+        title={t("Sidebar options")}
         className="text-foreground/90 hover:bg-accent hover:text-foreground data-[state=open]:bg-accent focus-visible:ring-sidebar-ring flex size-6 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset"
       >
         <SlidersHorizontal aria-hidden className="size-4" />
       </DropdownMenuTrigger>
       <ObjectDropdownMenuContent align="end" className="w-52">
-        <DropdownMenuLabel>Sidebar</DropdownMenuLabel>
+        <DropdownMenuLabel>{t("Sidebar")}</DropdownMenuLabel>
         <OptionEntries build={entries} />
       </ObjectDropdownMenuContent>
     </ObjectMenu>

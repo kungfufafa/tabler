@@ -6,6 +6,7 @@ import { resetThemesForTests, useThemes } from "@/features/appearance/themesStor
 import { resetMockSettings } from "@/lib/ipc/mock/settings";
 import { resetPrefsForTests, setPref } from "@/stores/prefs";
 import { useUiStore } from "@/stores/ui";
+import { SettingsPanel } from "./SettingsPanel";
 import { EditorSection, GeneralSection } from "./sections";
 import { useSettingsDialog } from "./store";
 
@@ -29,6 +30,19 @@ afterEach(() => {
 });
 
 describe("General ▸ Appearance ▸ Theme", () => {
+  it("updates settings navigation and controls when the UI language changes", () => {
+    show(<SettingsPanel title="Settings" variant="dialog" keysRef={{ current: null }} />);
+    expect(screen.getByRole("tab", { name: "General" })).toBeInTheDocument();
+    act(() => setPref("uiLanguage", "id"));
+    expect(screen.getByRole("tab", { name: "Umum" })).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "Ukuran teks" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Pulihkan tab ruang kerja" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Gunakan latar pemuatan" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Ctrl + T membuka" })).toBeInTheDocument();
+    act(() => setPref("uiLanguage", "en-US"));
+    expect(screen.getByRole("tab", { name: "General" })).toBeInTheDocument();
+  });
+
   it("no longer has its own System / Light / Dark control", () => {
     show(<GeneralSection />);
     expect(screen.queryByRole("radiogroup", { name: "Theme" })).toBeNull();

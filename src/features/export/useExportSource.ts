@@ -11,6 +11,7 @@ import {
 } from "@/features/table-tab/tableViewMemory";
 import { rowKeys } from "@/features/table-tab/useTableRows";
 import { capsOf, connectionCaps } from "@/lib/caps";
+import { useUiText } from "@/lib/i18n/messages";
 import {
   ipc,
   type RowCount,
@@ -92,9 +93,11 @@ function hasSourceTab(
   return isTableTab(tab) && tab.connectionId === connectionId && sameTable(tab.table, table);
 }
 
-function sortText(sort: SortSpec[]): string | null {
+function sortText(sort: SortSpec[], text: ReturnType<typeof useUiText>): string | null {
   if (sort.length === 0) return null;
-  return `sorted by ${sort.map((s) => `${s.column} ${s.dir === "asc" ? "↑" : "↓"}`).join(", ")}`;
+  return text("sorted by {columns}", {
+    columns: sort.map((s) => `${s.column} ${s.dir === "asc" ? "↑" : "↓"}`).join(", "),
+  });
 }
 
 function tableViewOf(
@@ -134,6 +137,7 @@ export function useExportSource(
   scope: RowScope,
   visibleOnly: boolean,
 ): ResolvedExportSource {
+  const text = useUiText();
   const { connectionId } = target;
   const table = target.source.kind === "table" ? target.source.table : null;
   const tabId = target.source.kind === "table" ? (target.source.tabId ?? null) : null;
@@ -197,9 +201,18 @@ export function useExportSource(
         details: [
           // A result cut at the row limit, or whose statement stopped early, holds only the first
           // rows of the statement.
-          `${formatCount(held.rows.length)} row${held.rows.length === 1 ? "" : "s"}${held.truncated || held.stopped ? " shown" : ""}`,
-          `${n} column${n === 1 ? "" : "s"}`,
-          ...(held.stopped ? [STOPPED_LABEL[held.stopped]] : []),
+          text(
+            held.truncated || held.stopped
+              ? held.rows.length === 1
+                ? "{count} row shown"
+                : "{count} rows shown"
+              : held.rows.length === 1
+                ? "{count} row"
+                : "{count} rows",
+            { count: formatCount(held.rows.length) },
+          ),
+          text(n === 1 ? "{count} column" : "{count} columns", { count: String(n) }),
+          ...(held.stopped ? [text(STOPPED_LABEL[held.stopped])] : []),
         ],
         filtered: false,
         fileBase: held.label.replace(/^Result\s+(\d+)$/i, "result_$1"),
@@ -217,7 +230,7 @@ export function useExportSource(
     if (sql !== null || !table) {
       return {
         input: { kind: "sql", sql: sql ?? "" },
-        title: "Query result",
+        title: text("Query result"),
         details: [],
         filtered: false,
         fileBase: "query",
@@ -244,8 +257,9 @@ export function useExportSource(
     const changes = slice && meta.data ? columnChanges(columns, slice.columnState) : null;
     const details: string[] = [];
     const n = filter?.items.length ?? 0;
-    if (n > 0) details.push(`${n} filter${n === 1 ? "" : "s"}`);
-    const sorted = sortText(sort);
+    if (n > 0)
+      details.push(text(n === 1 ? "{count} filter" : "{count} filters", { count: String(n) }));
+    const sorted = sortText(sort, text);
     if (sorted) details.push(sorted);
     const fieldNames = meta.data ? columns.map((c) => c.name) : null;
     return {
@@ -295,7 +309,11 @@ export function useExportSource(
           ? () => refetchMetadata({ cancelRefetch: false })
           : undefined,
       loading: !sourceUnavailable && meta.isPending,
-      error: sourceUnavailable ? SOURCE_UNAVAILABLE : meta.isError ? meta.error.message : null,
+      error: sourceUnavailable
+        ? text(SOURCE_UNAVAILABLE)
+        : meta.isError
+          ? meta.error.message
+          : null,
     };
   }, [
     held,
@@ -318,5 +336,6 @@ export function useExportSource(
     metaKey,
     memoryKey,
     connectionId,
+    text,
   ]);
 }

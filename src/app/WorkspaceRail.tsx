@@ -112,7 +112,7 @@ function RailItem({
               {...listeners}
               disabled={transitioning}
               onMouseDown={keepCellEditorFocused}
-              onClick={() => showWorkspace(connectionId)}
+              onClick={() => showWorkspace(connectionId, { focusTab: true })}
               className={cn(
                 "group/rail focus-visible:ring-ring/50 flex w-12 flex-col items-center gap-0.5 rounded-md py-1 outline-none focus-visible:ring-2 disabled:opacity-50",
                 active ? "text-foreground" : "text-muted-foreground hover:text-foreground",

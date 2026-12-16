@@ -2,8 +2,9 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type PluginList } from "@/lib/ipc";
+import "@/lib/ipc/mock";
 import { resetMockPlugins } from "@/lib/ipc/mock/plugins";
-import { getPrefs, resetPrefsForTests } from "@/stores/prefs";
+import { DEFAULT_PREFS, getPrefs, resetPrefsForTests } from "@/stores/prefs";
 import { PluginManager } from "./PluginManager";
 import { PluginPrompts } from "./PluginPrompts";
 import { openPluginManager, resetPluginsStoreForTests, usePluginsStore } from "./store";
@@ -23,12 +24,28 @@ async function openManager() {
     </>,
   );
   act(() => openPluginManager());
-  await screen.findByText("Row Counter");
+  await screen.findByText("Row Counter", {}, { timeout: 10000 });
 }
 
 const rowOf = (name: string) => screen.getByRole("button", { name: new RegExp(`^${name}`) });
 
 describe("Manage Plugins…", () => {
+  it("updates manager controls and permission warnings when the UI language changes", async () => {
+    const user = userEvent.setup();
+    await openManager();
+    await user.click(screen.getByRole("switch", { name: "Enable Row Counter" }));
+    expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+
+    act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+    const permission = screen.getByRole("alertdialog", { name: "Aktifkan “Row Counter”?" });
+    expect(within(permission).getByText(/Tabler tidak meninjau plugin pihak ketiga/)).toBeVisible();
+    expect(within(permission).getByRole("button", { name: "Aktifkan" })).toBeEnabled();
+    await user.click(within(permission).getByRole("button", { name: "Batal" }));
+    expect(screen.getByRole("dialog", { name: "Plugin" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Aktifkan Row Counter" })).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Selesai" })).toBeEnabled();
+  });
+
   it("lists the built-in and installed plugins, the broken ones and the native features", async () => {
     await openManager();
     expect(screen.queryByRole("listbox", { name: "Plugins" })).not.toBeInTheDocument();

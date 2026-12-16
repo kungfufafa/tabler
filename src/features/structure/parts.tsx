@@ -14,6 +14,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { actions } from "@/features/palette/actions";
 import { formatCombo, isMac } from "@/lib/keys/combo";
+import { useUiText } from "@/lib/i18n/messages";
 import { cn } from "@/lib/utils";
 import { MAX_PREFIX_LENGTH } from "./columnEdits";
 import { entryBase, entryLength, withEntryLength, type RowStatus } from "./model";
@@ -45,12 +46,13 @@ export function SectionHeader({
   count?: number;
   children?: ReactNode;
 }) {
+  const t = useUiText();
   return (
     <div
       data-section-header
       className="border-border bg-surface-2 sticky top-0 left-0 z-10 flex h-8 w-[100cqw] max-w-full min-w-0 items-center gap-2 border-y px-3"
     >
-      <SectionLabel>{title}</SectionLabel>
+      <SectionLabel>{t(title)}</SectionLabel>
       {count !== undefined && (
         <span className="text-muted-foreground text-xs font-normal tabular-nums">{count}</span>
       )}

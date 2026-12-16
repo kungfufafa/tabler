@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type LocationInspection } from "@/lib/ipc";
 import { resetMockLocations } from "@/lib/ipc/mock/locations";
 import { resetMockSettings } from "@/lib/ipc/mock/settings";
+import { FILE_MANAGER, REVEAL_LABEL } from "@/lib/platform";
 import {
   DEFAULT_PREFS,
   PREFS_KEY,
@@ -45,6 +46,32 @@ beforeEach(() => {
   Object.values(toast).forEach((f) => f.mockClear());
 });
 afterEach(() => vi.restoreAllMocks());
+
+describe("location reveal controls", () => {
+  it("uses the system file manager and updates accessible labels when the UI language changes", async () => {
+    const reveal = vi.spyOn(ipc.locations, "reveal").mockResolvedValue(undefined);
+    renderWith(<LocationsSettings />);
+    const data = await screen.findByRole("button", {
+      name: `Show the connections and settings file in ${FILE_MANAGER}`,
+    });
+    expect(data).toHaveAttribute("title", REVEAL_LABEL);
+    fireEvent.click(data);
+    fireEvent.click(
+      screen.getByRole("button", { name: `Show the queries folder in ${FILE_MANAGER}` }),
+    );
+    expect(reveal.mock.calls).toEqual([["data"], ["queries"]]);
+
+    act(() => setPref("uiLanguage", "id"));
+    expect(
+      screen.getByRole("button", { name: `Tampilkan folder kueri di ${FILE_MANAGER}` }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: `Tampilkan file koneksi dan pengaturan di ${FILE_MANAGER}`,
+      }),
+    ).toBeInTheDocument();
+  });
+});
 
 describe("locationPrompt", () => {
   const seen = {

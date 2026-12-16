@@ -315,6 +315,11 @@ function UserManagementBody({
   const qc = useQueryClient();
   const listId = useId();
   const listRef = useRef<HTMLUListElement>(null);
+  const newAccountRef = useRef<HTMLButtonElement>(null);
+  const retryReturnFocus = useRef<{
+    button: HTMLButtonElement;
+    dialog: HTMLElement | null;
+  } | null>(null);
   const roleFilterRef = useRef<HTMLButtonElement>(null);
   const reloadRoleRef = useRef<HTMLButtonElement>(null);
   const [includeNologin, setIncludeNologin] = useState(false);
@@ -510,7 +515,10 @@ function UserManagementBody({
         document.activeElement === button &&
         !liveUserDatabaseProblem(connectionId, opening)
       ) {
-        listRef.current?.focus({ preventScroll: true });
+        retryReturnFocus.current = {
+          button,
+          dialog: button.closest<HTMLElement>('[role="dialog"]'),
+        };
       }
     } finally {
       setRetryingUserList(false);
@@ -739,9 +747,26 @@ function UserManagementBody({
       : selectedIndex >= 0
         ? `${listId}-${selectedIndex}`
         : undefined;
+  const hasUserOptions = selectedKey === NEW_KEY || list.length > 0;
   useLayoutEffect(() => {
     if (activeOption) document.getElementById(activeOption)?.scrollIntoView?.({ block: "nearest" });
   }, [activeOption, selectedKey]);
+  useLayoutEffect(() => {
+    if (retryingUserList) return;
+    const pending = retryReturnFocus.current;
+    if (!pending) return;
+    retryReturnFocus.current = null;
+    const active = document.activeElement;
+    if (
+      active !== pending.button &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      active !== pending.dialog
+    ) {
+      return;
+    }
+    (listRef.current ?? newAccountRef.current)?.focus({ preventScroll: true });
+  }, [hasUserOptions, retryingUserList, users.data]);
 
   const onListKeyDown = (e: KeyboardEvent<HTMLUListElement>) => {
     if (
@@ -836,48 +861,55 @@ function UserManagementBody({
             </Button>
           </div>
         )}
-        <ul
-          ref={listRef}
-          role="listbox"
-          aria-label="Users"
-          tabIndex={0}
-          aria-activedescendant={activeOption}
-          aria-busy={users.isFetching}
-          onKeyDown={onListKeyDown}
-          className="focus-visible:ring-ring min-h-0 flex-1 overflow-y-auto py-1 outline-none focus-visible:ring-1 focus-visible:ring-inset"
-        >
-          {users.isPending && !retryingUserList && (
-            <li className="px-1">
-              <QuietStatus delay={400}>Loading users</QuietStatus>
-            </li>
-          )}
-          {selectedKey === NEW_KEY && (
-            <li
-              id={`${listId}-new`}
-              role="option"
-              aria-selected
-              className="bg-brand-soft mx-1 flex h-7 items-center gap-2 rounded-md px-2 text-xs"
-            >
-              <UserRound aria-hidden className="text-muted-foreground size-3.5" />
-              {current?.state.name.trim() || <span className="text-null italic">New user</span>}
-            </li>
-          )}
-          {list.map((u, i) => (
-            <UserListItem
-              key={userKey(u)}
-              id={`${listId}-${i}`}
-              user={u}
-              me={isAccount(u, currentUser)}
-              selected={userKey(u) === selectedKey}
-              onSelect={() => request({ kind: "select", key: userKey(u) })}
-              onDrop={() => {
-                if (busy || partialApply || targetBlocked) return;
-                if (userKey(u) !== selectedKey) request({ kind: "select", key: userKey(u) });
-                else if (dropTarget) setConfirmDrop(dropTarget);
-              }}
-            />
-          ))}
-        </ul>
+        {users.isFetching && !retryingUserList && !hasUserOptions && (
+          <div className="px-1">
+            <QuietStatus delay={400}>Loading users</QuietStatus>
+          </div>
+        )}
+        {!hasUserOptions && !users.isFetching && !users.isError && !retryingUserList && (
+          <p role="status" className="text-muted-foreground px-3 py-2 text-xs">
+            {driver === "postgres" ? "No roles to show" : "No users to show"}
+          </p>
+        )}
+        {hasUserOptions && (
+          <ul
+            ref={listRef}
+            role="listbox"
+            aria-label="Users"
+            tabIndex={0}
+            aria-activedescendant={activeOption}
+            aria-busy={users.isFetching}
+            onKeyDown={onListKeyDown}
+            className="focus-visible:ring-ring min-h-0 flex-1 overflow-y-auto py-1 outline-none focus-visible:ring-1 focus-visible:ring-inset"
+          >
+            {selectedKey === NEW_KEY && (
+              <li
+                id={`${listId}-new`}
+                role="option"
+                aria-selected
+                className="bg-brand-soft mx-1 flex h-7 items-center gap-2 rounded-md px-2 text-xs"
+              >
+                <UserRound aria-hidden className="text-muted-foreground size-3.5" />
+                {current?.state.name.trim() || <span className="text-null italic">New user</span>}
+              </li>
+            )}
+            {list.map((u, i) => (
+              <UserListItem
+                key={userKey(u)}
+                id={`${listId}-${i}`}
+                user={u}
+                me={isAccount(u, currentUser)}
+                selected={userKey(u) === selectedKey}
+                onSelect={() => request({ kind: "select", key: userKey(u) })}
+                onDrop={() => {
+                  if (busy || partialApply || targetBlocked) return;
+                  if (userKey(u) !== selectedKey) request({ kind: "select", key: userKey(u) });
+                  else if (dropTarget) setConfirmDrop(dropTarget);
+                }}
+              />
+            ))}
+          </ul>
+        )}
         {supportsRoleFilter && (
           <label className="border-border flex h-8 shrink-0 items-center gap-2 border-t px-3 text-xs">
             <Checkbox
@@ -891,6 +923,7 @@ function UserManagementBody({
         )}
         <div className="border-border flex h-8 shrink-0 items-center gap-1 border-t px-2">
           <Button
+            ref={newAccountRef}
             variant="ghost"
             size="icon-xs"
             aria-label={driver === "postgres" ? "New role" : "New user"}
@@ -1751,7 +1784,7 @@ function DatabasePrivileges({
   );
 }
 
-/** PG: USAGE / CREATE on each schema, and SELECT / INSERT / UPDATE / DELETE on all its tables. */
+/** PG: schema privileges and table privileges on all tables in each schema. */
 function SchemaPrivileges({
   state,
   schemas,

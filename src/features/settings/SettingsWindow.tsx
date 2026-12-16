@@ -13,6 +13,7 @@ import { flushThemes } from "@/features/appearance/themesStore";
 import { NativePromptOwner } from "@/features/dialogs/nativePromptOwner";
 import { useAction } from "@/features/palette/actions";
 import { ipc, isTauri, toIpcError } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { listenWindowEvent, type SettingsSectionUpdate } from "@/lib/ipc/events";
 import { capturePickerFocus } from "@/lib/pickerFocus";
 import { isWindows, windowsChrome } from "@/lib/platform";
@@ -397,6 +398,7 @@ function startDragFrom(e: MouseEvent<HTMLDivElement>): void {
  * Windows: no native title bar, so it draws its close button and drags by its headers.
  */
 export function SettingsWindow() {
+  const t = useUiText();
   const lifecycle = useRef<SettingsLifecycle>({
     close: null,
     postedClose: null,
@@ -452,13 +454,13 @@ export function SettingsWindow() {
         <SettingsPanel
           variant="window"
           keysRef={keysRef}
-          title={<h1 className="px-2 pt-1 pb-1.5 text-sm font-medium">Settings</h1>}
+          title={<h1 className="px-2 pt-1 pb-1.5 text-sm font-medium">{t("Settings")}</h1>}
         />
       </NativePromptOwner.Provider>
       {ownTitleBar && (
         <button
           type="button"
-          aria-label="Close"
+          aria-label={t("Close")}
           onClick={closeSettingsWindow}
           className="text-muted-foreground focus-visible:ring-ring/50 absolute top-0 right-0 flex h-11 w-11 items-center justify-center transition-colors outline-none hover:bg-[#c42b1c] hover:text-white focus-visible:ring-2 focus-visible:ring-inset"
         >

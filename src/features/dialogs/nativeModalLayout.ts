@@ -19,6 +19,28 @@ interface DialogSize {
   minHeight: number;
 }
 
+interface PhysicalFrame {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Centers the complete native frame on its owner and keeps it in the owner's work area. */
+function centeredInWorkArea(
+  owner: PhysicalFrame,
+  area: PhysicalFrame,
+  width: number,
+  height: number,
+) {
+  const axis = (start: number, available: number, origin: number, extent: number, size: number) =>
+    Math.max(start, Math.min(start + Math.max(0, available - size), origin + (extent - size) / 2));
+  return {
+    x: Math.round(axis(area.x, area.width, owner.x, owner.width, width)),
+    y: Math.round(axis(area.y, area.height, owner.y, owner.height, height)),
+  };
+}
+
 async function readFrame(child: DialogWindow) {
   const [position, outer, inner, scale] = await Promise.all([
     child.outerPosition(),
@@ -50,7 +72,7 @@ export async function fitNativeModalToWorkArea(
   if (!isWindows || !active()) return;
 
   try {
-    const { currentMonitor, primaryMonitor, LogicalSize, PhysicalPosition } =
+    const { currentMonitor, primaryMonitor, getCurrentWindow, LogicalSize, PhysicalPosition } =
       await import("@tauri-apps/api/window");
     const monitor = (await currentMonitor()) ?? (await primaryMonitor());
     if (!monitor || !active()) return;
@@ -58,37 +80,63 @@ export async function fitNativeModalToWorkArea(
     const scale = monitor.scaleFactor;
     if (!(scale > 0 && size.width > 0 && size.height > 0)) return;
 
+    const area = { x: position.x, y: position.y, width: size.width, height: size.height };
+    let owner: PhysicalFrame = area;
+    try {
+      const window = getCurrentWindow();
+      const [origin, extent] = await Promise.all([window.outerPosition(), window.outerSize()]);
+      if (extent.width > 0 && extent.height > 0) {
+        owner = { x: origin.x, y: origin.y, width: extent.width, height: extent.height };
+      }
+    } catch {
+      // A disappearing owner or unavailable geometry still leaves the monitor as a safe fallback.
+    }
+    if (!active()) return;
+
+    const isPlaced = (frame: Awaited<ReturnType<typeof readFrame>>) => {
+      const target = centeredInWorkArea(owner, area, frame.outer.width, frame.outer.height);
+      return (
+        fitsWorkArea(frame, monitor) &&
+        Math.abs(frame.position.x - target.x) <= 1 &&
+        Math.abs(frame.position.y - target.y) <= 1
+      );
+    };
     let frame = await readFrame(child);
-    for (let pass = 0; pass < 2 && active() && !fitsWorkArea(frame, monitor); pass++) {
-      if (!(frame.scale > 0)) return;
-      // Tauri sizes the client. Reserve the native frame on the destination display first.
-      const frameWidth = Math.ceil(
-        (Math.max(0, frame.outer.width - frame.inner.width) * scale) / frame.scale,
-      );
-      const frameHeight = Math.ceil(
-        (Math.max(0, frame.outer.height - frame.inner.height) * scale) / frame.scale,
-      );
-      const maxWidth = Math.max(1, Math.floor((size.width - frameWidth) / scale));
-      const maxHeight = Math.max(1, Math.floor((size.height - frameHeight) / scale));
-      const width = Math.min(Math.max(requested.width, requested.minWidth), maxWidth);
-      const height = Math.min(Math.max(requested.height, requested.minHeight), maxHeight);
-      await child.setMinSize(
-        new LogicalSize(Math.min(requested.minWidth, width), Math.min(requested.minHeight, height)),
-      );
-      if (!active()) return;
-      await child.setSize(new LogicalSize(width, height));
-      if (!active()) return;
-      await child.setPosition(
-        new PhysicalPosition(
-          position.x + Math.max(0, Math.floor((size.width - width * scale - frameWidth) / 2)),
-          position.y + Math.max(0, Math.floor((size.height - height * scale - frameHeight) / 2)),
-        ),
-      );
+    for (let pass = 0; pass < 2 && active() && !isPlaced(frame); pass++) {
+      let width = frame.outer.width;
+      let height = frame.outer.height;
+      if (!fitsWorkArea(frame, monitor)) {
+        if (!(frame.scale > 0)) return;
+        // Tauri sizes the client. Reserve the native frame on the destination display first.
+        const frameWidth = Math.ceil(
+          (Math.max(0, frame.outer.width - frame.inner.width) * scale) / frame.scale,
+        );
+        const frameHeight = Math.ceil(
+          (Math.max(0, frame.outer.height - frame.inner.height) * scale) / frame.scale,
+        );
+        const maxWidth = Math.max(1, Math.floor((size.width - frameWidth) / scale));
+        const maxHeight = Math.max(1, Math.floor((size.height - frameHeight) / scale));
+        const clientWidth = Math.min(Math.max(requested.width, requested.minWidth), maxWidth);
+        const clientHeight = Math.min(Math.max(requested.height, requested.minHeight), maxHeight);
+        await child.setMinSize(
+          new LogicalSize(
+            Math.min(requested.minWidth, clientWidth),
+            Math.min(requested.minHeight, clientHeight),
+          ),
+        );
+        if (!active()) return;
+        await child.setSize(new LogicalSize(clientWidth, clientHeight));
+        if (!active()) return;
+        width = Math.round(clientWidth * scale + frameWidth);
+        height = Math.round(clientHeight * scale + frameHeight);
+      }
+      const target = centeredInWorkArea(owner, area, width, height);
+      await child.setPosition(new PhysicalPosition(target.x, target.y));
 
       // Windows can acknowledge SetWindowPos before applying the move and the new DPI.
       for (let sample = 0; sample < 8 && active(); sample++) {
         frame = await readFrame(child);
-        if (fitsWorkArea(frame, monitor)) return;
+        if (isPlaced(frame)) return;
         await new Promise<void>((resolve) => setTimeout(resolve, 25));
       }
     }

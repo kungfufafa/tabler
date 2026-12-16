@@ -105,6 +105,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 - Every `role="listbox"` must be focusable and show a ring, either on the list (with `aria-activedescendant`) or on the row. Use a plain list with focusable buttons when each item is an independent action; UserManagement's user list uses an active descendant and focus ring.
 - Do not nest independent controls inside a `role="option"`; use a plain list with a selection button and sibling controls.
 - Search popups that keep focus in the input connect to the list with `aria-controls` and announce the active option with `aria-activedescendant`; their options are not extra tab stops.
+- When an empty, loading, or error state replaces search results, render that state outside the listbox and remove the listbox from the accessibility tree. Clear `aria-controls` and `aria-activedescendant`, and report `aria-expanded="false"` until options are shown.
 - An `outline-none` with no replacement ring is a bug.
 
 ## 3. Dialogs
@@ -296,7 +297,7 @@ These are the parity tiers (`tableplus-parity.md`).
 | Grid bottom bar, inspector field actions, sort arrows, key markers, inline meta                                                      | `size-3`                                                                                                    |
 | Inside `<Button>`                                                                                                                    | Leave it unset; the size variant picks it (xs and icon-xs 12px, sm and icon-sm 14px, default and icon 16px) |
 
-Fix the outliers: size-4 in size-7 buttons (ResultsPane, EditorBar Format and Explain), size-4 in size-6 buttons (TabStrip), and size-3 chevrons in QueriesPane.
+The previously identified size outliers are resolved: ResultsPane toolbar and plan-strip controls, EditorBar controls, TabStrip controls, and QueriesPane disclosure chevrons render 14px icons. EditorBar buttons use the `sm` variant so their 28px height and icon size come from the shared Button styles.
 
 **Buttons in chrome.**
 
@@ -406,5 +407,5 @@ Fix the outliers: size-4 in size-7 buttons (ResultsPane, EditorBar Format and Ex
 ## 9. Constraints for editors
 
 - Never edit `src/components/ui/**` or `src/lib/ipc/bindings/**`.
-- Do not change behaviour, shortcuts, stores, IPC, `data-testid` or aria roles. Adding a missing `aria-label` or focus ring is fine.
+- Do not change product behaviour, shortcuts, stores, IPC or `data-testid` during visual polish. Preserve ARIA roles unless their semantics or keyboard interaction are incorrect; accessibility fixes may update roles, focus order and keyboard behaviour.
 - Tests that assert classes or labels move with the change. `DataGrid.test.tsx` locks `text-[12px]` on GridCell and the id header.

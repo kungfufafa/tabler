@@ -159,8 +159,8 @@ describe("Backup window", () => {
     await act(async () => initialProfiles.resolve(profiles));
     // Profile selection mounts a fresh database list once the saved profiles are available.
     await dialog.findByRole("option", { name: /tabler_dev/, selected: true });
-    const connections = dialog.getByRole("listbox", { name: "Connections" });
-    const databases = dialog.getByRole("listbox", { name: "Databases" });
+    const connections = await dialog.findByRole("listbox", { name: "Connections" });
+    const databases = await dialog.findByRole("listbox", { name: "Databases" });
     const search = dialog.getByRole("textbox", { name: "Search databases" });
     const start = dialog.getByRole("button", { name: /Start Backup/ });
 
@@ -176,7 +176,7 @@ describe("Backup window", () => {
       name: /tabler_dev/,
       selected: true,
     });
-    const newDatabases = dialog.getByRole("listbox", { name: "Databases" });
+    const newDatabases = await dialog.findByRole("listbox", { name: "Databases" });
     expect(within(newDatabases).getByRole("option", { name: "shop" })).toBeVisible();
     expect(newDatabases).toHaveAttribute("aria-activedescendant", selected.id);
     await waitFor(() => expect(start).toBeEnabled());
@@ -454,13 +454,13 @@ describe("Backup window", () => {
     expect(within(dialog).getByText("Backup database")).toBeInTheDocument();
 
     // Column 1: PostgreSQL / MySQL connections only.
-    const conns = within(dialog).getByRole("listbox", { name: "Connections" });
+    const conns = await within(dialog).findByRole("listbox", { name: "Connections" });
     expect(await within(conns).findByText("Local Postgres")).toBeInTheDocument();
     expect(within(conns).getByText("Shop MySQL")).toBeInTheDocument();
     expect(within(conns).queryByText("Tabler Sample")).toBeNull();
 
     // Column 2: the databases (the profile's default one selected), with search.
-    const dbs = within(dialog).getByRole("listbox", { name: "Databases" });
+    const dbs = await within(dialog).findByRole("listbox", { name: "Databases" });
     const selected = await within(dbs).findByRole("option", { selected: true });
     expect(selected).toHaveTextContent("tabler_dev");
     await user.type(within(dialog).getByLabelText("Search databases"), "ecom");
@@ -528,7 +528,7 @@ describe("Backup window", () => {
     const user = userEvent.setup();
     setup();
     const dialog = await openWindow({ mode: "backup", profileId: "p-shop-mysql", database: "sys" });
-    const dbs = within(dialog).getByRole("listbox", { name: "Databases" });
+    const dbs = await within(dialog).findByRole("listbox", { name: "Databases" });
     expect(await within(dbs).findByRole("option", { selected: true })).toHaveTextContent("sys");
     expect(await within(dialog).findByText("MySQL 9.6.0 — mysqldump")).toBeInTheDocument();
     // MySQL starts from --single-transaction.
@@ -961,7 +961,7 @@ describe("Restore window", () => {
       vi.spyOn(window, "prompt").mockReturnValue("/Users/me/Backups/app.dump");
       const qc = setup();
       const dialog = await openWindow({ mode: "restore", profileId, database: null });
-      const connections = within(dialog).getByRole("listbox", { name: "Connections" });
+      const connections = await within(dialog).findByRole("listbox", { name: "Connections" });
       await within(connections).findByRole("option", { name: /Local Postgres/, selected: true });
       fireEvent.click(within(dialog).getByRole("button", { name: /Choose File/ }));
       const start = within(dialog).getByRole("button", { name: /Start Restore/ });
@@ -987,7 +987,7 @@ describe("Restore window", () => {
     vi.spyOn(window, "prompt").mockReturnValue("/Users/me/Backups/app.dump");
     const qc = setup();
     const dialog = await openWindow({ mode: "restore", profileId: "p-local-pg", database: null });
-    const databases = within(dialog).getByRole("listbox", { name: "Databases" });
+    const databases = await within(dialog).findByRole("listbox", { name: "Databases" });
     fireEvent.click(await within(databases).findByRole("option", { name: "analytics" }));
     fireEvent.click(within(dialog).getByRole("button", { name: /Choose File/ }));
     const start = within(dialog).getByRole("button", { name: /Start Restore/ });
@@ -1089,7 +1089,7 @@ describe("Restore window", () => {
       const inspect = vi.spyOn(ipc.backup, "inspectFile");
       setup();
       const dialog = await openWindow({ mode: "restore", profileId, database: null });
-      const connections = within(dialog).getByRole("listbox", { name: "Connections" });
+      const connections = await within(dialog).findByRole("listbox", { name: "Connections" });
       const selected = await within(connections).findByRole("option", { selected: true });
       expect(selected).toHaveTextContent("Local Postgres");
       await user.click(within(dialog).getByRole("button", { name: /Choose File/ }));
@@ -1124,7 +1124,7 @@ describe("Restore window", () => {
       profileId: "p-local-pg",
       database: "analytics",
     });
-    const dbs = within(dialog).getByRole("listbox", { name: "Databases" });
+    const dbs = await within(dialog).findByRole("listbox", { name: "Databases" });
     expect(await within(dbs).findByRole("option", { selected: true })).toHaveTextContent(
       "analytics",
     );

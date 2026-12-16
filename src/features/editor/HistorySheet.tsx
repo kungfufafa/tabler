@@ -59,6 +59,7 @@ import {
   type HistoryScope,
 } from "@/features/sidebar/historyEntry";
 import { formatDuration } from "@/lib/format/time";
+import { useUiLocale, useUiText } from "@/lib/i18n/messages";
 import { ipc, toIpcError, type HistoryEntry } from "@/lib/ipc";
 import { formatCombo } from "@/lib/keys/combo";
 import { capturePickerFocus } from "@/lib/pickerFocus";
@@ -66,7 +67,7 @@ import { cn } from "@/lib/utils";
 import { useTabsStore } from "@/stores/tabs";
 import { focusEditor } from "./editorStates";
 import { groupByDay, HISTORY_KEY, timeOfDay } from "./historyGroups";
-import { plural, rowsLabel } from "./labels";
+import { rowsLabel } from "./labels";
 import { activeEditorKey } from "./split";
 
 const SEARCH_DEBOUNCE_MS = 200;
@@ -88,7 +89,7 @@ function setPendingDelete(id: number, timer?: HistoryDeleteTimer | null): void {
   });
 }
 
-function queueHistoryDelete(qc: QueryClient, id: number): boolean {
+function queueHistoryDelete(qc: QueryClient, id: number, t: ReturnType<typeof useUiText>): boolean {
   if (usePendingDeletes.getState().entries.has(id)) return false;
   const timer = setTimeout(async () => {
     // Keep the entry hidden until the backend result settles, without offering Undo during I/O.
@@ -102,16 +103,16 @@ function queueHistoryDelete(qc: QueryClient, id: number): boolean {
       );
       await qc.invalidateQueries({ queryKey: HISTORY_KEY });
     } catch (e) {
-      toast.error("Could not delete the entry", { description: toIpcError(e).message });
+      toast.error(t("Could not delete the entry"), { description: toIpcError(e).message });
     } finally {
       setPendingDelete(id);
     }
   }, HISTORY_UNDO_MS);
   setPendingDelete(id, timer);
-  toast.message("Deleted the history entry", {
+  toast.message(t("Deleted the history entry"), {
     duration: HISTORY_UNDO_MS,
     action: {
-      label: "Undo",
+      label: t("Undo"),
       onClick: () => {
         if (usePendingDeletes.getState().entries.get(id) !== timer) return;
         clearTimeout(timer);
@@ -132,14 +133,15 @@ function useDebounced<T>(value: T, ms: number): T {
 }
 
 function EntryMeta({ e }: { e: HistoryEntry }) {
+  const t = useUiText();
   const parts = [
     timeOfDay(e.startedAt),
     e.durationMs !== null ? formatDuration(e.durationMs) : null,
     e.database ? `${e.connectionName} / ${e.database}` : e.connectionName,
     e.affected !== null
-      ? `${rowsLabel(e.affected)} affected`
+      ? `${rowsLabel(e.affected, t)} ${t("affected")}`
       : e.rowCount !== null
-        ? rowsLabel(e.rowCount)
+        ? rowsLabel(e.rowCount, t)
         : null,
   ].filter(Boolean);
   return <span className="min-w-0 truncate tabular-nums">{parts.join(" · ")}</span>;
@@ -197,6 +199,8 @@ export function HistorySheet({
   /** The tab's connection: the list defaults to it, and only its entries run from here. */
   scope?: HistoryScope;
 }) {
+  const t = useUiText();
+  const locale = useUiLocale();
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
   const [allConnections, setAllConnections] = useState(false);
@@ -253,7 +257,11 @@ export function HistorySheet({
       database,
     ],
   );
-  const groups = useMemo(() => groupByDay(entries), [entries]);
+  const searchingHistory =
+    entries.length === 0 &&
+    (searchingRegex || !currentTerm || (history.isPlaceholderData && needle !== ""));
+  const loadingHistory = entries.length === 0 && !settled && !searchingHistory;
+  const groups = useMemo(() => groupByDay(entries, new Date(), locale), [entries, locale]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const active =
     selectedId === null && entries.length > 0
@@ -318,7 +326,7 @@ export function HistorySheet({
    * Undo window ends, so a slip of the mouse is not permanent.
    */
   const deleteEntry = (e: HistoryEntry) => {
-    if (!queueHistoryDelete(qc, e.id)) return;
+    if (!queueHistoryDelete(qc, e.id, t)) return;
     if (activeEntry?.id === e.id) {
       setSelectedId((entries[active + 1] ?? entries[active - 1])?.id ?? null);
     }
@@ -330,9 +338,10 @@ export function HistorySheet({
       await qc.cancelQueries({ queryKey: HISTORY_KEY });
       qc.setQueriesData<HistoryEntry[]>({ queryKey: HISTORY_KEY }, []);
       void invalidate();
-      toast.message("Query history cleared");
+      toast.message(t("Query history cleared"));
     },
-    onError: (e) => toast.error("Could not clear history", { description: toIpcError(e).message }),
+    onError: (e) =>
+      toast.error(t("Could not clear history"), { description: toIpcError(e).message }),
   });
 
   /** Closes the sheet and inserts / runs the entry, once: later clicks of the gesture are ignored. */
@@ -381,6 +390,7 @@ export function HistorySheet({
     }
   };
 
+  const showHistoryStatus = invalidRegex || historyError !== null || entries.length === 0;
   let index = 0;
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -403,11 +413,23 @@ export function HistorySheet({
         <SheetHeader className="gap-1 border-b px-4 py-3">
           {/* pr-8 keeps the title clear of the sheet's close X; the search field runs full width. */}
           <SheetTitle className="flex items-center gap-2 pr-8 text-sm">
-            <History aria-hidden className="text-brand-foreground size-4 shrink-0" /> Query History
+            <History aria-hidden className="text-brand-foreground size-4 shrink-0" />{" "}
+            {t("Query History")}
           </SheetTitle>
           <SheetDescription className="text-xs">
-            Double-click or <Kbd combo="Enter" className="mx-0.5 align-middle" /> inserts at the
-            cursor, <Kbd combo="Mod+Enter" className="mx-0.5 align-middle" /> runs.
+            {t("Double-click or {enter} inserts at the cursor, {run} runs.")
+              .split(/(\{enter\}|\{run\})/)
+              .map((part, i) =>
+                part === "{enter}" || part === "{run}" ? (
+                  <Kbd
+                    key={i}
+                    combo={part === "{enter}" ? "Enter" : "Mod+Enter"}
+                    className="mx-0.5 align-middle"
+                  />
+                ) : (
+                  part
+                ),
+              )}
           </SheetDescription>
           <div className="relative mt-2">
             <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
@@ -415,14 +437,14 @@ export function HistorySheet({
               ref={searchRef}
               autoFocus
               role="combobox"
-              aria-controls={listboxId}
-              aria-expanded={entries.length > 0}
+              aria-controls={showHistoryStatus ? undefined : listboxId}
+              aria-expanded={!showHistoryStatus && entries.length > 0}
               aria-autocomplete="list"
-              aria-activedescendant={activeDescendant}
+              aria-activedescendant={!showHistoryStatus ? activeDescendant : undefined}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={options.regex ? "Search SQL (regex)" : "Search SQL"}
-              aria-label="Search history"
+              placeholder={t(options.regex ? "Search SQL (regex)" : "Search SQL")}
+              aria-label={t("Search history")}
               aria-invalid={invalidRegex || undefined}
               className="h-7 rounded-md pr-20 pl-7 text-xs md:text-xs"
             />
@@ -430,21 +452,21 @@ export function HistorySheet({
               <OptionToggle
                 pressed={options.matchCase}
                 onPressedChange={(on) => setOptions({ matchCase: on })}
-                label="Match Case"
+                label={t("Match Case")}
               >
                 <CaseSensitive />
               </OptionToggle>
               <OptionToggle
                 pressed={options.wholeWord}
                 onPressedChange={(on) => setOptions({ wholeWord: on })}
-                label="Whole Word"
+                label={t("Whole Word")}
               >
                 <WholeWord />
               </OptionToggle>
               <OptionToggle
                 pressed={options.regex}
                 onPressedChange={(on) => setOptions({ regex: on })}
-                label="Regex"
+                label={t("Regex")}
               >
                 <Regex />
               </OptionToggle>
@@ -454,157 +476,186 @@ export function HistorySheet({
             <div className="mt-1 flex items-center gap-2 text-xs">
               <span className="text-muted-foreground min-w-0 truncate">
                 {allConnections
-                  ? "Showing every connection"
-                  : `Showing ${scope.connectionName}${scope.database ? ` / ${scope.database}` : ""}`}
+                  ? t("Showing every connection")
+                  : t("Showing {name}", {
+                      name: `${scope.connectionName}${scope.database ? ` / ${scope.database}` : ""}`,
+                    })}
               </span>
               <Toggle
                 size="sm"
                 pressed={allConnections}
                 onPressedChange={setAllConnections}
-                aria-label="All connections"
+                aria-label={t("All connections")}
                 className="data-[state=on]:bg-brand-soft data-[state=on]:text-brand-foreground ml-auto h-6 px-2 text-xs"
               >
-                All connections
+                {t("All connections")}
               </Toggle>
             </div>
           )}
         </SheetHeader>
 
-        <div
-          ref={listRef}
-          id={listboxId}
-          className="focus-visible:ring-ring min-h-0 flex-1 overflow-auto outline-none focus-visible:ring-1 focus-visible:ring-inset"
-          role="listbox"
-          aria-label="History"
-          tabIndex={0}
-          aria-activedescendant={activeDescendant}
-        >
-          {invalidRegex ? (
-            <EmptyState
-              title="Invalid regular expression"
-              description={historyError ?? undefined}
-            />
-          ) : historyError !== null ? (
-            <EmptyState title="Could not load the history" description={historyError}>
-              <Button
-                size="sm"
-                variant="outline"
-                aria-disabled={history.isFetching || !!activeRetry || undefined}
-                className="aria-disabled:opacity-50"
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && event.repeat) event.preventDefault();
-                }}
-                onClick={(event) => void retryHistory(event.currentTarget)}
-              >
-                Retry
-              </Button>
-            </EmptyState>
-          ) : searchingRegex ? (
-            <QuietStatus delay={400}>Searching history</QuietStatus>
-          ) : entries.length === 0 && settled ? (
-            <EmptyState
-              icon={History}
-              title={term ? "No matches" : "No history yet"}
-              description={
-                term ? `Nothing you ran contains “${term}”.` : "Statements you run appear here."
-              }
-            />
-          ) : (
-            groups.map((g) => (
-              <div key={g.key} role="group" aria-labelledby={`${listboxId}-day-${g.key}`}>
-                <div
-                  id={`${listboxId}-day-${g.key}`}
-                  aria-hidden
-                  className="bg-surface-2/95 text-muted-foreground border-border sticky top-0 z-[1] border-b px-4 py-1 text-xs font-medium backdrop-blur"
-                >
-                  {g.label}
-                </div>
-                {g.entries.map((e) => {
-                  const i = index++;
-                  const selected = e.id === activeEntry?.id;
-                  return (
-                    <div
-                      key={e.id}
-                      id={optionId(e)}
-                      role="option"
-                      aria-selected={selected}
-                      data-index={i}
-                      className={cn(
-                        "group border-gridline cursor-pointer border-b px-4 py-2",
-                        selected ? "bg-brand-soft" : "hover:bg-row-hover",
-                      )}
-                      // A click selects; the double-click inserts (it never runs the statement).
-                      onClick={() => {
-                        if (!closing.current) setSelectedId(e.id);
-                      }}
-                      onDoubleClick={() => insert(e)}
-                    >
-                      <div className="text-muted-foreground flex items-center gap-1.5 text-xs">
-                        {e.success ? (
-                          <CircleCheck
-                            className="text-success size-3 shrink-0"
-                            aria-label="Succeeded"
-                          />
-                        ) : (
-                          <CircleX className="text-error size-3 shrink-0" aria-label="Failed" />
+        <div className="relative min-h-0 flex-1">
+          {!showHistoryStatus && (
+            <div
+              ref={listRef}
+              id={listboxId}
+              className="focus-visible:ring-ring absolute inset-0 overflow-auto outline-none focus-visible:ring-1 focus-visible:ring-inset"
+              role="listbox"
+              aria-label={t("History")}
+              tabIndex={0}
+              aria-activedescendant={activeDescendant}
+            >
+              {groups.map((g) => (
+                <div key={g.key} role="group" aria-labelledby={`${listboxId}-day-${g.key}`}>
+                  <div
+                    id={`${listboxId}-day-${g.key}`}
+                    aria-hidden
+                    className="bg-surface-2/95 text-muted-foreground border-border sticky top-0 z-[1] border-b px-4 py-1 text-xs font-medium backdrop-blur"
+                  >
+                    {t(g.label)}
+                  </div>
+                  {g.entries.map((e) => {
+                    const i = index++;
+                    const selected = e.id === activeEntry?.id;
+                    return (
+                      <div
+                        key={e.id}
+                        id={optionId(e)}
+                        role="option"
+                        aria-selected={selected}
+                        data-index={i}
+                        className={cn(
+                          "group border-gridline cursor-pointer border-b px-4 py-2",
+                          selected ? "bg-brand-soft" : "hover:bg-row-hover",
                         )}
-                        <EntryMeta e={e} />
-                        {e.source === "explain" && (
-                          <span className="border-border text-muted-foreground inline-flex h-4 shrink-0 items-center rounded-sm border px-1 text-[10px] leading-none font-medium">
-                            explain
-                          </span>
-                        )}
-                        {isMcpEntry(e) && <McpBadge />}
-                        {/* Pointer only: from the keyboard, ⌘↩ runs and ⌘⌫ deletes the active entry. */}
-                        <button
-                          type="button"
-                          tabIndex={-1}
-                          aria-hidden
-                          data-testid="history-run"
-                          title={`Run (${formatCombo("Mod+Enter")})`}
-                          className="hover:text-foreground ml-auto shrink-0 opacity-0 transition-colors group-hover:opacity-100"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            run(e);
-                          }}
-                        >
-                          <Play className="size-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          tabIndex={-1}
-                          aria-hidden
-                          title={`Delete entry (${formatCombo("Mod+Backspace")})`}
-                          className="hover:text-error shrink-0 opacity-0 transition-colors group-hover:opacity-100"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            deleteEntry(e);
-                          }}
-                        >
-                          <Trash2 className="size-3.5" />
-                        </button>
-                      </div>
-                      <pre className="text-foreground mt-1 line-clamp-3 font-mono text-[11.5px] leading-4 break-words whitespace-pre-wrap">
-                        {e.sql}
-                      </pre>
-                      {!e.success && e.error && (
-                        <div className="text-error mt-0.5 truncate text-xs" title={e.error}>
-                          {e.error}
+                        // A click selects; the double-click inserts (it never runs the statement).
+                        onClick={() => {
+                          if (!closing.current) setSelectedId(e.id);
+                        }}
+                        onDoubleClick={() => insert(e)}
+                      >
+                        <div className="text-muted-foreground flex items-center gap-1.5 text-xs">
+                          {e.success ? (
+                            <CircleCheck
+                              className="text-success size-3 shrink-0"
+                              aria-label={t("Succeeded")}
+                            />
+                          ) : (
+                            <CircleX
+                              className="text-error size-3 shrink-0"
+                              aria-label={t("Failed")}
+                            />
+                          )}
+                          <EntryMeta e={e} />
+                          {e.source === "explain" && (
+                            <span className="border-border text-muted-foreground inline-flex h-4 shrink-0 items-center rounded-sm border px-1 text-[10px] leading-none font-medium">
+                              explain
+                            </span>
+                          )}
+                          {isMcpEntry(e) && <McpBadge />}
+                          {/* Pointer only: from the keyboard, ⌘↩ runs and ⌘⌫ deletes the active entry. */}
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            aria-hidden
+                            data-testid="history-run"
+                            title={t("Run ({shortcut})", { shortcut: formatCombo("Mod+Enter") })}
+                            className="hover:text-foreground ml-auto shrink-0 opacity-0 transition-colors group-hover:opacity-100"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              run(e);
+                            }}
+                          >
+                            <Play className="size-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            aria-hidden
+                            title={t("Delete entry ({shortcut})", {
+                              shortcut: formatCombo("Mod+Backspace"),
+                            })}
+                            className="hover:text-error shrink-0 opacity-0 transition-colors group-hover:opacity-100"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              deleteEntry(e);
+                            }}
+                          >
+                            <Trash2 className="size-3.5" />
+                          </button>
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ))
+                        <pre className="text-foreground mt-1 line-clamp-3 font-mono text-[11.5px] leading-4 break-words whitespace-pre-wrap">
+                          {e.sql}
+                        </pre>
+                        {!e.success && e.error && (
+                          <div className="text-error mt-0.5 truncate text-xs" title={e.error}>
+                            {e.error}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          )}
+          {showHistoryStatus && (
+            <div
+              className="bg-background absolute inset-0"
+              role={
+                invalidRegex || historyError !== null
+                  ? "alert"
+                  : searchingHistory || loadingHistory
+                    ? undefined
+                    : "status"
+              }
+            >
+              {invalidRegex ? (
+                <EmptyState
+                  title={t("Invalid regular expression")}
+                  description={historyError ?? undefined}
+                />
+              ) : historyError !== null ? (
+                <EmptyState title={t("Could not load the history")} description={historyError}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    aria-disabled={history.isFetching || !!activeRetry || undefined}
+                    className="aria-disabled:opacity-50"
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && event.repeat) event.preventDefault();
+                    }}
+                    onClick={(event) => void retryHistory(event.currentTarget)}
+                  >
+                    {t("Retry")}
+                  </Button>
+                </EmptyState>
+              ) : searchingHistory ? (
+                <QuietStatus delay={400}>{t("Searching history")}</QuietStatus>
+              ) : loadingHistory ? (
+                <QuietStatus delay={400}>{t("Loading history")}</QuietStatus>
+              ) : (
+                <EmptyState
+                  icon={History}
+                  title={t(term ? "No matches" : "No history yet")}
+                  description={
+                    term
+                      ? t("Nothing you ran contains “{term}”.", { term })
+                      : t("Statements you run appear here.")
+                  }
+                />
+              )}
+            </div>
           )}
         </div>
 
         <SheetFooter className="bg-muted/50 text-muted-foreground mt-0 shrink-0 flex-row items-center justify-end border-t text-xs">
           <span className="tabular-nums">
             {entries.length === 200
-              ? "Latest 200 entries"
-              : plural(entries.length, "entry", "entries")}
+              ? t("Latest 200 entries")
+              : t(entries.length === 1 ? "{count} entry" : "{count} entries", {
+                  count: String(entries.length),
+                })}
           </span>
           <span className="flex-1" />
           <Button
@@ -613,7 +664,7 @@ export function HistorySheet({
             disabled={entries.length === 0 || clear.isPending}
             onClick={() => setConfirmClear(true)}
           >
-            <Trash2 /> Clear All…
+            <Trash2 /> {t("Clear All…")}
           </Button>
         </SheetFooter>
       </SheetContent>
@@ -623,13 +674,14 @@ export function HistorySheet({
         spec={
           confirmClear
             ? {
-                title: "Clear query history?",
-                message:
+                title: t("Clear query history?"),
+                message: t(
                   "Every recorded statement, for all connections, is deleted. This cannot be undone.",
+                ),
                 defaultButtonId: "cancel",
                 buttons: [
-                  { id: "cancel", label: "Cancel", variant: "outline" },
-                  { id: "clear", label: "Clear History", variant: "destructive" },
+                  { id: "cancel", label: t("Cancel"), variant: "outline" },
+                  { id: "clear", label: t("Clear History"), variant: "destructive" },
                 ],
               }
             : null
@@ -642,15 +694,17 @@ export function HistorySheet({
         <AlertDialog open={confirmClear} onOpenChange={setConfirmClear}>
           <AlertDialogContent className="data-[size=default]:sm:max-w-md">
             <AlertDialogHeader>
-              <AlertDialogTitle className="text-sm">Clear query history?</AlertDialogTitle>
+              <AlertDialogTitle className="text-sm">{t("Clear query history?")}</AlertDialogTitle>
               <AlertDialogDescription className="text-xs">
-                Every recorded statement, for all connections, is deleted. This cannot be undone.
+                {t(
+                  "Every recorded statement, for all connections, is deleted. This cannot be undone.",
+                )}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogCancel size="sm">{t("Cancel")}</AlertDialogCancel>
               <AlertDialogAction size="sm" variant="destructive" onClick={() => clear.mutate()}>
-                Clear History
+                {t("Clear History")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

@@ -216,8 +216,8 @@ function usePickedFromMenu() {
 const SHIFT_CLICK = isMac ? "⇧-click" : "Shift+Click";
 
 /** Styles shared by the bar's split buttons (a labelled button + its ⌄ menu). */
-const splitMain = "h-7 gap-1 rounded-l-md rounded-r-none px-1 text-[12px]";
-const splitMenu = "h-7 w-5 rounded-l-none rounded-r-md px-0";
+const splitMain = "gap-1 rounded-l-md rounded-r-none px-1 text-[12px]";
+const splitMenu = "w-5 rounded-l-none rounded-r-md px-0";
 /** Ghost buttons on the bar's surface-2: the primitive's muted hover does not show there. */
 const ghostTone = "hover:bg-accent dark:hover:bg-accent aria-expanded:bg-accent";
 
@@ -430,15 +430,15 @@ function RunButton({
     return (
       <Tip label={t(cancelling ? "Stopping…" : "Cancel the running query")} action="query.cancel">
         <Button
-          size="xs"
+          size="sm"
           variant="destructive"
           aria-label={t(cancelling ? "Stopping…" : "Cancel")}
           // As wide as Run, so the buttons beside it stay put when a run starts.
-          className="h-7 min-w-[7.5rem] gap-2 rounded-md px-2 text-[12px] @max-[760px]:min-w-0"
+          className="min-w-[7.5rem] gap-2 rounded-md px-2 text-[12px] @max-[760px]:min-w-0"
           onClick={handlers.cancel}
           disabled={cancelling}
         >
-          <Square className="size-3 fill-current" />
+          <Square className="fill-current" />
           <span className="@max-[440px]:hidden">{t(cancelling ? "Stopping…" : "Cancel")}</span>
           <ButtonKbd action="query.cancel" className="@max-[760px]:hidden" />
         </Button>
@@ -451,12 +451,12 @@ function RunButton({
     <div className="flex shrink-0 items-center">
       <Tip label={t(label.tip)} action={RUN_BUTTON_ACTION[mode]}>
         <Button
-          size="xs"
+          size="sm"
           aria-label={caption}
           className={cn(splitMain, "gap-2 px-2")}
           onClick={mode === "all" ? handlers.run : handlers.runCurrent}
         >
-          <Play className="size-3.5 fill-current" />
+          <Play className="fill-current" />
           <span className="@max-[440px]:hidden">{caption}</span>
           <ButtonKbd action={RUN_BUTTON_ACTION[mode]} className="@max-[760px]:hidden" />
         </Button>
@@ -464,11 +464,11 @@ function RunButton({
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
-            size="xs"
+            size="sm"
             aria-label={t("Run options")}
             className={cn(splitMenu, "border-l-primary-foreground/20")}
           >
-            <ChevronDown className="size-3.5" />
+            <ChevronDown />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-60" onCloseAutoFocus={menu.onCloseAutoFocus}>
@@ -517,12 +517,12 @@ function BeautifyButton({ handlers }: { handlers: EditorBarHandlers }) {
       >
         <Button
           variant="ghost"
-          size="xs"
+          size="sm"
           aria-label={t("Beautify")}
           className={cn(splitMain, ghostTone)}
           onClick={handlers.format}
         >
-          <TextAlignStart className="size-3.5" />
+          <TextAlignStart />
           <span className="@max-[760px]:hidden">{t("Beautify")}</span>
         </Button>
       </Tip>
@@ -530,11 +530,11 @@ function BeautifyButton({ handlers }: { handlers: EditorBarHandlers }) {
         <DropdownMenuTrigger asChild>
           <Button
             variant="ghost"
-            size="xs"
+            size="sm"
             aria-label={t("Format options")}
             className={cn(splitMenu, ghostTone)}
           >
-            <ChevronDown className="size-3.5" />
+            <ChevronDown />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-64">
@@ -590,13 +590,13 @@ function ExplainButton({
       >
         <Button
           variant="ghost"
-          size="xs"
+          size="sm"
           aria-label={t("Explain")}
           className={cn(splitMain, ghostTone)}
           onClick={(e) => (e.shiftKey && analyze ? handlers.analyze() : handlers.explain())}
           disabled={busy}
         >
-          <ListTree className="size-3.5" />
+          <ListTree />
           <span className="@max-[760px]:hidden">{t("Explain")}</span>
         </Button>
       </Tip>
@@ -604,12 +604,12 @@ function ExplainButton({
         <DropdownMenuTrigger asChild>
           <Button
             variant="ghost"
-            size="xs"
+            size="sm"
             aria-label={t("Explain options")}
             className={cn(splitMenu, ghostTone)}
             disabled={busy}
           >
-            <ChevronDown className="size-3.5" />
+            <ChevronDown />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-64" onCloseAutoFocus={menu.onCloseAutoFocus}>

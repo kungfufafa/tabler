@@ -63,7 +63,15 @@ export const MYSQL_DB_PRIVILEGES = [
 
 export const PG_DATABASE_PRIVILEGES = ["CONNECT", "CREATE", "TEMPORARY"] as const;
 export const PG_SCHEMA_PRIVILEGES = ["USAGE", "CREATE"] as const;
-export const PG_TABLE_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE"] as const;
+export const PG_TABLE_PRIVILEGES = [
+  "SELECT",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "TRUNCATE",
+  "REFERENCES",
+  "TRIGGER",
+] as const;
 
 /** What a PG role gets from `CREATE ROLE` without options (plus LOGIN: a user). */
 export const DEFAULT_ROLE_ATTRIBUTES: RoleAttributes = {

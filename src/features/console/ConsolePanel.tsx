@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select";
 import { writeClipboard } from "@/features/datagrid/clipboard";
 import { formatCount, formatDuration } from "@/lib/format/time";
+import { useUiText } from "@/lib/i18n/messages";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
@@ -46,18 +47,20 @@ function clockTime(at: number): string {
     .join(":");
 }
 
-function stats(e: ConsoleEntry): string {
+function stats(e: ConsoleEntry, t: ReturnType<typeof useUiText>): string {
   const parts: string[] = [];
   if (e.durationMs !== undefined) parts.push(formatDuration(e.durationMs));
-  if (e.rows !== undefined) parts.push(`${formatCount(e.rows)} row${e.rows === 1 ? "" : "s"}`);
-  if (e.affected !== undefined) parts.push(`${formatCount(e.affected)} affected`);
+  if (e.rows !== undefined)
+    parts.push(t(e.rows === 1 ? "{count} row" : "{count} rows", { count: formatCount(e.rows) }));
+  if (e.affected !== undefined)
+    parts.push(t("{count} affected", { count: formatCount(e.affected) }));
   return parts.join(" · ");
 }
 
-function copySql(sql: string) {
+function copySql(sql: string, t: ReturnType<typeof useUiText>) {
   void writeClipboard(sql).then(
-    () => toast.success("SQL copied"),
-    (e: unknown) => toast.error("Could not copy", { description: (e as Error).message }),
+    () => toast.success(t("SQL copied")),
+    (e: unknown) => toast.error(t("Could not copy"), { description: (e as Error).message }),
   );
 }
 
@@ -66,6 +69,7 @@ function copySql(sql: string) {
  * to the newest entry while scrolled to the bottom, like a terminal.
  */
 export function ConsolePanel() {
+  const t = useUiText();
   const entries = useConsoleStore((s) => s.entries);
   const filter = useConsoleStore((s) => s.filter);
   const setFilter = useConsoleStore((s) => s.setFilter);
@@ -83,9 +87,9 @@ export function ConsolePanel() {
   const keys = shortcutFor("ui.toggle-console");
 
   return (
-    <section aria-label="Console" className="bg-surface flex h-full min-h-0 flex-col">
+    <section aria-label={t("Console")} className="bg-surface flex h-full min-h-0 flex-col">
       <div className="border-border flex h-8 shrink-0 items-center gap-2 overflow-hidden border-b px-3 text-xs whitespace-nowrap">
-        <SectionLabel as="span">Console</SectionLabel>
+        <SectionLabel as="span">{t("Console")}</SectionLabel>
         <Select
           value={filter}
           onValueChange={(v) => {
@@ -95,7 +99,7 @@ export function ConsolePanel() {
         >
           <SelectTrigger
             size="sm"
-            aria-label="Console filter"
+            aria-label={t("Console filter")}
             className="w-auto min-w-32 gap-1 px-2 text-xs"
           >
             <SelectValue />
@@ -103,13 +107,15 @@ export function ConsolePanel() {
           <SelectContent>
             {CONSOLE_FILTERS.map((f) => (
               <SelectItem key={f} value={f} className="text-xs">
-                {CONSOLE_FILTER_LABEL[f]}
+                {t(CONSOLE_FILTER_LABEL[f])}
               </SelectItem>
             ))}
           </SelectContent>
         </Select>
         <span className="text-muted-foreground tabular-nums">
-          {formatCount(shown.length)} {shown.length === 1 ? "entry" : "entries"}
+          {t(shown.length === 1 ? "{count} entry" : "{count} entries", {
+            count: formatCount(shown.length),
+          })}
         </span>
         <span className="flex-1" />
         <Button
@@ -117,8 +123,8 @@ export function ConsolePanel() {
           size="icon-xs"
           onClick={clear}
           disabled={entries.length === 0}
-          aria-label="Clear console"
-          title="Clear console"
+          aria-label={t("Clear console")}
+          title={t("Clear console")}
         >
           <Trash2 />
         </Button>
@@ -126,8 +132,12 @@ export function ConsolePanel() {
           variant="ghost"
           size="icon-xs"
           onClick={close}
-          aria-label="Close console"
-          title={keys ? `Close console (${formatCombo(keys)})` : "Close console"}
+          aria-label={t("Close console")}
+          title={
+            keys
+              ? t("Close console ({shortcut})", { shortcut: formatCombo(keys) })
+              : t("Close console")
+          }
         >
           <X />
         </Button>
@@ -135,20 +145,22 @@ export function ConsolePanel() {
       {shown.length === 0 ? (
         entries.length === 0 ? (
           <EmptyState
-            title="Nothing logged yet"
-            description="The SQL Tabler runs (browsing, edits, structure changes and the SQL editor) shows up here."
+            title={t("Nothing logged yet")}
+            description={t(
+              "The SQL Tabler runs (browsing, edits, structure changes and the SQL editor) shows up here.",
+            )}
           />
         ) : (
           <EmptyState
-            title={filter === "meta" ? "No meta queries" : "No data queries"}
-            description="Choose All queries to see every entry."
+            title={t(filter === "meta" ? "No meta queries" : "No data queries")}
+            description={t("Choose All queries to see every entry.")}
           />
         )
       ) : (
         <div
           ref={scrollRef}
           role="log"
-          aria-label="Console entries"
+          aria-label={t("Console entries")}
           aria-live="off"
           className="min-h-0 flex-1 overflow-auto"
           onScroll={(e) => {
@@ -180,11 +192,12 @@ function HighlightedSql({ entry }: { entry: ConsoleEntry }) {
 }
 
 const ConsoleRow = memo(function ConsoleRow({ entry }: { entry: ConsoleEntry }) {
+  const t = useUiText();
   const [expanded, setExpanded] = useState(false);
   const long = entry.sql.length > LONG_CHARS || entry.sql.split("\n").length > LONG_LINES;
   const category = CATEGORY[entry.category];
   const source = [entry.connectionName, entry.database].filter(Boolean).join(" · ");
-  const info = stats(entry);
+  const info = stats(entry, t);
   return (
     <div
       data-testid="console-entry"
@@ -200,7 +213,7 @@ const ConsoleRow = memo(function ConsoleRow({ entry }: { entry: ConsoleEntry }) 
             category.className,
           )}
         >
-          {category.label}
+          {t(category.label)}
         </span>
         {entry.label && <span className="font-mono">{entry.label}</span>}
         {source && <span className="min-w-0 truncate">{source}</span>}
@@ -209,10 +222,10 @@ const ConsoleRow = memo(function ConsoleRow({ entry }: { entry: ConsoleEntry }) 
         <Button
           variant="ghost"
           size="icon-xs"
-          aria-label="Copy SQL"
-          title="Copy SQL"
+          aria-label={t("Copy SQL")}
+          title={t("Copy SQL")}
           className="size-5 opacity-0 group-hover/entry:opacity-100 focus-visible:opacity-100"
-          onClick={() => copySql(entry.sql)}
+          onClick={() => copySql(entry.sql, t)}
         >
           <Copy />
         </Button>
@@ -232,7 +245,7 @@ const ConsoleRow = memo(function ConsoleRow({ entry }: { entry: ConsoleEntry }) 
           className="text-muted-foreground hover:text-foreground text-xs transition-colors"
           onClick={() => setExpanded((v) => !v)}
         >
-          {expanded ? "Show less" : "Show more"}
+          {t(expanded ? "Show less" : "Show more")}
         </button>
       )}
       {entry.error && (

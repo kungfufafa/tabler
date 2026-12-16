@@ -1,6 +1,7 @@
 import { ArrowUpRight, Eye, KeyRound, Layers, Table2, type LucideIcon } from "lucide-react";
 import { memo } from "react";
 import type { DiagramTable, TableKind } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { isMac } from "@/lib/keys/combo";
 import { crowsFootPath, fitText, oneEndMarks } from "./geometry";
 import { describeRelation, foreignKeyColumns } from "./graph";
@@ -38,6 +39,7 @@ interface CardProps {
   match: boolean;
   /** Columns on a highlighted line, joined with \0 (a string keeps memo comparisons cheap). */
   litColumns: string;
+  nameHint: string | undefined;
   handlers: SceneHandlers | undefined;
 }
 
@@ -51,6 +53,7 @@ const TableCard = memo(function TableCard({
   dimmed,
   match,
   litColumns,
+  nameHint,
   handlers,
 }: CardProps) {
   const name = table.ref.name;
@@ -62,7 +65,7 @@ const TableCard = memo(function TableCard({
   return (
     <g
       transform={`translate(${x} ${y})`}
-      opacity={dimmed ? 0.32 : 1}
+      opacity={dimmed ? 0.65 : 1}
       data-table={name}
       data-selected={selected || undefined}
       onPointerDown={handlers ? (e) => handlers.onCardPointerDown(name, e) : undefined}
@@ -95,9 +98,7 @@ const TableCard = memo(function TableCard({
         onDoubleClick={handlers ? (e) => handlers.onNameDoubleClick(name, e) : undefined}
       >
         {fitText(name, nameMax)}
-        {handlers && (
-          <title>{`${name} — double-click to open, ${isMac ? "⌥" : "Alt+"}double-click for its structure`}</title>
-        )}
+        {nameHint && <title>{nameHint}</title>}
       </text>
       {table.columns.map((c, i) => {
         const top = CARD.header + i * CARD.row;
@@ -206,7 +207,7 @@ function RelationLine({
   return (
     <g
       data-relation={line.relation.name}
-      opacity={dimmed ? 0.14 : lit ? 1 : 0.75}
+      opacity={dimmed ? 0.35 : lit ? 1 : 0.75}
       onPointerEnter={interactive ? () => onHover?.(line.key) : undefined}
       onPointerLeave={interactive ? () => onHover?.(null) : undefined}
     >
@@ -297,6 +298,7 @@ export function DiagramScene({
   focus,
   handlers,
 }: SceneProps) {
+  const translate = useUiText();
   const { lines } = sceneGeometry(tables, relations, positions, lineStyle);
   const fkColumns = foreignKeyColumns(relations);
   const litColumns = new Map<string, string[]>();
@@ -347,6 +349,14 @@ export function DiagramScene({
               dimmed={focus?.lit ? !focus.lit.has(name) : false}
               match={focus?.matches.has(name) ?? false}
               litColumns={(litColumns.get(name) ?? []).join("\u0000")}
+              nameHint={
+                handlers
+                  ? translate("{name} — double-click to open, {open} for its structure", {
+                      name,
+                      open: isMac ? "⌥-double-click" : "Alt+double-click",
+                    })
+                  : undefined
+              }
               handlers={handlers}
             />
           );

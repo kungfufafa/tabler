@@ -73,6 +73,7 @@ const sizes: Array<[string, number]> = [
 ];
 const saved = new Map<string, PropertyDescriptor | undefined>();
 beforeAll(() => {
+  polyfillLayout();
   for (const [prop, value] of sizes) {
     saved.set(prop, Object.getOwnPropertyDescriptor(HTMLElement.prototype, prop));
     Object.defineProperty(HTMLElement.prototype, prop, { configurable: true, get: () => value });
@@ -3419,6 +3420,66 @@ describe("DataGrid friendliness", () => {
     expect(top).toBe(`${HEADER_H + ROW_H}px`);
     expect(grid).toHaveFocus();
   });
+
+  it.each(["display order", "source order"] as const)(
+    "keeps the inline draft on its column when the %s changes",
+    (change) => {
+      const stage = vi.fn();
+      const initial = {
+        columns,
+        rows,
+        layout: { widths: {}, order: [], hidden: [] } as ColumnState,
+      };
+      let update!: (next: typeof initial) => void;
+      function Fixture() {
+        const [data, setData] = useState(initial);
+        update = setData;
+        return (
+          <DataGrid
+            columns={data.columns}
+            rowCount={data.rows.length}
+            getRow={(i) => data.rows[i]}
+            columnState={data.layout}
+            editable
+            active
+            onEditCommit={(r, c, value) => stage(data.rows[r]?.key, data.columns[c]?.id, c, value)}
+          />
+        );
+      }
+      render(<Fixture />);
+      const grid = document.querySelector<HTMLElement>('[data-scope="grid"]')!;
+      fireEvent.pointerDown(grid.querySelector('[data-cell][data-r="0"][data-c="1"]')!, {
+        button: 0,
+      });
+      fireEvent.keyDown(grid, { key: "Enter" });
+      const input = screen.getByRole("textbox", { name: "Edit name" });
+      fireEvent.change(input, { target: { value: "Ann's draft" } });
+      const editor = input.closest<HTMLElement>('[data-scope="grid-edit"]')!;
+      const left = editor.style.left;
+      const order = [2, 0, 1];
+      act(() =>
+        update(
+          change === "display order"
+            ? { ...initial, layout: { ...initial.layout, order: ["email", "id", "name"] } }
+            : {
+                ...initial,
+                columns: order.map((i) => columns[i]!),
+                rows: rows.map((row) => ({ ...row, cells: order.map((i) => row.cells[i]!) })),
+              },
+        ),
+      );
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue("Ann's draft");
+      expect(editor.style.left).not.toBe(left);
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(stage).toHaveBeenCalledExactlyOnceWith(
+        "pk:1",
+        "name",
+        change === "display order" ? 1 : 2,
+        { t: "text", v: "Ann's draft" },
+      );
+    },
+  );
 
   it.each(["before", "after"] as const)(
     "the toast's Edit finds the correct row when rows move %s blur",

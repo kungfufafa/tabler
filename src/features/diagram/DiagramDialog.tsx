@@ -48,6 +48,7 @@ import { DialogConnectionNotice } from "@/features/connections/DialogConnectionN
 import { compileSearch, isSearching } from "@/features/objects/search";
 import { useAction } from "@/features/palette/actions";
 import { useSchemas } from "@/features/sidebar/useSchemaTree";
+import { useUiText } from "@/lib/i18n/messages";
 import { formatCombo, isMac } from "@/lib/keys/combo";
 import { cn } from "@/lib/utils";
 import {
@@ -61,7 +62,14 @@ import type { TableRef } from "@/lib/ipc";
 import { DiagramScene } from "./DiagramScene";
 import { copyDiagramSvg, exportDiagram, type ExportInput } from "./export";
 import type { LineStyle } from "./geometry";
-import { isLocal, relationsAmong, relationsOf, visibleTables, withNeighbours } from "./graph";
+import {
+  connectedTables,
+  isLocal,
+  relationsAmong,
+  relationsOf,
+  visibleTables,
+  withNeighbours,
+} from "./graph";
 import { autoLayout, boundsOf, placeTables, rectsOf, type Positions, type Size } from "./layout";
 import { useDiagramSchema } from "./queries";
 import { LIVE_PALETTE, type SceneFocus, type SceneHandlers } from "./scene";
@@ -149,6 +157,7 @@ export function DiagramDialog({
   windowed?: boolean;
   checkConnection?: () => Promise<boolean>;
 }) {
+  const t = useUiText();
   const { connectionId } = request;
   const live = useConnectionsStore((s) => s.byId[connectionId]);
   const [retired, setRetired] = useState(false);
@@ -182,7 +191,10 @@ export function DiagramDialog({
   const [selection, setSelection] = useState<ReadonlySet<string>>(
     () => new Set((request.tables ?? []).map((t) => t.name)),
   );
-  const [onlySelected, setOnlySelected] = useState((request.tables?.length ?? 0) > 0);
+  const initialSelection = useRef(selection);
+  // Opening one table from the sidebar shows the schema and its connected component.
+  // An explicit multi-table diagram still starts with the requested tables and neighbours.
+  const [onlySelected, setOnlySelected] = useState((request.tables?.length ?? 0) > 1);
   const [positions, setPositions] = useState<Positions | null>(null);
   const [view, setView] = useState<View>(IDENTITY);
   const [search, setSearch] = useState("");
@@ -289,8 +301,15 @@ export function DiagramDialog({
     if (fitted.current || !positions || size.w === 0 || size.h === 0 || visible.length === 0)
       return;
     fitted.current = true;
-    setView(fitView(boundsOf(visible, positions), size));
-  }, [positions, size, visible]);
+    // Start near the table opened from the sidebar. Fit remains available for the entire schema.
+    const initialComponent =
+      data && request.tables?.length === 1 ? connectedTables(data, selected) : null;
+    const initialTables =
+      initialComponent && selected.size > 0
+        ? visible.filter((table) => initialComponent.has(table.ref.name))
+        : visible;
+    setView(fitView(boundsOf(initialTables, positions), size));
+  }, [positions, size, visible, data, request.tables, selected]);
 
   const center = () => ({ x: latest.current.size.w / 2, y: latest.current.size.h / 2 });
   const zoomBy = (factor: number) => setView((v) => zoomAt(v, factor, center()));
@@ -602,9 +621,9 @@ export function DiagramDialog({
     if (s.w > 0) setView(fitView(boundsOf(visible, fresh), s));
     if (!before) return;
     if (undoToast.current !== null) toast.dismiss(undoToast.current);
-    undoToast.current = toast.message("Tables rearranged", {
+    undoToast.current = toast.message(t("Tables rearranged"), {
       action: {
-        label: "Undo",
+        label: t("Undo"),
         onClick: () => {
           undoToast.current = null;
           // Positions of another schema (switched meanwhile) must not land on this one.
@@ -637,9 +656,9 @@ export function DiagramDialog({
     if (!input) return;
     try {
       const path = await exportDiagram(input, format, baseName);
-      if (path) toast.success("Diagram exported", { description: path });
+      if (path) toast.success(t("Diagram exported"), { description: path });
     } catch (e) {
-      toast.error("Could not export the diagram", { description: message(e) });
+      toast.error(t("Could not export the diagram"), { description: message(e) });
     }
   };
   const copySvg = async () => {
@@ -647,9 +666,9 @@ export function DiagramDialog({
     if (!input) return;
     try {
       await copyDiagramSvg(input);
-      toast.success("Diagram copied as SVG");
+      toast.success(t("Diagram copied as SVG"));
     } catch (e) {
-      toast.error("Could not copy the diagram", { description: message(e) });
+      toast.error(t("Could not copy the diagram"), { description: message(e) });
     }
   };
 
@@ -712,20 +731,48 @@ export function DiagramDialog({
 
   const focus = useMemo<SceneFocus>(() => {
     const searching = isSearching(search);
+    const trace = request.tables?.length === 1 && selection === initialSelection.current;
+    const lit =
+      selected.size > 0 && data
+        ? trace
+          ? connectedTables(data, selected)
+          : withNeighbours(data, selected)
+        : null;
     return {
       selected,
-      lit: searching ? matches : selected.size > 0 && data ? withNeighbours(data, selected) : null,
-      litRelations: selected.size > 0 ? relationsOf(drawn, selected) : null,
+      lit: searching ? matches : lit,
+      litRelations:
+        trace && lit
+          ? relationsOf(drawn, lit)
+          : selected.size > 0
+            ? relationsOf(drawn, selected)
+            : null,
       matches,
       hoveredRelation: hovered,
     };
-  }, [search, matches, selected, data, drawn, hovered]);
+  }, [search, matches, selected, selection, request.tables, data, drawn, hovered]);
 
-  const title = schema ? `Diagram — ${schema}` : "Diagram";
+  const title = schema ? t("Diagram — {schema}", { schema }) : t("Diagram");
+  const tableCount = data
+    ? visible.length === data.tables.length
+      ? String(data.tables.length)
+      : t("{shown} of {count}", {
+          shown: String(visible.length),
+          count: String(data.tables.length),
+        })
+    : "";
   const counts = data
-    ? `${visible.length === data.tables.length ? data.tables.length : `${visible.length} of ${data.tables.length}`} ${data.tables.length === 1 ? "table" : "tables"} · ${drawn.length} ${drawn.length === 1 ? "relation" : "relations"}${external > 0 ? ` · ${external} to other schemas not shown` : ""}`
+    ? [
+        t(data.tables.length === 1 ? "{count} table" : "{count} tables", { count: tableCount }),
+        t(drawn.length === 1 ? "{count} relation" : "{count} relations", {
+          count: String(drawn.length),
+        }),
+        ...(external > 0
+          ? [t("{count} to other schemas not shown", { count: String(external) })]
+          : []),
+      ].join(" · ")
     : query.isError
-      ? "Could not load the schema"
+      ? t("Could not load the schema")
       : "";
   const grid = 20 * view.k;
 
@@ -764,8 +811,8 @@ export function DiagramDialog({
             <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
             <Input
               ref={searchRef}
-              aria-label="Search tables"
-              placeholder="Search tables"
+              aria-label={t("Search tables")}
+              placeholder={t("Search tables")}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               onKeyDown={(e) => {
@@ -789,24 +836,24 @@ export function DiagramDialog({
             size="sm"
             aria-pressed={onlySelected}
             onClick={toggleOnlySelected}
-            title="Show only the selected tables and the tables related to them"
+            title={t("Show only the selected tables and the tables related to them")}
             className={cn(
               onlySelected &&
                 "bg-brand-soft text-brand-foreground hover:bg-brand-soft hover:text-brand-foreground",
             )}
           >
             <Focus />
-            Selected + Neighbors
+            {t("Selected + Neighbors")}
           </Button>
           <Button
             variant="ghost"
             size="icon-sm"
-            aria-label={lineStyle === "curved" ? "Orthogonal lines" : "Curved lines"}
-            title={
+            aria-label={t(lineStyle === "curved" ? "Orthogonal lines" : "Curved lines")}
+            title={t(
               lineStyle === "curved"
                 ? "Lines: curved (switch to orthogonal)"
-                : "Lines: orthogonal (switch to curved)"
-            }
+                : "Lines: orthogonal (switch to curved)",
+            )}
             onClick={() => setLineStyle(lineStyle === "curved" ? "orthogonal" : "curved")}
           >
             {lineStyle === "curved" ? <Spline /> : <Workflow />}
@@ -816,15 +863,15 @@ export function DiagramDialog({
             size="sm"
             onClick={autoArrange}
             disabled={!data}
-            title="Arrange every table again (Undo in the message brings your positions back)"
+            title={t("Arrange every table again (Undo in the message brings your positions back)")}
           >
             <LayoutTemplate />
-            Auto Layout
+            {t("Auto Layout")}
           </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" size="sm" disabled={!positions}>
-                Export
+                {t("Export")}
                 <ChevronDown />
               </Button>
             </DropdownMenuTrigger>
@@ -840,15 +887,15 @@ export function DiagramDialog({
               <DropdownMenuSeparator />
               <DropdownMenuItem onSelect={() => void copySvg()}>
                 <Copy />
-                Copy as SVG
+                {t("Copy as SVG")}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
           <Button
             variant="ghost"
             size="icon-sm"
-            aria-label="Refresh"
-            title="Refresh"
+            aria-label={t("Refresh")}
+            title={t("Refresh")}
             onClick={refresh}
             disabled={!available || schema === null}
             aria-disabled={query.isFetching}
@@ -865,27 +912,28 @@ export function DiagramDialog({
         )}
         {!available && (
           <DialogConnectionNotice
+            key={connectionId}
             status={status}
-            message={
+            message={t(
               retired
                 ? "The workspace connection changed. Reopen the diagram from the workspace."
-                : CONNECTION_NOTICES[status]
-            }
+                : CONNECTION_NOTICES[status],
+            )}
             checkConnection={checkConnection}
             actionLabel={windowed && conn?.info.tunnel ? "Check connection" : "Reconnect"}
           />
         )}
         {refreshingScene && (
           <QuietStatus delay={300} className="shrink-0 border-b px-4">
-            Refreshing the diagram
+            {t("Refreshing the diagram")}
           </QuietStatus>
         )}
 
         <div
           ref={attachCanvas}
           role="application"
-          aria-label="Diagram canvas"
-          aria-roledescription="diagram"
+          aria-label={t("Diagram canvas")}
+          aria-roledescription={t("diagram")}
           tabIndex={0}
           onPointerDown={onCanvasPointerDown}
           className={cn(
@@ -921,23 +969,25 @@ export function DiagramDialog({
           )}
           {available && query.isError && data && (
             <div className="bg-popover border-border absolute top-3 left-3 flex items-center gap-3 rounded-md border px-3 py-2 text-xs shadow-sm">
-              <p role="alert">Could not refresh the diagram. {query.error.message}</p>
+              <p role="alert">
+                {t("Could not refresh the diagram.")} {query.error.message}
+              </p>
               <Button size="xs" variant="outline" onClick={refresh}>
-                Try Again
+                {t("Try Again")}
               </Button>
             </div>
           )}
           {available && query.isError && !data && (
             <div role="alert" className="absolute inset-0">
-              <EmptyState title="Could not load the schema" description={query.error.message}>
+              <EmptyState title={t("Could not load the schema")} description={query.error.message}>
                 <Button size="sm" variant="outline" onClick={refresh}>
-                  Try Again
+                  {t("Try Again")}
                 </Button>
               </EmptyState>
             </div>
           )}
           {data && data.tables.length === 0 && (
-            <EmptyState className="absolute inset-0" title="No tables in this schema" />
+            <EmptyState className="absolute inset-0" title={t("No tables in this schema")} />
           )}
         </div>
 
@@ -946,8 +996,8 @@ export function DiagramDialog({
             variant="ghost"
             size="icon-xs"
             className="hover:bg-accent dark:hover:bg-accent"
-            aria-label="Zoom out"
-            title={`Zoom out (${formatCombo("Mod+-")})`}
+            aria-label={t("Zoom out")}
+            title={`${t("Zoom out")} (${formatCombo("Mod+-")})`}
             onClick={() => zoomBy(1 / ZOOM_STEP)}
           >
             <ZoomOut />
@@ -955,7 +1005,7 @@ export function DiagramDialog({
           <button
             type="button"
             onClick={actualSize}
-            title={`Actual size (${formatCombo("Mod+0")})`}
+            title={`${t("Actual size")} (${formatCombo("Mod+0")})`}
             className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/50 h-6 w-11 rounded-md text-center text-xs tabular-nums transition-colors outline-none focus-visible:ring-2"
           >
             {Math.round(view.k * 100)}%
@@ -964,8 +1014,8 @@ export function DiagramDialog({
             variant="ghost"
             size="icon-xs"
             className="hover:bg-accent dark:hover:bg-accent"
-            aria-label="Zoom in"
-            title={`Zoom in (${formatCombo("Mod+=")})`}
+            aria-label={t("Zoom in")}
+            title={`${t("Zoom in")} (${formatCombo("Mod+=")})`}
             onClick={() => zoomBy(ZOOM_STEP)}
           >
             <ZoomIn />
@@ -975,16 +1025,20 @@ export function DiagramDialog({
             size="xs"
             onClick={() => fitTo()}
             disabled={!positions}
-            title="Fit the diagram to the window"
+            title={t("Fit the diagram to the window")}
             className="hover:bg-accent dark:hover:bg-accent"
           >
             <Maximize />
-            Fit
+            {t("Fit")}
           </Button>
           <p className="text-muted-foreground ml-auto truncate">
-            Click a card to select it · double-click a name to open the table,{" "}
-            {isMac ? "⌥-double-click" : "Alt+double-click"} for its structure · drag cards to move
-            them · drag or scroll to pan, {isMac ? "⌘-scroll" : "Ctrl+scroll"} or pinch to zoom
+            {t(
+              "Click a card to select it · double-click a name to open the table, {open} for its structure · drag cards to move them · drag or scroll to pan, {zoom} or pinch to zoom",
+              {
+                open: isMac ? "⌥-double-click" : "Alt+double-click",
+                zoom: isMac ? "⌘-scroll" : "Ctrl+scroll",
+              },
+            )}
           </p>
         </div>
       </DialogContent>

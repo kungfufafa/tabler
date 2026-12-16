@@ -7,6 +7,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useUiText } from "@/lib/i18n/messages";
 import { CSV_DELIMITERS, delimiterProblem, isCustomDelimiter } from "./options";
 
 /** TablePlus's CSV delimiter presets with a one-character custom choice. */
@@ -19,6 +20,7 @@ export function DelimiterChoice({
   value: string;
   onChange: (value: string) => void;
 }) {
+  const t = useUiText();
   const [other, setOther] = useState(() => isCustomDelimiter(value));
   const [text, setText] = useState(() => (isCustomDelimiter(value) ? value : ""));
   const problem = other ? delimiterProblem(text) : null;
@@ -41,23 +43,23 @@ export function DelimiterChoice({
             onChange(next);
           }}
         >
-          <SelectTrigger id={id} size="sm" aria-label="Delimiter" className="w-32 text-xs">
+          <SelectTrigger id={id} size="sm" aria-label={t("Delimiter")} className="w-32 text-xs">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
             {CSV_DELIMITERS.map((d) => (
-              <SelectItem key={d.value} value={d.value} title={d.title} className="text-xs">
-                {d.label}
+              <SelectItem key={d.value} value={d.value} title={t(d.title)} className="text-xs">
+                {t(d.label)}
               </SelectItem>
             ))}
-            <SelectItem value="other" title="Another single character" className="text-xs">
-              Custom…
+            <SelectItem value="other" title={t("Another single character")} className="text-xs">
+              {t("Custom…")}
             </SelectItem>
           </SelectContent>
         </Select>
         {other && (
           <Input
-            aria-label="Custom CSV delimiter"
+            aria-label={t("Custom CSV delimiter")}
             aria-invalid={problem !== null}
             value={text}
             maxLength={1}
@@ -74,7 +76,7 @@ export function DelimiterChoice({
       </div>
       {problem && (
         <span role="status" className="text-warning text-xs leading-4">
-          {problem}
+          {t(problem)}
         </span>
       )}
     </div>

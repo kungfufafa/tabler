@@ -48,20 +48,20 @@ describe("custom connection colours (colour picker + Hex)", () => {
     const onChange = vi.fn();
     const user = userEvent.setup();
     const { rerender } = render(<CustomColorSwatch value="blue" onChange={onChange} />);
-    const swatch = screen.getByRole("radio", { name: "Custom…" });
-    expect(swatch).toHaveAttribute("aria-checked", "false");
+    const swatch = screen.getByRole("button", { name: "Custom…" });
+    expect(swatch).toHaveAttribute("aria-pressed", "false");
     await user.click(swatch);
     await user.type(screen.getByLabelText("Hex"), "#12AB34{Enter}");
     expect(onChange).toHaveBeenCalledWith("#12ab34");
     rerender(<CustomColorSwatch value="#12ab34" onChange={onChange} />);
-    expect(screen.getByRole("radio", { name: "Custom…" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("button", { name: "Custom…" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("does not pull the picker back to a saved colour while it is being dragged", async () => {
     const onChange = vi.fn();
     const user = userEvent.setup();
     const { rerender } = render(<CustomColorSwatch value="#aaaaaa" onChange={onChange} />);
-    await user.click(screen.getByRole("radio", { name: "Custom…" }));
+    await user.click(screen.getByRole("button", { name: "Custom…" }));
     // The picker starts from the saved colour.
     expect(screen.getByLabelText("Color picker")).toHaveValue("#aaaaaa");
     fireEvent.change(screen.getByLabelText("Color picker"), { target: { value: "#303030" } });
@@ -73,7 +73,7 @@ describe("custom connection colours (colour picker + Hex)", () => {
     // Closed and opened again, it starts from the saved colour once more.
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByLabelText("Color picker")).toBeNull());
-    await user.click(screen.getByRole("radio", { name: "Custom…" }));
+    await user.click(screen.getByRole("button", { name: "Custom…" }));
     expect(screen.getByLabelText("Color picker")).toHaveValue("#101010");
     expect(screen.getByLabelText("Hex")).toHaveValue("#101010");
   });

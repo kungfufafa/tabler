@@ -4,6 +4,7 @@ import * as events from "@/lib/ipc/events";
 import { resetMockSettings } from "@/lib/ipc/mock/settings";
 import { mockEmit } from "@/lib/ipc/mock/transport";
 import { sortProfiles } from "./list";
+import { CONNECTION_TAGS } from "./schema";
 import {
   compareTags,
   installCustomTagsSync,
@@ -130,6 +131,7 @@ describe("custom connection tags (b494)", () => {
     expect(tagColorOf("production")).toBe("red");
     expect(tagColorOf("qa")).toBe("#12ab34");
     expect(tagColorOf("Gone")).toBe("gray");
+    expect([...CONNECTION_TAGS].reverse().sort(compareTags)).toEqual(CONNECTION_TAGS);
     const order = ["Gone", null, "QA", "production", "local"].sort(compareTags);
     expect(order).toEqual(["local", "production", "QA", "Gone", null]);
 

@@ -1,6 +1,7 @@
 import { ClipboardCopy, ImageDown } from "lucide-react";
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -12,6 +13,7 @@ import {
 import { useLacksFields } from "@/features/datagrid/lacksFields";
 import { BarIconButton } from "@/features/table-tab/BarParts";
 import type { ResultColumn } from "@/lib/ipc";
+import { uiText, useUiLocale } from "@/lib/i18n/messages";
 import { cn } from "@/lib/utils";
 import { resultData, useResultRowCount } from "@/stores/resultData";
 import "./charts.css";
@@ -206,6 +208,7 @@ export interface ChartViewProps {
  * Copy as SVG and Export PNG….
  */
 export function ChartView({ resultId, columns, directive, done }: ChartViewProps) {
+  const locale = useUiLocale();
   const rowCount = useResultRowCount(resultId);
   const buffer = resultData.get(resultId);
   const rows = buffer?.rows;
@@ -227,6 +230,8 @@ export function ChartView({ resultId, columns, directive, done }: ChartViewProps
     [built, size],
   );
   const [hover, setHover] = useState<{ i: number; x: number; y: number } | null>(null);
+  const [keyboardHover, setKeyboardHover] = useState(false);
+  const chartHelpId = useId();
   const count = scene ? (scene.slices.length > 0 ? scene.slices.length : scene.xs.length) : 0;
   const shown = hover && hover.i < count ? hover : null;
 
@@ -242,6 +247,7 @@ export function ChartView({ resultId, columns, directive, done }: ChartViewProps
   };
 
   const onMove = (e: PointerEvent<SVGSVGElement>) => {
+    setKeyboardHover(false);
     if (!scene || pie) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
@@ -272,6 +278,7 @@ export function ChartView({ resultId, columns, directive, done }: ChartViewProps
                 : undefined;
     if (next === undefined) return;
     e.preventDefault();
+    setKeyboardHover(next !== null);
     if (next === null) return setHover(null);
     const a = anchorOf(next);
     if (a) setHover({ i: next, ...a });
@@ -290,16 +297,16 @@ export function ChartView({ resultId, columns, directive, done }: ChartViewProps
           {notes.join(" ")}
         </span>
         <BarIconButton
-          label="Copy as SVG"
+          label={uiText("Copy as SVG", locale)}
           disabled={!scene}
-          onClick={() => scene && void copyChartSvg(scene)}
+          onClick={() => scene && void copyChartSvg(scene, locale)}
         >
           <ClipboardCopy />
         </BarIconButton>
         <BarIconButton
-          label="Export PNG…"
+          label={uiText("Export PNG…", locale)}
           disabled={!scene}
-          onClick={() => scene && void exportChartPng(scene)}
+          onClick={() => scene && void exportChartPng(scene, locale)}
         >
           <ImageDown />
         </BarIconButton>
@@ -307,11 +314,29 @@ export function ChartView({ resultId, columns, directive, done }: ChartViewProps
       <div
         ref={box}
         className="focus-visible:ring-ring/50 relative min-h-0 flex-1 overflow-hidden outline-none focus-visible:ring-2 focus-visible:ring-inset"
-        tabIndex={0}
-        aria-label={scene?.title ?? "Chart"}
+        role="group"
+        tabIndex={count > 0 ? 0 : undefined}
+        aria-label={scene?.title ?? uiText("Chart", locale)}
+        aria-describedby={count > 0 ? chartHelpId : undefined}
         onKeyDown={onKeyDown}
-        onBlur={() => setHover(null)}
+        onBlur={() => {
+          setHover(null);
+          setKeyboardHover(false);
+        }}
       >
+        <span id={chartHelpId} className="sr-only">
+          {uiText(
+            "Use the arrow keys to explore chart values. Press Escape to clear the selection.",
+            locale,
+          )}
+        </span>
+        <span role="status" aria-live="polite" className="sr-only">
+          {keyboardHover && tooltip
+            ? [tooltip.title, ...tooltip.rows.map((row) => `${row.label}: ${row.value}`)]
+                .filter(Boolean)
+                .join(". ")
+            : ""}
+        </span>
         {!built.ok ? (
           <div className="text-muted-foreground flex h-full items-center justify-center p-4 text-center text-xs">
             {built.error}
@@ -326,7 +351,9 @@ export function ChartView({ resultId, columns, directive, done }: ChartViewProps
               aria-label={scene.title}
               className="block select-none"
               onPointerMove={onMove}
-              onPointerLeave={() => setHover(null)}
+              onPointerLeave={() => {
+                if (!keyboardHover) setHover(null);
+              }}
             >
               {shown && !pie && built.data.kind === "bar" && (
                 <XYHover scene={scene} i={shown.i} bar />
@@ -350,7 +377,9 @@ export function ChartView({ resultId, columns, directive, done }: ChartViewProps
                       const rect = e.currentTarget.ownerSVGElement?.getBoundingClientRect();
                       if (rect) setHover({ i, x: e.clientX - rect.left, y: e.clientY - rect.top });
                     }}
-                    onPointerLeave={() => setHover(null)}
+                    onPointerLeave={() => {
+                      if (!keyboardHover) setHover(null);
+                    }}
                   />
                 ))}
             </svg>

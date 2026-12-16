@@ -50,6 +50,12 @@ if (!(PINNED in Intl)) {
 }
 
 // jsdom lacks these; TanStack Virtual and the grid need them to mount.
+// CodeMirror also measures text ranges, which jsdom does not lay out.
+if (!Range.prototype.getClientRects) {
+  const empty = () => ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] });
+  Range.prototype.getClientRects = empty as unknown as Range["getClientRects"];
+  Range.prototype.getBoundingClientRect = () => new DOMRect();
+}
 if (!("ResizeObserver" in globalThis)) {
   class ResizeObserverStub {
     observe() {}

@@ -54,6 +54,68 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("keeps both field drafts while navigating prompt tabs by keyboard", async () => {
+  const user = userEvent.setup();
+  const result = openPrompt({
+    title: "Bootstrap commands",
+    message: "",
+    fieldTabs: true,
+    fields: [
+      { id: "sql", type: "textarea", label: "SQL commands", value: "select 1;" },
+      { id: "script", type: "textarea", label: "Shell script", value: "echo initial" },
+    ],
+    defaultButtonId: "save",
+    buttons: [{ id: "save", label: "Save" }],
+  });
+  const sqlTab = await screen.findByRole("tab", { name: "SQL commands" });
+  const scriptTab = screen.getByRole("tab", { name: "Shell script" });
+  expect(sqlTab).toHaveAttribute("aria-selected", "true");
+  expect(screen.queryByRole("textbox", { name: "Shell script" })).toBeNull();
+  const sql = screen.getByRole("textbox", { name: "SQL commands" });
+  await user.clear(sql);
+  await user.type(sql, "select 2;");
+  sqlTab.focus();
+  await user.keyboard("{ArrowRight}");
+  expect(scriptTab).toHaveFocus();
+  const script = screen.getByRole("textbox", { name: "Shell script" });
+  await user.clear(script);
+  await user.type(script, "echo edited");
+  scriptTab.focus();
+  await user.keyboard("{Home}");
+  expect(sqlTab).toHaveFocus();
+  expect(screen.getByRole("textbox", { name: "SQL commands" })).toHaveValue("select 2;");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(result).toHaveBeenCalledWith({
+      buttonId: "save",
+      values: { sql: "select 2;", script: "echo edited" },
+    }),
+  );
+});
+
+it("lets keyboard users leave a tabbed SQL editor in either direction", async () => {
+  const user = userEvent.setup();
+  openPrompt({
+    title: "Bootstrap commands",
+    message: "",
+    fieldTabs: true,
+    fields: [
+      { id: "sql", type: "sql", label: "SQL commands", dialect: "mysql", value: "" },
+      { id: "script", type: "textarea", label: "Shell script", value: "" },
+    ],
+    buttons: [{ id: "save", label: "Save" }],
+  });
+  const tab = await screen.findByRole("tab", { name: "SQL commands" });
+  const editor = await screen.findByRole("textbox", { name: "SQL commands" });
+  await waitFor(() => expect(editor).toHaveFocus());
+  await user.tab({ shift: true });
+  expect(tab).toHaveFocus();
+  await user.tab();
+  expect(editor).toHaveFocus();
+  await user.tab();
+  expect(screen.getByRole("button", { name: "Save" })).toHaveFocus();
+});
+
 it("updates the native window caption with the prompt title", async () => {
   const offer: NativePromptSpec = {
     title: "Tabler 0.2.0 tersedia",
@@ -232,7 +294,13 @@ describe("native prompt keyboard", () => {
     const search = await screen.findByRole("combobox", { name: "Workspace" });
     fireEvent.change(search, { target: { value: "unknown name" } });
     expect(screen.getByText("No matching workspaces")).toBeVisible();
-    expect(screen.getByRole("option", { name: "Open Connection…" })).toBeVisible();
+    const listbox = screen.getByRole("listbox", { name: "Workspace" });
+    const openConnection = screen.getByRole("option", { name: "Open Connection…" });
+    expect(openConnection).toBeVisible();
+    expect(listbox).toContainElement(openConnection);
+    expect(listbox).not.toContainElement(screen.getByRole("status"));
+    expect(search).toHaveAttribute("aria-expanded", "true");
+    expect(search).toHaveAttribute("aria-controls", listbox.id);
     expect(screen.getByRole("button", { name: "Open" })).toBeDisabled();
     fireEvent.keyDown(search, { key: "Enter" });
 

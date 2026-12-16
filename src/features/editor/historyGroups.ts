@@ -16,13 +16,13 @@ export function dayKey(d: Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-function dayLabel(d: Date, now: Date): string {
+function dayLabel(d: Date, now: Date, locale?: string): string {
   const today = dayKey(now);
   const key = dayKey(d);
   if (key === today) return "Today";
   const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
   if (key === dayKey(yesterday)) return "Yesterday";
-  return d.toLocaleDateString(undefined, {
+  return d.toLocaleDateString(locale, {
     weekday: "short",
     day: "numeric",
     month: "short",
@@ -34,6 +34,7 @@ function dayLabel(d: Date, now: Date): string {
 export function groupByDay(
   entries: readonly HistoryEntry[],
   now: Date = new Date(),
+  locale?: string,
 ): HistoryGroup[] {
   const groups: HistoryGroup[] = [];
   for (const e of entries) {
@@ -42,7 +43,7 @@ export function groupByDay(
     const key = valid ? dayKey(d) : "unknown";
     let group = groups[groups.length - 1];
     if (!group || group.key !== key) {
-      group = { key, label: valid ? dayLabel(d, now) : "Unknown date", entries: [] };
+      group = { key, label: valid ? dayLabel(d, now, locale) : "Unknown date", entries: [] };
       groups.push(group);
     }
     group.entries.push(e);

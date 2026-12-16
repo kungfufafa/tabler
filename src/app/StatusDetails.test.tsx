@@ -99,7 +99,7 @@ afterEach(() => {
 });
 
 async function openPicker(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(screen.getByRole("radio", { name: "Custom…" }));
+  await user.click(screen.getByRole("button", { name: "Custom…" }));
   return (await screen.findByLabelText("Color picker")) as HTMLInputElement;
 }
 
@@ -213,6 +213,24 @@ describe("connection details", () => {
 });
 
 describe("the colour row of the status details", () => {
+  it("uses one tab stop and supports arrow-key preset selection", async () => {
+    slowProfiles();
+    const user = userEvent.setup();
+    mount();
+    const blue = screen.getByRole("radio", { name: "blue" });
+    const purple = screen.getByRole("radio", { name: "purple" });
+    expect(blue).toHaveAttribute("tabindex", "0");
+    expect(screen.getByRole("radio", { name: "red" })).toHaveAttribute("tabindex", "-1");
+
+    act(() => blue.focus());
+    await user.keyboard("{ArrowRight}");
+    await settle();
+
+    expect(purple).toHaveFocus();
+    expect(purple).toHaveAttribute("aria-checked", "true");
+    expect(saves).toEqual(["purple"]);
+  });
+
   it("saves the colour a drag in the custom picker was released on", async () => {
     slowProfiles();
     const user = userEvent.setup();

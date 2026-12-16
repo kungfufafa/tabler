@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { useAction } from "@/features/palette/actions";
+import { useUiText } from "@/lib/i18n/messages";
 import { isCapturingShortcut } from "@/lib/keys/useShortcuts";
 import { capturePickerFocus } from "@/lib/pickerFocus";
 import { SettingsPanel, type SettingsKeys } from "./SettingsPanel";
@@ -14,6 +15,7 @@ const openFromAction = () => openSettings();
  * browser mock, the tests), or when the window could not be opened.
  */
 export function SettingsDialog() {
+  const t = useUiText();
   const open = useSettingsDialog((s) => s.open);
   const setOpen = useSettingsDialog((s) => s.setOpen);
   const query = useSettingsDialog((s) => s.query);
@@ -69,7 +71,9 @@ export function SettingsDialog() {
           keysRef={keysRef}
           searchRef={searchRef}
           title={
-            <DialogTitle className="px-2 pt-1 pb-1.5 text-sm font-medium">Settings</DialogTitle>
+            <DialogTitle className="px-2 pt-1 pb-1.5 text-sm font-medium">
+              {t("Settings")}
+            </DialogTitle>
           }
         />
       </DialogContent>

@@ -21,7 +21,6 @@ import {
   ChevronRight,
   Copy,
   DatabaseBackup,
-  Download,
   Folder,
   FolderInput,
   FolderPlus,
@@ -78,7 +77,7 @@ import { openBackupWindow } from "@/features/backup/open";
 import { actions } from "@/features/palette/actions";
 import { kindOf } from "@/features/drivers/catalog";
 import { usePaletteStore } from "@/features/palette/store";
-import { downloadUpdate, openAvailableUpdate, useUpdaterStore } from "@/features/updater/store";
+import { AvailableUpdateButton } from "@/features/updater/AvailableUpdateButton";
 import { copyConnectionUrl } from "@/features/safety/copyUrl";
 import { openProfileInNewWindow } from "@/features/tabs/windowHandoff";
 import { ipc, type ConnectionProfile } from "@/lib/ipc";
@@ -321,12 +320,6 @@ const fileNameOf = (s: string) => s.replace(/[/\\:*?"<>|]+/g, "-").trim() || "Co
  */
 export function Launcher() {
   const t = useUiText();
-  const availableUpdate = useUpdaterStore((s) => s.availableUpdate);
-  const updateLabel = availableUpdate
-    ? t(availableUpdate.downloaded ? "Install update {version}" : "Download update {version}", {
-        version: availableUpdate.version,
-      })
-    : undefined;
   const profiles = useProfiles();
   const storedGroups = useStoredGroups();
   const groupActions = useGroupActions();
@@ -1027,21 +1020,7 @@ export function Launcher() {
       >
         <History />
       </Button>
-      {availableUpdate && (
-        <Button
-          type="button"
-          size="icon-sm"
-          aria-label={updateLabel}
-          title={updateLabel}
-          className="bg-success text-success-foreground hover:bg-success/90 hover:text-success-foreground rounded-full transition-colors"
-          onClick={() => {
-            openAvailableUpdate();
-            if (!availableUpdate.downloaded) void downloadUpdate(availableUpdate.offerId);
-          }}
-        >
-          <Download />
-        </Button>
-      )}
+      <AvailableUpdateButton />
     </div>
   );
 

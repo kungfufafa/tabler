@@ -84,9 +84,8 @@ const isPrintableAscii = (value: string) =>
 
 /**
  * The table column each CSV column goes into (null = "Do not import"), by `strategy`:
- * - by name: exact header names first, then unambiguous folded names for "Case insensitive";
- *   without a header row nothing matches by name;
- * - by name and order: by name first, then each column left over by its position;
+ * - name strategies match header names, with unambiguous folded names for "Case insensitive";
+ *   unmatched headers stay unassigned;
  * - by order: the CSV's n-th column into the table's n-th column.
  * Each destination is assigned once. A header with several folded matches needs a manual choice.
  */
@@ -128,8 +127,7 @@ export function matchColumns(
       }
     }
   }
-  const byOrder =
-    strategy === "order" || strategy === "nameAndOrder" || strategy === "nameAndOrderCi";
+  const byOrder = strategy === "order";
   if (byOrder) {
     for (const [index, name] of table.entries()) {
       if (targets[index] === null && !ambiguous.has(index) && !taken.has(name)) {

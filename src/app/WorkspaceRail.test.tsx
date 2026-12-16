@@ -5,9 +5,11 @@ import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useDefaultActions } from "@/features/palette/defaultActions";
+import { cancelTabSurfaceFocus } from "@/features/palette/focus";
 import { ipc, type ConnectionInfo } from "@/lib/ipc";
 import { SEED_PROFILES } from "@/lib/ipc/mock/fixtures";
 import { useConnectionsStore } from "@/stores/connections";
+import { installActiveSync } from "@/stores/activeSync";
 import { registerWindowWork, useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { WorkspaceRail } from "./WorkspaceRail";
@@ -46,6 +48,11 @@ function DraftSurface() {
   );
 }
 
+function WorkspaceSurface() {
+  const tabId = useTabsStore((s) => s.activeId);
+  return tabId ? <div key={tabId} data-scope="grid" tabIndex={0} aria-label={tabId} /> : null;
+}
+
 const rail = () => screen.getByRole("navigation", { name: "Open connections" });
 
 describe("WorkspaceRail database icons", () => {
@@ -60,6 +67,31 @@ describe("WorkspaceRail database icons", () => {
     // The rail shows from the second workspace on: one more, named apart from the ones under test.
     useConnectionsStore.getState().add({ ...info("other", "scratch", "p9"), name: "Other" });
     vi.restoreAllMocks();
+  });
+
+  it("focuses the destination tab surface after switching from the rail", async () => {
+    const previousTabs = useTabsStore.getState();
+    const connections = useConnectionsStore.getState();
+    connections.add(info("a", "tabler_dev"));
+    connections.add(info("b", "shop"));
+    const source = useTabsStore.getState().newQuery("a");
+    const destination = useTabsStore.getState().newQuery("b");
+    useTabsStore.getState().activate(source);
+    connections.setActive("a");
+    const stopSync = installActiveSync();
+    const { unmount } = renderRail(<WorkspaceSurface />);
+    try {
+      act(() => screen.getByLabelText(source).focus());
+      fireEvent.click(within(rail()).getByRole("button", { name: "shop (Local PG)" }));
+      const surface = await screen.findByLabelText(destination);
+      await waitFor(() => expect(surface).toHaveFocus());
+      expect(useConnectionsStore.getState().activeId).toBe("b");
+    } finally {
+      cancelTabSurfaceFocus();
+      unmount();
+      stopSync();
+      useTabsStore.setState(previousTabs);
+    }
   });
 
   it("shows one icon per workspace: the database's initials, in the saved order", () => {

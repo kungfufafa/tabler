@@ -222,6 +222,11 @@ function Switcher({ onClose }: { onClose: () => void }) {
           className="placeholder:text-muted-foreground h-full min-w-0 flex-1 bg-transparent text-sm outline-none"
         />
       </div>
+      {entries.length === 0 && (
+        <div role="status" className="text-muted-foreground px-3 py-2 text-xs">
+          {text(order.length === 0 ? "No open workspaces" : "No matches")}
+        </div>
+      )}
       <div
         ref={listRef}
         id="workspace-list"
@@ -229,11 +234,6 @@ function Switcher({ onClose }: { onClose: () => void }) {
         aria-label={text("Open workspaces")}
         className="max-h-80 min-h-0 overflow-y-auto p-1.5"
       >
-        {entries.length === 0 && (
-          <div className="text-muted-foreground px-3 py-2 text-xs">
-            {text(order.length === 0 ? "No open workspaces" : "No matches")}
-          </div>
-        )}
         {entries.map((e, i) => {
           const current = !launcher && e.connectionId === activeId;
           const shortcut = `Mod+${i + 1}`;

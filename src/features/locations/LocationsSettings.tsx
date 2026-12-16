@@ -26,6 +26,8 @@ import {
   type LocationsInfo,
 } from "@/lib/ipc";
 import { broadcastEvent, RENDERER_ID } from "@/lib/ipc/events";
+import { useUiText } from "@/lib/i18n/messages";
+import { FILE_MANAGER, REVEAL_LABEL } from "@/lib/platform";
 import { flushPrefs } from "@/stores/prefs";
 import { hasUnsaved } from "@/stores/tabs";
 import { locationPrompt } from "./model";
@@ -87,6 +89,7 @@ async function restartNow(): Promise<void> {
  * data or start empty. Passwords stay in the Keychain.
  */
 export function LocationsSettings() {
+  const t = useUiText();
   const info = useLocationsStore((s) => s.info);
   const [pending, setPending] = useState<Pending | null>(null);
   const [choosing, setChoosing] = useState(false);
@@ -240,8 +243,10 @@ export function LocationsSettings() {
           <Button
             size="icon-xs"
             variant="ghost"
-            aria-label="Show the connections and settings file in Finder"
-            title="Show in Finder"
+            aria-label={t("Show the connections and settings file in {fileManager}", {
+              fileManager: FILE_MANAGER,
+            })}
+            title={t(REVEAL_LABEL)}
             onClick={() => reveal("data")}
           >
             <FolderSearch aria-hidden />
@@ -282,8 +287,10 @@ export function LocationsSettings() {
           <Button
             size="icon-xs"
             variant="ghost"
-            aria-label="Show the queries folder in Finder"
-            title="Show in Finder"
+            aria-label={t("Show the queries folder in {fileManager}", {
+              fileManager: FILE_MANAGER,
+            })}
+            title={t(REVEAL_LABEL)}
             onClick={() => reveal("queries")}
           >
             <FolderSearch aria-hidden />

@@ -75,13 +75,6 @@ vi.mock("@/components/ui/select", () => {
   };
 });
 
-// CodeMirror measures text ranges, which jsdom does not lay out.
-if (!Range.prototype.getClientRects) {
-  const empty = () => ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] });
-  Range.prototype.getClientRects = empty as unknown as Range["getClientRects"];
-  Range.prototype.getBoundingClientRect = () => new DOMRect();
-}
-
 const USERS = { schema: "public", name: "users" };
 const MY_USERS = { schema: "tabler_dev", name: "users" };
 

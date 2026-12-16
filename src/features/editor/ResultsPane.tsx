@@ -53,6 +53,7 @@ import { useUiText } from "@/lib/i18n/messages";
 import type { Dialect } from "@/lib/ipc";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { radioGroupKeyDown } from "@/lib/radioKeys";
 import { cn } from "@/lib/utils";
 import { sameConnectionTarget, useConnectionsStore } from "@/stores/connections";
 import { usePrefs } from "@/stores/prefs";
@@ -103,8 +104,9 @@ function PaneTab({
       role={role}
       aria-selected={role === "tab" ? active : undefined}
       aria-checked={role === "radio" ? active : undefined}
-      tabIndex={active || role === "radio" ? 0 : -1}
+      tabIndex={active ? 0 : -1}
       title={title}
+      onKeyDown={role === "radio" ? radioGroupKeyDown : undefined}
       onClick={onSelect}
       className={cn(
         "flex h-full shrink-0 items-center gap-2 px-2 text-[12px] whitespace-nowrap transition-colors outline-none",
@@ -635,7 +637,7 @@ export function ResultsPane({ tabId, dialect }: { tabId: string; dialect: Dialec
                   onClick={closePlanFromStrip}
                   className="text-muted-foreground hover:text-foreground hover:bg-accent my-auto flex size-5 items-center justify-center rounded-sm transition-colors outline-none"
                 >
-                  <X className="size-3" />
+                  <X className="size-3.5" />
                 </button>
               )}
             </div>

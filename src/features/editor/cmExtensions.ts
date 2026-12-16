@@ -42,6 +42,7 @@ import {
   RangeSetBuilder,
   type Extension,
 } from "@codemirror/state";
+import { editorPhrasesConf } from "./cmPhrases";
 import {
   crosshairCursor,
   Decoration,
@@ -584,6 +585,7 @@ export function editorExtensions(setup: EditorSetup): Extension[] {
     highlightActiveLine(),
     highlightSelectionMatches(),
     search({ top: true }),
+    editorPhrasesConf.of([]),
     // Syntax colours, the quote-kind colours and the chrome: shared with the other SQL editors.
     sqlEditorTheme,
     languageConf.of(languageExtension(setup.language)),

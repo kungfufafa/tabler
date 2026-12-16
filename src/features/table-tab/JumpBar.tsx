@@ -335,8 +335,8 @@ export function JumpBar({
         role="combobox"
         aria-autocomplete="list"
         aria-haspopup="listbox"
-        aria-expanded="true"
-        aria-controls={`${listboxId}-results`}
+        aria-expanded={results.length > 0}
+        aria-controls={results.length > 0 ? `${listboxId}-results` : undefined}
         aria-activedescendant={results[active] ? `${listboxId}-option-${active}` : undefined}
         value={query}
         onChange={(event) => setQuery(event.target.value)}
@@ -416,21 +416,29 @@ export function JumpBar({
           <X className="size-3.5" />
         </Button>
       )}
-      <span className="text-muted-foreground hidden shrink-0 text-[11px] tabular-nums sm:inline">
-        {results.length === 0
-          ? "No matches"
-          : `${Math.min(active + 1, results.length)} of ${results.length}`}
-      </span>
-      <div
-        id={`${listboxId}-results`}
-        role="listbox"
-        aria-label="Jump results"
-        className="border-border bg-popover text-popover-foreground absolute top-full right-2 z-50 max-h-72 w-[min(30rem,calc(100vw-1rem))] overflow-y-auto rounded-md border p-1 shadow-md"
-      >
-        {results.length === 0 ? (
-          <div className="text-muted-foreground px-2 py-1.5 text-xs">No matches</div>
-        ) : (
-          results.map((item, index) => (
+      {results.length === 0 ? (
+        <span
+          role="status"
+          className="text-muted-foreground sr-only shrink-0 text-[11px] sm:not-sr-only sm:inline"
+        >
+          No matches
+        </span>
+      ) : (
+        <span
+          aria-hidden="true"
+          className="text-muted-foreground hidden shrink-0 text-[11px] tabular-nums sm:inline"
+        >
+          {`${Math.min(active + 1, results.length)} of ${results.length}`}
+        </span>
+      )}
+      {results.length > 0 && (
+        <div
+          id={`${listboxId}-results`}
+          role="listbox"
+          aria-label="Jump results"
+          className="border-border bg-popover text-popover-foreground absolute top-full right-2 z-50 max-h-72 w-[min(30rem,calc(100vw-1rem))] overflow-y-auto rounded-md border p-1 shadow-md"
+        >
+          {results.map((item, index) => (
             <div
               key={item.key}
               id={`${listboxId}-option-${index}`}
@@ -451,9 +459,9 @@ export function JumpBar({
                 {item.detail}
               </span>
             </div>
-          ))
-        )}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

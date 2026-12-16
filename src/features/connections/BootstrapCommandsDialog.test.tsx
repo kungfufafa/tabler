@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { EditorView } from "@codemirror/view";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -7,6 +8,7 @@ import type {
   NativePromptSpec,
 } from "@/features/dialogs/nativePrompt";
 import type { Driver } from "@/lib/ipc";
+import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import { BootstrapCommandsDialog } from "./BootstrapCommandsDialog";
 
 const { openPrompt } = vi.hoisted(() => ({
@@ -93,6 +95,7 @@ describe("Bootstrap commands in an owned native window", () => {
       "echo Starting connection",
     );
     expect(editor.spec.fields?.find((field) => field.id === "sql")?.label).toBe("SQL commands");
+    expect(editor.spec.fieldTabs).toBe(true);
   });
 
   it("only exposes the shell script for ClickHouse and preserves hidden startup text on save", async () => {
@@ -101,6 +104,7 @@ describe("Bootstrap commands in an owned native window", () => {
     expect(editor.spec.fields).toEqual([
       expect.objectContaining({ id: "script", label: "Shell script", value: original.script }),
     ]);
+    expect(editor.spec.fieldTabs).toBe(false);
     expect(editor.spec.message).not.toContain("SQL runs");
 
     act(() => editor.handlers?.onValuesChange?.({ sql: draft.sql }));
@@ -142,10 +146,53 @@ describe("Bootstrap commands in an owned native window", () => {
         warn.mockRestore();
       }
       const inline = within(await screen.findByRole("dialog", { name: "Bootstrap commands" }));
-      expect(inline.getByLabelText(label)).toHaveTextContent(original.sql);
+      expect(inline.getByRole("textbox", { name: label })).toHaveTextContent(original.sql);
       expect(inline.getByText((text) => text.startsWith(help))).toBeVisible();
     },
   );
+
+  it("retains the shell draft when switching back to SQL in the inline fallback", async () => {
+    const save = renderDialog();
+    const editor = await requestAt(0, "Bootstrap commands");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await act(async () => editor.fail(new Error("Native window unavailable")));
+    } finally {
+      warn.mockRestore();
+    }
+    const inline = within(await screen.findByRole("dialog", { name: "Bootstrap commands" }));
+    fireEvent.click(inline.getByRole("tab", { name: "Shell script" }));
+    const script = inline.getByRole("textbox", { name: /Shell script/ });
+    fireEvent.change(script, { target: { value: draft.script } });
+    fireEvent.click(inline.getByRole("tab", { name: "SQL commands" }));
+    expect(script).not.toBeVisible();
+    fireEvent.click(inline.getByRole("button", { name: /^Save/ }));
+    expect(save).toHaveBeenCalledExactlyOnceWith(original.sql, draft.script);
+  });
+
+  it("preserves the SQL draft when the UI language changes", async () => {
+    const save = renderDialog();
+    const editor = await requestAt(0, "Bootstrap commands");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await act(async () => editor.fail(new Error("Native window unavailable")));
+      const inline = within(await screen.findByRole("dialog", { name: "Bootstrap commands" }));
+      const host = inline.getByTestId("bootstrap-editor").querySelector<HTMLElement>(".cm-editor")!;
+      const view = EditorView.findFromDOM(host)!;
+      act(() =>
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: draft.sql } }),
+      );
+      act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+      expect(screen.getByRole("dialog", { name: "Perintah bootstrap" })).toBeVisible();
+      expect(inline.getByRole("tab", { name: "Skrip shell" })).toBeVisible();
+      expect(view.state.doc.toString()).toBe(draft.sql);
+      fireEvent.click(inline.getByRole("button", { name: /^Simpan/ }));
+      expect(save).toHaveBeenCalledExactlyOnceWith(draft.sql, original.script);
+    } finally {
+      warn.mockRestore();
+      act(() => resetPrefsForTests(DEFAULT_PREFS));
+    }
+  });
 
   it("keeps and saves a shell-only inline draft after dismissing the discard prompt", async () => {
     const save = renderDialog("clickhouse");
@@ -159,7 +206,7 @@ describe("Bootstrap commands in an owned native window", () => {
 
     const inline = within(await screen.findByRole("dialog", { name: "Bootstrap commands" }));
     expect(inline.queryByTestId("bootstrap-editor")).toBeNull();
-    const script = inline.getByLabelText(/Shell script/);
+    const script = inline.getByLabelText("Shell script, run before connecting");
     fireEvent.change(script, { target: { value: draft.script } });
     fireEvent.click(inline.getByRole("button", { name: "Cancel" }));
     const confirm = await requestAt(1, "Discard unsaved changes?");
@@ -187,13 +234,17 @@ describe("Bootstrap commands in an owned native window", () => {
       const inline = within(await screen.findByRole("dialog", { name: "Bootstrap commands" }));
       if (driver === "postgres")
         expect(inline.getByLabelText("Bootstrap commands")).toHaveTextContent(draft.sql);
-      expect(inline.getByLabelText(/Shell script/)).toHaveValue(draft.script);
+      expect(inline.getByLabelText("Shell script, run before connecting")).toHaveValue(
+        draft.script,
+      );
       expect(openPrompt).toHaveBeenCalledOnce();
 
       fireEvent.click(inline.getByRole("button", { name: "Cancel" }));
       const confirm = await requestAt(1, "Discard unsaved changes?");
       await act(async () => confirm.respond({ buttonId: "keep", values: {} }));
-      expect(inline.getByLabelText(/Shell script/)).toHaveValue(draft.script);
+      expect(inline.getByLabelText("Shell script, run before connecting")).toHaveValue(
+        draft.script,
+      );
       fireEvent.click(inline.getByRole("button", { name: /^Save/ }));
       expect(save).toHaveBeenCalledExactlyOnceWith(
         driver === "postgres" ? draft.sql : original.sql,
@@ -270,12 +321,16 @@ describe("Bootstrap commands in an owned native window", () => {
 
     const inline = await screen.findByRole("dialog", { name: "Bootstrap commands" });
     expect(within(inline).getByLabelText("Bootstrap commands")).toHaveTextContent(draft.sql);
-    expect(within(inline).getByLabelText(/Shell script/)).toHaveValue(draft.script);
-    expect(within(inline).getByLabelText(/Shell script/)).toHaveAttribute(
+    expect(within(inline).getByLabelText("Shell script, run before connecting")).toHaveValue(
+      draft.script,
+    );
+    expect(within(inline).getByLabelText("Shell script, run before connecting")).toHaveAttribute(
       "placeholder",
       "echo Starting connection",
     );
-    expect(within(inline).getByLabelText(/Shell script/)).toHaveAccessibleDescription(
+    expect(
+      within(inline).getByLabelText("Shell script, run before connecting"),
+    ).toHaveAccessibleDescription(
       expect.stringContaining("%TABLER_HOST% in cmd.exe, $env:TABLER_HOST in PowerShell"),
     );
     fireEvent.click(within(inline).getByRole("button", { name: "Cancel" }));

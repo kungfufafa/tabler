@@ -100,6 +100,7 @@ import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { capturePickerFocus } from "@/lib/pickerFocus";
 import { isWindows, SECRET_STORE } from "@/lib/platform";
+import { radioGroupKeyDown } from "@/lib/radioKeys";
 import { useUiText } from "@/lib/i18n/messages";
 import { ACCENT_PRESETS } from "@/lib/theme";
 import { cn } from "@/lib/utils";
@@ -148,7 +149,6 @@ import {
   DEFAULT_FORM,
   formKind,
   formToProfileInput,
-  isDefaultUser,
   mergeUrlIntoForm,
   MYSQL_REMOTE_SOCKET_PLACEHOLDER,
   MYSQL_SOCKET_PLACEHOLDER,
@@ -358,6 +358,10 @@ function sshPasswordModeLabel(mode: SshPasswordMode, text: (message: string) => 
     : text(SSH_PASSWORD_MODE_LABEL[mode]);
 }
 
+/** Values used inside the Select are prefixed so they cannot collide with user-defined tags. */
+const TAG_OPTION_PREFIX = "__tabler.tag__:";
+const NO_TAG = "__tabler.no-tag__";
+
 /** "Edit Tags…" at the end of the Tag menu (not a tag). */
 const EDIT_TAGS = "__tabler.edit-tags__";
 
@@ -415,7 +419,12 @@ function Row({
       {shownError}
     </p>
   ) : shownHint ? (
-    <p className="text-muted-foreground text-xs leading-4">{shownHint}</p>
+    <p
+      id={htmlFor ? `${htmlFor}-hint` : undefined}
+      className="text-muted-foreground text-xs leading-4"
+    >
+      {shownHint}
+    </p>
   ) : null;
   if (fullWidth) {
     return (
@@ -526,7 +535,15 @@ async function createSqliteFile(form: Form, isCurrent: () => boolean): Promise<s
   return sameSettings() ? path : null;
 }
 
-function SqliteFileButtons({ form, session }: { form: Form; session: React.RefObject<number> }) {
+function SqliteFileButtons({
+  form,
+  session,
+  hidden = false,
+}: {
+  form: Form;
+  session: React.RefObject<number>;
+  hidden?: boolean;
+}) {
   const text = useUiText();
   const [picking, setPicking] = useState(false);
   const pending = useRef<symbol | null>(null);
@@ -543,8 +560,7 @@ function SqliteFileButtons({ form, session }: { form: Form; session: React.RefOb
     const opened = session.current;
     const originalPath = form.getValues("sqlitePath");
     const isCurrent = () => pending.current === request && session.current === opened;
-    const samePath = () =>
-      isCurrent() && !form.getValues("sshEnabled") && form.getValues("sqlitePath") === originalPath;
+    const samePath = () => isCurrent() && form.getValues("sqlitePath") === originalPath;
     pending.current = request;
     setPicking(true);
     try {
@@ -575,6 +591,7 @@ function SqliteFileButtons({ form, session }: { form: Form; session: React.RefOb
       <Button
         type="button"
         variant="outline"
+        hidden={hidden}
         aria-disabled={picking}
         className="aria-disabled:opacity-50"
         title={text("Open an existing database file")}
@@ -585,6 +602,7 @@ function SqliteFileButtons({ form, session }: { form: Form; session: React.RefOb
       <Button
         type="button"
         variant="outline"
+        hidden={hidden}
         aria-disabled={picking}
         className="aria-disabled:opacity-50"
         title={text("Create a new, empty database file (encrypted with the key below, if any)")}
@@ -798,11 +816,13 @@ function ConnectionMetaFields({
   groups,
   built,
   onSwitchKind,
+  userEdited,
 }: {
   form: Form;
   groups: readonly string[];
   built: readonly DatabaseKind[];
   onSwitchKind: (kind: DatabaseKind) => void;
+  userEdited: React.RefObject<boolean>;
 }) {
   const { control, formState, getValues, setValue, watch } = form;
   const text = useUiText();
@@ -851,8 +871,7 @@ function ConnectionMetaFields({
                   field.onChange(next);
                   if (next !== "sqlite" && (port === "" || port === "5432" || port === "3306"))
                     setValue("port", DEFAULT_PORT[next]);
-                  if (isDefaultUser(getValues("user")))
-                    setValue("user", defaultUserOf(databaseKind(next)));
+                  if (!userEdited.current) setValue("user", defaultUserOf(databaseKind(next)));
                 }}
               >
                 <SelectTrigger id={`${uid}-driver`} className="w-48">
@@ -935,6 +954,7 @@ function GeneralFields({
   onBootstrap,
   onEditTags,
   onSwitchKind,
+  userEdited,
   windowMode,
 }: {
   form: Form;
@@ -950,6 +970,7 @@ function GeneralFields({
   onEditTags: (opener: HTMLButtonElement | null) => void;
   /** Driver ▸ another database with a form of its own (a lane's). */
   onSwitchKind: (kind: DatabaseKind) => void;
+  userEdited: React.RefObject<boolean>;
   windowMode: boolean;
 }) {
   const { register, control, formState, watch, setValue } = form;
@@ -1019,11 +1040,15 @@ function GeneralFields({
         const selected = options.find((tag) => tag.toLowerCase() === field.value?.toLowerCase());
         return (
           <Select
-            value={selected ?? ""}
+            value={
+              field.value === null ? NO_TAG : selected ? `${TAG_OPTION_PREFIX}${selected}` : ""
+            }
             onValueChange={(v) => {
               if (v === EDIT_TAGS) onEditTags(tagTrigger.current);
+              else if (v === NO_TAG) field.onChange(null);
               // The native select can emit an empty value while its options are changing.
-              else if (v) field.onChange(v);
+              else if (v.startsWith(TAG_OPTION_PREFIX))
+                field.onChange(v.slice(TAG_OPTION_PREFIX.length));
             }}
           >
             <SelectTrigger
@@ -1031,11 +1056,11 @@ function GeneralFields({
               id={`${uid}-tag`}
               className={windowMode ? "w-32" : "w-36"}
             >
-              <SelectValue placeholder={text("None")} />
+              <SelectValue placeholder={text("No tag")} />
             </SelectTrigger>
             <SelectContent>
               {options.map((t) => (
-                <SelectItem key={t} value={t}>
+                <SelectItem key={t} value={`${TAG_OPTION_PREFIX}${t}`}>
                   <span
                     aria-hidden
                     className="size-2 shrink-0 rounded-full"
@@ -1045,6 +1070,10 @@ function GeneralFields({
                 </SelectItem>
               ))}
               <SelectSeparator />
+              <SelectItem value={NO_TAG}>
+                <span aria-hidden className="size-2 shrink-0" />
+                {text("No tag")}
+              </SelectItem>
               <SelectItem value={EDIT_TAGS}>
                 <Tags aria-hidden className="size-3.5" />
                 {text("Edit Tags…")}
@@ -1059,35 +1088,42 @@ function GeneralFields({
     <Controller
       control={control}
       name="color"
-      render={({ field }) => (
-        <div
-          role="radiogroup"
-          aria-label={text("Status color")}
-          className="flex items-center gap-1.5"
-        >
-          {ACCENT_PRESETS.map((c) => (
-            <button
-              key={c}
-              type="button"
-              role="radio"
-              aria-checked={field.value === c}
-              aria-label={c}
-              title={c}
-              onClick={() => field.onChange(c)}
-              className={cn(
-                "ring-offset-background ring-offset-2 transition-shadow outline-none",
-                windowMode ? "size-5 rounded-sm" : "size-4 rounded-full",
-                "focus-visible:ring-ring focus-visible:ring-2",
-                field.value === c
-                  ? "ring-foreground/60 ring-2"
-                  : "hover:ring-foreground/25 hover:ring-2",
-              )}
-              style={{ background: accentColor(c) }}
-            />
-          ))}
-          <CustomColorSwatch value={field.value} onChange={field.onChange} />
-        </div>
-      )}
+      render={({ field }) => {
+        const tabStop = ACCENT_PRESETS.find((color) => color === field.value) ?? ACCENT_PRESETS[0];
+        return (
+          <div className="flex items-center gap-1.5">
+            <div
+              role="radiogroup"
+              aria-label={text("Status color")}
+              className="flex items-center gap-1.5"
+            >
+              {ACCENT_PRESETS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  role="radio"
+                  aria-checked={field.value === c}
+                  aria-label={c}
+                  title={c}
+                  tabIndex={tabStop === c ? 0 : -1}
+                  onClick={() => field.onChange(c)}
+                  onKeyDown={radioGroupKeyDown}
+                  className={cn(
+                    "ring-offset-background ring-offset-2 transition-shadow outline-none",
+                    windowMode ? "size-5 rounded-sm" : "size-4 rounded-full",
+                    "focus-visible:ring-ring focus-visible:ring-2",
+                    field.value === c
+                      ? "ring-foreground/60 ring-2"
+                      : "hover:ring-foreground/25 hover:ring-2",
+                  )}
+                  style={{ background: accentColor(c) }}
+                />
+              ))}
+            </div>
+            <CustomColorSwatch value={field.value} onChange={field.onChange} />
+          </div>
+        );
+      }}
     />
   );
   return (
@@ -1136,6 +1172,7 @@ function GeneralFields({
           groups={groups}
           built={built}
           onSwitchKind={onSwitchKind}
+          userEdited={userEdited}
         />
       )}
 
@@ -1349,7 +1386,7 @@ function GeneralFields({
                           : `${text("Stored in the secret store")} ${SECRET_STORE}`
                 }
               >
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Input
                     id={`${uid}-password`}
                     {...register("password")}
@@ -1361,7 +1398,7 @@ function GeneralFields({
                           ? "••••••••"
                           : ""
                     }
-                    className="font-mono text-sm"
+                    className="min-w-32 flex-1 font-mono text-sm"
                     autoComplete="new-password"
                     disabled={clearPassword || !keychain}
                   />
@@ -1381,7 +1418,7 @@ function GeneralFields({
                       >
                         <SelectTrigger
                           aria-label={text("Password storage")}
-                          className={cn("shrink-0", windowMode ? "w-40" : "w-52")}
+                          className="w-auto max-w-full"
                         >
                           <SelectValue />
                         </SelectTrigger>
@@ -1877,9 +1914,8 @@ function OtherOptionsRow({ form }: { form: Form }) {
 }
 
 /**
- * The SQLite part of the form: the database file (or its path on the SSH server, for SQLite over
- * SSH), the SQLCipher encryption key with its storage mode and compatibility, the `.sqliterc`
- * resource file, and the upload switch of SQLite over SSH.
+ * The SQLite part of the regular form: database file, encryption key, and the SSH upload switch.
+ * Less common SQLCipher and `.sqliterc` settings live in Advanced.
  */
 function SqliteFields({
   form,
@@ -1900,35 +1936,34 @@ function SqliteFields({
   const keychain = mode === "keychain";
   return (
     <>
-      {remote ? (
-        <Row
-          label="Remote path"
-          htmlFor={`${uid}-file`}
-          error={errors.sqlitePath?.message}
-          hint="The file is downloaded over SFTP on connect (fine for small databases); without upload it opens read-only."
-        >
+      <Row
+        label={remote ? "Remote path" : "Database file"}
+        htmlFor={`${uid}-file`}
+        error={remote ? errors.sqliteRemotePath?.message : errors.sqlitePath?.message}
+        hint={
+          remote
+            ? "Enter the path on the SSH server. The file is downloaded over SFTP on connect (fine for small databases); without upload it opens read-only."
+            : undefined
+        }
+      >
+        <div className="flex gap-2">
           <Input
+            key={remote ? "remote-path" : "local-path"}
             id={`${uid}-file`}
-            {...register("sqlitePath")}
-            placeholder="/var/lib/app/database.sqlite"
+            {...(remote ? register("sqliteRemotePath") : register("sqlitePath"))}
+            placeholder={
+              remote
+                ? "/var/lib/app/database.sqlite"
+                : isWindows
+                  ? "C:\\path\\to\\database.sqlite"
+                  : "/path/to/database.sqlite"
+            }
             className="font-mono text-sm"
-            aria-invalid={errors.sqlitePath ? true : undefined}
+            aria-invalid={(remote ? errors.sqliteRemotePath : errors.sqlitePath) ? true : undefined}
           />
-        </Row>
-      ) : (
-        <Row label="Database file" htmlFor={`${uid}-file`} error={errors.sqlitePath?.message}>
-          <div className="flex gap-2">
-            <Input
-              id={`${uid}-file`}
-              {...register("sqlitePath")}
-              placeholder="/path/to/database.sqlite"
-              className="font-mono text-sm"
-              aria-invalid={errors.sqlitePath ? true : undefined}
-            />
-            <SqliteFileButtons form={form} session={session} />
-          </div>
-        </Row>
-      )}
+          <SqliteFileButtons form={form} session={session} hidden={remote} />
+        </div>
+      </Row>
       {remote && (
         <Row label="">
           <label className="flex h-8 items-center gap-2 text-xs">
@@ -1962,7 +1997,7 @@ function SqliteFields({
                   : "SQLCipher; leave empty for a plain database"
         }
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
             id={`${uid}-key`}
             {...register("password")}
@@ -1976,7 +2011,7 @@ function SqliteFields({
                   ? "••••••••"
                   : ""
             }
-            className="font-mono text-sm"
+            className="min-w-32 flex-1 font-mono text-sm"
             autoComplete="new-password"
             disabled={clearPassword || !keychain}
           />
@@ -1995,7 +2030,7 @@ function SqliteFields({
               >
                 <SelectTrigger
                   aria-label={text("Encryption key storage")}
-                  className="w-40 shrink-0"
+                  className="w-auto max-w-full"
                 >
                   <SelectValue />
                 </SelectTrigger>
@@ -2029,40 +2064,6 @@ function SqliteFields({
           )}
         </div>
       </Row>
-      {mode !== "none" && (
-        <Row label="Compatibility" htmlFor={`${uid}-cipher`}>
-          <Controller
-            control={control}
-            name="sqliteCipherCompatibility"
-            render={({ field }) => (
-              <Select
-                value={field.value === "" ? "4" : field.value}
-                onValueChange={(v) =>
-                  field.onChange(
-                    (v === "4" ? "" : v) as ConnectionFormValues["sqliteCipherCompatibility"],
-                  )
-                }
-              >
-                <SelectTrigger
-                  id={`${uid}-cipher`}
-                  aria-label={text("SQLCipher compatibility")}
-                  className="w-48"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {SQLCIPHER_COMPATIBILITY.map((v) => (
-                    <SelectItem key={v || "4"} value={v || "4"}>
-                      {text(SQLCIPHER_LABEL[v])}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          />
-        </Row>
-      )}
-      <SqliteResourceFileRow form={form} session={session} />
     </>
   );
 }
@@ -2169,7 +2170,15 @@ function SqliteResourceFileRow({
   );
 }
 
-function SshKeyBrowse({ form, session }: { form: Form; session: React.RefObject<number> }) {
+function SshKeyBrowse({
+  form,
+  session,
+  edits,
+}: {
+  form: Form;
+  session: React.RefObject<number>;
+  edits: React.RefObject<number>;
+}) {
   const text = useUiText();
   const [picking, setPicking] = useState(false);
   const pending = useRef<symbol | null>(null);
@@ -2180,11 +2189,13 @@ function SshKeyBrowse({ form, session }: { form: Form; session: React.RefObject<
     };
   }, []);
 
-  async function browse() {
+  async function browse(button: HTMLButtonElement) {
     if (pending.current !== null) return;
     const request = Symbol();
     const opened = session.current;
     const originalPath = form.getValues("sshKeyPath");
+    const originalEdit = edits.current;
+    const restoreFocus = capturePickerFocus(button, button.closest('[role="dialog"]'));
     const currentPath = originalPath.trim();
     const defaultPath = /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(currentPath) ? currentPath : undefined;
     const isCurrent = () => pending.current === request && session.current === opened;
@@ -2192,7 +2203,12 @@ function SshKeyBrowse({ form, session }: { form: Form; session: React.RefObject<
     setPicking(true);
     try {
       const path = await pickFile(text("Choose private key"), defaultPath);
-      if (path && isCurrent() && form.getValues("sshKeyPath") === originalPath) {
+      if (
+        path &&
+        isCurrent() &&
+        edits.current === originalEdit &&
+        form.getValues("sshKeyPath") === originalPath
+      ) {
         form.setValue("sshKeyPath", path, { shouldValidate: true, shouldDirty: true });
       }
     } catch (error) {
@@ -2202,6 +2218,7 @@ function SshKeyBrowse({ form, session }: { form: Form; session: React.RefObject<
         });
       }
     } finally {
+      if (isCurrent()) restoreFocus();
       if (pending.current === request) {
         pending.current = null;
         setPicking(false);
@@ -2215,7 +2232,7 @@ function SshKeyBrowse({ form, session }: { form: Form; session: React.RefObject<
       variant="outline"
       aria-disabled={picking}
       className="aria-disabled:opacity-50"
-      onClick={() => void browse()}
+      onClick={(event) => void browse(event.currentTarget)}
     >
       <FolderOpen /> {text("Browse…")}
     </Button>
@@ -2227,6 +2244,8 @@ function SshFields({ form, session }: { form: Form; session: React.RefObject<num
   const text = useUiText();
   const errors = formState.errors;
   const uid = useId();
+  const keyPathEdits = useRef(0);
+  const keyPath = register("sshKeyPath");
   const auth = watch("sshAuth");
   const passwordMode = watch("sshPasswordMode");
   /** SQLite over SSH downloads the file: no tunnel, so no local port. */
@@ -2296,12 +2315,16 @@ function SshFields({ form, session }: { form: Form; session: React.RefObject<num
             <div className="flex gap-2">
               <Input
                 id={`${uid}-key`}
-                {...register("sshKeyPath")}
+                {...keyPath}
+                onChange={(event) => {
+                  keyPathEdits.current += 1;
+                  void keyPath.onChange(event);
+                }}
                 placeholder={text("Leave empty to use ~/.ssh/config")}
                 className="font-mono text-sm"
                 aria-invalid={errors.sshKeyPath ? true : undefined}
               />
-              <SshKeyBrowse form={form} session={session} />
+              <SshKeyBrowse form={form} session={session} edits={keyPathEdits} />
             </div>
           </Row>
           <Row
@@ -2331,12 +2354,12 @@ function SshFields({ form, session }: { form: Form; session: React.RefObject<num
                 : undefined
           }
         >
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Input
               id={`${uid}-password`}
               {...register("sshPassword")}
               type="password"
-              className="font-mono text-sm"
+              className="min-w-32 flex-1 font-mono text-sm"
               autoComplete="new-password"
               placeholder={
                 passwordMode === "keychain" ? "" : sshPasswordModeLabel(passwordMode, text)
@@ -2356,7 +2379,7 @@ function SshFields({ form, session }: { form: Form; session: React.RefObject<num
                 >
                   <SelectTrigger
                     aria-label={text("SSH password storage")}
-                    className="w-40 shrink-0"
+                    className="w-auto max-w-full"
                   >
                     <SelectValue />
                   </SelectTrigger>
@@ -2381,37 +2404,33 @@ function SshFields({ form, session }: { form: Form; session: React.RefObject<num
           </p>
         </>
       )}
-      <Row
-        label={tunnel ? "Local port" : "Keep-alive"}
-        htmlFor={tunnel ? `${uid}-local-port` : `${uid}-keepalive`}
-        error={errors.sshLocalPort?.message ?? errors.sshKeepaliveSecs?.message}
-      >
-        <div className="flex items-center gap-2">
-          {tunnel && (
-            <Input
-              id={`${uid}-local-port`}
-              {...register("sshLocalPort")}
-              placeholder="auto"
-              className="w-24 shrink-0 font-mono text-sm"
-              inputMode="numeric"
-              aria-invalid={errors.sshLocalPort ? true : undefined}
-            />
-          )}
-          <Label
-            htmlFor={`${uid}-keepalive`}
-            className="text-muted-foreground shrink-0 text-xs font-normal"
-          >
-            {text("Keep-alive interval (s)")}
-          </Label>
+      {tunnel && (
+        <Row label="Local port" htmlFor={`${uid}-local-port`} error={errors.sshLocalPort?.message}>
           <Input
-            id={`${uid}-keepalive`}
-            {...register("sshKeepaliveSecs")}
-            placeholder="30"
-            className="w-20 shrink-0 font-mono text-sm"
+            id={`${uid}-local-port`}
+            {...register("sshLocalPort")}
+            placeholder="auto"
+            className="w-24 font-mono text-sm"
             inputMode="numeric"
-            aria-invalid={errors.sshKeepaliveSecs ? true : undefined}
+            aria-invalid={errors.sshLocalPort ? true : undefined}
+            aria-describedby={errors.sshLocalPort ? `${uid}-local-port-error` : undefined}
           />
-        </div>
+        </Row>
+      )}
+      <Row
+        label="Keep-alive interval (s)"
+        htmlFor={`${uid}-keepalive`}
+        error={errors.sshKeepaliveSecs?.message}
+      >
+        <Input
+          id={`${uid}-keepalive`}
+          {...register("sshKeepaliveSecs")}
+          placeholder="30"
+          className="w-20 font-mono text-sm"
+          inputMode="numeric"
+          aria-invalid={errors.sshKeepaliveSecs ? true : undefined}
+          aria-describedby={errors.sshKeepaliveSecs ? `${uid}-keepalive-error` : undefined}
+        />
       </Row>
       <span />
       <p className="text-muted-foreground flex items-start gap-1.5 text-xs leading-4">
@@ -2424,13 +2443,14 @@ function SshFields({ form, session }: { form: Form; session: React.RefObject<num
   );
 }
 
-function AdvancedFields({ form }: { form: Form }) {
+function AdvancedFields({ form, session }: { form: Form; session: React.RefObject<number> }) {
   const { register, control, formState, watch } = form;
   const text = useUiText();
   const uid = useId();
   const chosen = watch("driver");
   // The core rows below read a core driver; a lane's database has what its descriptor offers.
   const driver: CoreDriver | null = isCoreDriver(chosen) ? chosen : null;
+  const sqlitePasswordMode = watch("passwordMode");
   const timezone = driver !== null || DESCRIPTORS[chosen].timezone;
   const safeMode = watch("safeMode");
   return (
@@ -2470,6 +2490,44 @@ function AdvancedFields({ form }: { form: Form }) {
           </span>
         </div>
       </Row>
+      {driver === "sqlite" && (
+        <>
+          {sqlitePasswordMode !== "none" && (
+            <Row label="Compatibility" htmlFor={`${uid}-cipher`}>
+              <Controller
+                control={control}
+                name="sqliteCipherCompatibility"
+                render={({ field }) => (
+                  <Select
+                    value={field.value === "" ? "4" : field.value}
+                    onValueChange={(v) =>
+                      field.onChange(
+                        (v === "4" ? "" : v) as ConnectionFormValues["sqliteCipherCompatibility"],
+                      )
+                    }
+                  >
+                    <SelectTrigger
+                      id={`${uid}-cipher`}
+                      aria-label={text("SQLCipher compatibility")}
+                      className="w-48"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {SQLCIPHER_COMPATIBILITY.map((v) => (
+                        <SelectItem key={v || "4"} value={v || "4"}>
+                          {text(SQLCIPHER_LABEL[v])}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              />
+            </Row>
+          )}
+          <SqliteResourceFileRow form={form} session={session} />
+        </>
+      )}
       {driver === "sqlite" ? (
         <Row label="Foreign keys" htmlFor={`${uid}-fk`}>
           <div className="flex h-8 items-center gap-2">
@@ -2513,6 +2571,7 @@ function AdvancedFields({ form }: { form: Form }) {
             className="w-56 font-mono text-sm"
             autoComplete="off"
             aria-invalid={formState.errors.encoding ? true : undefined}
+            aria-describedby={`${uid}-encoding-${formState.errors.encoding ? "error" : "hint"}`}
           />
           <datalist id={`${uid}-encodings`}>
             {ENCODING_CHOICES[driver].map((e) => (
@@ -2556,6 +2615,7 @@ function AdvancedFields({ form }: { form: Form }) {
           className="w-24 font-mono text-sm"
           inputMode="numeric"
           aria-invalid={formState.errors.connectTimeoutSecs ? true : undefined}
+          aria-describedby={`${uid}-timeout-${formState.errors.connectTimeoutSecs ? "error" : "hint"}`}
         />
       </Row>
     </>
@@ -2673,6 +2733,8 @@ export function ConnectionDialog({
   const [testing, setTesting] = useState(false);
   /** The profile this opening read or last saved. Later edits use that saved revision. */
   const savedProfile = useRef<ConnectionProfile | null>(null);
+  /** Keep an explicitly entered user even when it matches another driver's default. */
+  const userEdited = useRef(false);
   const resetSave = save.reset;
   /** The "Ask every time" password typed for this configuration, reused by Connect. */
   const askedPassword = useRef<string | null>(null);
@@ -2689,6 +2751,7 @@ export function ConnectionDialog({
   const unlocked = useRef(false);
   const sshRef = useRef<HTMLElement>(null);
   const advancedRef = useRef<HTMLElement>(null);
+  const advancedToggleRef = useRef<HTMLButtonElement>(null);
   /** The edited profile of a lane's database, until its lane form has read its params. */
   const unread = useRef<ConnectionProfile | null>(null);
   /** Identifies the current opening for deferred loads and actions. */
@@ -2705,6 +2768,7 @@ export function ConnectionDialog({
     const opened = ++session.current;
     setId(profile?.id ?? crypto.randomUUID());
     const { connectTimeout: timeout, defaultSafeMode } = getPrefs();
+    userEdited.current = profile !== null || prefill?.values.user !== undefined;
     form.reset(
       profile
         ? profileToForm(profile)
@@ -2826,7 +2890,8 @@ export function ConnectionDialog({
   // name, colour or tag, which the server never sees).
   useEffect(() => {
     if (!open) return;
-    const sub = form.watch((_, { name }) => {
+    const sub = form.watch((_, { name, type }) => {
+      if (name === "user" && type === "change") userEdited.current = true;
       if (name && !TEST_NEUTRAL_FIELDS.has(name)) invalidateTest();
     });
     return () => sub.unsubscribe();
@@ -2927,7 +2992,7 @@ export function ConnectionDialog({
     if (!isCurrent()) return;
     unread.current = null;
     const current = form.getValues();
-    const user = isDefaultUser(current.user) ? defaultUserOf(kind) : current.user;
+    const user = userEdited.current ? current.user : defaultUserOf(kind);
     // From the picker this is where the form starts; inside the form (Driver ▸ another database)
     // it is an edit, so what was typed still counts as unsaved.
     invalidateTest();
@@ -2956,7 +3021,7 @@ export function ConnectionDialog({
       ...current,
       driver: d,
       port: DEFAULT_PORT[d],
-      user: isDefaultUser(current.user) ? defaultUserOf(kind) : current.user,
+      user: userEdited.current ? current.user : defaultUserOf(kind),
     };
     // MariaDB is the MySQL driver with Ver. ▸ MariaDB (and its SSL mode names).
     if (d === "mysql") {
@@ -2978,9 +3043,26 @@ export function ConnectionDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialKind, prefill]);
 
-  /** Reveals the hidden block holding the first invalid field. */
+  const pendingAdvancedFocus = useRef<(typeof ADVANCED_FIELDS)[number] | null>(null);
+  useLayoutEffect(() => {
+    if (!advancedOpen || !pendingAdvancedFocus.current) return;
+    form.setFocus(pendingAdvancedFocus.current);
+    pendingAdvancedFocus.current = null;
+  }, [advancedOpen, form]);
+
+  /** Reveal Advanced before focusing an invalid field that was unmounted while collapsed. */
   const onInvalid = (errors: FieldErrors<ConnectionFormValues>) => {
-    if (ADVANCED_FIELDS.some((f) => errors[f])) setAdvancedOpen(true);
+    // trigger() can resolve before formState.errors is published to this render.
+    const invalid = (Object.keys(form.getValues()) as (keyof ConnectionFormValues)[]).filter(
+      (field) => errors[field] || form.getFieldState(field).error,
+    );
+    const advanced = ADVANCED_FIELDS.filter((field) => invalid.includes(field));
+    if (!advanced.length) return;
+    if (invalid.length === advanced.length) {
+      if (advancedOpen) form.setFocus(advanced[0]!);
+      else pendingAdvancedFocus.current = advanced[0]!;
+    }
+    setAdvancedOpen(true);
   };
 
   const hasDirtyEdits = () =>
@@ -3184,6 +3266,7 @@ export function ConnectionDialog({
   const mergeUrl = (parsed: ParsedConnectionUrl) => {
     const { connectTimeout, defaultSafeMode } = getPrefs();
     pendingKind.current = null;
+    userEdited.current = true;
     unread.current = null;
     // Still unsaved: the baseline stays the form as opened, so closing asks first.
     form.reset(mergeUrlIntoForm(form.getValues(), parsed, connectTimeout, defaultSafeMode), {
@@ -3196,18 +3279,29 @@ export function ConnectionDialog({
 
   const toggleSsh = () => {
     const on = !sshEnabled;
+    const focused = document.activeElement;
     form.setValue("sshEnabled", on, { shouldDirty: true });
     if (!on) return;
     requestAnimationFrame(() => {
+      if (!sshRef.current || document.activeElement !== focused) return;
       sshRef.current?.scrollIntoView?.({ block: "nearest" });
       if (form.getValues("sshHost") === "") form.setFocus("sshHost");
     });
   };
 
   const toggleAdvanced = () => {
-    setAdvancedOpen((v) => !v);
-    if (!advancedOpen)
-      requestAnimationFrame(() => advancedRef.current?.scrollIntoView?.({ block: "nearest" }));
+    const opening = !advancedOpen;
+    setAdvancedOpen(opening);
+    if (!opening) return;
+    requestAnimationFrame(() => {
+      const section = advancedRef.current;
+      section?.scrollIntoView?.({ block: "nearest" });
+      if (document.activeElement !== advancedToggleRef.current) return;
+      const firstControl = section?.querySelector<HTMLElement>(
+        'input:not([type="hidden"]):not(:disabled), [role="combobox"]:not([aria-disabled="true"]), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      );
+      firstControl?.focus({ preventScroll: true });
+    });
   };
 
   const modalClassName = cn(
@@ -3353,6 +3447,7 @@ export function ConnectionDialog({
                 setTagsOpen(true);
               }}
               onSwitchKind={(next) => void startKind(next)}
+              userEdited={userEdited}
               windowMode={windowMode}
             />
             {sshEnabled && desc.ssh !== "none" && (
@@ -3368,9 +3463,10 @@ export function ConnectionDialog({
                     groups={groups}
                     built={built}
                     onSwitchKind={(next) => void startKind(next)}
+                    userEdited={userEdited}
                   />
                 )}
-                <AdvancedFields form={form} />
+                <AdvancedFields form={form} session={session} />
               </Section>
             )}
           </div>
@@ -3408,6 +3504,7 @@ export function ConnectionDialog({
                 type="button"
                 variant="ghost"
                 size={windowMode ? "xs" : "sm"}
+                ref={advancedToggleRef}
                 aria-expanded={advancedOpen}
                 onClick={toggleAdvanced}
               >

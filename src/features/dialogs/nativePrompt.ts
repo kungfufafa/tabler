@@ -99,6 +99,8 @@ export type NativePromptSpec = {
   closeDisabled?: boolean;
   buttons: NativePromptButton[];
   fields?: NativePromptField[];
+  /** Present related fields as tabs while preserving their values when switching. */
+  fieldTabs?: boolean;
   /** Keeps field values visible while the owner saves them. */
   fieldsDisabled?: boolean;
   defaultButtonId?: string;

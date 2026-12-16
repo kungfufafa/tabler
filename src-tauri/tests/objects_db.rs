@@ -438,13 +438,14 @@ async fn mysql_objects() {
         .iter()
         .find(|r| r.kind == RoutineKind::Function)
         .unwrap();
-    assert_eq!(f.arguments, "a int");
-    assert_eq!(f.return_type.as_deref(), Some("int"));
+    let int = if s.is_mariadb() { "int(11)" } else { "int" };
+    assert_eq!(f.arguments, format!("a {int}"));
+    assert_eq!(f.return_type.as_deref(), Some(int));
     let proc = routines
         .iter()
         .find(|r| r.kind == RoutineKind::Procedure)
         .unwrap();
-    assert_eq!(proc.arguments, "IN n int");
+    assert_eq!(proc.arguments, format!("IN n {int}"));
 
     // Opening a procedure: DROP … IF EXISTS + CREATE, which the editor runs as two statements.
     let script = routine_definition(

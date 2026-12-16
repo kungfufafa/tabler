@@ -123,6 +123,29 @@ afterEach(() => {
 });
 
 describe("StructureTab", () => {
+  it("updates structure controls and review actions with the UI language", async () => {
+    await setup("p-local-pg", { schema: "public", name: "posts" });
+    act(() => resetPrefsForTests({ ...getPrefs(), uiLanguage: "id" }));
+    const bar = screen.getByRole("toolbar", { name: "Struktur tabel" });
+    expect(within(bar).getByRole("textbox", { name: "Cari kolom" })).toBeVisible();
+    expect(within(bar).getByRole("button", { name: "Indeks" })).toBeVisible();
+    expect(screen.getByRole("group", { name: "Tabel" })).toBeVisible();
+    expect(screen.getByRole("region", { name: "Kolom" })).toBeVisible();
+    expect(screen.getByRole("region", { name: "Indeks" })).toBeVisible();
+    const views = within(bar).getByRole("radiogroup", { name: "Tampilan tabel" });
+    expect(within(views).getByRole("radio", { name: "Struktur" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(bar).toHaveTextContent("9 kolom · 1 indeks · 1 kunci asing");
+    type(cell("c:title:name"), "headline");
+    expect(bar).toHaveTextContent("1 perubahan");
+    expect(within(bar).getByRole("button", { name: "Tinjau dan terapkan" })).toBeVisible();
+    expect(within(bar).getByRole("button", { name: "Urungkan perubahan terakhir" })).toBeEnabled();
+    act(() => resetPrefsForTests({ ...getPrefs(), uiLanguage: "en-US" }));
+    expect(screen.getByRole("toolbar", { name: "Table structure" })).toBeVisible();
+  });
+
   it("refreshes read-only metadata only after clearing the server cache", async () => {
     const connect = ipc.connections.connect;
     const capability = vi

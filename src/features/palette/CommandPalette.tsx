@@ -42,6 +42,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { openCreateDatabase, openDropDatabase } from "@/features/admin/store";
 import { TagPill } from "@/features/connections/badges";
 import { activeEditorKey } from "@/features/editor/split";
+import { useUiText } from "@/lib/i18n/messages";
 import { comboFromEvent, isMac } from "@/lib/keys/combo";
 import { findShortcut } from "@/lib/keys/keymap";
 import { accentColor } from "@/lib/theme";
@@ -162,6 +163,7 @@ const TAB_ICONS = {
 
 /** Open Anything (⌘P), Switch database (⌘K), Switch connection (⇧⌘K). */
 export function CommandPalette() {
+  const t = useUiText();
   const open = usePaletteStore((s) => s.open);
   const mode = usePaletteStore((s) => s.mode);
   const session = usePaletteStore((s) => s.session);
@@ -269,8 +271,8 @@ export function CommandPalette() {
         }}
         className="bg-popover ring-foreground/10 top-[14dvh] flex max-h-[calc(86dvh-1rem)] max-w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0 shadow-2xl sm:max-w-[min(620px,calc(100%-2rem))]"
       >
-        <DialogTitle className="sr-only">{MODE_TEXT[mode].title}</DialogTitle>
-        <DialogDescription className="sr-only">{MODE_TEXT[mode].description}</DialogDescription>
+        <DialogTitle className="sr-only">{t(MODE_TEXT[mode].title)}</DialogTitle>
+        <DialogDescription className="sr-only">{t(MODE_TEXT[mode].description)}</DialogDescription>
         <PaletteBody
           key={session}
           mode={mode}
@@ -298,6 +300,7 @@ function PaletteBody({
   onRun: (fn: PaletteRun, abandon?: () => void) => void;
   onToggle: (mode: PaletteMode) => void;
 }) {
+  const t = useUiText();
   // Not deferred on purpose: ↩ right after typing must act on the results for what was typed.
   // Ranking is cheap (a few ms for thousands of tables) and at most TABLE_LIMIT rows render.
   const [query, setQuery] = useState(initialQuery);
@@ -399,7 +402,7 @@ function PaletteBody({
 
   return (
     <CommandPrimitive
-      label={text.title}
+      label={t(text.title)}
       shouldFilter={false}
       loop
       value={selectedKey}
@@ -424,7 +427,7 @@ function PaletteBody({
             autoFocus
             value={query}
             onValueChange={setQuery}
-            placeholder={text.placeholder}
+            placeholder={t(text.placeholder)}
             className="placeholder:text-muted-foreground relative h-full w-full bg-transparent text-base outline-none"
           />
         </div>
@@ -448,7 +451,7 @@ function PaletteBody({
       >
         {data.sections.length === 0 && (
           <div className="text-muted-foreground px-3 py-2 text-xs">
-            {query.trim() ? "No matches" : text.empty}
+            {t(query.trim() ? "No matches" : text.empty)}
           </div>
         )}
         {sections.map((section) => (
@@ -500,7 +503,8 @@ function newConnectionSection(commands: PaletteCommands): PaletteSection {
 
 /** Stands in for items that are still loading (tables, databases…). */
 function LoadingRow({ what }: { what: string }) {
-  return <QuietStatus>{`Loading ${what}…`}</QuietStatus>;
+  const t = useUiText();
+  return <QuietStatus>{t("Loading {items}…", { items: t(what) })}</QuietStatus>;
 }
 
 /** A headed group (⌘K, ⇧⌘K), or Open Anything's flat list without a heading. */
@@ -521,12 +525,14 @@ function Section({
   onMenu: (key: string) => void;
   onMenuEntry: (entry: PaletteMenuEntry) => void;
 }) {
+  const t = useUiText();
   const body = (
     <>
       {section.items.map((ranked) => (
         <PaletteRow
           key={ranked.item.key}
           ranked={ranked}
+          t={t}
           showKind={section.showKind ?? false}
           onPointerDown={(e) => {
             modClick.current = isMac ? e.metaKey : e.ctrlKey;
@@ -552,17 +558,18 @@ function Section({
       {section.loading !== undefined && <LoadingRow what={section.loading} />}
       {section.more > 0 && (
         <div className="text-muted-foreground px-2 py-1 text-xs tabular-nums">
-          {section.more.toLocaleString()} more, keep typing to narrow down
+          {t("{count} more, keep typing to narrow down", { count: section.more.toLocaleString() })}
         </div>
       )}
     </>
   );
   if (section.heading === undefined) return <div className="pt-1.5">{body}</div>;
-  return <CommandPrimitive.Group heading={section.heading}>{body}</CommandPrimitive.Group>;
+  return <CommandPrimitive.Group heading={t(section.heading)}>{body}</CommandPrimitive.Group>;
 }
 
 function PaletteRow({
   ranked,
+  t,
   showKind,
   onSelect,
   onPointerDown,
@@ -571,6 +578,7 @@ function PaletteRow({
   onMenuEntry,
 }: {
   ranked: RankedItem;
+  t: ReturnType<typeof useUiText>;
   /** Open Anything's objects: the kind on the right instead of the detail after the label. */
   showKind: boolean;
   onSelect: () => void;
@@ -582,6 +590,7 @@ function PaletteRow({
   const row = (
     <PaletteItemRow
       ranked={ranked}
+      t={t}
       showKind={showKind}
       onSelect={onSelect}
       onPointerDown={onPointerDown}
@@ -602,7 +611,7 @@ function PaletteRow({
               disabled={entry.disabled}
               onSelect={() => onMenuEntry(entry)}
             >
-              {entry.label}
+              {t(entry.label)}
             </ContextMenuItem>
           </Fragment>
         ))}
@@ -613,6 +622,7 @@ function PaletteRow({
 
 function PaletteItemRow({
   ranked: { item, ranges },
+  t,
   showKind,
   onSelect,
   onPointerDown,
@@ -620,6 +630,7 @@ function PaletteItemRow({
   ...rest
 }: {
   ranked: RankedItem;
+  t: ReturnType<typeof useUiText>;
   showKind: boolean;
   onSelect: () => void;
   onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => void;
@@ -643,7 +654,7 @@ function PaletteItemRow({
       </span>
       {item.tag && <TagPill tag={item.tag} />}
       {item.readOnly && (
-        <Lock className="text-muted-foreground size-3 shrink-0" aria-label="Read-only" />
+        <Lock className="text-muted-foreground size-3 shrink-0" aria-label={t("Read-only")} />
       )}
       {item.detail && !showKind && (
         <span className="text-muted-foreground min-w-0 shrink-[3] truncate text-xs">
@@ -653,8 +664,8 @@ function PaletteItemRow({
       {item.dirty && (
         <span
           className="bg-warning size-1.5 shrink-0 rounded-full"
-          title="Unsaved changes"
-          aria-label="Unsaved changes"
+          title={t("Unsaved changes")}
+          aria-label={t("Unsaved changes")}
         />
       )}
       <span className="ml-auto flex shrink-0 items-center gap-2 pl-3">
@@ -662,11 +673,11 @@ function PaletteItemRow({
           <span className="text-muted-foreground font-mono text-xs tabular-nums">{item.meta}</span>
         )}
         {item.current && (
-          <Check className="text-brand-foreground size-3.5 shrink-0" aria-label="Current" />
+          <Check className="text-brand-foreground size-3.5 shrink-0" aria-label={t("Current")} />
         )}
         {item.combo && <Kbd combo={item.combo} />}
         {showKind && item.kind && (
-          <span className="text-muted-foreground text-xs">{item.kind}</span>
+          <span className="text-muted-foreground text-xs">{t(item.kind)}</span>
         )}
       </span>
     </CommandPrimitive.Item>
@@ -738,34 +749,38 @@ function Footer({
   databaseActions: boolean;
   onRun: (fn: PaletteRun) => void;
 }) {
+  const t = useUiText();
+  const [hintBefore, hintAfter] = t("Type {prefix} for all commands").split("{prefix}");
   return (
     <div className="border-border bg-surface-2 text-muted-foreground flex h-7 shrink-0 items-center gap-3 border-t px-3 text-xs">
       {databaseActions && <DatabaseButtons selected={selected} onRun={onRun} />}
       <span className="flex items-center gap-1">
         <Kbd combo="Up" />
         <Kbd combo="Down" />
-        Navigate
+        {t("Navigate")}
       </span>
       {selected && (
         <span className="flex items-center gap-1">
           <Kbd combo="Enter" />
-          {selected.verb}
+          {t(selected.verb)}
         </span>
       )}
       {selected?.runAlt && (
         <span className="flex items-center gap-1">
           <Kbd combo="Mod+Enter" />
-          {selected.altLabel ?? "Alternate"}
+          {t(selected.altLabel ?? "Alternate")}
         </span>
       )}
       {hint && (
         <span className="ml-auto flex items-center gap-1" data-testid="palette-command-hint">
-          Type <Kbd combo={COMMAND_PREFIX} /> for all commands
+          {hintBefore}
+          <Kbd combo={COMMAND_PREFIX} />
+          {hintAfter}
         </span>
       )}
       <span className={cn("flex items-center gap-1", !hint && "ml-auto")}>
         <Kbd combo="Escape" />
-        Close
+        {t("Close")}
       </span>
     </div>
   );
@@ -782,6 +797,7 @@ function DatabaseButtons({
   selected: PaletteItem | null;
   onRun: (fn: PaletteRun) => void;
 }) {
+  const t = useUiText();
   const active = useActiveConnection();
   const driver = active?.info.driver;
   if (!active || (driver !== "postgres" && driver !== "mysql")) return null;
@@ -792,7 +808,7 @@ function DatabaseButtons({
     ? "Drop Database… (select a database)"
     : database.current
       ? "The current database cannot be dropped"
-      : `Drop ${database.label}…`;
+      : t("Drop {name}…", { name: database.label });
   const button =
     "hover:bg-accent hover:text-foreground focus-visible:ring-ring/50 flex size-5 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2 disabled:pointer-events-none disabled:opacity-50";
   return (
@@ -805,8 +821,8 @@ function DatabaseButtons({
     >
       <button
         type="button"
-        aria-label="New Database…"
-        title="New Database…"
+        aria-label={t("New Database…")}
+        title={t("New Database…")}
         className={button}
         onClick={() => onRun(() => openCreateDatabase(connectionId))}
       >
@@ -814,8 +830,8 @@ function DatabaseButtons({
       </button>
       <button
         type="button"
-        aria-label="Drop Database…"
-        title={dropTitle}
+        aria-label={t("Drop Database…")}
+        title={t(dropTitle)}
         className={button}
         disabled={!database || database.current === true}
         onClick={() => database && onRun(() => openDropDatabase(connectionId, database.label))}

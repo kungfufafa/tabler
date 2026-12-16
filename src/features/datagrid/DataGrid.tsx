@@ -837,9 +837,12 @@ export function DataGrid({
     [columns, getRow, rowCount],
   );
   const quickLookCell = quickLook && resolveCell(quickLook);
-  // Move the editor without changing its opening position, which keys the mounted draft.
+  // Move the editor with its record and column without remounting the draft.
   const inlineCell = editing && resolveCell({ ...editing, r: editing.pos.r });
-  const editorPos = editing && { r: inlineCell?.r ?? editing.pos.r, c: editing.pos.c };
+  const editorPos = editing && {
+    r: inlineCell?.r ?? editing.pos.r,
+    c: colIndexById.get(editing.column.id) ?? editing.pos.c,
+  };
   if (
     quickLook &&
     !quickLookDirty &&
@@ -1091,16 +1094,19 @@ export function DataGrid({
   const finishEdit = (value: Value | null, exit: EditorExit) => {
     const current = editing;
     if (current && value) {
-      const { pos, source, column, previous } = current;
-      const liveColumn = cols[pos.c];
+      const { column, previous } = current;
+      const liveSource = inlineCell?.source;
+      const liveColumn = editorPos && cols[editorPos.c];
       if (
         !editable ||
         !inlineCell ||
-        !canEditViewCell(inlineCell.row, source) ||
+        liveSource === undefined ||
+        !canEditViewCell(inlineCell.row, liveSource) ||
         liveColumn?.id !== column.id ||
         liveColumn.kind !== column.kind ||
         !liveColumn.editable ||
-        src[pos.c] !== source ||
+        !editorPos ||
+        src[editorPos.c] !== liveSource ||
         (inlineCell.value !== previous && !valuesEqual(inlineCell.value, previous))
       ) {
         toast.message(
@@ -1112,7 +1118,7 @@ export function DataGrid({
         );
         return false;
       }
-      if (onEditCommit?.(inlineCell.r, source, value) === false) return false;
+      if (onEditCommit?.(inlineCell.r, liveSource, value) === false) return false;
     }
     setEditing(null);
     focusGrid();
@@ -1125,7 +1131,11 @@ export function DataGrid({
     window.setTimeout(refocus, 0);
     window.setTimeout(refocus, 50);
     if (!current || !editorPos) return;
-    if (editorPos.r !== current.pos.r && selectionRef.current.focus?.r !== editorPos.r)
+    if (
+      (editorPos.r !== current.pos.r || editorPos.c !== current.pos.c) &&
+      (selectionRef.current.focus?.r !== editorPos.r ||
+        selectionRef.current.focus?.c !== editorPos.c)
+    )
       dispatch({ type: "set", pos: editorPos });
     if (exit === "enter") dispatch({ type: "move", dr: 1, dc: 0, shift: false, jump: false });
     else if (exit === "tab" || exit === "shiftTab") {

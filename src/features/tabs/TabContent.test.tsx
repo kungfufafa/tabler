@@ -267,7 +267,7 @@ it("restores the selected cell and inspected row after switching Data → Struct
 
     const restoredRow = (await screen.findByText("putri15@example.com")).closest("[data-row]")!;
     const nicknameCell = restoredRow.querySelector<HTMLElement>('[data-cell][data-c="3"]')!;
-    fireEvent.pointerDown(nicknameCell, { button: 0 });
+    await user.click(nicknameCell);
     await waitFor(() => {
       expect(useTableTabsStore.getState().slices[tabId]?.viewport.selection?.focus).toMatchObject({
         r: expect.any(Number),
@@ -277,7 +277,7 @@ it("restores the selected cell and inspected row after switching Data → Struct
     });
     const inspectorField = screen.getByRole("textbox", { name: "nickname" });
     await user.click(inspectorField);
-    expect(document.activeElement).toBe(inspectorField);
+    await waitFor(() => expect(inspectorField).toHaveFocus());
     const selected = {
       ...useTableTabsStore.getState().slices[tabId]!.viewport.selection!.focus!,
     };

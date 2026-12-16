@@ -12,6 +12,7 @@ import { actions } from "@/features/palette/actions";
 import { reconnectConnection, useReconnectInFlight } from "@/hooks/useConnectionEvents";
 import { toIpcError, type ConnectionProfile, type SessionDetails } from "@/lib/ipc";
 import { capturePickerFocus } from "@/lib/pickerFocus";
+import { radioGroupKeyDown } from "@/lib/radioKeys";
 import { ACCENT_PRESETS, accentColor, type AccentPreset } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useConnectionsStore, type OpenConnection } from "@/stores/connections";
@@ -35,6 +36,7 @@ function ColorRow({ conn }: { conn: OpenConnection }) {
   const qc = useQueryClient();
   const [saving, setSaving] = useState(false);
   const current = conn.info.color ?? "blue";
+  const tabStop = ACCENT_PRESETS.find((color) => color === current) ?? ACCENT_PRESETS[0];
   // One save at a time. What the user picks while one runs (the custom picker fires on every step
   // of a drag) is kept, the latest only, and saved when the running one ends: the colour the drag
   // was released on is the one that stays.
@@ -80,10 +82,12 @@ function ColorRow({ conn }: { conn: OpenConnection }) {
             type="button"
             role="radio"
             aria-checked={current === c}
+            tabIndex={tabStop === c ? 0 : -1}
             aria-label={c}
             title={c}
             disabled={saving}
             onClick={() => void choose(c)}
+            onKeyDown={radioGroupKeyDown}
             className={cn(
               "ring-offset-popover size-4 rounded-full ring-offset-2 transition-shadow outline-none",
               "focus-visible:ring-ring focus-visible:ring-2 disabled:opacity-50",

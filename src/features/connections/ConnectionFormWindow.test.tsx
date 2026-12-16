@@ -113,6 +113,47 @@ it("describes Host and Port errors separately in the native MySQL form", async (
   expect(port).toHaveAccessibleDescription("Port must be 1–65535");
 });
 
+it.each(["Test", "Save", "Connect"] as const)(
+  "reveals and focuses an invalid timeout on %s after Advanced was collapsed",
+  async (action) => {
+    const user = userEvent.setup();
+    const save = vi.spyOn(ipc.profiles, "save");
+    renderForm(false);
+    const advanced = await screen.findByRole("button", { name: "Advanced" });
+    await user.click(advanced);
+    const timeout = await screen.findByRole("textbox", { name: "Connect timeout" });
+    await user.clear(timeout);
+    await user.type(timeout, "invalid");
+    await user.click(advanced);
+    expect(timeout).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: action }));
+    const revealed = await screen.findByRole("textbox", { name: "Connect timeout" });
+    expect(revealed).toHaveAccessibleDescription("Must be a number");
+    await waitFor(() => expect(revealed).toHaveFocus());
+    expect(save).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps focus on the visible invalid field when Advanced also needs attention", async () => {
+  const user = userEvent.setup();
+  renderForm(false);
+  const advanced = await screen.findByRole("button", { name: "Advanced" });
+  await user.click(advanced);
+  const timeout = await screen.findByRole("textbox", { name: "Connect timeout" });
+  await user.clear(timeout);
+  await user.type(timeout, "invalid");
+  await user.click(advanced);
+  const host = screen.getByRole("textbox", { name: "Host/IP" });
+  await user.clear(host);
+  await user.click(screen.getByRole("button", { name: "Test" }));
+  expect(await screen.findByText("Host is required")).toBeVisible();
+  expect(
+    await screen.findByRole("textbox", { name: "Connect timeout" }),
+  ).toHaveAccessibleDescription("Must be a number");
+  await waitFor(() => expect(host).toHaveFocus());
+});
+
 it("keeps the draft and displays a conflict when Save cannot use its original revision", async () => {
   const profile = SEED_PROFILES[0]!;
   const user = userEvent.setup();
@@ -282,6 +323,7 @@ it("returns keyboard focus to Bootstrap commands after Escape cancels its inline
   opener.focus();
   await user.keyboard("{Enter}");
   const editor = await screen.findByRole("dialog", { name: "Bootstrap commands" });
+  await user.click(within(editor).getByRole("tab", { name: "Shell script" }));
   await user.click(screen.getByLabelText(/Shell script, run before connecting/));
 
   await user.keyboard("{Escape}");
@@ -306,7 +348,8 @@ it("routes a native close to a dirty inline Bootstrap editor while the connectio
   expect(reportDirty).toHaveBeenLastCalledWith(false, "Edit Local Postgres");
   await user.click(opener);
   const editor = await screen.findByRole("dialog", { name: "Bootstrap commands" });
-  const script = within(editor).getByLabelText(/Shell script/);
+  await user.click(within(editor).getByRole("tab", { name: "Shell script" }));
+  const script = within(editor).getByRole("textbox", { name: /Shell script/ });
   await user.type(script, "echo pending draft");
   expect(reportDirty).toHaveBeenLastCalledWith(true, "Edit Local Postgres");
 
@@ -331,7 +374,8 @@ it("routes a native close to a dirty inline Bootstrap editor while the connectio
   expect(close).not.toHaveBeenCalled();
   await user.click(opener);
   const reopened = await screen.findByRole("dialog", { name: "Bootstrap commands" });
-  expect(within(reopened).getByLabelText(/Shell script/)).toHaveValue("");
+  await user.click(within(reopened).getByRole("tab", { name: "Shell script" }));
+  expect(within(reopened).getByRole("textbox", { name: /Shell script/ })).toHaveValue("");
 });
 
 it.each(["custom X", "body Escape", "native close"] as const)(

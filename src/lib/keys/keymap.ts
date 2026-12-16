@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { ActionId } from "@/features/palette/actions";
-import { windowsChrome } from "@/lib/platform";
+import { isWindows, windowsChrome } from "@/lib/platform";
 import { getPrefs, setPref, usePrefsStore } from "@/stores/prefs";
 import { isMac } from "./combo";
 import {
@@ -215,12 +215,12 @@ export const BUILTIN_KEYMAP: readonly ShortcutDef[] = [
     label: "Show Structure",
     notWhileEditing: true,
   },
-  // TablePlus: ⌘N / Ctrl+N opens a fresh connection workspace from File ▸ New Workspace.
+  // TablePlus opens the provider picker with Ctrl+N on Windows.
   {
     id: "window.new",
     keys: "Mod+N",
     scope: "global",
-    label: "New Workspace",
+    label: isWindows ? "New Connection" : "New Workspace",
     allowInEditor: true,
   },
   {

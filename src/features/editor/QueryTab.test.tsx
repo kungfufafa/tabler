@@ -20,11 +20,18 @@ import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { resetMockQueryState } from "@/lib/ipc/mock/query";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useConnectionsStore } from "@/stores/connections";
-import { resetPrefsForTests } from "@/stores/prefs";
+import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import { getQueryTab, updateQueryTab, useQueryTabsStore } from "@/stores/queryTabs";
 import { flushResultVersions, resultData } from "@/stores/resultData";
 import { useTabsStore, type Tab } from "@/stores/tabs";
-import { explainQuery, NO_LIMIT_MAX_ROWS, openQueryFile, runQuery } from "./controller";
+import {
+  explainQuery,
+  formatQuery,
+  minifyQuery,
+  NO_LIMIT_MAX_ROWS,
+  openQueryFile,
+  runQuery,
+} from "./controller";
 import { getEditorState, getEditorView } from "./editorStates";
 import * as files from "./files";
 import { answerLargeFile, useLargeFileStore } from "./largeFile";
@@ -792,6 +799,40 @@ describe("QueryTab", () => {
     );
   });
 
+  it.each([
+    ["Beautify", formatQuery, false],
+    ["Beautify", formatQuery, true],
+    ["Uglify", minifyQuery, false],
+    ["Uglify", minifyQuery, true],
+  ] as const)(
+    "does not apply pending %s after the tab closes (reopened: %s)",
+    async (_label, format, reopen) => {
+      const { id, type } = setup();
+      const sql = "SELECT\n  id,\n  name\nFROM users;";
+      type(sql);
+      await act(async () => {
+        const rewrite = format(id);
+        useTabsStore.getState().forceClose([id]);
+        if (reopen) useTabsStore.getState().reopenClosed();
+        await rewrite;
+      });
+      expect(getEditorState(id)?.doc.toString()).toBe(sql);
+    },
+  );
+
+  it("finishes formatting an open background tab without changing the active tab", async () => {
+    const { id, type } = setup();
+    type("select id,name from users;");
+    let other = "";
+    await act(async () => {
+      const formatting = formatQuery(id);
+      other = useTabsStore.getState().newQuery(info.connectionId);
+      await formatting;
+    });
+    expect(getEditorState(id)?.doc.toString()).toBe("SELECT\n    id,\n    name\nFROM\n    users;");
+    expect(useTabsStore.getState().activeId).toBe(other);
+  });
+
   it("preserves a newer selection while Beautify formats the original statement", async () => {
     const { type, view } = setup();
     const sql = "select id,name from users;\nselect 42;";
@@ -1508,6 +1549,20 @@ describe("Editor bar", () => {
     act(() => view().dispatch({ selection: { anchor: 12 } }));
     expect(position).toHaveTextContent("Line 2, Column 3, Location 13");
     expect(position).not.toHaveTextContent("selected");
+  });
+
+  it("updates the cursor status when the UI language changes in an open editor", () => {
+    const { view, type } = setup();
+    const position = screen.getByTestId("cursor-position");
+    try {
+      type("select 1;\nselect 2;", 10);
+      act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+      expect(position).toHaveTextContent("Baris 2, Kolom 1, Posisi 11");
+      act(() => view().dispatch({ selection: { anchor: 0, head: 1 } }));
+      expect(position).toHaveTextContent("Baris 1, Kolom 2, Posisi 2 (1 karakter dipilih)");
+    } finally {
+      act(() => resetPrefsForTests());
+    }
   });
 
   it("summarizes rows changed and errors of the last run", async () => {

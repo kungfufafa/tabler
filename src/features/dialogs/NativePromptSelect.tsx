@@ -37,6 +37,7 @@ export function NativePromptSelect({
   const matches = matchingOptions(options, query, search.pinnedValue);
   const pinned = options.find(({ value }) => value === search.pinnedValue);
   const choices = pinned ? [...matches, pinned] : matches;
+  const hasChoices = choices.length > 0;
   const index = choices.findIndex((option) => option.value === value);
   const active = index < 0 ? undefined : `${id}-option-${index}`;
 
@@ -86,8 +87,8 @@ export function NativePromptSelect({
         data-native-prompt-field
         role="combobox"
         aria-autocomplete="list"
-        aria-expanded={true}
-        aria-controls={`${id}-options`}
+        aria-expanded={hasChoices}
+        aria-controls={hasChoices ? `${id}-options` : undefined}
         aria-activedescendant={active}
         autoComplete="off"
         spellCheck={false}
@@ -102,45 +103,46 @@ export function NativePromptSelect({
         onKeyDown={onKeyDown}
         className="border-input bg-background text-foreground focus-visible:border-ring focus-visible:ring-ring/50 h-8 min-w-0 rounded-md border px-2 text-sm outline-none focus-visible:ring-2"
       />
-      <div
-        id={`${id}-options`}
-        role="listbox"
-        aria-label={label}
-        className="border-border max-h-52 min-w-0 overflow-y-auto rounded-md border p-1"
-      >
+      <div className="border-border max-h-52 min-w-0 overflow-y-auto rounded-md border p-1">
         {matches.length === 0 && (
-          <p className="text-muted-foreground px-2 py-1.5 text-xs">{search.emptyMessage}</p>
+          <p role="status" className="text-muted-foreground px-2 py-1.5 text-xs">
+            {search.emptyMessage}
+          </p>
         )}
-        {choices.map((option, i) => {
-          const combo = `Mod+${i + 1}`;
-          const showShortcut =
-            search.numberedShortcuts &&
-            i < Math.min(9, matches.length) &&
-            !shortcuts?.some((shortcut) => shortcut.combo === combo);
-          return (
-            <div
-              id={`${id}-option-${i}`}
-              key={option.value}
-              role="option"
-              aria-selected={i === index}
-              title={option.title ?? option.label}
-              onMouseDown={(event) => event.preventDefault()}
-              onMouseMove={() => option.value !== value && onChange(option.value)}
-              onClick={() => confirm(option)}
-              className={cn(
-                "flex h-7 cursor-default items-center justify-between gap-2 rounded-sm px-2 text-sm",
-                i === index && "bg-brand-soft",
-              )}
-            >
-              <span className="min-w-0 truncate">{option.label}</span>
-              {showShortcut && (
-                <span aria-hidden>
-                  <Kbd combo={combo} />
-                </span>
-              )}
-            </div>
-          );
-        })}
+        {hasChoices && (
+          <div id={`${id}-options`} role="listbox" aria-label={label}>
+            {choices.map((option, i) => {
+              const combo = `Mod+${i + 1}`;
+              const showShortcut =
+                search.numberedShortcuts &&
+                i < Math.min(9, matches.length) &&
+                !shortcuts?.some((shortcut) => shortcut.combo === combo);
+              return (
+                <div
+                  id={`${id}-option-${i}`}
+                  key={option.value}
+                  role="option"
+                  aria-selected={i === index}
+                  title={option.title ?? option.label}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onMouseMove={() => option.value !== value && onChange(option.value)}
+                  onClick={() => confirm(option)}
+                  className={cn(
+                    "flex h-7 cursor-default items-center justify-between gap-2 rounded-sm px-2 text-sm",
+                    i === index && "bg-brand-soft",
+                  )}
+                >
+                  <span className="min-w-0 truncate">{option.label}</span>
+                  {showShortcut && (
+                    <span aria-hidden>
+                      <Kbd combo={combo} />
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -30,6 +30,7 @@ import { guardExecution } from "@/features/safety/guard";
 import { useSwitchingDatabase } from "@/features/sidebar/switchDatabase";
 import { invalidateConnectionSchema, reportHeldTables } from "@/features/structure/invalidate";
 import { has } from "@/lib/caps";
+import { useUiLocale, useUiText } from "@/lib/i18n/messages";
 import {
   ipc,
   toIpcError,
@@ -51,7 +52,6 @@ import { importDatabase, useImportActive, useImportStore, type ImportRequest } f
 import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import type { NativePromptField, NativePromptSpec } from "@/features/dialogs/nativePrompt";
 
-const statements = (n: number) => `${formatCount(n)} statement${n === 1 ? "" : "s"}`;
 const requiresRestoreCode = "SQL_DUMP_REQUIRES_RESTORE";
 const requiresPsqlCode = "SQL_DUMP_REQUIRES_PSQL";
 const changedDumpMessage = "The SQL dump changed on disk. Refresh the preview before importing.";
@@ -75,15 +75,21 @@ function invalidUtf8Warning(
   count: number,
   firstLine: number | null,
   selectedEncoding: TextEncoding | "auto",
+  t: ReturnType<typeof useUiText>,
 ): string | null {
   if (count === 0) return null;
-  const sequences = `${formatCount(count)} byte sequence${count === 1 ? " is" : "s are"}`;
-  const at = firstLine !== null ? ` (the first on line ${formatCount(firstLine)})` : "";
+  const sequences = t(count === 1 ? "{count} byte sequence is" : "{count} byte sequences are", {
+    count: formatCount(count),
+  });
+  const at =
+    firstLine !== null
+      ? ` ${t("(the first on line {line})", { line: formatCount(firstLine) })}`
+      : "";
   const resolution =
     selectedEncoding === "utf8"
-      ? "they will be read as Windows-1252 because UTF-8 is invalid."
-      : "they will be read as Windows-1252.";
-  return `${sequences} not UTF-8${at}: ${resolution}`;
+      ? t("they will be read as Windows-1252 because UTF-8 is invalid.")
+      : t("they will be read as Windows-1252.");
+  return `${t("{sequences} not UTF-8{line}", { sequences, line: at })}: ${resolution}`;
 }
 
 interface RunState {
@@ -109,6 +115,13 @@ export function SqlImportDialog({
   session: number;
   onClose: () => void;
 }) {
+  const t = useUiText();
+  const locale = useUiLocale();
+  const statements = (n: number) =>
+    t(n === 1 ? "{count} statement" : "{count} statements", { count: formatCount(n) });
+  const failed = (n: number) => t("{count} failed", { count: formatCount(n) });
+  const skipped = (n: number) => t("{count} psql commands skipped", { count: formatCount(n) });
+  const ran = (n: number) => t("{statements} ran", { statements: statements(n) });
   const { connectionId } = request;
   const isActive = useImportActive(session);
   const qc = useQueryClient();
@@ -195,9 +208,9 @@ export function SqlImportDialog({
   const canRetryChangedFile = sourceChanged && !running;
   const report = completed?.report;
   const reportStatus = report?.cancelled
-    ? "The import was canceled."
+    ? t("The import was canceled.")
     : report?.stopped
-      ? "The import stopped early."
+      ? t("The import stopped early.")
       : null;
   const displayInfo = (run?.target ?? completed?.target ?? connection)?.info;
   const fileName = data?.fileName ?? fileNameOf(path);
@@ -355,11 +368,11 @@ export function SqlImportDialog({
       if (!result.cancelled)
         void notifyInBackground({
           title: result.stopped
-            ? "SQL dump import stopped"
+            ? t("SQL dump import stopped")
             : result.failed > 0
-              ? "SQL dump imported with errors"
-              : "Imported SQL dump",
-          body: `${fileName} · ${statements(result.executed)} ran${result.failed > 0 ? `, ${formatCount(result.failed)} failed` : ""}`,
+              ? t("SQL dump imported with errors")
+              : t("Imported SQL dump"),
+          body: `${fileName} · ${ran(result.executed)}${result.failed > 0 ? `, ${failed(result.failed)}` : ""}`,
         });
       const showCancellationReport =
         result.cancelled &&
@@ -370,11 +383,15 @@ export function SqlImportDialog({
           result.rolledBack !== null ||
           result.notes.length > 0);
       if (result.cancelled && !showCancellationReport) {
-        toast.message("Import canceled", {
+        toast.message(t("Import canceled"), {
           description: [
             result.executed > 0 || result.failed > 0
-              ? `${statements(result.executed)} ran${result.failed > 0 ? `, ${formatCount(result.failed)} failed` : ""} before it stopped.`
-              : "No statements ran.",
+              ? t("{summary} before it stopped.", {
+                  summary: [ran(result.executed), result.failed > 0 && failed(result.failed)]
+                    .filter(Boolean)
+                    .join(", "),
+                })
+              : t("No statements ran."),
             ...result.notes,
           ].join("\n"),
         });
@@ -387,8 +404,8 @@ export function SqlImportDialog({
       ) {
         setCompleted({ report: result, target: approvedTarget });
       } else {
-        toast.success("Imported SQL dump", {
-          description: `${fileName} · ${statements(result.executed)}${result.skipped > 0 ? ` · ${formatCount(result.skipped)} psql commands skipped` : ""} · ${importTargetText(approvedTarget.info)}`,
+        toast.success(t("Imported SQL dump"), {
+          description: `${fileName} · ${statements(result.executed)}${result.skipped > 0 ? ` · ${skipped(result.skipped)}` : ""} · ${importTargetText(approvedTarget.info, null, null, locale)}`,
         });
         onClose();
       }
@@ -397,7 +414,7 @@ export function SqlImportDialog({
       const failure = toIpcError(e);
       const { code, message } = failure;
       if (code === "CANCELLED") {
-        toast.message("Import canceled", { description: "No statements ran." });
+        toast.message(t("Import canceled"), { description: t("No statements ran.") });
         onClose();
         return;
       }
@@ -409,7 +426,7 @@ export function SqlImportDialog({
         if (isActive()) setPreflightToolError(failure);
         return;
       }
-      void notifyInBackground({ title: "Could not import the SQL dump", body: message });
+      void notifyInBackground({ title: t("Could not import the SQL dump"), body: message });
       setError(message);
     } finally {
       setRun(null);
@@ -425,7 +442,7 @@ export function SqlImportDialog({
     } catch (e) {
       if (activeImportId.current !== importId || !isActive()) return;
       setRun((r) => (r?.importId === importId ? { ...r, cancelling: false } : r));
-      toast.error("Could not cancel the import", { description: toIpcError(e).message });
+      toast.error(t("Could not cancel the import"), { description: toIpcError(e).message });
     }
   };
 
@@ -436,7 +453,7 @@ export function SqlImportDialog({
       : null;
   const resolvedEncoding = ENCODINGS.find((e) => e.value === data?.encoding)?.label;
   const encodingWarning = data
-    ? invalidUtf8Warning(data.invalidUtf8, data.firstInvalidLine, selectedEncoding)
+    ? invalidUtf8Warning(data.invalidUtf8, data.firstInvalidLine, selectedEncoding, t)
     : null;
   const previewStatus = needsOtherTool
     ? requiresRestore
@@ -447,7 +464,12 @@ export function SqlImportDialog({
       : preview.isError
         ? "Could not read SQL dump"
         : data
-          ? `Preview includes ${formatCount(data.statements.length)} statement snippets${data.more ? " or more" : ""}`
+          ? t(
+              data.more
+                ? "Preview includes {count} statement snippets or more"
+                : "Preview includes {count} statement snippets",
+              { count: formatCount(data.statements.length) },
+            )
           : "Reading SQL dump";
   const nativeFields: NativePromptField[] =
     running || report
@@ -455,11 +477,14 @@ export function SqlImportDialog({
       : [
           {
             id: "encoding",
-            label: "Encoding",
+            label: t("Encoding"),
             type: "select",
             value: selectedEncoding,
             options: [
-              { value: "auto", label: `Auto Detect (${resolvedEncoding ?? "…"})` },
+              {
+                value: "auto",
+                label: t("Auto Detect ({encoding})", { encoding: resolvedEncoding ?? "…" }),
+              },
               ...ENCODINGS.map((encoding) => ({ value: encoding.value, label: encoding.label })),
             ],
           },
@@ -468,7 +493,7 @@ export function SqlImportDialog({
             : [
                 {
                   id: "ignoreErrors",
-                  label: "Ignore errors and continue",
+                  label: t("Ignore errors and continue"),
                   type: "checkbox" as const,
                   value: !stopOnError,
                 },
@@ -476,31 +501,35 @@ export function SqlImportDialog({
         ];
   const nativeDetails = report
     ? report.errors.map((item) => ({
-        label: `Line ${formatCount(item.line)} · ${item.message}`,
+        label: `${t("Line {line}", { line: formatCount(item.line) })} · ${item.message}`,
         text: item.sql,
         copy: true,
       }))
     : [
         {
-          label: "File",
+          label: t("File"),
           text: `${fileName}\n${path}${data ? `\n${formatBytes(data.size)}${data.compressed ? " · gzip" : ""}` : ""}`,
         },
-        ...(encodingWarning ? [{ label: "Encoding warning", text: encodingWarning }] : []),
+        ...(encodingWarning ? [{ label: t("Encoding warning"), text: encodingWarning }] : []),
         ...(data && !run && !previewError && !preview.isFetching
           ? [
               {
-                label: `SQL preview${data.previewMore ? " (first 100,000 characters)" : ""}`,
+                label: t(
+                  data.previewMore ? "SQL preview (first 100,000 characters)" : "SQL preview",
+                ),
                 text: `${data.preview}${data.previewMore ? "\n\n…" : ""}`,
                 copy: true,
               },
             ]
           : []),
       ];
-  const targetLabel = [fileName, importTargetText(displayInfo)].filter(Boolean).join(" · ");
+  const targetLabel = [fileName, importTargetText(displayInfo, null, null, locale)]
+    .filter(Boolean)
+    .join(" · ");
   const nativeMessage = report
     ? [
         targetLabel,
-        `${statements(report.executed)} ran${report.failed > 0 ? ` · ${formatCount(report.failed)} failed` : ""}${report.skipped > 0 ? ` · ${formatCount(report.skipped)} psql commands skipped` : ""}.`,
+        `${ran(report.executed)}${report.failed > 0 ? ` · ${failed(report.failed)}` : ""}${report.skipped > 0 ? ` · ${skipped(report.skipped)}` : ""}.`,
         reportStatus,
         ...report.notes,
       ]
@@ -508,17 +537,23 @@ export function SqlImportDialog({
       ? [
           targetLabel,
           progress
-            ? `${statements(progress.statements)} ran${progress.failed > 0 ? ` · ${formatCount(progress.failed)} failed` : ""}\n${formatBytes(progress.bytes)} of ${formatBytes(progress.totalBytes)}`
+            ? `${ran(progress.statements)}${progress.failed > 0 ? ` · ${failed(progress.failed)}` : ""}\n${t("{read} of {total}", { read: formatBytes(progress.bytes), total: formatBytes(progress.totalBytes) })}`
             : null,
-          run.cancelling ? "Canceling the import…" : !progress ? "Starting the import…" : null,
+          run.cancelling
+            ? t("Canceling the import…")
+            : !progress
+              ? t("Starting the import…")
+              : null,
         ]
       : [
-          `${previewStatus} · ${targetLabel}`,
-          previewError,
-          !target && unavailableTarget,
+          `${t(previewStatus)} · ${targetLabel}`,
+          previewError && t(previewError),
+          !target && t(unavailableTarget),
           !needsOtherTool &&
-            "Statements run one by one on this connection. For large or complex dumps use File ▸ Restore…, which runs the database's own tools.",
-          error,
+            t(
+              "The statements run one by one on this connection. For large or complex dumps use File ▸ Restore…, which runs the database’s own tools.",
+            ),
+          error && t(error),
         ];
   // The child can answer with a previously rendered destination, encoding, or file revision.
   const targetKey = JSON.stringify(
@@ -535,11 +570,11 @@ export function SqlImportDialog({
   const restoreButtonId = `restore:${targetKey}`;
   const importButtonId = `${targetPrefix}${selectedEncoding}:${data?.sourceRevision ?? ""}`;
   const nativeSpec: NativePromptSpec = {
-    title: report ? "SQL Import Report" : "Import SQL Dump",
+    title: t(report ? "SQL Import Report" : "Import SQL Dump"),
     message: nativeMessage.filter(Boolean).join("\n\n"),
     details: nativeDetails,
     searchDetailsPlaceholder:
-      report && report.errors.length > 0 ? "Filter import errors…" : undefined,
+      report && report.errors.length > 0 ? t("Filter import errors…") : undefined,
     closeDisabled: run !== null,
     resizable: true,
     width: 900,
@@ -565,21 +600,21 @@ export function SqlImportDialog({
       ? [
           {
             id: "cancel-import",
-            label: run.cancelling ? "Canceling…" : "Cancel Import",
+            label: t(run.cancelling ? "Canceling…" : "Cancel Import"),
             variant: "outline",
             disabled: run.cancelling,
             stayOpen: true,
           },
         ]
       : report
-        ? [{ id: "done", label: "Done" }]
+        ? [{ id: "done", label: t("Done") }]
         : [
-            { id: "cancel", label: "Cancel", variant: "outline" },
+            { id: "cancel", label: t("Cancel"), variant: "outline" },
             ...(requiresRestore
               ? [
                   {
                     id: restoreButtonId,
-                    label: "Open Restore…",
+                    label: t("Open Restore…"),
                     disabled: !canOpenRestore,
                   },
                 ]
@@ -588,7 +623,7 @@ export function SqlImportDialog({
               ? [
                   {
                     id: "retry-preview",
-                    label: "Retry Preview",
+                    label: t("Retry Preview"),
                     variant: "outline" as const,
                     disabled: preview.isFetching,
                     stayOpen: true,
@@ -597,7 +632,7 @@ export function SqlImportDialog({
               : []),
             {
               id: importButtonId,
-              label: "Import",
+              label: t("Import"),
               disabled: !canImport,
             },
           ],
@@ -687,7 +722,7 @@ export function SqlImportDialog({
             <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
               <DialogTitle className="flex items-center gap-2 text-sm">
                 <FileUp aria-hidden className="text-brand-foreground size-4 shrink-0" />
-                {report ? "SQL Import Report" : "Import SQL Dump"}
+                {t(report ? "SQL Import Report" : "Import SQL Dump")}
               </DialogTitle>
               <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">
                 <span className="text-foreground truncate font-mono" title={path}>
@@ -707,21 +742,29 @@ export function SqlImportDialog({
               {!report && (
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-muted-foreground text-xs">
-                    Preview{data?.previewMore && !previewError ? " (first 100,000 characters)" : ""}
+                    {t(
+                      data?.previewMore && !previewError
+                        ? "Preview (first 100,000 characters)"
+                        : "Preview",
+                    )}
                   </span>
                   <div className="flex items-center gap-2">
-                    <span className="text-muted-foreground text-xs">Encoding</span>
+                    <span className="text-muted-foreground text-xs">{t("Encoding")}</span>
                     <Select
                       value={selectedEncoding}
                       onValueChange={(v) => setSelectedEncoding(v as TextEncoding | "auto")}
                       disabled={running}
                     >
-                      <SelectTrigger aria-label="Encoding" size="sm" className="h-7 w-44 text-xs">
+                      <SelectTrigger
+                        aria-label={t("Encoding")}
+                        size="sm"
+                        className="h-7 w-44 text-xs"
+                      >
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="auto" className="text-xs">
-                          Auto Detect ({resolvedEncoding ?? "…"})
+                          {t("Auto Detect ({encoding})", { encoding: resolvedEncoding ?? "…" })}
                         </SelectItem>
                         {ENCODINGS.map((option) => (
                           <SelectItem key={option.value} value={option.value} className="text-xs">
@@ -736,17 +779,17 @@ export function SqlImportDialog({
               {report ? (
                 <div className="flex min-h-0 flex-1 flex-col gap-2">
                   <p className="text-xs">
-                    {statements(report.executed)} ran
+                    {ran(report.executed)}
                     {report.failed > 0 && (
                       <>
-                        , <span className="text-error">{formatCount(report.failed)} failed</span>
+                        , <span className="text-error">{failed(report.failed)}</span>
                       </>
                     )}
                     .{reportStatus && ` ${reportStatus}`}
-                    {report.skipped > 0 && ` ${formatCount(report.skipped)} psql commands skipped.`}
+                    {report.skipped > 0 && ` ${skipped(report.skipped)}.`}
                   </p>
                   {report.notes.length > 0 && (
-                    <ul aria-label="Notes" className="flex flex-col gap-1">
+                    <ul aria-label={t("Notes")} className="flex flex-col gap-1">
                       {report.notes.map((n) => (
                         <li key={n} className="flex items-start gap-1.5 text-xs">
                           <TriangleAlert
@@ -759,14 +802,14 @@ export function SqlImportDialog({
                     </ul>
                   )}
                   <ul
-                    aria-label="Errors"
+                    aria-label={t("Errors")}
                     hidden={report.errors.length === 0}
                     className="selectable border-border min-h-0 flex-1 divide-y overflow-y-auto rounded-md border"
                   >
                     {report.errors.map((e) => (
                       <li key={e.index} className="flex flex-col gap-1 px-2 py-1.5">
                         <span className="text-error text-xs">
-                          Line {formatCount(e.line)}: {e.message}
+                          {t("Line {line}", { line: formatCount(e.line) })}: {e.message}
                         </span>
                         <pre className="text-muted-foreground line-clamp-3 font-mono text-[11.5px] leading-4 whitespace-pre-wrap">
                           {e.sql}
@@ -776,9 +819,9 @@ export function SqlImportDialog({
                   </ul>
                 </div>
               ) : previewError ? (
-                <FormError>{previewError}</FormError>
+                <FormError>{t(previewError)}</FormError>
               ) : !data ? (
-                <QuietStatus delay={400}>Reading the file</QuietStatus>
+                <QuietStatus delay={400}>{t("Reading the file")}</QuietStatus>
               ) : (
                 <>
                   {encodingWarning && (
@@ -790,7 +833,7 @@ export function SqlImportDialog({
                   <pre
                     ref={previewPanel}
                     role="region"
-                    aria-label="SQL preview"
+                    aria-label={t("SQL preview")}
                     tabIndex={0}
                     data-testid="sql-preview"
                     className="selectable border-border bg-surface-2 focus-visible:ring-ring min-h-24 flex-1 overflow-auto rounded-md border px-2 py-1.5 font-mono text-[11.5px] leading-4 whitespace-pre-wrap focus-visible:ring-1"
@@ -808,11 +851,12 @@ export function SqlImportDialog({
                       disabled={running}
                       onCheckedChange={(v) => setStopOnError(v !== true)}
                     />
-                    Ignore errors and continue
+                    {t("Ignore errors and continue")}
                   </label>
                   <p className="text-muted-foreground text-xs leading-4">
-                    The statements run one by one on this connection. For large or complex dumps use
-                    File ▸ Restore…, which runs the database’s own tools.
+                    {t(
+                      "The statements run one by one on this connection. For large or complex dumps use File ▸ Restore…, which runs the database’s own tools.",
+                    )}
                   </p>
                 </div>
               )}
@@ -825,11 +869,9 @@ export function SqlImportDialog({
                     <div className="flex items-center gap-2 text-xs">
                       <span className="tabular-nums">
                         {statements(progress?.statements ?? 0)}
-                        {progress && progress.failed > 0
-                          ? ` · ${formatCount(progress.failed)} failed`
-                          : ""}
+                        {progress && progress.failed > 0 ? ` · ${failed(progress.failed)}` : ""}
                         {progress
-                          ? ` · ${formatBytes(progress.bytes)} of ${formatBytes(progress.totalBytes)}`
+                          ? ` · ${t("{read} of {total}", { read: formatBytes(progress.bytes), total: formatBytes(progress.totalBytes) })}`
                           : ""}
                         {run.cancelling ? " · canceling…" : ""}
                       </span>
@@ -847,8 +889,8 @@ export function SqlImportDialog({
                     </div>
                   </div>
                 ) : !report && (error || !target) ? (
-                  <FormError clamp title={error ?? unavailableTarget}>
-                    {error ?? unavailableTarget}
+                  <FormError clamp title={t(error ?? unavailableTarget)}>
+                    {t(error ?? unavailableTarget)}
                   </FormError>
                 ) : null}
               </div>
@@ -860,11 +902,11 @@ export function SqlImportDialog({
                   onClick={() => void cancel()}
                   disabled={run.cancelling}
                 >
-                  Cancel Import
+                  {t("Cancel Import")}
                 </Button>
               ) : report ? (
                 <Button type="button" size="sm" onClick={onClose}>
-                  Done
+                  {t("Done")}
                 </Button>
               ) : (
                 <>
@@ -875,7 +917,7 @@ export function SqlImportDialog({
                     size="sm"
                     onClick={close}
                   >
-                    Cancel
+                    {t("Cancel")}
                   </Button>
                   {requiresRestore && (
                     <Button
@@ -887,7 +929,7 @@ export function SqlImportDialog({
                         if (!openRestore()) setError(changedRestoreTarget);
                       }}
                     >
-                      Open Restore…
+                      {t("Open Restore…")}
                     </Button>
                   )}
                   {needsRetry && (
@@ -906,7 +948,7 @@ export function SqlImportDialog({
                           event.preventDefault();
                       }}
                     >
-                      Retry Preview
+                      {t("Retry Preview")}
                     </Button>
                   )}
                   <Button
@@ -920,7 +962,7 @@ export function SqlImportDialog({
                         event.preventDefault();
                     }}
                   >
-                    Import
+                    {t("Import")}
                     <KbdHint combo="Mod+Enter" />
                   </Button>
                 </>

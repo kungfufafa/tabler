@@ -1,6 +1,8 @@
 import { keepCellEditorFocused } from "@/features/datagrid/useDraftWork";
+import { useUiText } from "@/lib/i18n/messages";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { radioGroupKeyDown } from "@/lib/radioKeys";
 import { cn } from "@/lib/utils";
 import { useTabsStore, type StructureSection, type TableView } from "@/stores/tabs";
 
@@ -41,13 +43,14 @@ export function ViewSwitch({
   /** What a structure view shows (`columns` unless the Index segment is on). */
   section?: StructureSection;
 }) {
+  const t = useUiText();
   const setView = useTabsStore((s) => s.setView);
   const current: ViewSegment =
     view === "table" ? "table" : section === "indexes" ? "indexes" : "structure";
   return (
     <div
       role="radiogroup"
-      aria-label="Table view"
+      aria-label={t("Table view")}
       data-slot="view-switch"
       className="border-border bg-surface divide-border flex h-5.5 shrink-0 items-stretch divide-x overflow-hidden rounded-md border shadow-xs"
     >
@@ -60,8 +63,10 @@ export function ViewSwitch({
             type="button"
             role="radio"
             aria-checked={checked}
+            tabIndex={checked ? 0 : -1}
             data-state={checked ? "on" : "off"}
-            title={keys ? `${v.label} (${formatCombo(keys)})` : v.label}
+            title={keys ? `${t(v.label)} (${formatCombo(keys)})` : t(v.label)}
+            onKeyDown={radioGroupKeyDown}
             onMouseDown={keepCellEditorFocused}
             onClick={() => setView(tabId, v.kind, v.section)}
             className={cn(
@@ -73,7 +78,7 @@ export function ViewSwitch({
                 : "text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring/50",
             )}
           >
-            {v.label}
+            {t(v.label)}
           </button>
         );
       })}

@@ -613,7 +613,7 @@ export function parseConnectionUrl(
       const path = raw.startsWith("~") ? raw : `/${raw.replace(/^\/+/, "")}`;
       const values: Partial<ConnectionFormValues> = {
         driver,
-        sqlitePath: path,
+        sqliteRemotePath: path,
         name: params.get("name")?.trim() || (path.split("/").filter(Boolean).at(-1) ?? "SQLite"),
       };
       commonValues(params, values);
@@ -645,7 +645,12 @@ export function parseConnectionUrl(
     // sqlite:///abs/path, sqlite:/abs/path or sqlite://~/path; the query names the target.
     const [pathPart, query = ""] = text.slice(scheme.length + 1).split("?") as [string, string?];
     const rest = decode(pathPart);
-    const urlPath = rest.startsWith("//") ? rest.slice(2) : rest;
+    const rawUrlPath = rest.startsWith("//") ? rest.slice(2) : rest;
+    // Windows file pickers and pasted paths can use backslashes in a drive path.
+    const urlPath =
+      isWindows && /^\/?[a-z]:[\\/]/i.test(rawUrlPath)
+        ? `/${rawUrlPath.replace(/^\//, "").replaceAll("\\", "/")}`
+        : rawUrlPath;
     const drivePath = isWindows && /^\/[a-z]:\//i.test(urlPath);
     const path = drivePath ? urlPath.slice(1) : urlPath;
     if (path === "" || path === "/") throw new Error("The URL has no database file path.");
@@ -877,7 +882,9 @@ export function profileToUrl(p: ConnectionProfile, password: string | null = nul
   const ssh = p.ssh;
   if (p.driver === "sqlite") {
     tailQuery(p, query);
-    const path = p.sqlitePath ? encodeURI(p.sqlitePath) : "";
+    const localDrivePath = isWindows && /^[a-z]:[\\/]/i.test(p.sqlitePath ?? "");
+    const filePath = localDrivePath && !ssh ? p.sqlitePath?.replaceAll("\\", "/") : p.sqlitePath;
+    const path = filePath ? encodeURI(filePath).replaceAll("#", "%23").replaceAll("?", "%3F") : "";
     if (ssh) {
       if (ssh.auth === "key") query.set("usePrivateKey", "true");
       // The file's path on the SSH server: `~/…` as is, else from the root.

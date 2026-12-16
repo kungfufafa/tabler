@@ -19,6 +19,7 @@ import { useConnectionsStore } from "@/stores/connections";
 import { useTableTabsStore } from "@/stores/tableTabs";
 import { useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
+import { resetPrefsForTests, setPref } from "@/stores/prefs";
 import { actions } from "./actions";
 import { CommandPalette } from "./CommandPalette";
 import { useDefaultActions } from "./defaultActions";
@@ -220,6 +221,26 @@ function stageEdits(tabId: string, n: number) {
 }
 
 describe("CommandPalette", () => {
+  it("localizes the palette and finds commands in either UI language or English", () => {
+    act(() => setPref("uiLanguage", "id"));
+    cleanups.push(actions.register("admin.process-list", () => undefined));
+    try {
+      const input = renderPalette();
+      expect(input).toHaveAttribute(
+        "placeholder",
+        "Cari tabel, view, basis data, koneksi, dan perintah",
+      );
+      fireEvent.change(input, { target: { value: "> Daftar Proses" } });
+      expect(screen.getByRole("option", { name: /Daftar Proses/ })).toBeInTheDocument();
+      fireEvent.change(input, { target: { value: "> Process List" } });
+      expect(screen.getByRole("option", { name: /Daftar Proses/ })).toBeInTheDocument();
+      act(() => setPref("uiLanguage", "en-US"));
+      expect(screen.getByRole("option", { name: /Process List/ })).toBeInTheDocument();
+    } finally {
+      act(() => resetPrefsForTests());
+    }
+  });
+
   it("offers export for a readable, ready session with the export capability", () => {
     cleanups.push(actions.register("export.open", () => {}));
     const connections = useConnectionsStore.getState();

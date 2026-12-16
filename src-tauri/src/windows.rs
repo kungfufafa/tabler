@@ -2655,29 +2655,11 @@ pub async fn open_export_window<R: Runtime>(
             log::warn!("could not hide the Export window's menu bar: {e}");
         }
         #[cfg(target_os = "windows")]
-        if let (Ok(pos), Ok(size), Ok(scale)) = (
-            parent.outer_position(),
-            parent.outer_size(),
-            parent.scale_factor(),
-        ) && let Some((x, y)) =
-            centered_physical_on((pos.x, pos.y, size.width, size.height), EXPORT_SIZE, scale)
+        if let Err(error) =
+            place_owned_on_owner(&child, &parent, OwnedWindowSize::Client(EXPORT_SIZE))
         {
-            // First onto the workspace's monitor, so the window takes that monitor's scale; then
-            // by its real frame (the title bar and borders are not part of the client size).
-            let _ = child.set_position(tauri::PhysicalPosition { x, y });
-            if let Ok(outer) = child.outer_size()
-                && outer.width > 0
-                && outer.height > 0
-            {
-                let centre = |at: i32, of: u32, own: u32| {
-                    let gap = (i64::from(of) - i64::from(own)) / 2;
-                    i32::try_from(i64::from(at) + gap).unwrap_or(at)
-                };
-                let _ = child.set_position(tauri::PhysicalPosition {
-                    x: centre(pos.x, size.width, outer.width),
-                    y: centre(pos.y, size.height, outer.height),
-                });
-            }
+            log::warn!("could not position the owned window on its workspace: {error}");
+            let _ = fit_to_work_area(&child, false);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = fit_to_work_area(&child, false);
@@ -2752,7 +2734,9 @@ pub fn open_backup_window<R: Runtime>(
             log::warn!("could not hide the Backup window menu bar: {error}");
         }
         #[cfg(target_os = "windows")]
-        if let Err(error) = place_backup_on_owner(&child, &parent) {
+        if let Err(error) =
+            place_owned_on_owner(&child, &parent, OwnedWindowSize::Client(BACKUP_SIZE))
+        {
             log::warn!("could not position the Backup window on its workspace: {error}");
             let _ = fit_to_work_area(&child, false);
         }
@@ -2909,29 +2893,13 @@ pub fn open_export_pattern_window<R: Runtime>(
             log::warn!("could not hide the filename editor menu bar: {e}");
         }
         #[cfg(target_os = "windows")]
-        if let (Ok(pos), Ok(size), Ok(scale)) = (
-            parent.outer_position(),
-            parent.outer_size(),
-            parent.scale_factor(),
-        ) && let Some((x, y)) = centered_physical_on(
-            (pos.x, pos.y, size.width, size.height),
-            EXPORT_PATTERN_SIZE,
-            scale,
+        if let Err(error) = place_owned_on_owner(
+            &child,
+            &parent,
+            OwnedWindowSize::Client(EXPORT_PATTERN_SIZE),
         ) {
-            let _ = child.set_position(tauri::PhysicalPosition { x, y });
-            if let Ok(outer) = child.outer_size()
-                && outer.width > 0
-                && outer.height > 0
-            {
-                let centre = |at: i32, of: u32, own: u32| {
-                    let gap = (i64::from(of) - i64::from(own)) / 2;
-                    i32::try_from(i64::from(at) + gap).unwrap_or(at)
-                };
-                let _ = child.set_position(tauri::PhysicalPosition {
-                    x: centre(pos.x, size.width, outer.width),
-                    y: centre(pos.y, size.height, outer.height),
-                });
-            }
+            log::warn!("could not position the owned window on its workspace: {error}");
+            let _ = fit_to_work_area(&child, false);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = fit_to_work_area(&child, false);
@@ -3367,45 +3335,11 @@ pub fn open_connection_picker<R: Runtime>(
             log::warn!("could not hide the connection picker's menu bar: {e}");
         }
         #[cfg(target_os = "windows")]
-        if let (Ok(pos), Ok(size), Ok(scale)) = (
-            parent.outer_position(),
-            parent.outer_size(),
-            parent.scale_factor(),
-        ) && let Some((x, y)) = centered_physical_on(
-            (pos.x, pos.y, size.width, size.height),
-            (764.0, 490.0),
-            scale,
-        ) {
-            let _ = child.set_position(tauri::PhysicalPosition { x, y });
-            if let (Ok(inner), Ok(outer), Ok(child_scale)) =
-                (child.inner_size(), child.outer_size(), child.scale_factor())
-                && child_scale.is_finite()
-                && child_scale > 0.0
-            {
-                let frame_width = outer.width.saturating_sub(inner.width);
-                let frame_height = outer.height.saturating_sub(inner.height);
-                let target_width = (764.0 * child_scale).round() as u32;
-                let target_height = (490.0 * child_scale).round() as u32;
-                if let Err(e) = child.set_size(tauri::PhysicalSize {
-                    width: target_width.saturating_sub(frame_width),
-                    height: target_height.saturating_sub(frame_height),
-                }) {
-                    log::warn!("could not size the connection picker to the observed frame: {e}");
-                }
-            }
-            if let Ok(outer) = child.outer_size()
-                && outer.width > 0
-                && outer.height > 0
-            {
-                let centre = |at: i32, of: u32, own: u32| {
-                    let gap = (i64::from(of) - i64::from(own)) / 2;
-                    i32::try_from(i64::from(at) + gap).unwrap_or(at)
-                };
-                let _ = child.set_position(tauri::PhysicalPosition {
-                    x: centre(pos.x, size.width, outer.width),
-                    y: centre(pos.y, size.height, outer.height),
-                });
-            }
+        if let Err(error) =
+            place_owned_on_owner(&child, &parent, OwnedWindowSize::Frame((764.0, 490.0)))
+        {
+            log::warn!("could not position the owned window on its workspace: {error}");
+            let _ = fit_to_work_area(&child, false);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = fit_to_work_area(&child, false);
@@ -3486,6 +3420,32 @@ pub fn close_connection_picker<R: Runtime>(app: &AppHandle<R>, child: &str) -> t
     Ok(())
 }
 
+/// Returns the logical size for a native connection form.
+#[cfg(desktop)]
+fn connection_form_size(kind: KindId) -> (f64, f64) {
+    #[cfg(target_os = "windows")]
+    if kind == KindId::Sqlite {
+        // The SQLite form keeps its uncommon controls under Advanced. Match the compact layout
+        // with enough room for its normal fields and leave SSH / Advanced content scrollable.
+        return (530.0, 360.0);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = kind;
+    (530.0, 500.0)
+}
+
+#[cfg(target_os = "windows")]
+fn owned_frame_inner_size(
+    size: (f64, f64),
+    scale_factor: f64,
+    frame: (u32, u32),
+) -> tauri::PhysicalSize<u32> {
+    tauri::PhysicalSize {
+        width: ((size.0 * scale_factor).round() as u32).saturating_sub(frame.0),
+        height: ((size.1 * scale_factor).round() as u32).saturating_sub(frame.1),
+    }
+}
+
 /// Builds a native connection form as a compact child of the Welcome / workspace window.
 #[cfg(desktop)]
 pub fn open_connection_form<R: Runtime>(
@@ -3499,6 +3459,7 @@ pub fn open_connection_form<R: Runtime>(
     let label = registry
         .reserve_connection_form(owner, kind, profile_id, prefill)
         .ok_or_else(|| tauri::Error::Io(std::io::Error::other("invalid connection form owner")))?;
+    let form_size = connection_form_size(kind);
     let result = (|| {
         let parent = app.get_webview_window(owner).ok_or_else(|| {
             tauri::Error::Io(std::io::Error::other("connection form owner has closed"))
@@ -3506,7 +3467,7 @@ pub fn open_connection_form<R: Runtime>(
         let mut config = main_window_config(app);
         config.label = label.clone();
         config.title = kind.descriptor().label.to_string();
-        (config.width, config.height) = (530.0, 500.0);
+        (config.width, config.height) = form_size;
         (config.min_width, config.min_height) = (None, None);
         (config.max_width, config.max_height) = (None, None);
         config.resizable = false;
@@ -3543,7 +3504,7 @@ pub fn open_connection_form<R: Runtime>(
                     f64::from(size.width) / scale,
                     f64::from(size.height) / scale,
                 ),
-                (530.0, 500.0),
+                form_size,
             );
             config.center = false;
             (config.x, config.y) = (Some(x), Some(y));
@@ -3566,47 +3527,10 @@ pub fn open_connection_form<R: Runtime>(
             log::warn!("could not hide the connection form menu bar: {e}");
         }
         #[cfg(target_os = "windows")]
-        if let (Ok(pos), Ok(size), Ok(scale)) = (
-            parent.outer_position(),
-            parent.outer_size(),
-            parent.scale_factor(),
-        ) && let Some((x, y)) = centered_physical_on(
-            (pos.x, pos.y, size.width, size.height),
-            (530.0, 500.0),
-            scale,
-        ) {
-            let _ = child.set_position(tauri::PhysicalPosition { x, y });
-            let child_scale = child
-                .scale_factor()
-                .ok()
-                .filter(|value| value.is_finite() && *value > 0.0)
-                .unwrap_or(scale);
-            let (frame_width, frame_height) = match (child.inner_size(), child.outer_size()) {
-                (Ok(inner), Ok(outer)) => (
-                    outer.width.saturating_sub(inner.width),
-                    outer.height.saturating_sub(inner.height),
-                ),
-                _ => (0, 0),
-            };
-            if let Err(e) = child.set_size(tauri::PhysicalSize {
-                width: ((530.0 * child_scale).round() as u32).saturating_sub(frame_width),
-                height: ((500.0 * child_scale).round() as u32).saturating_sub(frame_height),
-            }) {
-                log::warn!("could not size the connection form to the observed frame: {e}");
-            }
-            if let Ok(outer) = child.outer_size()
-                && outer.width > 0
-                && outer.height > 0
-            {
-                let centre = |at: i32, of: u32, own: u32| {
-                    let gap = (i64::from(of) - i64::from(own)) / 2;
-                    i32::try_from(i64::from(at) + gap).unwrap_or(at)
-                };
-                let _ = child.set_position(tauri::PhysicalPosition {
-                    x: centre(pos.x, size.width, outer.width),
-                    y: centre(pos.y, size.height, outer.height),
-                });
-            }
+        if let Err(error) = place_owned_on_owner(&child, &parent, OwnedWindowSize::Frame(form_size))
+        {
+            log::warn!("could not position the owned window on its workspace: {error}");
+            let _ = fit_to_work_area(&child, false);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = fit_to_work_area(&child, false);
@@ -4275,21 +4199,29 @@ fn child_position_on_owner(owner: Frame, area: Frame, size: (u32, u32)) -> (i32,
     )
 }
 
+/// Some owned windows match a measured outer frame, while others specify a client size.
 #[cfg(all(desktop, target_os = "windows"))]
-fn place_backup_on_owner<R: Runtime>(
+enum OwnedWindowSize {
+    Client((f64, f64)),
+    Frame((f64, f64)),
+}
+
+#[cfg(all(desktop, target_os = "windows"))]
+fn place_owned_on_owner<R: Runtime>(
     child: &tauri::WebviewWindow<R>,
     parent: &tauri::WebviewWindow<R>,
+    size: OwnedWindowSize,
 ) -> tauri::Result<()> {
     let Some(monitor) = parent.current_monitor()? else {
         return fit_to_work_area(child, false);
     };
     let pos = parent.outer_position()?;
-    let size = parent.outer_size()?;
+    let owner_size = parent.outer_size()?;
     let owner = Frame {
         x: pos.x,
         y: pos.y,
-        width: size.width,
-        height: size.height,
+        width: owner_size.width,
+        height: owner_size.height,
     };
     let work_area = monitor.work_area();
     let area = Frame {
@@ -4302,16 +4234,39 @@ fn place_backup_on_owner<R: Runtime>(
         let (x, y) = child_position_on_owner(owner, area, (width, height));
         tauri::PhysicalPosition { x, y }
     };
-    // Tauri centres on the child's initial monitor. Move the hidden window to the owner's
-    // monitor before fitting it, then use the measured frame including the native title bar.
+    // Move onto the owner's monitor before measuring the frame at its DPI. Clamp the seed to
+    // that monitor so a workspace spanning two monitors cannot send the child to the other one.
     let scale = monitor.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        return fit_to_work_area(child, false);
+    }
+    let (logical_size, match_frame) = match size {
+        OwnedWindowSize::Client(size) => (size, false),
+        OwnedWindowSize::Frame(size) => (size, true),
+    };
     child.set_position(position(
-        (BACKUP_SIZE.0 * scale).round() as u32,
-        (BACKUP_SIZE.1 * scale).round() as u32,
+        (logical_size.0 * scale).round() as u32,
+        (logical_size.1 * scale).round() as u32,
     ))?;
-    fit_to_work_area(child, false)?;
+    if match_frame {
+        let inner = child.inner_size()?;
+        let outer = child.outer_size()?;
+        child.set_size(owned_frame_inner_size(
+            logical_size,
+            scale,
+            (
+                outer.width.saturating_sub(inner.width),
+                outer.height.saturating_sub(inner.height),
+            ),
+        ))?;
+    }
+    // Use the owner's work area even if the child initially overlaps another monitor.
+    fit_window_to_area(child, area, false)?;
     let outer = child.outer_size()?;
-    child.set_position(position(outer.width, outer.height))
+    if outer.width > 0 && outer.height > 0 {
+        child.set_position(position(outer.width, outer.height))?;
+    }
+    Ok(())
 }
 
 /// Windows and Linux: like TablePlus for Windows, the toolbar is the title bar (it drags the window and holds
@@ -4393,6 +4348,24 @@ pub fn fit_to_work_area<R: Runtime>(
         return Ok(());
     };
     let area = monitor.work_area();
+    fit_window_to_area(
+        window,
+        Frame {
+            x: area.position.x,
+            y: area.position.y,
+            width: area.size.width,
+            height: area.size.height,
+        },
+        maximize,
+    )
+}
+
+#[cfg(desktop)]
+fn fit_window_to_area<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    area: Frame,
+    maximize: bool,
+) -> tauri::Result<()> {
     let (outer, inner, pos) = (
         window.outer_size()?,
         window.inner_size()?,
@@ -4403,12 +4376,6 @@ pub fn fit_to_work_area<R: Runtime>(
         y: pos.y,
         width: outer.width,
         height: outer.height,
-    };
-    let area = Frame {
-        x: area.position.x,
-        y: area.position.y,
-        width: area.size.width,
-        height: area.size.height,
     };
     match fit_frame(frame, area) {
         None => {}
@@ -4800,6 +4767,44 @@ async fn close_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn sqlite_connection_form_uses_a_compact_windows_size() {
+        let sqlite_size = if cfg!(target_os = "windows") {
+            (530.0, 360.0)
+        } else {
+            (530.0, 500.0)
+        };
+        assert_eq!(connection_form_size(KindId::Sqlite), sqlite_size);
+        assert_eq!(connection_form_size(KindId::Postgres), (530.0, 500.0));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn owned_frame_inner_size_preserves_logical_size_across_dpi_and_frame() {
+        assert_eq!(
+            owned_frame_inner_size(connection_form_size(KindId::Sqlite), 1.0, (0, 0)),
+            tauri::PhysicalSize {
+                width: 530,
+                height: 360,
+            }
+        );
+        assert_eq!(
+            owned_frame_inner_size(connection_form_size(KindId::Sqlite), 1.25, (16, 32)),
+            tauri::PhysicalSize {
+                width: 647,
+                height: 418,
+            }
+        );
+        assert_eq!(
+            owned_frame_inner_size(connection_form_size(KindId::Postgres), 1.0, (0, 0)),
+            tauri::PhysicalSize {
+                width: 530,
+                height: 500,
+            }
+        );
+    }
 
     #[test]
     fn linux_window_defaults_to_the_light_renderer_background() {
@@ -6669,6 +6674,29 @@ mod tests {
             child_position_on_owner(owner_at_monitor_edge, secondary, (2100, 1200)),
             (-1920, 40)
         );
+    }
+
+    #[test]
+    fn keeps_owned_windows_on_the_owners_monitor_when_the_workspace_spans_displays() {
+        // The workspace extends onto the 100% primary display. At 150%, centering on the
+        // workspace alone would put part of the child on that display and change its DPI.
+        let owner = Frame {
+            x: -650,
+            y: 140,
+            width: 1200,
+            height: 900,
+        };
+        let work_area = Frame {
+            x: -2560,
+            y: 40,
+            width: 2560,
+            height: 1360,
+        };
+        let size = (1152, 816);
+        let (x, y) = child_position_on_owner(owner, work_area, size);
+        assert_eq!((x, y), (-1152, 182));
+        assert!(i64::from(x) + i64::from(size.0) <= 0);
+        assert!(y >= work_area.y);
     }
     /// A SQLite over SSH copy that goes with a closed window's connection: the window cleanup
     /// must run the same final upload and clean-up as the `disconnect` command (it once left the

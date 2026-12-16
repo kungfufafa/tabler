@@ -108,12 +108,86 @@ describe.each([
 
 const resourceInput = () => screen.getByLabelText("Resource file");
 const resourcePicker = () => screen.getByRole("button", { name: "Choose the resource file" });
+const openAdvanced = () => fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+
+describe("Connection form SSH private key picker", () => {
+  const openSsh = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Over SSH" }));
+    return screen.getByRole("region", { name: "SSH tunnel" });
+  };
+
+  it("returns focus after cancel and failure and allows a retry", async () => {
+    const cancelled = deferredPicker();
+    chooseFile
+      .mockReturnValueOnce(cancelled.promise)
+      .mockRejectedValueOnce(new Error("Key picker unavailable"))
+      .mockResolvedValueOnce("C:\\qa\\retry-key");
+    renderForm(pg);
+    const ssh = openSsh();
+    const browse = within(ssh).getByRole("button", { name: "Browse…" });
+    browse.focus();
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    expect(browse).toHaveFocus();
+    fireEvent.click(browse);
+    fireEvent.click(browse);
+    await waitFor(() => expect(chooseFile).toHaveBeenCalledOnce());
+    browse.blur();
+    await act(async () => cancelled.resolve(null));
+    expect(browse).toHaveFocus();
+    fireEvent.click(browse);
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Could not open the private key picker", {
+        description: "Key picker unavailable",
+      }),
+    );
+    expect(browse).toHaveFocus();
+    fireEvent.click(browse);
+    await waitFor(() =>
+      expect(within(ssh).getByLabelText("Private key")).toHaveValue("C:\\qa\\retry-key"),
+    );
+  });
+
+  it("keeps a path edited while the picker was open even if the original text is restored", async () => {
+    const pending = deferredPicker();
+    chooseFile.mockReturnValueOnce(pending.promise);
+    renderForm(pg);
+    const ssh = openSsh();
+    const path = within(ssh).getByLabelText("Private key");
+    fireEvent.click(within(ssh).getByRole("button", { name: "Browse…" }));
+    fireEvent.change(path, { target: { value: "temporary" } });
+    fireEvent.change(path, { target: { value: "" } });
+    path.focus();
+    await act(async () => pending.resolve("C:\\qa\\old-key"));
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    expect(path).toHaveValue("");
+    expect(path).toHaveFocus();
+  });
+
+  it("associates SSH port and keep-alive errors with their own fields", async () => {
+    renderForm(pg);
+    const ssh = openSsh();
+    fireEvent.change(within(ssh).getByLabelText("SSH host"), { target: { value: "bastion" } });
+    const port = within(ssh).getByLabelText("Local port");
+    const keepAlive = within(ssh).getByLabelText("Keep-alive interval (s)");
+    fireEvent.change(port, { target: { value: "70000" } });
+    fireEvent.change(keepAlive, { target: { value: "bad" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(port).toHaveAttribute("aria-invalid", "true"));
+    expect(port).toHaveAccessibleDescription("Port must be 1–65535");
+    expect(keepAlive).toHaveAccessibleDescription("Must be a number");
+  });
+});
 
 describe("Connection form SQLite resource file picker", () => {
   it("keeps a resource path cleared after a previously opened picker returns", async () => {
     const oldPick = deferredPicker();
     chooseFile.mockReturnValueOnce(oldPick.promise);
     renderForm(sqlite);
+    openAdvanced();
     expect(resourceInput()).toHaveValue("");
     fireEvent.click(resourcePicker());
     await waitFor(() => expect(chooseFile).toHaveBeenCalledOnce());
@@ -133,11 +207,13 @@ describe("Connection form SQLite resource file picker", () => {
       .mockRejectedValueOnce(new Error("Resource picker unavailable"))
       .mockResolvedValueOnce("C:\\qa\\fresh.sqliterc");
     const show = renderForm(sqlite);
+    openAdvanced();
     fireEvent.click(resourcePicker());
     fireEvent.click(resourcePicker());
     await waitFor(() => expect(chooseFile).toHaveBeenCalledOnce());
 
     show({ ...sqlite, id: "qa-next-sqlite", name: "QA next SQLite profile" });
+    openAdvanced();
     expect(resourcePicker()).toHaveAttribute("aria-disabled", "false");
     fireEvent.change(resourceInput(), { target: { value: "C:\\qa\\new-profile.sqliterc" } });
     resourceInput().focus();

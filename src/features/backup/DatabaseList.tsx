@@ -58,6 +58,7 @@ export function DatabaseList({
     return q ? databases.filter((d) => d.toLowerCase().includes(q)) : databases;
   }, [databases, query]);
   const selectedIndex = selected === null ? -1 : shown.indexOf(selected);
+  const hasOptions = shownError === null && shown.length > 0;
   const selectedRow = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     selectedRow.current?.scrollIntoView?.({ block: "nearest" });
@@ -66,6 +67,7 @@ export function DatabaseList({
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
+    if (disabled) return;
     const nextIndex =
       e.key === "ArrowDown"
         ? Math.min(shown.length - 1, selectedIndex + 1)
@@ -97,17 +99,7 @@ export function DatabaseList({
           />
         </div>
       </div>
-      <div
-        role="listbox"
-        aria-label="Databases"
-        tabIndex={0}
-        aria-activedescendant={selectedIndex >= 0 ? `backup-db-${selected}` : undefined}
-        onKeyDown={onKeyDown}
-        className={cn(
-          "focus-visible:ring-ring/50 min-h-0 flex-1 overflow-y-auto pb-1 outline-none focus-visible:ring-2 focus-visible:ring-inset",
-          disabled && "pointer-events-none opacity-50",
-        )}
-      >
+      <div className="flex min-h-0 flex-1 flex-col">
         {loading && retry === null && (
           <QuietStatus delay={400} className="block px-3 py-1.5">
             Loading databases
@@ -130,34 +122,50 @@ export function DatabaseList({
             </Button>
           </div>
         )}
-        {!loading && error === null && shown.length === 0 && (
-          <p className="text-muted-foreground px-3 py-2 text-xs">
+        {!loading && shownError === null && shown.length === 0 && (
+          <p role="status" className="text-muted-foreground px-3 py-2 text-xs">
             {query ? "No matches" : "No databases"}
           </p>
         )}
-        {shown.map((name) => (
+        {hasOptions && (
           <div
-            key={name}
-            ref={name === selected ? selectedRow : undefined}
-            id={`backup-db-${name}`}
-            role="option"
-            aria-selected={name === selected}
-            onClick={() => onSelect(name)}
+            role="listbox"
+            aria-label="Databases"
+            aria-busy={loading || fetching || undefined}
+            aria-disabled={disabled || undefined}
+            tabIndex={0}
+            aria-activedescendant={selectedIndex >= 0 ? `backup-db-${selected}` : undefined}
+            onKeyDown={onKeyDown}
             className={cn(
-              "mx-1 flex h-7 cursor-default items-center gap-2 rounded-md px-2 font-mono text-xs transition-colors",
-              name === selected ? "bg-brand-soft text-foreground" : "hover:bg-row-hover",
+              "focus-visible:ring-ring/50 min-h-0 flex-1 overflow-y-auto pb-1 outline-none focus-visible:ring-2 focus-visible:ring-inset",
+              disabled && "pointer-events-none opacity-50",
             )}
           >
-            <span className="min-w-0 flex-1 truncate" title={name}>
-              {name}
-            </span>
-            {name === current && (
-              <span className="border-border text-muted-foreground inline-flex h-4 shrink-0 items-center rounded-sm border px-1 font-sans text-[10px] leading-none font-medium">
-                default
-              </span>
-            )}
+            {shown.map((name) => (
+              <div
+                key={name}
+                ref={name === selected ? selectedRow : undefined}
+                id={`backup-db-${name}`}
+                role="option"
+                aria-selected={name === selected}
+                onClick={() => !disabled && onSelect(name)}
+                className={cn(
+                  "mx-1 flex h-7 cursor-default items-center gap-2 rounded-md px-2 font-mono text-xs transition-colors",
+                  name === selected ? "bg-brand-soft text-foreground" : "hover:bg-row-hover",
+                )}
+              >
+                <span className="min-w-0 flex-1 truncate" title={name}>
+                  {name}
+                </span>
+                {name === current && (
+                  <span className="border-border text-muted-foreground inline-flex h-4 shrink-0 items-center rounded-sm border px-1 font-sans text-[10px] leading-none font-medium">
+                    default
+                  </span>
+                )}
+              </div>
+            ))}
           </div>
-        ))}
+        )}
       </div>
     </div>
   );

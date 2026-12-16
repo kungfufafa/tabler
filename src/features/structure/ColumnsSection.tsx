@@ -21,6 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import type { Dialect, FkDef, TableRef } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { isMac } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
@@ -130,6 +131,7 @@ export function ColumnsSection({
   collations: readonly string[];
   handlers: ColumnHandlers;
 }) {
+  const t = useUiText();
   const typesId = useId();
   const newTypesId = useId();
   const collationsId = useId();
@@ -144,11 +146,11 @@ export function ColumnsSection({
   const liveNames = rows.filter((r) => r.status !== "dropped").map((r) => r.name);
   const picked = selected ? rows.filter((r) => selected.has(r.key)) : [];
   return (
-    <section aria-label="Columns">
+    <section aria-label={t("Columns")}>
       <SectionHeader title="Columns" count={live}>
         {editable && (
           <Button variant="ghost" size="xs" onClick={() => handlers.onAdd()} className={BAR_BUTTON}>
-            <Plus /> Column
+            <Plus /> {t("Column")}
             {newKeys && <Kbd combo={newKeys} />}
           </Button>
         )}

@@ -111,9 +111,24 @@ describe("parseConnectionUrl", () => {
     const exported = profileToUrl({ ...base, driver: "sqlite", sqlitePath: path ?? null });
     expect(exported).toMatch(/^sqlite:\/\/\/C:\/Users\/Administrator\/a%20b\.sqlite\?/);
     expect(parseConnectionUrl(exported).values.sqlitePath).toBe(path);
-    expect(parseConnectionUrl("sqlite+ssh://me@host/C:/remote.sqlite").values.sqlitePath).toBe(
-      "/C:/remote.sqlite",
-    );
+    expect(
+      parseConnectionUrl("sqlite+ssh://me@host/C:/remote.sqlite").values.sqliteRemotePath,
+    ).toBe("/C:/remote.sqlite");
+  });
+
+  it("round-trips a SQLite file picked with Windows separators and URL characters", () => {
+    platform.windows = true;
+    const file = "C:\\Users\\me\\Data\\sales #1.sqlite";
+    const url = profileToUrl({ ...base, driver: "sqlite", sqlitePath: file });
+    expect(url).toMatch(/^sqlite:\/\/\/C:\/Users\/me\/Data\/sales%20%231\.sqlite\?/);
+    expect(parseConnectionUrl(url).values).toMatchObject({
+      sqlitePath: "C:/Users/me/Data/sales #1.sqlite",
+      name: base.name,
+    });
+    expect(parseConnectionUrl("sqlite:///C:\\Users\\me\\sales.sqlite").values).toMatchObject({
+      sqlitePath: "C:/Users/me/sales.sqlite",
+      name: "sales.sqlite",
+    });
   });
 
   it("reads TablePlus's env and safe-mode parameters", () => {
@@ -282,13 +297,13 @@ describe("profileToUrl", () => {
     expect(url).toBe("sqlite+ssh://deploy@files.example.com/srv/app/data.sqlite?name=remote.db");
     expect(parseConnectionUrl(url).values).toMatchObject({
       driver: "sqlite",
-      sqlitePath: "/srv/app/data.sqlite",
+      sqliteRemotePath: "/srv/app/data.sqlite",
       sshHost: "files.example.com",
       sshUser: "deploy",
       name: "remote.db",
     });
     const home = profileToUrl({ ...lite, sqlitePath: "~/db/app.sqlite" });
-    expect(parseConnectionUrl(home).values.sqlitePath).toBe("~/db/app.sqlite");
+    expect(parseConnectionUrl(home).values.sqliteRemotePath).toBe("~/db/app.sqlite");
   });
 
   it("writes the MySQL Ver. menu and the lazy-load option, and reads them back", () => {
@@ -529,7 +544,7 @@ describe("+ssh URLs", () => {
   it("reads SQLite files on the SSH server", () => {
     expect(parseConnectionUrl("sqlite+ssh://me@box:2200/~/data/app.db").values).toMatchObject({
       driver: "sqlite",
-      sqlitePath: "~/data/app.db",
+      sqliteRemotePath: "~/data/app.db",
       sshEnabled: true,
       sshHost: "box",
       sshPort: "2200",
@@ -537,7 +552,7 @@ describe("+ssh URLs", () => {
       sshAuth: "key",
     });
     expect(parseConnectionUrl("sqlite+ssh://me@box/srv/app.db?name=X").values).toMatchObject({
-      sqlitePath: "/srv/app.db",
+      sqliteRemotePath: "/srv/app.db",
       name: "X",
     });
     expect(() => parseConnectionUrl("sqlite+ssh://me@box/")).toThrow(/path/);

@@ -67,6 +67,8 @@ import {
   type TableRef,
 } from "@/lib/ipc";
 import { capsOf, has, sessionDialect } from "@/lib/caps";
+import { uiText, useUiLocale, useUiText } from "@/lib/i18n/messages";
+import type { UiLocale } from "@/lib/i18n/languages";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { capturePickerFocus } from "@/lib/pickerFocus";
@@ -161,20 +163,34 @@ type Reducer = (meta: TableMeta, ops: DdlOp[]) => DdlOp[];
  * Structure | Index switch on the left and the structure's own actions after it.
  */
 function BottomBar({ tabId, children }: { tabId: string; children?: ReactNode }) {
+  const t = useUiText();
   const section = useTabsStore((s) => {
     const tab = s.tabs.find((t) => t.id === tabId);
     return tab?.kind === "structure" ? (tab.section ?? "columns") : "columns";
   });
   return (
-    <BottomBarFrame aria-label="Table structure">
+    <BottomBarFrame aria-label={t("Table structure")}>
       <ViewSwitch tabId={tabId} view="structure" section={section} />
       {children}
     </BottomBarFrame>
   );
 }
 
-const plural = (n: number, word: string, many = `${word}s`) =>
-  `${n.toLocaleString()} ${n === 1 ? word : many}`;
+const COUNT_WORDS = {
+  column: ["{count} column", "{count} columns"],
+  index: ["{count} index", "{count} indexes"],
+  "foreign key": ["{count} foreign key", "{count} foreign keys"],
+  check: ["{count} check", "{count} checks"],
+  change: ["{count} change", "{count} changes"],
+  "staged change": ["{count} staged change", "{count} staged changes"],
+} as const;
+
+function countLabel(n: number, word: keyof typeof COUNT_WORDS, locale: UiLocale): string {
+  const singular = new Intl.PluralRules(locale).select(n) === "one";
+  return uiText(COUNT_WORDS[word][singular ? 0 : 1], locale, {
+    count: new Intl.NumberFormat(locale).format(n),
+  });
+}
 
 /** A free index name (`<table>_<cols>_idx`, numbered when taken). */
 function freeIndexName(view: StructureView, table: string, columns: string[], unique: boolean) {
@@ -264,6 +280,8 @@ function StructureTabView({
   /** The session offers editing the structure (`Feature::StructureEdit`). */
   canEdit: boolean;
 }) {
+  const t = useUiText();
+  const locale = useUiLocale();
   const { connectionId, table } = tab;
   /** The footer's Index segment: the indexes alone, with + Index as the only footer action. */
   const indexesOnly = tab.section === "indexes";
@@ -1045,11 +1063,11 @@ function StructureTabView({
   const live = <T extends { status: string }>(rows: T[]) =>
     rows.filter((r) => r.status !== "dropped").length;
   const summary = [
-    ...(m.kind === "table" ? [] : [KIND_LABEL[m.kind]]),
-    plural(live(v.columns), "column"),
-    ...(isView ? [] : [plural(live(v.indexes), "index", "indexes")]),
-    ...(v.foreignKeys.length > 0 ? [plural(live(v.foreignKeys), "foreign key")] : []),
-    ...(v.checks.length > 0 ? [plural(live(v.checks), "check")] : []),
+    ...(m.kind === "table" ? [] : [t(KIND_LABEL[m.kind])]),
+    countLabel(live(v.columns), "column", locale),
+    ...(isView ? [] : [countLabel(live(v.indexes), "index", locale)]),
+    ...(v.foreignKeys.length > 0 ? [countLabel(live(v.foreignKeys), "foreign key", locale)] : []),
+    ...(v.checks.length > 0 ? [countLabel(live(v.checks), "check", locale)] : []),
   ].join(" · ");
   const readOnlyNote =
     busyReason ??
@@ -1228,7 +1246,7 @@ function StructureTabView({
         {editable && (
           <>
             {!indexesOnly && (
-              <BarTooltip label="Add a column" action="grid.new-row">
+              <BarTooltip label={t("Add a column")} action="grid.new-row">
                 <Button
                   variant="ghost"
                   size="xs"
@@ -1236,12 +1254,14 @@ function StructureTabView({
                   onClick={() => onAddColumn()}
                 >
                   {/* Icon only in a narrow bar (a window snapped to half the screen). */}
-                  <Plus /> <span className="@max-lg:sr-only">Column</span>
+                  <Plus /> <span className="@max-lg:sr-only">{t("Column")}</span>
                 </Button>
               </BarTooltip>
             )}
             <BarTooltip
-              label={`Add an index (${formatCombo(shortcutFor("grid.new-row") ?? "Mod+I")} while the index grid has focus)`}
+              label={t("Add an index ({shortcut} while the index grid has focus)", {
+                shortcut: formatCombo(shortcutFor("grid.new-row") ?? "Mod+I"),
+              })}
             >
               <Button
                 variant="ghost"
@@ -1249,7 +1269,7 @@ function StructureTabView({
                 className={cn(BAR_BUTTON, "shrink-0 px-1.5")}
                 onClick={onAddIndex}
               >
-                <Plus /> <span className="@max-lg:sr-only">Index</span>
+                <Plus /> <span className="@max-lg:sr-only">{t("Index")}</span>
               </Button>
             </BarTooltip>
           </>
@@ -1265,8 +1285,8 @@ function StructureTabView({
             <input
               ref={searchRef}
               data-scope="grid-edit"
-              aria-label="Search columns"
-              placeholder="Search columns"
+              aria-label={t("Search columns")}
+              placeholder={t("Search columns")}
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               onKeyDown={(e) => {
@@ -1284,17 +1304,17 @@ function StructureTabView({
         )}
         {!isView && !indexesOnly && (
           <DropdownMenu>
-            <BarTooltip label="Order the columns by name or by their position in the table">
+            <BarTooltip label={t("Order the columns by name or by their position in the table")}>
               <DropdownMenuTrigger asChild>
                 <Button
                   variant="ghost"
                   size="xs"
                   className={cn(BAR_BUTTON, "shrink-0 px-1.5")}
-                  aria-label="Order columns by"
+                  aria-label={t("Order columns by")}
                 >
                   {columnOrder === "name" ? <ArrowDownAZ /> : <ListOrdered />}
                   <span className="@max-3xl:hidden">
-                    {columnOrder === "name" ? "Name" : "Ordinal position"}
+                    {t(columnOrder === "name" ? "Name" : "Ordinal position")}
                   </span>
                 </Button>
               </DropdownMenuTrigger>
@@ -1304,9 +1324,11 @@ function StructureTabView({
                 value={columnOrder}
                 onValueChange={(v) => setPref("structureColumnOrder", v as StructureColumnOrder)}
               >
-                <DropdownMenuRadioItem value="name">Order Columns by Name</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="name">
+                  {t("Order Columns by Name")}
+                </DropdownMenuRadioItem>
                 <DropdownMenuRadioItem value="ordinal">
-                  Order Columns by Ordinal Position
+                  {t("Order Columns by Ordinal Position")}
                 </DropdownMenuRadioItem>
               </DropdownMenuRadioGroup>
             </DropdownMenuContent>
@@ -1325,13 +1347,13 @@ function StructureTabView({
             {hasOps && (
               <span
                 className="bg-brand-soft text-brand-foreground inline-flex h-4 shrink-0 items-center rounded-sm px-1 text-[10px] leading-none font-medium whitespace-nowrap tabular-nums"
-                title={`${plural(ops.length, "staged change")}`}
+                title={countLabel(ops.length, "staged change", locale)}
               >
-                {plural(ops.length, "change")}
+                {countLabel(ops.length, "change", locale)}
               </span>
             )}
             <BarIconButton
-              label="Undo last change"
+              label={t("Undo last change")}
               action="grid.undo"
               onClick={undo}
               disabled={!canUndo || committing}
@@ -1339,7 +1361,7 @@ function StructureTabView({
               <Undo2 />
             </BarIconButton>
             <BarIconButton
-              label="Redo change"
+              label={t("Redo change")}
               action="grid.redo"
               onClick={redo}
               disabled={!canRedo || committing}
@@ -1349,7 +1371,7 @@ function StructureTabView({
             {hasOps && (
               <>
                 <BarIconButton
-                  label="Discard all changes"
+                  label={t("Discard all changes")}
                   action="grid.discard"
                   disabled={recovering}
                   // Same as ⇧⌘⌫ (what the tooltip shows): its observers see the discard too.
@@ -1357,15 +1379,15 @@ function StructureTabView({
                 >
                   <X />
                 </BarIconButton>
-                <BarTooltip label="Review and apply the changes" action="grid.commit">
+                <BarTooltip label={t("Review and apply the changes")} action="grid.commit">
                   <Button
                     size="xs"
                     onClick={openPreview}
                     disabled={recovering}
-                    aria-label="Review and apply"
+                    aria-label={t("Review and apply")}
                     className="shrink-0 px-2"
                   >
-                    Review
+                    {t("Review")}
                   </Button>
                 </BarTooltip>
               </>
@@ -1374,7 +1396,7 @@ function StructureTabView({
           </>
         )}
         {/* TablePlus keeps DDL in the structure footer, next to + Column and Triggers. */}
-        <BarTooltip label="The CREATE statement, as the server gives it">
+        <BarTooltip label={t("The CREATE statement, as the server gives it")}>
           <Button
             variant="ghost"
             size="xs"
@@ -1389,14 +1411,14 @@ function StructureTabView({
           </Button>
         </BarTooltip>
         <BarIconButton
-          label="Open in SQL"
-          tooltip="Open the CREATE statement in a new SQL editor tab"
+          label={t("Open in SQL")}
+          tooltip={t("Open the CREATE statement in a new SQL editor tab")}
           onClick={() => void openDdlInEditor()}
         >
           <SquareTerminal />
         </BarIconButton>
         <BarIconButton
-          label="Refresh"
+          label={t("Refresh")}
           action="view.refresh"
           onClick={() => void refresh()}
           disabled={meta.isFetching || recovering}

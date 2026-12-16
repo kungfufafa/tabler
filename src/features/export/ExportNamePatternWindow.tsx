@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { FormError } from "@/components/FormError";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -6,11 +6,13 @@ import { LockHost } from "@/features/lock/LockHost";
 import { useLockStore } from "@/features/lock/store";
 import { useAction } from "@/features/palette/actions";
 import { ipc, toIpcError } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import {
   EXPORT_NAME_PATTERN_TOKENS,
   expandExportNamePattern,
   type ExportNamePatternContext,
 } from "./options";
+import { useExportPatternTokens } from "./useExportPatternTokens";
 
 interface InitialPattern {
   pattern: string;
@@ -30,15 +32,17 @@ function isInitialPattern(value: unknown): value is InitialPattern {
 
 /** Native child window for TablePlus's nested Customize file name editor. */
 export function ExportNamePatternWindow() {
+  const t = useUiText();
   const [initial, setInitial] = useState<InitialPattern | null>(null);
   const [editingPattern, setEditingPattern] = useState("");
   const [finishing, setFinishing] = useState(false);
-  const [finishError, setFinishError] = useState<string | null>(null);
+  const [finishError, setFinishError] = useState<{
+    action: "close" | "apply";
+    detail: string;
+  } | null>(null);
   const finishRequested = useRef(false);
   const editorRef = useRef<HTMLElement>(null);
-  const patternRef = useRef<HTMLTextAreaElement>(null);
-  const selectionRef = useRef({ start: 0, end: 0 });
-  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const { patternRef, insertToken } = useExportPatternTokens(editingPattern, setEditingPattern);
   const initialRequest = useRef<ReturnType<typeof ipc.windows.takeExportPattern> | null>(null);
 
   useEffect(() => {
@@ -52,7 +56,6 @@ export function ExportNamePatternWindow() {
           void ipc.windows.finishExportPattern(null).catch(() => undefined);
           return;
         }
-        selectionRef.current = { start: 0, end: value.pattern.length };
         setInitial(value);
         setEditingPattern(value.pattern);
       })
@@ -72,7 +75,6 @@ export function ExportNamePatternWindow() {
     const textarea = patternRef.current;
     textarea?.focus();
     textarea?.select();
-    if (textarea) selectionRef.current = { start: 0, end: textarea.value.length };
     let gone = false;
     void import("@tauri-apps/api/window")
       .then(async ({ getCurrentWindow }) => {
@@ -93,35 +95,7 @@ export function ExportNamePatternWindow() {
     return () => {
       gone = true;
     };
-  }, [initial]);
-
-  useLayoutEffect(() => {
-    const selection = pendingSelectionRef.current;
-    const textarea = patternRef.current;
-    if (!selection || !textarea) return;
-    pendingSelectionRef.current = null;
-    textarea.focus();
-    textarea.setSelectionRange(selection.start, selection.end);
-    selectionRef.current = selection;
-  }, [editingPattern]);
-
-  const insertToken = (key: string) => {
-    const textarea = patternRef.current;
-    const start = textarea?.selectionStart ?? selectionRef.current.start;
-    const end = textarea?.selectionEnd ?? selectionRef.current.end;
-    const insertion = `{${key}}`;
-    const next = `${editingPattern.slice(0, start)}${insertion}${editingPattern.slice(end)}`;
-    const caret = start + insertion.length;
-    selectionRef.current = { start: caret, end: caret };
-    if (next === editingPattern) {
-      pendingSelectionRef.current = null;
-      textarea?.focus();
-      textarea?.setSelectionRange(caret, caret);
-      return;
-    }
-    pendingSelectionRef.current = { start: caret, end: caret };
-    setEditingPattern(next);
-  };
+  }, [initial, patternRef]);
 
   const finish = useCallback((pattern: string | null) => {
     if (finishRequested.current) return;
@@ -132,11 +106,10 @@ export function ExportNamePatternWindow() {
       console.warn("[export] could not finish filename editor", error);
       finishRequested.current = false;
       setFinishing(false);
-      const retry =
-        pattern === null
-          ? "Could not close the filename editor. Press Escape to retry."
-          : "Could not apply the filename pattern. Click OK to retry.";
-      setFinishError(`${retry} ${toIpcError(error).message}`);
+      setFinishError({
+        action: pattern === null ? "close" : "apply",
+        detail: toIpcError(error).message,
+      });
     });
   }, []);
   useAction("tab.close", () => finish(null));
@@ -172,9 +145,9 @@ export function ExportNamePatternWindow() {
       className="bg-background text-foreground flex h-screen w-screen flex-col gap-4 overflow-hidden p-4"
     >
       <div className="flex min-w-0 items-center gap-3 text-xs">
-        <span className="text-muted-foreground shrink-0">File name:</span>
+        <span className="text-muted-foreground shrink-0">{t("File name:")}</span>
         <code
-          aria-label="File name preview"
+          aria-label={t("File name preview")}
           className="bg-surface-2 min-w-0 flex-1 truncate rounded px-2 py-1 font-mono"
         >
           {preview || "—"}
@@ -182,34 +155,22 @@ export function ExportNamePatternWindow() {
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-2">
         <label htmlFor="export-file-name-pattern" className="text-xs font-medium">
-          Patterns
+          {t("Patterns")}
         </label>
         <Textarea
           ref={patternRef}
           id="export-file-name-pattern"
-          aria-label="Patterns"
+          aria-label={t("Patterns")}
           value={editingPattern}
           readOnly={finishing}
-          onChange={(event) => {
-            selectionRef.current = {
-              start: event.currentTarget.selectionStart,
-              end: event.currentTarget.selectionEnd,
-            };
-            setEditingPattern(event.target.value);
-          }}
-          onSelect={(event) => {
-            selectionRef.current = {
-              start: event.currentTarget.selectionStart,
-              end: event.currentTarget.selectionEnd,
-            };
-          }}
+          onChange={(event) => setEditingPattern(event.target.value)}
           spellCheck={false}
           autoFocus
           className="min-h-24 flex-1 resize-none font-mono text-xs"
         />
       </div>
       <div className="flex min-h-0 flex-col gap-2">
-        <h3 className="text-xs font-medium">Available patterns</h3>
+        <h3 className="text-xs font-medium">{t("Available patterns")}</h3>
         <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
           {EXPORT_NAME_PATTERN_TOKENS.map((token) => (
             <Button
@@ -221,14 +182,23 @@ export function ExportNamePatternWindow() {
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => insertToken(token.key)}
             >
-              {token.label}
+              {t(token.label)}
             </Button>
           ))}
         </div>
       </div>
       {finishError && (
-        <FormError clamp title={finishError} className="shrink-0">
-          {finishError}
+        <FormError
+          clamp
+          title={`${t(finishError.action === "close" ? "Could not close the filename editor. Press Escape to retry." : "Could not apply the filename pattern. Click OK to retry.")} ${finishError.detail}`}
+          className="shrink-0"
+        >
+          {t(
+            finishError.action === "close"
+              ? "Could not close the filename editor. Press Escape to retry."
+              : "Could not apply the filename pattern. Click OK to retry.",
+          )}{" "}
+          {finishError.detail}
         </FormError>
       )}
       <footer className="flex shrink-0 justify-center">

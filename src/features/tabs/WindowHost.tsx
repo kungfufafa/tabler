@@ -1,5 +1,7 @@
 import { useEffect } from "react";
+import { openConnectionDialog } from "@/features/connections/store";
 import { useAction } from "@/features/palette/actions";
+import { isWindows } from "@/lib/platform";
 import {
   installConnectionClaims,
   moveTabToNewWindow,
@@ -8,6 +10,11 @@ import {
 } from "./windowHandoff";
 
 const newWindow = async () => {
+  // On Windows, Ctrl+N in TablePlus opens the database provider picker.
+  if (isWindows) {
+    openConnectionDialog();
+    return;
+  }
   await openNewWindow();
 };
 const moveTab = async () => {
@@ -15,7 +22,7 @@ const moveTab = async () => {
 };
 
 /**
- * The window-level actions: File ▸ New Workspace (⌘N / Ctrl+N), Window ▸ Move Tab to New Window,
+ * The window-level actions: File ▸ New Workspace / New Connection (⌘N / Ctrl+N), Window ▸ Move Tab to New Window,
  * and Navigate ▸ Split Right (⇧⌘D); plus the connections this window owns. Mounted once by the app shell.
  */
 export function WindowHost() {

@@ -17,6 +17,7 @@ import {
   type UserState,
 } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
+import { DEFAULT_PREFS, resetPrefsForTests, setPref } from "@/stores/prefs";
 import { AdminHost } from "./AdminHost";
 import { adminKeys } from "./keys";
 import { newUserState } from "./users";
@@ -129,6 +130,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetPrefsForTests();
   vi.restoreAllMocks();
   Object.values(toast).forEach((f) => f.mockReset());
 });
@@ -883,6 +885,25 @@ function proc(id: number, patch: Partial<ProcessRow> = {}): ProcessRow {
 }
 
 describe("process list", () => {
+  it("updates the process confirmation language while preserving the selected session", async () => {
+    resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "en-US" });
+    vi.spyOn(ipc.admin, "processes").mockResolvedValue([proc(11, { own: true })]);
+    const kill = vi.spyOn(ipc.admin, "kill").mockResolvedValue([]);
+    setup();
+    act(() => openProcessList("c1"));
+    const dialog = await screen.findByRole("dialog", { name: "Running Queries" });
+    const row = () => dialog.querySelector<HTMLElement>('[data-process="11"]');
+    await waitFor(() => expect(row()).not.toBeNull());
+    fireEvent.click(row()!);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Kill Query" }));
+    const confirm = await screen.findByRole("alertdialog");
+    act(() => setPref("uiLanguage", "id"));
+    expect(within(confirm).getByRole("button", { name: "Hentikan Kueri" })).toBeInTheDocument();
+    expect(within(confirm).getByRole("alert")).toHaveTextContent("Sesi Tabler terpilih: 1");
+    expect(row()).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Batal" }));
+    expect(kill).not.toHaveBeenCalled();
+  });
   it("disables Process List actions while a failed refresh hides the selected process", async () => {
     vi.spyOn(ipc.admin, "processes")
       .mockResolvedValueOnce([proc(11)])
@@ -1568,6 +1589,33 @@ describe("user management", () => {
     expect(within(dialog).queryByText("Loading the account")).not.toBeInTheDocument();
   });
 
+  it("removes the empty users listbox while the account list loads", async () => {
+    type Accounts = Awaited<ReturnType<typeof ipc.admin.users>>;
+    let finish!: (accounts: Accounts) => void;
+    const pending = new Promise<Accounts>((resolve) => (finish = resolve));
+    vi.spyOn(ipc.admin, "users").mockReturnValue(pending);
+    setup();
+    act(() => openUserManagement("c1"));
+    const dialog = within(await screen.findByRole("dialog", { name: "User Management" }));
+    try {
+      const status = await dialog.findByRole("status");
+      expect(status).toHaveTextContent("Loading users");
+      expect(dialog.queryByRole("listbox", { name: "Users" })).not.toBeInTheDocument();
+    } finally {
+      await act(async () => finish([]));
+    }
+  });
+
+  it("announces an empty account list outside the users listbox", async () => {
+    vi.spyOn(ipc.admin, "users").mockResolvedValue([]);
+    setup();
+    act(() => openUserManagement("c1"));
+    const dialog = within(await screen.findByRole("dialog", { name: "User Management" }));
+    expect(await dialog.findByText("No roles to show")).toHaveAttribute("role", "status");
+    expect(dialog.queryByRole("listbox", { name: "Users" })).not.toBeInTheDocument();
+    expect(dialog.getByRole("button", { name: "New role" })).toBeInTheDocument();
+  });
+
   it("selects roles by keyboard and keeps a dirty draft until Discard is confirmed", async () => {
     const writer = { ...role, name: "writer" };
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
@@ -1582,7 +1630,7 @@ describe("user management", () => {
     setup();
     act(() => openUserManagement("c1"));
     const dialog = within(await screen.findByRole("dialog", { name: "User Management" }));
-    const list = dialog.getByRole("listbox", { name: "Users" });
+    const list = await dialog.findByRole("listbox", { name: "Users" });
     const first = await dialog.findByRole("option", { name: role.name });
     const last = dialog.getByRole("option", { name: writer.name });
     list.focus();
@@ -1643,7 +1691,7 @@ describe("user management", () => {
     act(() => openUserManagement("c1"));
     const dialog = within(await screen.findByRole("dialog", { name: "User Management" }));
     const filter = dialog.getByRole("checkbox", { name: "Show roles that cannot log in" });
-    const list = dialog.getByRole("listbox", { name: "Users" });
+    const list = await dialog.findByRole("listbox", { name: "Users" });
     fireEvent.click(filter);
     fireEvent.click(await dialog.findByRole("option", { name: /^reporting_group/ }));
     const name = await dialog.findByLabelText("Role name");
@@ -1706,6 +1754,7 @@ describe("user management", () => {
     try {
       expect(await dialog.findByText("Account list temporarily unavailable")).toBeVisible();
       const retry = dialog.getByRole("button", { name: "Retry account list" });
+      expect(dialog.queryByRole("listbox", { name: "Users" })).not.toBeInTheDocument();
       retry.focus();
       fireEvent.click(retry);
       expect(await dialog.findByText("Account list still unavailable")).toBeVisible();
@@ -1727,6 +1776,29 @@ describe("user management", () => {
     } finally {
       await act(async () => finishRetry(accounts));
     }
+  });
+
+  it("returns focus to New role when retry recovers to an empty account list", async () => {
+    let finishRetry!: (value: Awaited<ReturnType<typeof ipc.admin.users>>) => void;
+    const retrying = new Promise<Awaited<ReturnType<typeof ipc.admin.users>>>(
+      (resolve) => (finishRetry = resolve),
+    );
+    const load = vi
+      .spyOn(ipc.admin, "users")
+      .mockRejectedValueOnce(new Error("Account list temporarily unavailable"))
+      .mockReturnValueOnce(retrying);
+    setup();
+    act(() => openUserManagement("c1"));
+    const dialog = within(await screen.findByRole("dialog", { name: "User Management" }));
+    const retry = await dialog.findByRole("button", { name: "Retry account list" });
+    retry.focus();
+    fireEvent.click(retry);
+    expect(await dialog.findByText("Retrying account list")).toBeInTheDocument();
+    await act(async () => finishRetry([]));
+    expect(await dialog.findByRole("status")).toHaveTextContent("No roles to show");
+    expect(dialog.queryByRole("listbox", { name: "Users" })).not.toBeInTheDocument();
+    expect(dialog.getByRole("button", { name: "New role" })).toHaveFocus();
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
   it.each(["replace", "close"] as const)(

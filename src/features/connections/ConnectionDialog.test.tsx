@@ -286,7 +286,9 @@ describe("ConnectionDialog — unsaved changes", () => {
     expect(windowWork()).toContainEqual(
       expect.objectContaining({ id: "window:connection-details", title: "Edit Local Postgres" }),
     );
-    act(() => expect(useTabsStore.getState().requestWindowClose()).toBe(false));
+    await act(async () => {
+      expect(useTabsStore.getState().requestWindowClose()).toBe(false);
+    });
     const ask = await screen.findByRole("alertdialog", { name: "Discard 1 pending change?" });
     await user.click(within(ask).getByRole("button", { name: "Cancel" }));
     expect(within(form).getByLabelText("Database")).toHaveValue("tabler_devx");
@@ -560,7 +562,8 @@ describe("ConnectionDialog — unsaved changes", () => {
     const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
     await user.click(within(form).getByRole("button", { name: /Bootstrap commands/ }));
     const editor = await screen.findByRole("dialog", { name: "Bootstrap commands" });
-    await user.type(within(editor).getByLabelText(/Shell script/), "echo hi");
+    await user.click(within(editor).getByRole("tab", { name: "Shell script" }));
+    await user.type(within(editor).getByRole("textbox", { name: /Shell script/ }), "echo hi");
     await user.click(within(editor).getByRole("button", { name: "Cancel" }));
     const ask = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
     await user.click(within(ask).getByRole("button", { name: "Discard" }));
@@ -959,6 +962,71 @@ describe("ConnectionDialog — form", () => {
     expect(within(form).getByRole("button", { name: "Connect" })).toHaveAttribute("type", "submit");
   });
 
+  describe("TablePlus tag menu parity", () => {
+    beforeEach(() => resetCustomTags([], true));
+    afterEach(() => resetCustomTags());
+
+    it("uses TablePlus's built-in order and lets a profile clear its tag", async () => {
+      const user = userEvent.setup();
+      const profile = {
+        ...SQLITE,
+        options: { ...SQLITE.options, tag: "testing" },
+      };
+      const save = vi.spyOn(ipc.profiles, "save");
+      renderDialog({ profile });
+
+      const form = await screen.findByRole("dialog", { name: /^Edit / });
+      const tag = within(form).getByRole("combobox", { name: "Tag" });
+      tag.focus();
+      await user.keyboard("{Enter}");
+      const options = await screen.findAllByRole("option");
+      expect(options.map((option) => option.textContent?.trim())).toEqual([
+        "Local",
+        "Testing",
+        "Staging",
+        "Development",
+        "Production",
+        "No tag",
+        "Edit Tags…",
+      ]);
+      await user.keyboard("{Escape}");
+
+      await choose(user, form, "Tag", "No tag");
+      await user.click(within(form).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
+      expect(save.mock.calls[0]?.[0].profile.options.tag).toBeNull();
+      expect(tag).toHaveTextContent("No tag");
+    });
+
+    it("keeps custom names that resemble select sentinels as ordinary tags", async () => {
+      const noTagName = "__tabler.no-tag__";
+      const editTagsName = "__tabler.edit-tags__";
+      resetCustomTags(
+        [noTagName, editTagsName].map((name) => ({ name, color: "blue" })),
+        true,
+      );
+      const user = userEvent.setup();
+      const profile = seedExistingProfile({
+        ...SQLITE,
+        id: "p-tag-sentinel-like",
+        options: { ...SQLITE.options, tag: noTagName },
+      });
+      const save = vi.spyOn(ipc.profiles, "save");
+      renderDialog({ profile });
+
+      const form = await screen.findByRole("dialog", { name: /^Edit / });
+      const tag = within(form).getByRole("combobox", { name: "Tag" });
+      expect(tag).toHaveTextContent(noTagName);
+      await choose(user, form, "Tag", editTagsName);
+      expect(tag).toHaveTextContent(editTagsName);
+      expect(screen.queryByRole("dialog", { name: "Edit Tags" })).toBeNull();
+
+      await user.click(within(form).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
+      expect(save.mock.calls[0]?.[0].profile.options.tag).toBe(editTagsName);
+    });
+  });
+
   it("Over SSH reveals the tunnel fields inline and validates them", async () => {
     const save = vi.spyOn(ipc.profiles, "save");
     const user = userEvent.setup();
@@ -1067,6 +1135,24 @@ describe("ConnectionDialog — form", () => {
 
 describe("ConnectionDialog — TablePlus parity", () => {
   const PG = SEED_PROFILES[0]!;
+
+  it.each(["root", "postgres", ""])(
+    "preserves an explicitly edited user (%s) across driver changes",
+    async (name) => {
+      const user = userEvent.setup();
+      renderDialog();
+      const picker = await screen.findByRole("dialog", { name: "New Connection" });
+      await user.dblClick(within(picker).getByRole("radio", { name: "PostgreSQL" }));
+      const form = await screen.findByRole("dialog", { name: "New PostgreSQL Connection" });
+      const field = within(form).getByLabelText("User");
+      await user.clear(field);
+      if (name) await user.type(field, name);
+      await choose(user, form, "Driver", "MySQL / MariaDB");
+      expect(field).toHaveValue(name);
+      await choose(user, form, "Driver", "PostgreSQL");
+      expect(field).toHaveValue(name);
+    },
+  );
 
   it("Test saves the connection first and keeps the form open", async () => {
     const save = vi.spyOn(ipc.profiles, "save");
@@ -1511,6 +1597,9 @@ describe("ConnectionDialog — conn3a options", () => {
     const user = userEvent.setup();
     renderDialog({ profile: SQLITE });
     const form = await screen.findByRole("dialog", { name: "Edit Tabler Sample" });
+    expect(within(form).queryByLabelText("SQLCipher compatibility")).toBeNull();
+    expect(within(form).queryByLabelText("Resource file")).toBeNull();
+    await user.click(within(form).getByRole("button", { name: "Advanced" }));
     await user.type(within(form).getByLabelText("Encryption key"), "s3cret");
     await choose(user, form, "SQLCipher compatibility", "SQLCipher 3");
     await user.type(within(form).getByLabelText("Resource file"), "~/.sqliterc");
@@ -1522,8 +1611,35 @@ describe("ConnectionDialog — conn3a options", () => {
       sqliteCipherCompatibility: 3,
       sqliteResourceFile: "~/.sqliterc",
     });
-    // "No key": no compatibility to choose.
-    expect(within(form).queryByLabelText("SQLCipher compatibility")).not.toBeNull();
+    await choose(user, form, "Encryption key storage", "No key");
+    expect(within(form).queryByLabelText("SQLCipher compatibility")).toBeNull();
+  });
+
+  it("SQLite keeps saved advanced settings when Advanced stays collapsed", async () => {
+    const profile = seedExistingProfile({
+      ...SQLITE,
+      id: "p-sqlite-collapsed-advanced",
+      options: {
+        ...SQLITE.options,
+        sqliteCipherCompatibility: 3,
+        sqliteResourceFile: "C:\\qa\\keep.sqliterc",
+      },
+    });
+    const save = vi.spyOn(ipc.profiles, "save");
+    const user = userEvent.setup();
+    renderDialog({ profile });
+    const form = await screen.findByRole("dialog", { name: /^Edit / });
+    const advanced = within(form).getByRole("button", { name: "Advanced" });
+    expect(advanced).toHaveAttribute("aria-expanded", "false");
+    expect(within(form).queryByLabelText("SQLCipher compatibility")).toBeNull();
+    expect(within(form).queryByLabelText("Resource file")).toBeNull();
+
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    expect(save.mock.calls[0]?.[0].profile.options).toMatchObject({
+      sqliteCipherCompatibility: 3,
+      sqliteResourceFile: "C:\\qa\\keep.sqliterc",
+    });
   });
 
   it("SQLite: New… with a key creates an encrypted database", async () => {
@@ -1539,7 +1655,7 @@ describe("ConnectionDialog — conn3a options", () => {
     prompt.mockRestore();
   });
 
-  it("SQLite: keeps a newer remote path when local database creation finishes", async () => {
+  it("SQLite: keeps the local and remote paths separate when local file creation finishes", async () => {
     const user = userEvent.setup();
     let finish!: () => void;
     const create = vi
@@ -1557,6 +1673,10 @@ describe("ConnectionDialog — conn3a options", () => {
     await act(async () => finish());
 
     expect(remote).toHaveValue("/srv/data/remote.sqlite");
+    await user.click(within(form).getByRole("button", { name: "Over SSH" }));
+    expect(within(form).getByLabelText("Database file")).toHaveValue("C:\\scratch\\local.sqlite");
+    await user.click(within(form).getByRole("button", { name: "Over SSH" }));
+    expect(within(form).getByLabelText("Remote path")).toHaveValue("/srv/data/remote.sqlite");
   });
 
   it("SQLite: ignores the New… encryption key after the form changes profiles", async () => {
@@ -1580,9 +1700,16 @@ describe("ConnectionDialog — conn3a options", () => {
     const user = userEvent.setup();
     renderDialog({ profile: SQLITE });
     const form = await screen.findByRole("dialog", { name: "Edit Tabler Sample" });
+    const localPath = SQLITE.sqlitePath ?? "";
+    expect(within(form).getByLabelText("Database file")).toHaveValue(localPath);
     await user.click(within(form).getByRole("button", { name: "Over SSH" }));
-    expect(within(form).getByLabelText("Remote path")).toBeInTheDocument();
+    expect(within(form).getByLabelText("Remote path")).toHaveValue("");
+    expect(within(form).getByText(/Enter the path on the SSH server/)).toBeInTheDocument();
     expect(within(form).queryByRole("button", { name: "Choose…" })).toBeNull();
+    await user.click(within(form).getByRole("button", { name: "Over SSH" }));
+    expect(within(form).getByLabelText("Database file")).toHaveValue(localPath);
+    await user.click(within(form).getByRole("button", { name: "Over SSH" }));
+    expect(within(form).getByLabelText("Remote path")).toHaveValue("");
     expect(
       within(form).getByRole("checkbox", { name: "Upload changes back on Commit / Disconnect" }),
     ).toBeInTheDocument();
@@ -1649,8 +1776,9 @@ describe("ConnectionDialog — conn3a options", () => {
     const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
     await user.click(within(form).getByRole("button", { name: /Bootstrap commands/ }));
     const editor = await screen.findByRole("dialog", { name: "Bootstrap commands" });
+    await user.click(within(editor).getByRole("tab", { name: "Shell script" }));
     await user.type(
-      within(editor).getByLabelText("Shell script, run before connecting"),
+      within(editor).getByRole("textbox", { name: "Shell script, run before connecting" }),
       "cloud-sql-proxy &",
     );
     await user.click(within(editor).getByRole("button", { name: /^Save/ }));
@@ -1691,17 +1819,50 @@ describe("ConnectionDialog — conn3a options", () => {
     expect(save.mock.calls[0]![0].sshPassword).toBeNull();
   });
 
+  it("Status color presets use one Tab stop and wrap through the palette with arrows", async () => {
+    const user = userEvent.setup();
+    renderDialog({ profile: PG, windowMode: true });
+    const form = screen.getByRole("main");
+    const name = within(form).getByRole("textbox", { name: "Name" });
+    const group = within(form).getByRole("radiogroup", { name: "Status color" });
+    const colors = within(group).getAllByRole("radio");
+    const selected = colors.find((color) => color.getAttribute("aria-checked") === "true")!;
+    const first = colors[0]!;
+    const last = colors.at(-1)!;
+
+    expect(name).toHaveFocus();
+    expect(selected).toHaveAttribute("tabindex", "0");
+    expect(colors.filter((color) => color.tabIndex === 0)).toHaveLength(1);
+    await user.tab();
+    expect(selected).toHaveFocus();
+
+    const next = colors[(colors.indexOf(selected) + 1) % colors.length]!;
+    await user.keyboard("{ArrowRight}");
+    expect(next).toHaveFocus();
+    expect(next).toHaveAttribute("aria-checked", "true");
+    expect(selected).toHaveAttribute("tabindex", "-1");
+
+    await user.keyboard("{End}");
+    expect(last).toHaveFocus();
+    expect(last).toHaveAttribute("aria-checked", "true");
+    await user.keyboard("{ArrowRight}");
+    expect(first).toHaveFocus();
+    expect(first).toHaveAttribute("aria-checked", "true");
+    await user.keyboard("{ArrowLeft}");
+    expect(last).toHaveFocus();
+    await user.tab();
+    expect(within(form).getByRole("button", { name: "Custom…" })).toHaveFocus();
+  });
+
   it("Status color ▸ Custom…: a hex colour is saved with the connection", async () => {
     const save = vi.spyOn(ipc.profiles, "save");
     const user = userEvent.setup();
     renderDialog({ profile: PG });
     const form = await screen.findByRole("dialog", { name: "Edit Local Postgres" });
-    await user.click(within(form).getByRole("radio", { name: "Custom…" }));
+    const custom = within(form).getByRole("button", { name: "Custom…" });
+    await user.click(custom);
     await user.type(await screen.findByLabelText("Hex"), "#12ab34{Enter}");
-    expect(within(form).getByRole("radio", { name: "Custom…" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
+    expect(custom).toHaveAttribute("aria-pressed", "true");
     await user.click(within(form).getByRole("button", { name: "Save" }));
     await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(save.mock.calls[0]![0].profile.color).toBe("#12ab34");
@@ -2034,6 +2195,18 @@ describe("ConnectionDialog — Import from URL, Ver. and timeout", () => {
     await user.click(within(form).getByRole("button", { name: "Advanced" }));
     expect(within(form).getByText("Seconds; empty means 60")).toBeInTheDocument();
     expect(within(form).queryByText(/empty means 15/)).toBeNull();
+  });
+
+  it("moves focus into Advanced when its disclosure opens", async () => {
+    const user = userEvent.setup();
+    renderDialog({ profile: SQLITE, windowMode: true });
+    const advanced = await screen.findByRole("button", { name: "Advanced" });
+    await user.click(advanced);
+
+    const group = await screen.findByRole("combobox", { name: "Group" });
+    await waitFor(() => expect(group).toHaveFocus());
+    await user.keyboard("{Tab}");
+    expect(screen.getByRole("combobox", { name: "Driver" })).toHaveFocus();
   });
 
   it("a new connection starts with the preference's timeout, 60 by default", async () => {

@@ -20,6 +20,7 @@ import { csvDefaults as csvDefaultsOfPrefs, decimalClashes } from "@/features/da
 import { esArrayProjectionAsJson } from "@/features/drivers/elasticsearch/cellValues";
 import { isCoreSession } from "@/lib/caps";
 import { isCsvDecimal } from "@/stores/prefs";
+export { basename, dirname, safeExportName } from "@/lib/filePaths";
 
 export type FormatKind = ExportFormat["format"];
 export type CsvDelimiter = string;
@@ -784,29 +785,6 @@ export function safeFileBase(name: string): string {
   return cleaned || "export";
 }
 
-/** A user-edited file name: keep spaces, replace path / platform-reserved characters. */
-export function safeExportName(name: string): string {
-  const characters: string[] = [];
-  let inInvalidRun = false;
-  for (const character of name.normalize("NFC")) {
-    const code = character.codePointAt(0)!;
-    if (/[<>:"/\\|?*]/.test(character) || code <= 0x1f) {
-      if (!inInvalidRun) characters.push("_");
-      inInvalidRun = true;
-    } else {
-      characters.push(character);
-      inInvalidRun = false;
-    }
-  }
-  const cleaned = characters
-    .join("")
-    .replace(/[. ]+$/g, "")
-    .trim();
-  const base = cleaned || "export";
-  const deviceName = /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i;
-  return deviceName.test(base) ? `_${base}` : base;
-}
-
 export const EXPORT_NAME_PATTERN_TOKENS = [
   { key: "connection", label: "connection name" },
   { key: "database", label: "database name" },
@@ -871,20 +849,6 @@ export function expandExportNamePattern(
 /** `users_20261011-0930.csv`; SQL sources are named `query_…`. */
 export function defaultFileName(base: string, options: ExportOptions, now: Date): string {
   return `${safeFileBase(base)}_${timestamp(now)}.${fileExtension(options)}`;
-}
-
-// Paths come from the OS: Windows separates with "\" (and accepts "/"), so both count.
-const lastSeparator = (path: string) => Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-
-export function dirname(path: string): string | null {
-  const i = lastSeparator(path);
-  if (i <= 0) return null;
-  // "C:\users.csv" lives in "C:\", not in "C:" (the drive's current folder).
-  return /^[A-Za-z]:$/.test(path.slice(0, i)) ? path.slice(0, i + 1) : path.slice(0, i);
-}
-
-export function basename(path: string): string {
-  return path.slice(lastSeparator(path) + 1);
 }
 
 // ---- formatting -------------------------------------------------------------------------------

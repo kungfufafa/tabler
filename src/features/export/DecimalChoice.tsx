@@ -7,6 +7,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useUiText } from "@/lib/i18n/messages";
 import { CSV_DECIMALS, decimalProblem, isCustomDecimal } from "./options";
 
 /**
@@ -30,6 +31,7 @@ export function DecimalChoice({
   delimiter: string;
   commitInvalid?: boolean;
 }) {
+  const t = useUiText();
   const [other, setOther] = useState(() => isCustomDecimal(value));
   // What is typed in the field (a character the settings refuse stays here, not in `value`).
   const [text, setText] = useState(() => (isCustomDecimal(value) ? value : ""));
@@ -53,7 +55,7 @@ export function DecimalChoice({
             onChange(next);
           }}
         >
-          <SelectTrigger id={id} size="sm" aria-label="Decimal" className="w-32 text-xs">
+          <SelectTrigger id={id} size="sm" aria-label={t("Decimal")} className="w-32 text-xs">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -61,20 +63,20 @@ export function DecimalChoice({
               <SelectItem
                 key={decimal.value}
                 value={decimal.value}
-                title={decimal.title}
+                title={t(decimal.title)}
                 className="text-xs"
               >
-                {decimal.label}
+                {t(decimal.label)}
               </SelectItem>
             ))}
-            <SelectItem value="other" title="Another single character" className="text-xs">
-              Other…
+            <SelectItem value="other" title={t("Another single character")} className="text-xs">
+              {t("Other…")}
             </SelectItem>
           </SelectContent>
         </Select>
         {other && (
           <Input
-            aria-label="Custom decimal separator"
+            aria-label={t("Custom decimal separator")}
             aria-invalid={problem !== null}
             value={text}
             maxLength={1}
@@ -91,7 +93,7 @@ export function DecimalChoice({
       </div>
       {problem && !commitInvalid && (
         <span role="status" className="text-warning text-xs leading-4">
-          {problem}
+          {t(problem)}
         </span>
       )}
     </div>

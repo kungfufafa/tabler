@@ -251,6 +251,12 @@ portable zip is enough). SQLCipher has no system OpenSSL to use on Windows, so O
 source and linked in, and its configure script needs a Windows Perl (the one that comes with Git
 does not work). NASM is optional: without it OpenSSL is built without assembly.
 
+For `pnpm check`, run from the Visual Studio x64 Native Tools environment so `nmake` and the C++
+compiler are available. If Git's Perl comes first on `PATH`, put Strawberry Perl first for the
+current shell. Verify it can load `Locale::Maketext::Simple` with `perl -MLocale::Maketext::Simple -e 1`.
+Close the development app before running `pnpm check` or `pnpm test:rs`. Windows locks the running
+executable, which Cargo may need to replace while building tests.
+
 ```powershell
 $env:OPENSSL_SRC_PERL = "C:\path\to\strawberry-perl\perl\bin\perl.exe"   # unless Strawberry Perl is on PATH
 pnpm tauri build

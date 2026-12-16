@@ -14,6 +14,7 @@ import { currentWindowLabel, NATIVE_PROMPT_WINDOW_PREFIX } from "@/lib/windowKin
 import { comboFromEvent } from "@/lib/keys/combo";
 import { StructureSqlEditor } from "@/features/structure/StructureSqlEditor";
 import { ColorField } from "@/features/appearance/fields";
+import { FieldTabs } from "./FieldTabs";
 import { useThemeColorDrafts } from "@/features/appearance/themeColorDrafts";
 import { ThemePreview } from "@/features/appearance/previews";
 import { NativePromptSelect } from "./NativePromptSelect";
@@ -360,9 +361,11 @@ export function NativePromptWindow() {
         console.warn("[native-prompt] close listener failed", error);
       }
       if (gone) return;
-      const field = document.querySelector<HTMLElement>(
-        "[data-native-prompt-search], [data-native-prompt-field]",
-      );
+      const field = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          '[data-native-prompt-search], [data-native-prompt-field], [contenteditable="true"]',
+        ),
+      ).find((element) => !element.closest("[hidden]"));
       const defaultButton = defaultRef.current;
       const focusDefault = specRef.current?.focusDefaultButton && defaultButton?.disabled === false;
       const initialFocus = focusDefault ? defaultButton : (field ?? defaultButton);
@@ -510,168 +513,171 @@ export function NativePromptWindow() {
               FieldsContainer === "fieldset" ? "mt-4 grid min-w-0 gap-3" : "mt-4 grid gap-3"
             }
           >
-            {spec.fields.map((field) => {
-              if (field.type === "checkbox")
-                return (
-                  <label key={field.id} className="flex items-center gap-2 text-sm">
-                    <input
-                      data-native-prompt-field
-                      type="checkbox"
-                      checked={values[field.id] === true}
-                      onChange={(event) => setFieldValue(field.id, event.target.checked)}
-                    />
-                    {field.label}
-                  </label>
-                );
-              const fieldValue = values[field.id];
-              if (field.type === "file")
-                return (
-                  <label key={field.id} className="text-muted-foreground grid gap-1 text-xs">
-                    {field.label}
-                    <input
-                      data-native-prompt-field
-                      type="file"
-                      accept={field.accept}
-                      onChange={(event) => {
-                        const file = event.target.files?.[0];
-                        if (!file) return;
-                        setFileNames((current) => ({ ...current, [field.id]: file.name }));
-                        const reader = new FileReader();
-                        reader.onload = () => {
-                          if (typeof reader.result === "string")
-                            setFieldValue(field.id, reader.result as string);
-                        };
-                        reader.readAsDataURL(file);
-                      }}
-                      className="border-input bg-background text-foreground file:bg-muted h-9 rounded-md border px-2 py-1 text-sm file:mr-2 file:rounded file:border-0 file:px-2 file:py-1"
-                    />
-                    <span className="text-muted-foreground truncate" title={fileNames[field.id]}>
-                      {fileNames[field.id] ?? "No file selected"}
-                    </span>
-                  </label>
-                );
-              if (field.type === "select" && field.selectSearch)
-                return (
-                  <NativePromptSelect
-                    key={field.id}
-                    label={field.label}
-                    options={field.options ?? []}
-                    search={field.selectSearch}
-                    shortcuts={spec.shortcuts}
-                    value={typeof fieldValue === "string" ? fieldValue : ""}
-                    onChange={(value) => setFieldValue(field.id, value)}
-                    onConfirm={() => defaultId && void finish(defaultId)}
-                  />
-                );
-              if (field.type === "select")
-                return (
-                  <label
-                    key={field.id}
-                    className="text-muted-foreground grid min-w-0 grid-cols-1 gap-1 text-xs"
-                  >
-                    {field.label}
-                    <select
-                      data-native-prompt-field
-                      value={typeof fieldValue === "string" ? fieldValue : ""}
-                      onChange={(event) => setFieldValue(field.id, event.target.value)}
-                      title={field.options?.find((option) => option.value === fieldValue)?.label}
-                      className="border-input bg-background text-foreground h-8 w-full min-w-0 rounded-md border px-2 text-sm text-ellipsis"
-                    >
-                      {field.required &&
-                        fieldValue === "" &&
-                        !field.options?.some((option) => option.value === "") && (
-                          <option value="" disabled>
-                            {field.placeholder ?? "Choose an option…"}
-                          </option>
-                        )}
-                      {(field.options ?? []).map((option) => (
-                        <option key={option.value} value={option.value}>
-                          {option.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                );
-              if (field.type === "ordered" || field.type === "multiSelect")
-                return (
-                  <ChoicesPromptField
-                    key={field.id}
-                    field={field}
-                    value={typeof fieldValue === "string" ? fieldValue : "[]"}
-                    onChange={(value) => setFieldValue(field.id, value)}
-                  />
-                );
-              if (field.type === "sql") {
-                const saveButton = spec.defaultButtonId ?? spec.buttons[0]?.id;
-                return (
-                  <div key={field.id} className="grid min-h-0 gap-1">
-                    <span className="text-muted-foreground text-xs">{field.label}</span>
-                    <StructureSqlEditor
+            <FieldTabs enabled={spec.fieldTabs === true} tabs={spec.fields}>
+              {spec.fields.map((field) => {
+                if (field.type === "checkbox")
+                  return (
+                    <label key={field.id} className="flex items-center gap-2 text-sm">
+                      <input
+                        data-native-prompt-field
+                        type="checkbox"
+                        checked={values[field.id] === true}
+                        onChange={(event) => setFieldValue(field.id, event.target.checked)}
+                      />
+                      {field.label}
+                    </label>
+                  );
+                const fieldValue = values[field.id];
+                if (field.type === "file")
+                  return (
+                    <label key={field.id} className="text-muted-foreground grid gap-1 text-xs">
+                      {field.label}
+                      <input
+                        data-native-prompt-field
+                        type="file"
+                        accept={field.accept}
+                        onChange={(event) => {
+                          const file = event.target.files?.[0];
+                          if (!file) return;
+                          setFileNames((current) => ({ ...current, [field.id]: file.name }));
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            if (typeof reader.result === "string")
+                              setFieldValue(field.id, reader.result as string);
+                          };
+                          reader.readAsDataURL(file);
+                        }}
+                        className="border-input bg-background text-foreground file:bg-muted h-9 rounded-md border px-2 py-1 text-sm file:mr-2 file:rounded file:border-0 file:px-2 file:py-1"
+                      />
+                      <span className="text-muted-foreground truncate" title={fileNames[field.id]}>
+                        {fileNames[field.id] ?? "No file selected"}
+                      </span>
+                    </label>
+                  );
+                if (field.type === "select" && field.selectSearch)
+                  return (
+                    <NativePromptSelect
+                      key={field.id}
+                      label={field.label}
+                      options={field.options ?? []}
+                      search={field.selectSearch}
+                      shortcuts={spec.shortcuts}
                       value={typeof fieldValue === "string" ? fieldValue : ""}
                       onChange={(value) => setFieldValue(field.id, value)}
-                      dialect={field.dialect ?? "postgres"}
+                      onConfirm={() => defaultId && void finish(defaultId)}
+                    />
+                  );
+                if (field.type === "select")
+                  return (
+                    <label
+                      key={field.id}
+                      className="text-muted-foreground grid min-w-0 grid-cols-1 gap-1 text-xs"
+                    >
+                      {field.label}
+                      <select
+                        data-native-prompt-field
+                        value={typeof fieldValue === "string" ? fieldValue : ""}
+                        onChange={(event) => setFieldValue(field.id, event.target.value)}
+                        title={field.options?.find((option) => option.value === fieldValue)?.label}
+                        className="border-input bg-background text-foreground h-8 w-full min-w-0 rounded-md border px-2 text-sm text-ellipsis"
+                      >
+                        {field.required &&
+                          fieldValue === "" &&
+                          !field.options?.some((option) => option.value === "") && (
+                            <option value="" disabled>
+                              {field.placeholder ?? "Choose an option…"}
+                            </option>
+                          )}
+                        {(field.options ?? []).map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  );
+                if (field.type === "ordered" || field.type === "multiSelect")
+                  return (
+                    <ChoicesPromptField
+                      key={field.id}
+                      field={field}
+                      value={typeof fieldValue === "string" ? fieldValue : "[]"}
+                      onChange={(value) => setFieldValue(field.id, value)}
+                    />
+                  );
+                if (field.type === "sql") {
+                  const saveButton = spec.defaultButtonId ?? spec.buttons[0]?.id;
+                  return (
+                    <div key={field.id} className="grid min-h-0 gap-1">
+                      <span className="text-muted-foreground text-xs">{field.label}</span>
+                      <StructureSqlEditor
+                        tabNavigation={spec.fieldTabs === true}
+                        value={typeof fieldValue === "string" ? fieldValue : ""}
+                        onChange={(value) => setFieldValue(field.id, value)}
+                        dialect={field.dialect ?? "postgres"}
+                        label={field.label}
+                        onSave={() => saveButton && void finish(saveButton)}
+                        autoFocus
+                        className="h-[min(50dvh,32rem)]"
+                      />
+                    </div>
+                  );
+                }
+                if (field.type === "themeColor")
+                  return (
+                    <ColorField
+                      key={field.id}
+                      id={field.id}
                       label={field.label}
-                      onSave={() => saveButton && void finish(saveButton)}
-                      autoFocus
-                      className="h-[min(50dvh,32rem)]"
+                      value={typeof fieldValue === "string" ? fieldValue : "#000000"}
+                      onChange={(value) => setFieldValue(field.id, value)}
+                      onThemeDraftChange={colorDrafts.onDraftChange}
                     />
-                  </div>
-                );
-              }
-              if (field.type === "themeColor")
-                return (
-                  <ColorField
-                    key={field.id}
-                    id={field.id}
-                    label={field.label}
-                    value={typeof fieldValue === "string" ? fieldValue : "#000000"}
-                    onChange={(value) => setFieldValue(field.id, value)}
-                    onThemeDraftChange={colorDrafts.onDraftChange}
-                  />
-                );
-              if (field.type === "themePreview" && field.themePreview)
-                return (
-                  <div key={field.id} className="min-w-0">
-                    <ThemePreview
-                      base={field.themePreview.base}
-                      tokens={field.themePreview.tokens}
-                    />
-                  </div>
-                );
-              if (field.type === "textarea")
+                  );
+                if (field.type === "themePreview" && field.themePreview)
+                  return (
+                    <div key={field.id} className="min-w-0">
+                      <ThemePreview
+                        base={field.themePreview.base}
+                        tokens={field.themePreview.tokens}
+                      />
+                    </div>
+                  );
+                if (field.type === "textarea")
+                  return (
+                    <label key={field.id} className="text-muted-foreground grid gap-1 text-xs">
+                      {field.label}
+                      <textarea
+                        id={`native-prompt-field-${field.id}`}
+                        data-native-prompt-field
+                        value={typeof fieldValue === "string" ? fieldValue : ""}
+                        placeholder={field.placeholder}
+                        rows={field.rows ?? 6}
+                        maxLength={field.maxLength}
+                        onChange={(event) => setFieldValue(field.id, event.target.value)}
+                        className="border-input bg-background text-foreground focus-visible:border-ring focus-visible:ring-ring/50 min-h-28 rounded-md border px-2 py-1.5 font-mono text-sm outline-none focus-visible:ring-2"
+                      />
+                    </label>
+                  );
                 return (
                   <label key={field.id} className="text-muted-foreground grid gap-1 text-xs">
                     {field.label}
-                    <textarea
-                      id={`native-prompt-field-${field.id}`}
+                    <input
                       data-native-prompt-field
+                      type={field.type}
                       value={typeof fieldValue === "string" ? fieldValue : ""}
                       placeholder={field.placeholder}
-                      rows={field.rows ?? 6}
+                      min={field.min}
+                      max={field.max}
+                      step={field.step}
                       maxLength={field.maxLength}
                       onChange={(event) => setFieldValue(field.id, event.target.value)}
-                      className="border-input bg-background text-foreground focus-visible:border-ring focus-visible:ring-ring/50 min-h-28 rounded-md border px-2 py-1.5 font-mono text-sm outline-none focus-visible:ring-2"
+                      className="border-input bg-background text-foreground focus-visible:border-ring focus-visible:ring-ring/50 h-8 rounded-md border px-2 text-sm outline-none focus-visible:ring-2"
                     />
                   </label>
                 );
-              return (
-                <label key={field.id} className="text-muted-foreground grid gap-1 text-xs">
-                  {field.label}
-                  <input
-                    data-native-prompt-field
-                    type={field.type}
-                    value={typeof fieldValue === "string" ? fieldValue : ""}
-                    placeholder={field.placeholder}
-                    min={field.min}
-                    max={field.max}
-                    step={field.step}
-                    maxLength={field.maxLength}
-                    onChange={(event) => setFieldValue(field.id, event.target.value)}
-                    className="border-input bg-background text-foreground focus-visible:border-ring focus-visible:ring-ring/50 h-8 rounded-md border px-2 text-sm outline-none focus-visible:ring-2"
-                  />
-                </label>
-              );
-            })}
+              })}
+            </FieldTabs>
           </FieldsContainer>
         ) : null}
       </section>
