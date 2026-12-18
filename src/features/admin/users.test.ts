@@ -102,7 +102,26 @@ describe("user drafts", () => {
     expect(all.partialTablePrivileges).toEqual([]);
     const none = setTablePrivilege(role, "public", "SELECT", "none");
     expect(tablePrivilegeState(none, "public", "SELECT")).toBe("none");
-    expect(PG_TABLE_PRIVILEGES).toHaveLength(4);
+    expect(PG_TABLE_PRIVILEGES).toEqual([
+      "SELECT",
+      "INSERT",
+      "UPDATE",
+      "DELETE",
+      "TRUNCATE",
+      "REFERENCES",
+      "TRIGGER",
+    ]);
+    for (const privilege of ["TRUNCATE", "REFERENCES", "TRIGGER"]) {
+      const granted = setTablePrivilege(role, "public", privilege, "all");
+      expect(tablePrivilegeState(granted, "public", privilege)).toBe("all");
+      expect(
+        tablePrivilegeState(
+          setTablePrivilege(granted, "public", privilege, "none"),
+          "public",
+          privilege,
+        ),
+      ).toBe("none");
+    }
   });
 
   it("knows when there is something to apply", () => {

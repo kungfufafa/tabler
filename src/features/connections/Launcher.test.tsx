@@ -200,8 +200,8 @@ describe("Launcher", () => {
         expect(backups).toAppearBefore(update);
         for (const item of branding) expect(update).toAppearBefore(item);
         expect(screen.getAllByRole("button", { name: "Download update 0.1.3" })).toHaveLength(1);
-        expect(update).toHaveClass("bg-emerald-600");
-        expect(update.querySelector("svg")).toHaveClass("lucide-download");
+        expect(update).toHaveClass("bg-success", "text-success-foreground");
+        expect(update.querySelector("svg")).toHaveClass("lucide-refresh-ccw");
         expect(screen.queryByRole("button", { name: "Sync Database" })).toBeNull();
         expect(useUpdaterStore.getState().phase.kind).toBe("closed");
         expect(download).not.toHaveBeenCalled();
@@ -764,7 +764,32 @@ describe("Launcher", () => {
 
   describe("row menus", () => {
     const actionsButton = async (name: string) =>
-      within(await row(name)).getByRole("button", { name: "Connection actions" });
+      within((await row(name)).parentElement!).getByRole("button", {
+        name: `Connection actions for ${name}`,
+      });
+
+    it("keeps connection actions outside the option and only the current row action tabbable", async () => {
+      renderLauncher();
+      await row("Local Postgres");
+      const listbox = list();
+      const options = within(listbox).getAllByRole("option");
+      const activeId = listbox.getAttribute("aria-activedescendant");
+
+      expect(activeId).toBeTruthy();
+      for (const option of options) {
+        const rowWrapper = option.parentElement!;
+        const action = within(rowWrapper).getByRole("button", {
+          name: /^Connection actions for /,
+        });
+        expect(action).toHaveAccessibleName(
+          `Connection actions for ${option.querySelector(".font-semibold")?.textContent}`,
+        );
+        expect(option).not.toContainElement(action);
+        expect(rowWrapper).toContainElement(action);
+        expect(action).toHaveClass("pointer-events-none");
+        expect(action).toHaveAttribute("tabindex", option.id === activeId ? "0" : "-1");
+      }
+    });
 
     it("↩ on the … button opens the menu without connecting", async () => {
       const connect = vi.spyOn(ipc.connections, "connect");
@@ -809,6 +834,26 @@ describe("Launcher", () => {
       expect(usePaletteStore.getState().connecting).toEqual([]);
       expect(connect).not.toHaveBeenCalled();
       expect(useUiStore.getState().view).toBe("launcher");
+    });
+
+    it("right-clicking the … button selects its row and opens its context menu", async () => {
+      renderLauncher();
+      const option = await row("Staging via SSH");
+      fireEvent.contextMenu(await actionsButton("Staging via SSH"));
+
+      expect(option).toHaveAttribute("aria-selected", "true");
+      expect(await screen.findByRole("menu")).toBeVisible();
+    });
+
+    it("clicking the … button selects its row and opens its menu", async () => {
+      const user = userEvent.setup();
+      renderLauncher();
+      const option = await row("Shop MySQL");
+      await user.click(await actionsButton("Shop MySQL"));
+
+      expect(option).toHaveAttribute("aria-selected", "true");
+      expect(await screen.findByRole("menu")).toBeVisible();
+      expect(usePaletteStore.getState().connecting).toEqual([]);
     });
 
     it("↩ on Edit… of an open profile opens the form and stays on the launcher", async () => {

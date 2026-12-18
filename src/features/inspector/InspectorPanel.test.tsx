@@ -14,6 +14,7 @@ import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { loadAppInfo, useAppInfoStore } from "@/stores/appInfo";
 import { useConnectionsStore } from "@/stores/connections";
 import { useInspectorStore, type InspectedCell, type InspectedRow } from "@/stores/inspector";
+import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import {
   registerWindowWork,
   useTabsStore,
@@ -100,6 +101,21 @@ afterEach(() => {
 });
 
 describe("InspectorPanel", () => {
+  it("localizes the sidebar controls and field search", () => {
+    resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" });
+    try {
+      render(<InspectorPanel />);
+      const modes = screen.getByRole("radiogroup", { name: "Tampilan panel samping" });
+      expect(within(modes).getByRole("radio", { name: "Rincian" })).toBeVisible();
+      expect(screen.getByRole("searchbox", { name: "Cari bidang" })).toHaveAttribute(
+        "placeholder",
+        "Cari bidang",
+      );
+      expect(screen.getByRole("button", { name: "Opsi rincian" })).toBeVisible();
+    } finally {
+      act(() => resetPrefsForTests());
+    }
+  });
   it("associates a MongoDB document draft with its tab and protects it when hiding Details", async () => {
     const previousTabs = useTabsStore.getState();
     const previousConnections = useConnectionsStore.getState();

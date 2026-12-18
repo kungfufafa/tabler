@@ -47,6 +47,7 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
   --color-brand-soft: var(--brand-soft);
   --color-null: var(--null);
   --color-row-hover: var(--row-hover);
@@ -55,6 +56,7 @@
   --color-deleted: var(--deleted);
   --color-error: var(--error);
   --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
   --color-warning: var(--warning);
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
@@ -108,10 +110,11 @@
   --border-strong: oklch(0.84 0.003 90);
   --gridline: oklch(0.93 0.002 90);
   --muted-foreground: oklch(0.53 0.01 260);
-  --null: oklch(0.7 0.01 260);
+  --null: oklch(0.4 0.01 260);
   --row-hover: oklch(0.97 0.003 90);
 
   --brand: oklch(0.58 0.17 255);
+  --brand-foreground: color-mix(in oklab, var(--foreground) 80%, var(--brand) 20%);
   --brand-soft: color-mix(in oklab, var(--brand) 12%, transparent);
 
   /* Change markers (Settings ▸ Appearance ▸ Data table): new / modified / soft deleted. */
@@ -123,6 +126,7 @@
   --deleted: var(--change-deleted);
   --error: oklch(0.58 0.2 27);
   --success: oklch(0.6 0.15 150);
+  --success-foreground: #000000;
   --warning: oklch(0.72 0.16 75);
 
   /* SQL editor colours (Settings ▸ Appearance ▸ SQL editor). */
@@ -211,7 +215,7 @@
   --border-strong: #3a3a3a;
   --gridline: #333333;
   --muted-foreground: #b8b8b8;
-  --null: #8a8a8a;
+  --null: oklch(0.74 0 0);
   --row-hover: #2e2e2e;
 
   --brand: oklch(0.63 0.17 255);
@@ -222,6 +226,7 @@
   --change-deleted: oklch(0.38 0.08 25 / 0.5);
   --error: oklch(0.7 0.18 27);
   --success: oklch(0.72 0.15 150);
+  --success-foreground: #000000;
   --warning: oklch(0.8 0.15 80);
 
   --syn-keyword: oklch(0.75 0.15 290);
@@ -274,9 +279,10 @@
   --accent: #e9e2cc;
   --foreground: #3b5159;
   --muted-foreground: #506870;
-  --null: #9aa7a5;
+  --null: #3a5058;
   --error: #c4302d;
   --success: #5f7400;
+  --success-foreground: #ffffff;
   --warning: #8a6d00;
   --change-new: #e3edc0;
   --change-modified: #fcdba0;
@@ -313,9 +319,10 @@
   --accent: #0b4452;
   --foreground: #b2bebe;
   --muted-foreground: #9aaeb1;
-  --null: #5d777e;
+  --null: #b2bebe;
   --error: #f2605c;
   --success: #a0b800;
+  --success-foreground: #000000;
   --warning: #e0a800;
   --change-new: #2e9e5538;
   --change-modified: #e08a2c3a;
@@ -351,24 +358,38 @@
 /* Connection colour presets drive the brand/accent colour of the whole window. */
 :root[data-accent="red"] {
   --brand: oklch(0.6 0.19 25);
+  --primary-foreground: oklch(0 0 0);
+  --sidebar-primary-foreground: oklch(0 0 0);
 }
 :root[data-accent="orange"] {
   --brand: oklch(0.66 0.17 55);
+  --primary-foreground: oklch(0 0 0);
+  --sidebar-primary-foreground: oklch(0 0 0);
 }
 :root[data-accent="yellow"] {
   --brand: oklch(0.72 0.15 85);
+  --primary-foreground: oklch(0 0 0);
+  --sidebar-primary-foreground: oklch(0 0 0);
 }
 :root[data-accent="green"] {
   --brand: oklch(0.6 0.15 150);
+  --primary-foreground: oklch(0 0 0);
+  --sidebar-primary-foreground: oklch(0 0 0);
 }
 :root[data-accent="teal"] {
   --brand: oklch(0.62 0.12 195);
+  --primary-foreground: oklch(0 0 0);
+  --sidebar-primary-foreground: oklch(0 0 0);
 }
 :root[data-accent="blue"] {
   --brand: oklch(0.58 0.17 255);
+  --primary-foreground: oklch(0 0 0);
+  --sidebar-primary-foreground: oklch(0 0 0);
 }
 :root[data-accent="purple"] {
   --brand: oklch(0.58 0.17 300);
+  --primary-foreground: oklch(0 0 0);
+  --sidebar-primary-foreground: oklch(0 0 0);
 }
 :root[data-accent="gray"] {
   --brand: oklch(0.5 0.01 260);

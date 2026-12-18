@@ -352,7 +352,7 @@ export function TabItem({
               <Icon
                 className={cn(
                   "size-4 shrink-0",
-                  active && groupFocused ? "text-brand" : "text-muted-foreground",
+                  active && groupFocused ? "text-brand-foreground" : "text-muted-foreground",
                 )}
                 aria-hidden
               />

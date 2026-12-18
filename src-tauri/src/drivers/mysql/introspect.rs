@@ -454,6 +454,38 @@ struct IndexRow {
     comment: Option<String>,
 }
 
+/// MariaDB implements JSON as LONGTEXT with a JSON_VALID column check.
+pub(super) fn is_mariadb_json_check(expression: &str, column: &str) -> bool {
+    let Some((function, argument)) = expression.split_once('(') else {
+        return false;
+    };
+    let Some(argument) = argument.trim().strip_suffix(')') else {
+        return false;
+    };
+    let argument = argument.trim();
+    let quoted = format!("`{}`", column.replace('`', "``"));
+    let simple = column
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    function.trim().eq_ignore_ascii_case("json_valid")
+        && (argument.eq_ignore_ascii_case(&quoted)
+            || (simple && argument.eq_ignore_ascii_case(column)))
+}
+
+fn mark_mariadb_json_columns(columns: &mut [ColumnMeta], checks: &[CheckMeta]) {
+    for col in columns {
+        if !col.data_type.eq_ignore_ascii_case("longtext") {
+            continue;
+        }
+        let valid = checks
+            .iter()
+            .any(|check| is_mariadb_json_check(&check.expression, &col.name));
+        if valid {
+            col.kind = ValueKind::Json;
+        }
+    }
+}
+
 async fn index_rows(
     conn: &mut Traced<'_>,
     schema: &str,
@@ -574,14 +606,18 @@ async fn foreign_keys(
 
 /// CHECK constraints (MySQL 8.0.16+, MariaDB 10.2+); empty where the server has no
 /// `CHECK_CONSTRAINTS` table.
-async fn checks(
+pub(super) async fn checks(
     conn: &mut Traced<'_>,
     schema: &str,
     name: &str,
     columns: &[String],
+    mariadb: bool,
 ) -> Result<Vec<CheckMeta>, AppError> {
-    let raw = rows(
-        conn,
+    // MariaDB permits the same check name on multiple tables in one schema.
+    let sql = if mariadb {
+        "SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS \
+         WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ? ORDER BY CONSTRAINT_NAME"
+    } else {
         "SELECT cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
          FROM information_schema.CHECK_CONSTRAINTS cc \
          JOIN information_schema.TABLE_CONSTRAINTS tc \
@@ -589,10 +625,9 @@ async fn checks(
           AND tc.CONSTRAINT_NAME = cc.CONSTRAINT_NAME \
           AND tc.CONSTRAINT_TYPE = 'CHECK' \
          WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? \
-         ORDER BY cc.CONSTRAINT_NAME",
-        vec![p(schema), p(name)],
-    )
-    .await;
+         ORDER BY cc.CONSTRAINT_NAME"
+    };
+    let raw = rows(conn, sql, vec![p(schema), p(name)]).await;
     let raw = match raw {
         Ok(rows) => rows,
         // 1109 unknown table (no CHECK_CONSTRAINTS), 1054 unknown column, 1146 no such table
@@ -676,7 +711,11 @@ async fn triggers(
     Ok(out)
 }
 
-pub async fn table_meta(conn: &mut Traced<'_>, table: &TableRef) -> Result<TableMeta, AppError> {
+pub async fn table_meta(
+    conn: &mut Traced<'_>,
+    table: &TableRef,
+    mariadb: bool,
+) -> Result<TableMeta, AppError> {
     let schema = schema_of(conn, table).await?;
     let name = table.name.as_str();
 
@@ -739,7 +778,7 @@ pub async fn table_meta(conn: &mut Traced<'_>, table: &TableRef) -> Result<Table
     let (checks, options) = if kind == TableKind::Table {
         let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
         (
-            checks(conn, &schema, name, &names).await?,
+            checks(conn, &schema, name, &names, mariadb).await?,
             Some(table_options(
                 engine,
                 table_collation,
@@ -751,6 +790,10 @@ pub async fn table_meta(conn: &mut Traced<'_>, table: &TableRef) -> Result<Table
     } else {
         (Vec::new(), None)
     };
+
+    if mariadb {
+        mark_mariadb_json_columns(&mut columns, &checks);
+    }
 
     Ok(TableMeta {
         table: TableRef::new(Some(&schema), name),
@@ -797,6 +840,19 @@ pub async fn completion_metadata(conn: &mut Traced<'_>) -> Result<CompletionMeta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_only_a_direct_json_validation_of_the_same_column() {
+        assert!(is_mariadb_json_check("json_valid(`settings`)", "settings"));
+        assert!(is_mariadb_json_check("JSON_VALID( settings )", "settings"));
+        assert!(is_mariadb_json_check("json_valid(`a``b`)", "a`b"));
+        assert!(!is_mariadb_json_check("json_valid(`other`)", "settings"));
+        assert!(!is_mariadb_json_check(
+            "json_valid(`settings`) OR json_valid(`other`)",
+            "settings"
+        ));
+        assert!(!is_mariadb_json_check("json_valid('settings')", "settings"));
+    }
 
     #[test]
     fn import_identity_requires_a_permanent_table_on_the_writing_worker() {

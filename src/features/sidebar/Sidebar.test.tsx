@@ -1,13 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { actions } from "@/features/palette/actions";
 import { closeObjectDialog, useObjectsStore } from "@/features/objects/store";
 import { usePaletteStore } from "@/features/palette/store";
+import { showSidebarPane } from "@/features/queries/sidebarPane";
 import { ipc, type ConnectionInfo, type Driver, type TableSummary } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
+import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import { pinScope } from "@/stores/pins";
 import { recordRecent, useRecentStore } from "@/stores/recent";
 import { useTabsStore } from "@/stores/tabs";
@@ -71,6 +73,24 @@ const openMenu = (label: string) =>
   fireEvent.keyDown(screen.getByRole("button", { name: label }), { key: "Enter" });
 
 describe("Sidebar", () => {
+  it("localizes pane names without changing keyboard navigation", () => {
+    resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" });
+    try {
+      renderSidebar();
+      const panes = screen.getByRole("radiogroup", { name: "Panel samping" });
+      expect(within(panes).getByRole("radio", { name: "Item" })).toBeVisible();
+      fireEvent.keyDown(within(panes).getByRole("radio", { name: "Item" }), { key: "ArrowRight" });
+      expect(within(panes).getByRole("radio", { name: "Kueri" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+    } finally {
+      act(() => {
+        showSidebarPane("items");
+        resetPrefsForTests();
+      });
+    }
+  });
   beforeEach(() => {
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(400);
     vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(240);

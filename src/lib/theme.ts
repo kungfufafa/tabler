@@ -125,9 +125,12 @@ export function hexLuminance(hex: string): number {
   return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5);
 }
 
-/** Text colour on a filled `#rrggbb` background: near-black on light colours, else near-white. */
+/** The foreground with the stronger WCAG contrast on a filled `#rrggbb` background. */
 export function hexForeground(hex: string): string {
-  return hexLuminance(hex) > 0.45 ? "oklch(0.2 0 0)" : "oklch(0.99 0 0)";
+  const luminance = hexLuminance(hex);
+  const black = (luminance + 0.05) / 0.05;
+  const white = 1.05 / (luminance + 0.05);
+  return black >= white ? "oklch(0 0 0)" : "oklch(1 0 0)";
 }
 
 /**

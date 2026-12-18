@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { SectionLabel } from "@/components/SectionLabel";
 import { Input } from "@/components/ui/input";
+import { useUiText } from "@/lib/i18n/messages";
 import { cn } from "@/lib/utils";
 
 /** Scrollable section body with a fixed header row (the dialog close button sits at its right). */
@@ -15,6 +16,7 @@ export function SectionShell({
   children: ReactNode;
   bodyClassName?: string;
 }) {
+  const t = useUiText();
   return (
     <>
       {/* data-settings-drag: drags the Settings window on Windows (no title bar, like TablePlus). */}
@@ -22,7 +24,7 @@ export function SectionShell({
         data-settings-drag=""
         className="border-border flex h-11 shrink-0 items-center gap-3 border-b pr-12 pl-5"
       >
-        <h2 className="text-sm font-medium">{title}</h2>
+        <h2 className="text-sm font-medium">{t(title)}</h2>
         {actions && <div className="ml-auto flex items-center">{actions}</div>}
       </header>
       <div
@@ -39,9 +41,10 @@ export function SectionShell({
 
 /** A titled card of setting rows (macOS settings style). */
 export function SettingGroup({ title, children }: { title?: string; children: ReactNode }) {
+  const t = useUiText();
   return (
     <section className="flex flex-col gap-1.5">
-      {title && <SectionLabel className="px-1">{title}</SectionLabel>}
+      {title && <SectionLabel className="px-1">{t(title)}</SectionLabel>}
       <div className="border-border bg-surface divide-border divide-y rounded-lg border">
         {children}
       </div>
@@ -61,18 +64,19 @@ export function SettingRow({
   description?: ReactNode;
   children?: ReactNode;
 }) {
+  const t = useUiText();
   return (
     <div className="flex min-h-11 items-center gap-6 px-3 py-2">
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <label id={id ? `${id}-label` : undefined} htmlFor={id} className="text-sm leading-5">
-          {label}
+          {typeof label === "string" ? t(label) : label}
         </label>
         {description && (
           <div
             id={id ? `${id}-description` : undefined}
             className="text-muted-foreground text-xs leading-4"
           >
-            {description}
+            {typeof description === "string" ? t(description) : description}
           </div>
         )}
       </div>
@@ -106,6 +110,7 @@ export function Segmented<T extends string | number>({
   /** Underlined tabs for format panels; the default is the compact segmented control. */
   variant?: "segment" | "tabs";
 }) {
+  const t = useUiText();
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   const selected = options.findIndex((o) => o.value === value);
 
@@ -168,7 +173,7 @@ export function Segmented<T extends string | number>({
             )}
           >
             {o.icon}
-            {o.label}
+            {typeof o.label === "string" ? t(o.label) : o.label}
           </button>
         );
       })}

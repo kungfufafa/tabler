@@ -20,6 +20,16 @@ import {
 } from "@/components/ui/alert-dialog";
 import { answerPluginPrompt, usePluginsStore, type PluginPrompt } from "./store";
 import { openNativePrompt, supportsNativePromptWindows } from "@/features/dialogs/nativePrompt";
+import { useUiText } from "@/lib/i18n/messages";
+
+function permissionIntro(author: string | undefined, text: ReturnType<typeof useUiText>) {
+  return (
+    (author ? text("By {author}. ", { author }) : "") +
+    text("Third-party plugins are not reviewed by Tabler. While enabled, this plugin can:") +
+    " " +
+    text("Scripts run in a sandbox without network access.")
+  );
+}
 
 /** What a third-party plugin can do once enabled (the permission prompt lists it). */
 const PLUGIN_CAPABILITIES = [
@@ -41,6 +51,7 @@ const PLUGIN_CAPABILITIES = [
 ] as const;
 
 function Body({ prompt }: { prompt: PluginPrompt }) {
+  const text = useUiText();
   switch (prompt.kind) {
     case "alert":
       return (
@@ -53,7 +64,9 @@ function Body({ prompt }: { prompt: PluginPrompt }) {
                   {prompt.message}
                 </p>
               )}
-              <p className="text-muted-foreground">From the plugin “{prompt.plugin}”</p>
+              <p className="text-muted-foreground">
+                {text("From the plugin “{name}”", { name: prompt.plugin })}
+              </p>
             </div>
           </AlertDialogDescription>
         </AlertDialogHeader>
@@ -62,21 +75,17 @@ function Body({ prompt }: { prompt: PluginPrompt }) {
       return (
         <AlertDialogHeader>
           <AlertDialogTitle className="flex items-center gap-2 text-sm">
-            <ShieldAlert aria-hidden className="text-warning size-4 shrink-0" /> Enable “
-            {prompt.plugin.name}”?
+            <ShieldAlert aria-hidden className="text-warning size-4 shrink-0" />{" "}
+            {text("Enable “{name}”?", { name: prompt.plugin.name })}
           </AlertDialogTitle>
           <AlertDialogDescription asChild>
             <div className="flex flex-col gap-2 text-xs">
-              <p>
-                {prompt.plugin.author ? `By ${prompt.plugin.author}. ` : ""}Third-party plugins are
-                not reviewed by Tabler. Its scripts run in a sandbox without network access; while
-                it is enabled, it can:
-              </p>
+              <p>{permissionIntro(prompt.plugin.author ?? undefined, text)}</p>
               <ul className="flex flex-col gap-1">
-                {PLUGIN_CAPABILITIES.map(({ icon: Icon, text }) => (
-                  <li key={text} className="flex items-start gap-2">
+                {PLUGIN_CAPABILITIES.map(({ icon: Icon, text: capability }) => (
+                  <li key={capability} className="flex items-start gap-2">
                     <Icon className="mt-px size-3.5 shrink-0" aria-hidden />
-                    <span>{text}</span>
+                    <span>{text(capability)}</span>
                   </li>
                 ))}
               </ul>
@@ -87,16 +96,17 @@ function Body({ prompt }: { prompt: PluginPrompt }) {
     case "openUrl":
       return (
         <AlertDialogHeader>
-          <AlertDialogTitle className="text-sm">Open this link?</AlertDialogTitle>
+          <AlertDialogTitle className="text-sm">{text("Open this link?")}</AlertDialogTitle>
           <AlertDialogDescription asChild>
             <div className="flex flex-col gap-2 text-xs">
-              <p>The plugin “{prompt.plugin}” wants to open:</p>
+              <p>{text("The plugin “{name}” wants to open:", { name: prompt.plugin })}</p>
               <p className="bg-muted text-foreground rounded px-2 py-1 font-mono break-all">
                 {prompt.url}
               </p>
               <p className="text-muted-foreground">
-                A link's address can carry data from your database. Tabler will not ask again for
-                this plugin.
+                {text(
+                  "A link's address can carry data from your database. Tabler will not ask again for this plugin.",
+                )}
               </p>
             </div>
           </AlertDialogDescription>
@@ -113,6 +123,7 @@ const CONFIRM: Record<PluginPrompt["kind"], string> = {
 
 /** The plugins' dialogs, one at a time: `context.alert`, permission prompts, opening links. */
 export function PluginPrompts() {
+  const text = useUiText();
   const prompt = usePluginsStore((s) => s.prompts[0]?.prompt ?? null);
   const [failedId, setFailedId] = useState<number | null>(null);
   const native = supportsNativePromptWindows() && failedId !== prompt?.id;
@@ -123,21 +134,21 @@ export function PluginPrompts() {
     const controller = new AbortController();
     const message =
       prompt.kind === "alert"
-        ? `${prompt.message ?? ""}\n\nFrom the plugin “${prompt.plugin}”.`
+        ? `${prompt.message ?? ""}\n\n${text("From the plugin “{name}”", { name: prompt.plugin })}.`
         : prompt.kind === "permission"
-          ? `${prompt.plugin.author ? `By ${prompt.plugin.author}. ` : ""}Third-party plugins are not reviewed by Tabler. While enabled, this plugin can:\n\n${PLUGIN_CAPABILITIES.map(({ text }) => `• ${text}`).join("\n")}`
-          : `The plugin “${prompt.plugin}” wants to open:\n\n${prompt.url}\n\nA link’s address can carry data from your database. Tabler will not ask again for this plugin.`;
+          ? `${permissionIntro(prompt.plugin.author ?? undefined, text)}\n\n${PLUGIN_CAPABILITIES.map((capability) => `• ${text(capability.text)}`).join("\n")}`
+          : `${text("The plugin “{name}” wants to open:", { name: prompt.plugin })}\n\n${prompt.url}\n\n${text("A link's address can carry data from your database. Tabler will not ask again for this plugin.")}`;
     const buttons =
       prompt.kind === "alert"
         ? [{ id: "ok", label: "OK" }]
         : prompt.kind === "permission"
           ? [
-              { id: "cancel", label: "Cancel", variant: "outline" as const },
-              { id: "enable", label: "Enable" },
+              { id: "cancel", label: text("Cancel"), variant: "outline" as const },
+              { id: "enable", label: text("Enable") },
             ]
           : [
-              { id: "cancel", label: "Cancel", variant: "outline" as const },
-              { id: "open", label: "Open Link" },
+              { id: "cancel", label: text("Cancel"), variant: "outline" as const },
+              { id: "open", label: text("Open Link") },
             ];
     const confirmId =
       prompt.kind === "alert" ? "ok" : prompt.kind === "permission" ? "enable" : "open";
@@ -147,8 +158,8 @@ export function PluginPrompts() {
           prompt.kind === "alert"
             ? prompt.title || prompt.plugin
             : prompt.kind === "permission"
-              ? `Enable “${prompt.plugin.name}”?`
-              : "Open this link?",
+              ? text("Enable “{name}”?", { name: prompt.plugin.name })
+              : text("Open this link?"),
         message,
         width: prompt.kind === "permission" ? 650 : 590,
         height: prompt.kind === "permission" ? 460 : 340,
@@ -170,7 +181,7 @@ export function PluginPrompts() {
       active = false;
       controller.abort();
     };
-  }, [prompt, native]);
+  }, [prompt, native, text]);
 
   if (native) return null;
   if (!prompt) return null;
@@ -185,11 +196,11 @@ export function PluginPrompts() {
         <AlertDialogFooter>
           {prompt.kind !== "alert" && (
             <AlertDialogCancel size="sm" onClick={() => answerPluginPrompt(prompt.id, false)}>
-              Cancel
+              {text("Cancel")}
             </AlertDialogCancel>
           )}
           <AlertDialogAction size="sm" onClick={() => answerPluginPrompt(prompt.id, true)}>
-            {CONFIRM[prompt.kind]}
+            {text(CONFIRM[prompt.kind])}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

@@ -883,6 +883,34 @@ async fn sqlite_children_first(
         .collect()
 }
 
+/// MariaDB drops a multi-table list in order and can reject a parent listed first.
+async fn mysql_children_first(
+    session: &dyn DbSession,
+    targets: &[ObjectTarget],
+) -> Result<Vec<ObjectTarget>, AppError> {
+    let tables: Vec<_> = targets.iter().map(|t| t.table.clone()).collect();
+    let mut references = Vec::new();
+    for target in targets {
+        if target.kind != TableKind::Table {
+            continue;
+        }
+        let meta = session.table_meta(&target.table).await?;
+        references.extend(
+            meta.foreign_keys
+                .into_iter()
+                .map(|fk| (target.table.clone(), fk.ref_table)),
+        );
+    }
+    let mut rest = targets.to_vec();
+    Ok(objects::children_first(&tables, &references)
+        .into_iter()
+        .filter_map(|table| {
+            let i = rest.iter().position(|target| target.table == table)?;
+            Some(rest.remove(i))
+        })
+        .collect())
+}
+
 /// PG serial columns of `source`: a default of `nextval` of a sequence the column owns
 /// (`pg_depend` type `a`), with the sequence's settings. Empty when the catalog cannot tell
 /// (servers before 10 have no `pg_sequence`).
@@ -1010,6 +1038,11 @@ pub(crate) async fn plan_op_with_mode(
                 }
                 Dialect::Sqlite if tables.len() > 1 => {
                     (sqlite_children_first(session, tables).await, 0)
+                }
+                Dialect::Mysql
+                    if session.is_mariadb() && tables.len() > 1 && !ignore_foreign_keys =>
+                {
+                    (mysql_children_first(session, tables).await?, 0)
                 }
                 _ => (tables.clone(), 0),
             };

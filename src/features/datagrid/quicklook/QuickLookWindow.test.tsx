@@ -227,6 +227,35 @@ afterEach(() => {
 });
 
 describe("native Quick Look ownership", () => {
+  it("keeps absent document fields typed correctly in the native editor", async () => {
+    realEditor.enabled = true;
+    render(<QuickLookWindowHost />);
+    vi.mocked(ipc.windows.openQuickLook).mockResolvedValueOnce({ child, reused: false });
+    const documentColumn = { ...column, kind: "other" as const, fk: undefined };
+    const missing: Value = { t: "other", v: { ty: "missing", text: "" } };
+    const source = {
+      ...cell(1, ""),
+      column: documentColumn,
+      columns: [documentColumn],
+      value: missing,
+      rowCells: [missing],
+      original: [missing],
+      lacksFields: true,
+    };
+    await openQuickLookWindow(source);
+    render(<QuickLookWindow />);
+    const field = await screen.findByRole("textbox", { name: "Value of value" });
+    expect(screen.getByText("Missing field")).toBeInTheDocument();
+    const view = EditorView.findFromDOM(field.closest<HTMLElement>(".cm-editor")!)!;
+    act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "draft" } }));
+    fireEvent.click(screen.getByRole("button", { name: /Save/ }));
+    await waitFor(() =>
+      expect(messages.find((event) => event.type === "stage")).toMatchObject({
+        value: { t: "other", v: { ty: "other", text: "draft" } },
+      }),
+    );
+  });
+
   it("asks the current child before Restore even when its dirty notification is delayed", async () => {
     realEditor.enabled = true;
     const dirtyReservation = crypto.randomUUID();

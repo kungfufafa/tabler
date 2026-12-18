@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select";
 import { writeClipboard } from "@/features/datagrid/clipboard";
 import { Segmented } from "@/features/settings/controls";
+import { useUiText } from "@/lib/i18n/messages";
 import type { TableScriptFlags } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { DelimiterChoice } from "./DelimiterChoice";
@@ -29,9 +30,10 @@ import {
 
 /** Keep the footer compact while allowing full recovery reports to be copied. */
 export function ExportRunError({ message }: { message: string }) {
+  const t = useUiText();
   const alert = (
-    <FormError clamp title={message}>
-      {message}
+    <FormError clamp title={t(message)}>
+      {t(message)}
     </FormError>
   );
   if (!message.includes("\n")) return alert;
@@ -42,12 +44,12 @@ export function ExportRunError({ message }: { message: string }) {
         type="button"
         variant="ghost"
         size="icon-xs"
-        aria-label="Copy error details"
-        title="Copy error details"
+        aria-label={t("Copy error details")}
+        title={t("Copy error details")}
         onClick={() =>
           void writeClipboard(message).then(
-            () => toast.success("Error details copied"),
-            () => toast.error("Could not copy error details"),
+            () => toast.success(t("Error details copied")),
+            () => toast.error(t("Could not copy error details")),
           )
         }
       >
@@ -73,6 +75,7 @@ export function Row({
   hint?: ReactNode;
   children: ReactNode;
 }) {
+  const t = useUiText();
   return (
     <div className="grid min-w-0 grid-cols-[5.5rem_minmax(0,1fr)] items-start gap-x-3">
       <label
@@ -80,11 +83,15 @@ export function Row({
         htmlFor={id}
         className="text-muted-foreground pt-1.5 text-right text-xs leading-4"
       >
-        {label}
+        {t(label)}
       </label>
       <div className="flex min-w-0 flex-col items-start gap-1">
         {children}
-        {hint && <div className="text-muted-foreground text-xs leading-4">{hint}</div>}
+        {hint && (
+          <div className="text-muted-foreground text-xs leading-4">
+            {typeof hint === "string" ? t(hint) : hint}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -103,9 +110,10 @@ export function Check({
   title?: string;
   children: ReactNode;
 }) {
+  const t = useUiText();
   return (
     <label
-      title={title}
+      title={title && t(title)}
       className={cn("flex h-7 cursor-default items-center gap-2 text-xs", disabled && "opacity-50")}
     >
       <Checkbox
@@ -113,7 +121,7 @@ export function Check({
         disabled={disabled}
         onCheckedChange={(v) => onChange(v === true)}
       />
-      {children}
+      {typeof children === "string" ? t(children) : children}
     </label>
   );
 }
@@ -133,6 +141,7 @@ function EncodingRow({
   follows?: ReactNode;
   onChange?: () => void;
 }) {
+  const t = useUiText();
   const lossy = options.encoding === "windows1252" || options.encoding === "latin1";
   return (
     <Row
@@ -143,7 +152,7 @@ function EncodingRow({
           <>
             {follows && <span data-testid="export-encoding-follows">{follows}</span>}
             {follows && lossy && " · "}
-            {lossy && "Characters this encoding cannot hold are written as ?"}
+            {lossy && t("Characters this encoding cannot hold are written as ?")}
           </>
         ) : undefined
       }
@@ -158,7 +167,7 @@ function EncodingRow({
         <SelectTrigger
           id="export-encoding"
           size="sm"
-          aria-label="Encoding"
+          aria-label={t("Encoding")}
           className="w-48 text-xs"
         >
           <SelectValue />
@@ -224,6 +233,7 @@ function FormatSpecificOptions({
   sqlExtra?: ReactNode;
   onScriptFlagChange?: (field: keyof TableScriptFlags, value: boolean) => void;
 }) {
+  const t = useUiText();
   const set = <K extends "csv" | "json" | "sql" | "xlsx">(
     key: K,
     patch: Partial<ExportOptions[K]>,
@@ -291,7 +301,7 @@ function FormatSpecificOptions({
               <SelectTrigger
                 id="export-quote"
                 size="sm"
-                aria-label="Quote"
+                aria-label={t("Quote")}
                 className="w-32 text-xs"
               >
                 <SelectValue />
@@ -301,7 +311,7 @@ function FormatSpecificOptions({
                   <SelectItem
                     key={quote.value}
                     value={quote.value}
-                    title={quote.title}
+                    title={t(quote.title)}
                     className="text-xs"
                   >
                     {quote.value === "double"
@@ -309,8 +319,8 @@ function FormatSpecificOptions({
                       : quote.value === "single"
                         ? "'"
                         : quote.value === "space"
-                          ? "Space"
-                          : "Quote if needed"}
+                          ? t("Space")
+                          : t("Quote if needed")}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -326,7 +336,7 @@ function FormatSpecificOptions({
               <SelectTrigger
                 id="export-line-break"
                 size="sm"
-                aria-label="Line break"
+                aria-label={t("Line break")}
                 className="w-32 text-xs"
               >
                 <SelectValue />
@@ -336,10 +346,10 @@ function FormatSpecificOptions({
                   <SelectItem
                     key={lineBreak.value}
                     value={lineBreak.value}
-                    title={lineBreak.title}
+                    title={t(lineBreak.title)}
                     className="text-xs"
                   >
-                    {lineBreak.label}
+                    {t(lineBreak.label)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -348,7 +358,9 @@ function FormatSpecificOptions({
           <Row
             id="export-decimal"
             label="Decimal"
-            hint={decimalIssue ? <span className="text-warning">{decimalIssue}</span> : undefined}
+            hint={
+              decimalIssue ? <span className="text-warning">{t(decimalIssue)}</span> : undefined
+            }
           >
             <DecimalChoice
               id="export-decimal"
@@ -368,8 +380,8 @@ function FormatSpecificOptions({
             label="Layout"
             hint={
               options.json.ndjson
-                ? "One JSON object per line (NDJSON)"
-                : "A single array of row objects"
+                ? t("One JSON object per line (NDJSON)")
+                : t("A single array of row objects")
             }
           >
             <Segmented<"array" | "ndjson">
@@ -377,7 +389,7 @@ function FormatSpecificOptions({
               value={options.json.ndjson ? "ndjson" : "array"}
               onChange={(v) => set("json", { ndjson: v === "ndjson" })}
               options={[
-                { value: "array", label: "Array" },
+                { value: "array", label: t("Array") },
                 { value: "ndjson", label: "NDJSON" },
               ]}
             />
@@ -448,7 +460,7 @@ function FormatSpecificOptions({
           hint="The column names head the table; NULL is shown in italics."
         >
           <span id="export-html-options" className="pt-1.5 text-xs leading-4">
-            An HTML table with a little inline style
+            {t("An HTML table with a little inline style")}
           </span>
         </Row>
       );

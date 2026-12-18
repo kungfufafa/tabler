@@ -185,7 +185,7 @@ export function ThemePreview({ base, tokens }: { base: ThemeBase; tokens: Partia
         </div>
         {(
           [
-            ["1", "Ada", "2024-05-12", null],
+            ["1", "Ada", null, null],
             ["2", "Grace", "2024-06-01", "var(--change-modified)"],
             ["3", "Alan", "2024-06-18", "var(--change-new)"],
             ["4", "Edsger", "2024-07-04", "var(--change-deleted)"],
@@ -205,11 +205,12 @@ export function ThemePreview({ base, tokens }: { base: ThemeBase; tokens: Partia
             <span className="px-2 py-1" style={{ backgroundColor: marker ?? undefined }}>
               {name}
             </span>
-            <span
-              className="px-2 py-1"
-              style={{ backgroundColor: marker ?? undefined, color: "var(--grid-date)" }}
-            >
-              {date}
+            <span className="px-2 py-1" style={{ backgroundColor: marker ?? undefined }}>
+              {date === null ? (
+                <span className="text-null italic">NULL</span>
+              ) : (
+                <span style={{ color: "var(--grid-date)" }}>{date}</span>
+              )}
             </span>
           </div>
         ))}

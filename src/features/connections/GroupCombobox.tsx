@@ -2,6 +2,7 @@ import { ChevronsUpDown, Folder } from "lucide-react";
 import { useId, useMemo, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
+import { useUiText } from "@/lib/i18n/messages";
 import { cn } from "@/lib/utils";
 import { leafName, normalizePath, parentPath, pathDepth } from "./groups";
 
@@ -35,6 +36,7 @@ export function GroupCombobox({
   placeholder?: string;
   invalid?: boolean;
 }) {
+  const text = useUiText();
   const listId = useId();
   const input = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
@@ -42,8 +44,8 @@ export function GroupCombobox({
   const [query, setQuery] = useState<string | null>(null);
   const [active, setActive] = useState<string | null>(null);
   const items = useMemo(() => groupSuggestions(groups, query), [groups, query]);
-  const shown = open && items.length > 0;
-  const activeIndex = shown && active !== null ? items.indexOf(active) : -1;
+  const expanded = open && items.length > 0;
+  const activeIndex = expanded && active !== null ? items.indexOf(active) : -1;
 
   const show = () => {
     setQuery(null);
@@ -58,15 +60,15 @@ export function GroupCombobox({
   const optionId = (i: number) => `${listId}-${i}`;
 
   return (
-    <Popover open={shown} onOpenChange={(o) => !o && setOpen(false)}>
+    <Popover open={open} onOpenChange={(o) => !o && setOpen(false)}>
       <PopoverAnchor asChild>
         <div className="relative">
           <Input
             ref={input}
             id={id}
             role="combobox"
-            aria-expanded={shown}
-            aria-controls={shown ? listId : undefined}
+            aria-expanded={expanded}
+            aria-controls={expanded ? listId : undefined}
             aria-autocomplete="list"
             aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}
             aria-invalid={invalid ? true : undefined}
@@ -91,10 +93,11 @@ export function GroupCombobox({
               if (e.defaultPrevented || e.nativeEvent.isComposing) return;
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
-                if (!shown) {
+                if (!open) {
                   show();
                   return;
                 }
+                if (items.length === 0) return;
                 const down = e.key === "ArrowDown";
                 const n = items.length;
                 setActive((path) => {
@@ -110,7 +113,7 @@ export function GroupCombobox({
                 if (activeIndex >= 0) pick(active);
                 return;
               }
-              if (e.key === "Escape" && shown) {
+              if (e.key === "Escape" && open) {
                 // Closes the list only, not the dialog.
                 e.preventDefault();
                 e.stopPropagation();
@@ -123,7 +126,7 @@ export function GroupCombobox({
           <button
             type="button"
             tabIndex={-1}
-            aria-label="Show groups"
+            aria-label={text("Show groups")}
             className="text-muted-foreground hover:text-foreground absolute inset-y-0 right-0 flex w-8 items-center justify-center"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
@@ -151,46 +154,50 @@ export function GroupCombobox({
             e.preventDefault();
         }}
       >
-        <div
-          id={listId}
-          role="listbox"
-          aria-label="Groups"
-          className="flex max-h-56 flex-col overflow-y-auto"
-        >
-          {items.map((path, i) => {
-            const parent = parentPath(path);
-            return (
-              <div
-                key={path}
-                id={optionId(i)}
-                role="option"
-                aria-selected={path === active}
-                title={path}
-                onMouseDown={(e) => e.preventDefault()}
-                onMouseEnter={() => setActive(path)}
-                onClick={() => pick(path)}
-                className={cn(
-                  "flex h-7 min-w-0 cursor-default items-center gap-1.5 rounded-md px-2 text-xs",
-                  path === active && "bg-brand-soft",
-                  path === value && "font-medium",
-                )}
-                // The whole tree is indented; filtered results show their full path instead.
-                style={
-                  query === null
-                    ? { paddingLeft: `${0.5 + Math.min(pathDepth(path), 6) * 0.75}rem` }
-                    : undefined
-                }
-              >
-                <Folder aria-hidden className="text-muted-foreground size-3.5 shrink-0" />
-                <span className="min-w-0 truncate">
-                  {query !== null && parent ? (
-                    <span className="text-muted-foreground">{parent} / </span>
-                  ) : null}
-                  {leafName(path)}
-                </span>
-              </div>
-            );
-          })}
+        <div className="flex max-h-56 flex-col overflow-y-auto">
+          {items.length === 0 && (
+            <p role="status" className="text-muted-foreground px-2 py-1.5 text-xs">
+              {text(query === null ? "No groups yet" : "No matches")}
+            </p>
+          )}
+          {items.length > 0 && (
+            <div id={listId} role="listbox" aria-label={text("Groups")}>
+              {items.map((path, i) => {
+                const parent = parentPath(path);
+                return (
+                  <div
+                    key={path}
+                    id={optionId(i)}
+                    role="option"
+                    aria-selected={path === active}
+                    title={path}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onMouseEnter={() => setActive(path)}
+                    onClick={() => pick(path)}
+                    className={cn(
+                      "flex h-7 min-w-0 cursor-default items-center gap-1.5 rounded-md px-2 text-xs",
+                      path === active && "bg-brand-soft",
+                      path === value && "font-medium",
+                    )}
+                    // The whole tree is indented; filtered results show their full path instead.
+                    style={
+                      query === null
+                        ? { paddingLeft: `${0.5 + Math.min(pathDepth(path), 6) * 0.75}rem` }
+                        : undefined
+                    }
+                  >
+                    <Folder aria-hidden className="text-muted-foreground size-3.5 shrink-0" />
+                    <span className="min-w-0 truncate">
+                      {query !== null && parent ? (
+                        <span className="text-muted-foreground">{parent} / </span>
+                      ) : null}
+                      {leafName(path)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </PopoverContent>
     </Popover>

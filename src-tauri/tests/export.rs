@@ -957,6 +957,11 @@ async fn mysql_spatial_values_reload_from_an_insert_export() {
     let Some(s) = open_mysql().await else {
         return;
     };
+    if s.is_mariadb() {
+        println!("skipped: this fixture uses MySQL's column-level SRID syntax");
+        s.close().await;
+        return;
+    }
     tabler_lib::geometry::set_convert_to_wkt(true);
     let db = mysql_db(s.as_ref()).await;
     let name = format!(

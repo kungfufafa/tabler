@@ -92,6 +92,27 @@ function DraftWorkspace({ tabId, onStage }: { tabId: string; onStage: () => void
 }
 
 describe("Show Workspaces", () => {
+  it("announces an empty native chooser without exposing an empty listbox", () => {
+    render(
+      <NativePromptSelect
+        label="Workspace"
+        options={[]}
+        search={{ placeholder: "Search workspaces", emptyMessage: "No matching workspaces" }}
+        value=""
+        onChange={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    const search = screen.getByRole("combobox", { name: "Workspace" });
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("No matching workspaces");
+    expect(screen.queryByRole("listbox", { name: "Workspace" })).toBeNull();
+    expect(search).toHaveAttribute("aria-expanded", "false");
+    expect(search).not.toHaveAttribute("aria-controls");
+    expect(search).not.toHaveAttribute("aria-activedescendant");
+  });
+
   let unregister: (() => void)[] = [];
   beforeEach(() => {
     resetPrefsForTests();
@@ -395,6 +416,10 @@ describe("Show Workspaces", () => {
         act(() => useConnectionsStore.setState({ disconnecting: ["b"] }));
       }
       expect(screen.getByText("No matches")).toBeInTheDocument();
+      const listbox = screen.getByRole("listbox", { name: "Open workspaces" });
+      expect(within(listbox).getAllByRole("option")).toHaveLength(1);
+      expect(within(listbox).getByRole("option", { name: "Open Connection…" })).toBeVisible();
+      expect(listbox).not.toContainElement(screen.getByRole("status"));
 
       act(() => useConnectionsStore.setState({ disconnecting: [] }));
       expect(screen.getByRole("option", { name: /warehouse/ })).toBeInTheDocument();

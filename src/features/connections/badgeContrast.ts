@@ -12,6 +12,11 @@ const COLORS: Record<AccentPreset, string> = {
   gray: "#626873",
 };
 
+function solidBadgeColor(color: string | null | undefined): string {
+  if (isHexColor(color)) return color;
+  return COLORS[(color ?? "blue") as AccentPreset] ?? COLORS.blue;
+}
+
 function mix(hex: string, base: number, amount: number): string {
   return (
     "#" +
@@ -26,15 +31,14 @@ function mix(hex: string, base: number, amount: number): string {
 }
 
 /** Choose the higher WCAG contrast: black or white always gives at least 4.58:1. */
-export function badgeForeground(background: string): string {
-  const luminance = hexLuminance(background);
+export function badgeForeground(color: string | null | undefined): string {
+  const luminance = hexLuminance(solidBadgeColor(color));
   return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? "#000000" : "#ffffff";
 }
 
 /** Opaque backgrounds keep contrast independent of custom themes and selected/hover surfaces. */
 export function badgeContrastStyle(color: string | null | undefined): CSSProperties {
-  const preset = COLORS[(color ?? "blue") as AccentPreset] ?? COLORS.blue;
-  const accent = isHexColor(color) ? color : preset;
+  const accent = solidBadgeColor(color);
   const light = mix(accent, 255, 0.18);
   const dark = mix(accent, 0, 0.35);
   return {

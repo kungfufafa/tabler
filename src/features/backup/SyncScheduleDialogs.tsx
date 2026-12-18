@@ -317,7 +317,7 @@ export function SyncScheduleForm({
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-sm">
-            <CalendarClock aria-hidden className="text-brand size-4" />
+            <CalendarClock aria-hidden className="text-brand-foreground size-4" />
             {initialSchedule ? "Review Sync Schedule" : "Schedule Sync Database"}
           </DialogTitle>
           <DialogDescription className="text-xs">
@@ -343,7 +343,7 @@ export function SyncScheduleForm({
           </p>
         )}
         {inventoryError && (
-          <p className="text-destructive rounded-md border px-3 py-2 text-xs">
+          <p className="text-error rounded-md border px-3 py-2 text-xs">
             Could not check target tables: {inventoryError}
           </p>
         )}
@@ -441,7 +441,7 @@ export function SyncScheduleForm({
             </p>
           )}
           {repeatsCreatedTargets && (
-            <label className="border-destructive/30 bg-destructive/5 flex items-start gap-2 rounded-md border px-3 py-2 text-xs">
+            <label className="border-error/30 bg-error/10 flex items-start gap-2 rounded-md border px-3 py-2 text-xs">
               <Checkbox
                 checked={allowCreatedTargetReplacement}
                 onCheckedChange={(value) => setAllowCreatedTargetReplacement(value === true)}
@@ -477,7 +477,7 @@ export function SyncScheduleForm({
             </div>
           )}
           {displayedError && (
-            <p role="alert" className="text-destructive text-xs">
+            <p role="alert" className="text-error text-xs">
               {displayedError}
             </p>
           )}
@@ -677,7 +677,7 @@ export function SyncSchedulesDialog({
         >
           <DialogHeader className="shrink-0 border-b px-4 py-3 pr-12">
             <DialogTitle className="flex items-center gap-2 text-sm">
-              <CalendarClock aria-hidden className="text-brand size-4" />
+              <CalendarClock aria-hidden className="text-brand-foreground size-4" />
               Schedules
             </DialogTitle>
             <DialogDescription className="text-xs">
@@ -882,7 +882,7 @@ export function SyncSchedulesDialog({
                                     run.status === "success"
                                       ? "text-success"
                                       : run.status === "failed"
-                                        ? "text-destructive"
+                                        ? "text-error"
                                         : "text-warning",
                                   )}
                                 >

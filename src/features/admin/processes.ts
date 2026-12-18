@@ -189,18 +189,36 @@ export function clickSelection(
 export function killSummary(
   outcomes: ReadonlyArray<{ id: string; ok: boolean; message: string | null }>,
   scope: "query" | "connection",
+  translate: (message: string, values: Record<string, string>) => string = (message, values) =>
+    message.replace(/\{(\w+)\}/g, (placeholder, key: string) => values[key] ?? placeholder),
 ): { ok: number; failed: Array<{ id: string; message: string }>; title: string } {
   const ok = outcomes.filter((o) => o.ok).length;
   const failed = outcomes
     .filter((o) => !o.ok)
-    .map((o) => ({ id: o.id, message: o.message ?? "failed" }));
-  const what = scope === "query" ? "Canceled the query of" : "Killed the connection of";
-  const noun = (n: number) => (n === 1 ? "process" : "processes");
+    .map((o) => ({ id: o.id, message: o.message ?? translate("failed", {}) }));
+  const success = translate(
+    scope === "query"
+      ? ok === 1
+        ? "Canceled the query of {count} process"
+        : "Canceled the query of {count} processes"
+      : ok === 1
+        ? "Killed the connection of {count} process"
+        : "Killed the connection of {count} processes",
+    { count: String(ok) },
+  );
   const title =
     failed.length === 0
-      ? `${what} ${ok} ${noun(ok)}`
+      ? success
       : ok === 0
-        ? `Could not kill ${failed.length} ${noun(failed.length)}`
-        : `${what} ${ok} ${noun(ok)}, ${failed.length} failed`;
+        ? translate(
+            failed.length === 1
+              ? "Could not kill {count} process"
+              : "Could not kill {count} processes",
+            { count: String(failed.length) },
+          )
+        : translate("{summary}, {failed} failed", {
+            summary: success,
+            failed: String(failed.length),
+          });
   return { ok, failed, title };
 }

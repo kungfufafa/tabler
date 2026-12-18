@@ -14,6 +14,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import type { NativePromptField, NativePromptFieldValue } from "@/features/dialogs/nativePrompt";
+import { radioGroupKeyDown } from "@/lib/radioKeys";
 import { ACCENT_PRESETS } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { cssColor, HEX_COLOR } from "./colors";
@@ -74,12 +75,26 @@ function Swatch({
   selected,
   label,
   onClick,
+  disabled = false,
+  tabIndex,
 }: {
   color: string;
   selected: boolean;
   label: string;
   onClick?: () => void;
+  disabled?: boolean;
+  tabIndex?: number;
 }) {
+  if (!onClick)
+    return (
+      <span
+        role="img"
+        aria-label={label}
+        title={label}
+        className="ring-offset-background size-3.5 shrink-0 rounded-full ring-offset-1"
+        style={{ background: cssColor(color) }}
+      />
+    );
   return (
     <button
       type="button"
@@ -87,12 +102,14 @@ function Swatch({
       aria-checked={selected}
       aria-label={label}
       title={label}
-      disabled={!onClick}
+      disabled={disabled}
+      tabIndex={tabIndex}
       onClick={onClick}
+      onKeyDown={radioGroupKeyDown}
       className={cn(
         "ring-offset-background size-3.5 shrink-0 rounded-full ring-offset-1 outline-none",
         "focus-visible:ring-ring focus-visible:ring-2 disabled:cursor-default",
-        selected ? "ring-foreground/60 ring-2" : onClick && "hover:ring-foreground/25 hover:ring-2",
+        selected ? "ring-foreground/60 ring-2" : "hover:ring-foreground/25 hover:ring-2",
       )}
       style={{ background: cssColor(color) }}
     />
@@ -386,6 +403,8 @@ export function EditTagsDialog({
               {visibleRows.map((r) => {
                 const count = r.original ? (uses.get(r.original.toLowerCase()) ?? 0) : 0;
                 const hex = HEX_COLOR.test(r.color);
+                const tabStop =
+                  ACCENT_PRESETS.find((color) => color === r.color) ?? ACCENT_PRESETS[0];
                 return (
                   <li
                     key={r.key}
@@ -402,20 +421,24 @@ export function EditTagsDialog({
                       aria-label="Tag name"
                       className="h-7 min-w-0 flex-1 rounded-md text-xs md:text-xs"
                     />
-                    <div
-                      role="radiogroup"
-                      aria-label={`Color of ${r.name || "the new tag"}`}
-                      className="flex shrink-0 items-center gap-1"
-                    >
-                      {ACCENT_PRESETS.map((c) => (
-                        <Swatch
-                          key={c}
-                          color={c}
-                          label={c}
-                          selected={r.color === c}
-                          onClick={saving ? undefined : () => update(r.key, { color: c })}
-                        />
-                      ))}
+                    <div className="flex shrink-0 items-center gap-1">
+                      <div
+                        role="radiogroup"
+                        aria-label={`Color of ${r.name || "the new tag"}`}
+                        className="flex items-center gap-1"
+                      >
+                        {ACCENT_PRESETS.map((c) => (
+                          <Swatch
+                            key={c}
+                            color={c}
+                            label={c}
+                            selected={r.color === c}
+                            tabIndex={tabStop === c ? 0 : -1}
+                            disabled={saving}
+                            onClick={() => update(r.key, { color: c })}
+                          />
+                        ))}
+                      </div>
                       <input
                         type="color"
                         aria-label="Other color"

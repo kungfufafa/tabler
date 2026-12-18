@@ -384,6 +384,7 @@ describe("QueriesPane", () => {
     fireEvent.contextMenu(await row("Recent users"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
     const input = await screen.findByRole("textbox", { name: "Name" });
+    expect(input).toHaveClass("focus-visible:ring-2", "focus-visible:ring-ring/50");
     fireEvent.change(input, { target: { value: "Newest users" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(await row("Newest users")).toHaveFocus();

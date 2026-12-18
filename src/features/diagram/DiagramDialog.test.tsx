@@ -7,6 +7,7 @@ import { actions } from "@/features/palette/actions";
 import { switchDatabase } from "@/features/sidebar/switchDatabase";
 import { ipc, type ConnectionInfo } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
+import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import { isTableTab, registerWindowWork, useTabsStore } from "@/stores/tabs";
 import { DiagramDialog } from "./DiagramDialog";
 import { DiagramHost } from "./DiagramHost";
@@ -69,6 +70,7 @@ function clickCard(dialog: HTMLElement, name: string, init: PointerEventInit = {
 }
 
 beforeEach(() => {
+  resetPrefsForTests();
   localStorage.clear();
   useDiagramStore.setState({ request: null, seq: 0 });
   useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
@@ -375,12 +377,12 @@ describe("Diagram", () => {
     // Its neighbours stay lit, unrelated tables are dimmed.
     expect(card(dialog, "users")).toHaveAttribute("opacity", "1");
     expect(card(dialog, "post_tags")).toHaveAttribute("opacity", "1");
-    expect(card(dialog, "tags")).toHaveAttribute("opacity", "0.32");
+    expect(card(dialog, "tags")).toHaveAttribute("opacity", "0.65");
     const lines = [...dialog.querySelectorAll<SVGGElement>("[data-relation]")];
     const opacity = (name: string) =>
       lines.find((l) => l.dataset.relation === name)?.getAttribute("opacity");
     expect(opacity("posts_user_id_fkey")).toBe("1");
-    expect(opacity("post_tags_tag_id_fkey")).toBe("0.14");
+    expect(opacity("post_tags_tag_id_fkey")).toBe("0.35");
     // ⌘-click adds to the selection; a click on the background clears it.
     clickCard(dialog, "tags", { metaKey: true });
     expect(card(dialog, "tags")).toHaveAttribute("data-selected", "true");
@@ -403,21 +405,47 @@ describe("Diagram", () => {
     expect(cards(dialog)).toHaveLength(12);
   });
 
-  it("starts from the sidebar's tables with their neighbours", async () => {
+  it("opens the full schema and highlights the connected component from a sidebar table", async () => {
     const { dialog } = await setup([{ schema: "public", name: "tags" }]);
-    expect(cards(dialog).sort()).toEqual(["post_tags", "tags"]);
+    expect(cards(dialog)).toHaveLength(12);
     expect(card(dialog, "tags")).toHaveAttribute("data-selected", "true");
+    expect(card(dialog, "users")).toHaveAttribute("opacity", "1");
+    expect(card(dialog, "posts")).toHaveAttribute("opacity", "1");
+    expect(card(dialog, "audit_log")).toHaveAttribute("opacity", "0.65");
+    expect(within(dialog).getByRole("button", { name: /Selected \+ Neighbors/ })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    // A background click clears the initial selection.
+    fireEvent.pointerDown(canvas(), { button: 0, clientX: 5, clientY: 5 });
+    fireEvent.pointerUp(window, { clientX: 5, clientY: 5 });
+    expect(cards(dialog)).toHaveLength(12);
+    expect(card(dialog, "tags")).not.toHaveAttribute("data-selected");
+    clickCard(dialog, "post_tags");
+    expect(card(dialog, "post_tags")).toHaveAttribute("data-selected", "true");
+    expect(card(dialog, "users")).toHaveAttribute("opacity", "0.65");
+  });
+
+  it("starts a multi-table diagram with the requested tables and their neighbours", async () => {
+    const { dialog } = await setup([
+      { schema: "public", name: "tags" },
+      { schema: "public", name: "users" },
+    ]);
+    expect(cards(dialog).sort()).toEqual(["post_tags", "posts", "tags", "users"]);
     expect(within(dialog).getByRole("button", { name: /Selected \+ Neighbors/ })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
-    // A click on the background keeps the selection that decides what is shown.
-    fireEvent.pointerDown(canvas(), { button: 0, clientX: 5, clientY: 5 });
-    fireEvent.pointerUp(window, { clientX: 5, clientY: 5 });
-    expect(cards(dialog).sort()).toEqual(["post_tags", "tags"]);
-    // Clicking a neighbour walks on: its own neighbours appear.
-    clickCard(dialog, "post_tags");
-    expect(cards(dialog).sort()).toEqual(["post_tags", "posts", "tags"]);
+  });
+
+  it("updates diagram controls and accessible labels with the UI language", async () => {
+    const { dialog } = await setup();
+    act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+    expect(within(dialog).getByRole("textbox", { name: "Cari tabel" })).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "Tata Letak Otomatis" })).toBeEnabled();
+    expect(within(dialog).getByRole("button", { name: "Perbesar" })).toBeEnabled();
+    expect(within(dialog).getByRole("application", { name: "Kanvas diagram" })).toBeVisible();
+    expect(within(dialog).getByText(/12 tabel · \d+ relasi/)).toBeVisible();
   });
 
   it("selects a card on a click on its name and stays open; double-click opens the table", async () => {
@@ -684,7 +712,7 @@ describe("Diagram", () => {
     await user.type(search, "post_");
     // post_tags, post_counts, post_counts_mv match; the rest is dimmed.
     expect(card(dialog, "post_tags")).toHaveAttribute("opacity", "1");
-    expect(card(dialog, "users")).toHaveAttribute("opacity", "0.32");
+    expect(card(dialog, "users")).toHaveAttribute("opacity", "0.65");
     await user.keyboard("{Enter}");
     expect(
       [...dialog.querySelectorAll<SVGGElement>("[data-selected]")].map((g) => g.dataset.table),

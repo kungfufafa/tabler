@@ -147,11 +147,27 @@ describe("JumpBar", () => {
     expect(screen.queryByText("Row 3")).not.toBeInTheDocument();
   });
 
+  it("announces no matches without exposing an empty results listbox", () => {
+    const { input } = setup();
+    fireEvent.change(input, { target: { value: "no such column or value" } });
+
+    expect(screen.getByRole("status")).toHaveTextContent("No matches");
+    expect(screen.queryByRole("listbox", { name: "Jump results" })).toBeNull();
+    expect(input).toHaveAttribute("aria-expanded", "false");
+    expect(input).not.toHaveAttribute("aria-activedescendant");
+  });
+
   it("keeps the keyboard-selected value when reloaded rows move it to a new position", () => {
     const { handlers, input, updateRows } = setup();
     fireEvent.change(input, { target: { value: "hello" } });
+    expect(input).toHaveAttribute("role", "combobox");
+    expect(input).toHaveAttribute("aria-expanded", "true");
+    expect(input).toHaveAttribute("aria-controls");
     fireEvent.keyDown(input, { key: "ArrowDown" });
-    expect(screen.getByRole("option", { name: /Hello Moon/, selected: true })).toBeInTheDocument();
+    const selected = screen.getByRole("option", { name: /Hello Moon/, selected: true });
+    expect(input).toHaveAttribute("aria-activedescendant", selected.id);
+    expect(input).toHaveClass("focus-visible:ring-2");
+    expect(selected.tagName).toBe("DIV");
 
     updateRows([ROWS[2]!, ROWS[1]!]);
     expect(screen.getByRole("option", { name: /Hello Moon/, selected: true })).toBeInTheDocument();

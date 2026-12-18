@@ -1,4 +1,5 @@
 import { isMock } from "@/lib/ipc";
+import { joinFilePath } from "@/lib/filePaths";
 import { capturePickerFocus } from "@/lib/pickerFocus";
 
 /** Where the browser mock pretends exports land. */
@@ -39,14 +40,17 @@ export async function pickExportPath(
   lastDir: string | null,
 ): Promise<string | null> {
   if (isMock) {
-    const answer = window.prompt("Save export as", `${lastDir ?? MOCK_EXPORT_DIR}/${fileName}`);
+    const answer = window.prompt(
+      "Save export as",
+      joinFilePath(lastDir ?? MOCK_EXPORT_DIR, fileName),
+    );
     const path = answer?.trim();
     return path ? path : null;
   }
   const { save } = await import("@tauri-apps/plugin-dialog");
   const picked = await save({
     title: "Export",
-    defaultPath: lastDir ? `${lastDir}/${fileName}` : fileName,
+    defaultPath: lastDir ? joinFilePath(lastDir, fileName) : fileName,
     filters: [filter],
     canCreateDirectories: true,
   });

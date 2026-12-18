@@ -557,7 +557,7 @@ export function AssistantSettingsGroup() {
                     <button
                       key={p.url}
                       type="button"
-                      className="text-brand hover:underline"
+                      className="text-brand-foreground hover:underline"
                       onClick={() => setPref("assistantOpenaiBaseUrl", p.url)}
                     >
                       {p.label}

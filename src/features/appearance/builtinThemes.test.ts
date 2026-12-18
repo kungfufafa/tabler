@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BUILTIN_THEMES, baseTokens, builtinTheme } from "./builtinThemes";
-import { colorDistance, composite, contrastRatio, parseColor, type Rgba } from "./color";
+import { colorDistance, composite, contrastRatio, mixOklab, parseColor, type Rgba } from "./color";
 import { readIndexCss, resolveVars, themeDecls, topLevelRules, type ThemeCss } from "./cssTokens";
 import { THEME_TOKEN_NAMES, THEME_TOKENS, tokenVar, type ThemeToken } from "./tokens";
 
@@ -63,6 +63,72 @@ describe("index.css declares the built-in themes", () => {
       expect(accent["--primary-foreground"]).toBeDefined();
     }
   });
+
+  it("keeps connection button labels at WCAG AA contrast (4.5:1)", () => {
+    const root = rules.get(":root")!;
+    const issues: string[] = [];
+    const darkText = parseColor("#000000")!;
+    const lightText = parseColor("#ffffff")!;
+    for (const name of ["red", "orange", "yellow", "green", "teal", "blue", "purple", "gray"]) {
+      const accent = rules.get(`:root[data-accent="${name}"]`)!;
+      const brand = parseColor(accent["--brand"]!);
+      const foreground = parseColor(
+        accent["--primary-foreground"] ?? root["--primary-foreground"]!,
+      );
+      const ratio = contrastRatio(foreground!, brand!);
+      const best = Math.max(contrastRatio(darkText, brand!), contrastRatio(lightText, brand!));
+      if (ratio < 4.5)
+        issues.push(`${name}: current ${ratio.toFixed(2)}:1, best ${best.toFixed(2)}:1`);
+    }
+    expect(issues, "Text on connection accent presets").toEqual([]);
+  });
+
+  it("keeps connection accent text readable on built-in theme surfaces (4.5:1)", () => {
+    const root = rules.get(":root")!;
+    const dark = rules.get(".dark")!;
+    expect(root["--brand-foreground"]).toBe(
+      "color-mix(in oklab, var(--foreground) 80%, var(--brand) 20%)",
+    );
+    expect(root["--brand-soft"]).toBe("color-mix(in oklab, var(--brand) 12%, transparent)");
+    expect(dark["--brand-soft"]).toBe("color-mix(in oklab, var(--brand) 18%, transparent)");
+    const issues: string[] = [];
+    const brandSoftSurfaces = [
+      "background",
+      "surface",
+      "surface-2",
+      "sidebar",
+      "row-hover",
+    ] as const;
+    for (const name of ["red", "orange", "yellow", "green", "teal", "blue", "purple", "gray"]) {
+      const accent = rules.get(`:root[data-accent="${name}"]`)!;
+      const brand = parseColor(accent["--brand"]!);
+      for (const theme of BUILTIN_THEMES) {
+        const text = mixOklab(brand!, parseColor(theme.tokens.foreground)!, 0.2);
+        for (const surface of [
+          "background",
+          "surface",
+          "surface-2",
+          "sidebar",
+          "row-hover",
+          "accent",
+        ] as const) {
+          const background = parseColor(theme.tokens[surface]);
+          const ratio = contrastRatio(text, background!);
+          if (ratio < 4.5) issues.push(`${name} on ${theme.id} ${surface}: ${ratio.toFixed(2)}:1`);
+          if ((brandSoftSurfaces as readonly string[]).includes(surface)) {
+            const tint = theme.base === "dark" ? 0.18 : 0.12;
+            const softBackground = composite({ ...brand!, a: tint }, background!);
+            const softRatio = contrastRatio(text, softBackground);
+            if (softRatio < 4.5)
+              issues.push(
+                `${name} on ${theme.id} ${surface} with brand-soft: ${softRatio.toFixed(2)}:1`,
+              );
+          }
+        }
+      }
+    }
+    expect(issues, "Connection accent text contrast on theme surfaces").toEqual([]);
+  });
 });
 
 // --- accessibility -------------------------------------------------------------
@@ -84,6 +150,12 @@ function rowBackgrounds(theme: ReturnType<typeof builtinTheme>): Record<string, 
 }
 
 describe.each(BUILTIN_THEMES)("$label meets WCAG AA", (theme) => {
+  it("text on success fills (4.5:1)", () => {
+    expect(
+      contrastRatio(rgba(theme, "success-foreground"), opaque(rgba(theme, "success"))),
+    ).toBeGreaterThanOrEqual(AA);
+  });
+
   it("body text on every surface (4.5:1)", () => {
     const fg = rgba(theme, "foreground");
     for (const name of [
@@ -109,6 +181,44 @@ describe.each(BUILTIN_THEMES)("$label meets WCAG AA", (theme) => {
         contrastRatio(muted, opaque(rgba(theme, name))),
         `secondary text on ${name}`,
       ).toBeGreaterThanOrEqual(AA);
+  });
+
+  it("NULL and DEFAULT placeholders stay readable on data surfaces (4.5:1)", () => {
+    const placeholder = rgba(theme, "null");
+    const surfaces = {
+      background: opaque(rgba(theme, "background")),
+      surface: opaque(rgba(theme, "surface")),
+      "surface-2": opaque(rgba(theme, "surface-2")),
+      sidebar: opaque(rgba(theme, "sidebar")),
+      "row-hover": opaque(rgba(theme, "row-hover")),
+      accent: opaque(rgba(theme, "accent")),
+      ...rowBackgrounds(theme),
+    };
+    for (const [name, background] of Object.entries(surfaces))
+      expect(
+        contrastRatio(placeholder, background),
+        `NULL / DEFAULT on ${name}`,
+      ).toBeGreaterThanOrEqual(AA);
+  });
+
+  it("NULL and DEFAULT placeholders stay readable over changed values and rows", () => {
+    const placeholder = opaque(rgba(theme, "null"));
+    const issues: string[] = [];
+    for (const [rowName, row] of Object.entries(rowBackgrounds(theme))) {
+      for (const marker of ["change-new", "change-modified"] as const) {
+        const background = composite(rgba(theme, marker), row);
+        const ratio = contrastRatio(placeholder, background);
+        if (ratio < AA) issues.push(`${marker} over ${rowName}: ${ratio.toFixed(2)}:1`);
+      }
+
+      // Deleted cells fade as a whole to 70%; their text is intentionally de-emphasised.
+      const deleted = composite(rgba(theme, "change-deleted"), row);
+      const fadedText = composite({ ...placeholder, a: 0.7 }, row);
+      const fadedBackground = composite({ ...deleted, a: 0.7 }, row);
+      const ratio = contrastRatio(fadedText, fadedBackground);
+      if (ratio < 3) issues.push(`faded change-deleted over ${rowName}: ${ratio.toFixed(2)}:1`);
+    }
+    expect(issues, "NULL / DEFAULT contrast on changed cells").toEqual([]);
   });
 
   it("text on each change marker, over every row background (4.5:1)", () => {

@@ -18,6 +18,7 @@ import { AssistantSettingsGroup } from "@/features/assistant/AssistantSettings";
 import { LocationsSettings } from "@/features/locations/LocationsSettings";
 import { McpSettings } from "@/features/mcp/McpSettings";
 import { Kbd } from "@/components/Kbd";
+import { useUiText } from "@/lib/i18n/messages";
 import { comboFromEvent, isMac } from "@/lib/keys/combo";
 import { isCapturingShortcut } from "@/lib/keys/useShortcuts";
 import { cn } from "@/lib/utils";
@@ -101,6 +102,7 @@ export function SettingsPanel({
   searchRef?: RefObject<HTMLInputElement | null>;
   className?: string;
 }) {
+  const t = useUiText();
   const section = useSettingsDialog((s) => s.section);
   const setSection = useSettingsDialog((s) => s.setSection);
   const query = useSettingsDialog((s) => s.query);
@@ -182,7 +184,7 @@ export function SettingsPanel({
         <div {...{ [SETTINGS_DRAG_ATTR]: "" }} className={cn(variant === "window" && "pt-1")}>
           {title}
         </div>
-        <TabsPrimitive.List aria-label="Settings sections" className="flex flex-col gap-px">
+        <TabsPrimitive.List aria-label={t("Settings sections")} className="flex flex-col gap-px">
           {SETTINGS_SECTIONS.map((id, i) => {
             const { label, icon: Icon } = SECTION_META[id];
             const combo = `Mod+${i + 1}`;
@@ -198,10 +200,12 @@ export function SettingsPanel({
               >
                 <Icon
                   aria-hidden
-                  className="text-muted-foreground group-data-[state=active]:text-brand size-3.5 shrink-0"
+                  className="text-muted-foreground group-data-[state=active]:text-brand-foreground size-3.5 shrink-0"
                 />
-                <span className="flex-1 truncate">{label}</span>
-                <Kbd combo={combo} className="hidden group-hover:inline-flex" />
+                <span className="flex-1 truncate">{t(label)}</span>
+                <span aria-hidden="true">
+                  <Kbd combo={combo} className="hidden group-hover:inline-flex" />
+                </span>
               </TabsPrimitive.Trigger>
             );
           })}

@@ -527,7 +527,13 @@ impl<O: RowOut> ExportSink<'_, O> {
         } else {
             // The columns an extension dialect projects as text, decoded as the grid does.
             for (v, col) in row.iter_mut().zip(&self.columns) {
-                if col.as_text
+                // MariaDB sends JSON aliases as text on the wire. Table metadata retains the
+                // JSON kind, so preserve structured values in JSON and NDJSON exports.
+                if col.kind == ValueKind::Json
+                    && let Value::Text(text) = v
+                {
+                    *v = Value::Json(std::mem::take(text));
+                } else if col.as_text
                     && col.kind != ValueKind::Text
                     && let Value::Text(text) = v
                 {

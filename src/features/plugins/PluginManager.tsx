@@ -27,6 +27,7 @@ import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { capturePickerFocus } from "@/lib/pickerFocus";
 import { cn } from "@/lib/utils";
+import { useUiText } from "@/lib/i18n/messages";
 import { usePrefs } from "@/stores/prefs";
 import { BUILTIN_FEATURES, BUILTIN_PLUGINS } from "./builtin";
 import { isPluginEnabled } from "./pluginPrefs";
@@ -69,61 +70,68 @@ function PluginRow({
   selected: boolean;
   onSelect: () => void;
 }) {
+  const text = useUiText();
   return (
     <div
-      role="option"
-      aria-selected={selected}
-      tabIndex={0}
-      onClick={onSelect}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") onSelect();
-      }}
       className={cn(
-        "flex cursor-default items-start gap-2.5 rounded-md px-2.5 py-2 transition-colors outline-none",
-        "focus-visible:ring-ring/50 focus-visible:ring-2 focus-visible:ring-inset",
+        "flex items-start gap-2.5 rounded-md px-2.5 py-2 transition-colors",
         selected ? "bg-brand-soft" : "hover:bg-row-hover",
       )}
     >
-      <Puzzle
-        aria-hidden
-        className={cn("mt-px size-3.5 shrink-0", enabled ? "text-brand" : "text-muted-foreground")}
-      />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5 text-xs">
-          <span className="truncate font-medium">{plugin.name}</span>
-          <span className="text-muted-foreground shrink-0 tabular-nums">{plugin.version}</span>
-          {plugin.author && (
-            <span className="text-muted-foreground truncate">· {plugin.author}</span>
+      <button
+        type="button"
+        aria-pressed={selected}
+        onClick={onSelect}
+        className="focus-visible:ring-ring/50 flex min-w-0 flex-1 cursor-default items-start gap-2.5 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-inset"
+      >
+        <Puzzle
+          aria-hidden
+          className={cn(
+            "mt-px size-3.5 shrink-0",
+            enabled ? "text-brand-foreground" : "text-muted-foreground",
           )}
-          {plugin.builtin && (
-            <span className="border-border text-muted-foreground inline-flex h-4 shrink-0 items-center rounded-sm border px-1 text-[10px] leading-none font-medium">
-              Built-in
+        />
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1.5 text-xs">
+            <span className="truncate font-medium">{plugin.name}</span>
+            <span className="text-muted-foreground shrink-0 tabular-nums">{plugin.version}</span>
+            {plugin.author && (
+              <span className="text-muted-foreground truncate">· {plugin.author}</span>
+            )}
+            {plugin.builtin && (
+              <span className="border-border text-muted-foreground inline-flex h-4 shrink-0 items-center rounded-sm border px-1 text-[10px] leading-none font-medium">
+                {text("Built-in")}
+              </span>
+            )}
+          </span>
+          {plugin.description && (
+            <span className="text-muted-foreground mt-0.5 line-clamp-2 block text-xs">
+              {plugin.builtin ? text(plugin.description) : plugin.description}
             </span>
           )}
-        </div>
-        {plugin.description && (
-          <p className="text-muted-foreground mt-0.5 line-clamp-2 text-xs">{plugin.description}</p>
-        )}
-        <ul className="mt-1 flex flex-wrap gap-1">
-          {plugin.commands.map((c, i) => {
-            const key = commandKey(plugin, i);
-            return (
-              <li
-                key={`${c.name}-${i}`}
-                className="border-border text-muted-foreground inline-flex h-4 items-center gap-1 rounded-sm border px-1 text-[10px] leading-none font-medium"
-                title={`Offered in: ${c.contexts.map((x) => CONTEXT_LABELS[x] ?? x).join(", ")}`}
-              >
-                <span className="text-foreground">{c.name}</span>
-                {key && <span>{formatCombo(key)}</span>}
-              </li>
-            );
-          })}
-        </ul>
-      </div>
+          <span className="mt-1 flex flex-wrap gap-1">
+            {plugin.commands.map((c, i) => {
+              const key = commandKey(plugin, i);
+              return (
+                <span
+                  key={`${c.name}-${i}`}
+                  className="border-border text-muted-foreground inline-flex h-4 items-center gap-1 rounded-sm border px-1 text-[10px] leading-none font-medium"
+                  title={text("Offered in: {contexts}", {
+                    contexts: c.contexts.map((x) => text(CONTEXT_LABELS[x] ?? x)).join(", "),
+                  })}
+                >
+                  <span className="text-foreground">{c.name}</span>
+                  {key && <span>{formatCombo(key)}</span>}
+                </span>
+              );
+            })}
+          </span>
+        </span>
+      </button>
       <Switch
         size="sm"
         checked={enabled}
-        aria-label={`${enabled ? "Disable" : "Enable"} ${plugin.name}`}
+        aria-label={text(enabled ? "Disable {name}" : "Enable {name}", { name: plugin.name })}
         onClick={(e) => e.stopPropagation()}
         onCheckedChange={(on) => void setPluginEnabled(plugin, on)}
         className="mt-0.5"
@@ -134,6 +142,7 @@ function PluginRow({
 
 /** Tools ▸ Manage Plugins… (⌘L): the built-in and installed plugins, install / remove / reload. */
 export function PluginManager() {
+  const text = useUiText();
   const open = usePluginsStore((s) => s.managerOpen);
   const list = usePluginsStore((s) => s.list);
   const loading = usePluginsStore((s) => s.loading);
@@ -173,29 +182,26 @@ export function PluginManager() {
           }}
         >
           <DialogHeader>
-            <DialogTitle className="text-sm">Plugins</DialogTitle>
+            <DialogTitle className="text-sm">{text("Plugins")}</DialogTitle>
             <DialogDescription className="text-xs">
-              Plugins add commands to the Plugins menu, the grid and sidebar menus and the command
-              palette. Third-party plugins are not reviewed by Tabler: enable only the ones you
-              trust.
+              {text(
+                "Plugins add commands to the Plugins menu, the grid and sidebar menus and the command palette. Third-party plugins are not reviewed by Tabler: enable only the ones you trust.",
+              )}
             </DialogDescription>
           </DialogHeader>
-          <div
-            className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1"
-            role="listbox"
-            aria-label="Plugins"
-          >
-            <SectionLabel className="mb-1 px-1">Built-in</SectionLabel>
+          <div className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1">
+            <SectionLabel className="mb-1 px-1">{text("Built-in")}</SectionLabel>
             {builtin.map(row)}
             <SectionLabel className="mt-3 mb-1 flex items-center gap-1.5 px-1">
-              Installed
+              {text("Installed")}
               {loading && <QuietStatus />}
             </SectionLabel>
             {installed.map(row)}
             {installed.length === 0 && !loading && (
               <p className="text-muted-foreground px-2.5 py-2 text-xs">
-                No plugins installed. Use Install from Folder… with a folder holding a manifest.json
-                and its scripts.
+                {text(
+                  "No plugins installed. Use Install from Folder… with a folder holding a manifest.json and its scripts.",
+                )}
               </p>
             )}
             {error && <p className="text-error px-2.5 py-1 text-xs">{error}</p>}
@@ -205,12 +211,12 @@ export function PluginManager() {
                 <div className="text-error">{bad.error}</div>
               </div>
             ))}
-            <SectionLabel className="mt-3 mb-1 px-1">Built into Tabler</SectionLabel>
+            <SectionLabel className="mt-3 mb-1 px-1">{text("Built into Tabler")}</SectionLabel>
             {BUILTIN_FEATURES.map((f) => (
               <div key={f.name} className="px-2.5 py-1.5 text-xs">
                 <span className="font-medium">{f.name}</span>
-                <span className="text-muted-foreground"> — {f.description} </span>
-                <span className="text-muted-foreground">({f.where})</span>
+                <span className="text-muted-foreground"> — {text(f.description)} </span>
+                <span className="text-muted-foreground">({text(f.where)})</span>
               </div>
             ))}
           </div>
@@ -222,7 +228,7 @@ export function PluginManager() {
           <DialogFooter className="items-center sm:justify-between">
             <div className="flex flex-wrap items-center gap-1.5">
               <Button size="sm" variant="outline" onClick={() => void installPluginFromFolder()}>
-                <Upload /> Install from Folder…
+                <Upload /> {text("Install from Folder…")}
               </Button>
               <Button
                 size="sm"
@@ -238,17 +244,17 @@ export function PluginManager() {
                   setRemoving(selected);
                 }}
               >
-                <Trash2 /> Remove
+                <Trash2 /> {text("Remove")}
               </Button>
               <Button size="sm" variant="ghost" onClick={() => void refreshPlugins()}>
-                <RotateCw /> Reload
+                <RotateCw /> {text("Reload")}
               </Button>
               <Button size="sm" variant="ghost" onClick={() => void revealPluginsFolder()}>
-                <FolderOpen /> Open Plugins Folder
+                <FolderOpen /> {text("Open Plugins Folder")}
               </Button>
             </div>
             <Button size="sm" onClick={closePluginManager}>
-              Done
+              {text("Done")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -258,13 +264,14 @@ export function PluginManager() {
         spec={
           removing
             ? {
-                title: `Remove “${removing.name}”?`,
-                message:
+                title: text("Remove “{name}”?", { name: removing.name }),
+                message: text(
                   "Its folder is deleted from the Plugins folder and its commands leave the menus.",
+                ),
                 defaultButtonId: "cancel",
                 buttons: [
-                  { id: "cancel", label: "Cancel", variant: "outline" },
-                  { id: "remove", label: "Remove", variant: "destructive" },
+                  { id: "cancel", label: text("Cancel"), variant: "outline" },
+                  { id: "remove", label: text("Remove"), variant: "destructive" },
                 ],
               }
             : null
@@ -293,13 +300,17 @@ export function PluginManager() {
             }}
           >
             <AlertDialogHeader>
-              <AlertDialogTitle className="text-sm">Remove “{removing?.name}”?</AlertDialogTitle>
+              <AlertDialogTitle className="text-sm">
+                {text("Remove “{name}”?", { name: removing?.name ?? "" })}
+              </AlertDialogTitle>
               <AlertDialogDescription className="text-xs">
-                Its folder is deleted from the Plugins folder and its commands leave the menus.
+                {text(
+                  "Its folder is deleted from the Plugins folder and its commands leave the menus.",
+                )}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogCancel size="sm">{text("Cancel")}</AlertDialogCancel>
               <AlertDialogAction
                 size="sm"
                 variant="destructive"
@@ -311,7 +322,7 @@ export function PluginManager() {
                   if (plugin) void removePlugin(plugin);
                 }}
               >
-                Remove
+                {text("Remove")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

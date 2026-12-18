@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
+import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import { ExportNamePatternWindow } from "./ExportNamePatternWindow";
 
 const native = vi.hoisted(() => ({ setFocus: vi.fn() }));
@@ -23,7 +24,22 @@ beforeEach(() => {
   vi.spyOn(ipc.windows, "showExportPattern").mockResolvedValue(undefined);
   native.setFocus.mockReset().mockResolvedValue(undefined);
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetPrefsForTests();
+});
+
+it("localizes the native filename editor without changing its draft", async () => {
+  vi.spyOn(ipc.windows, "takeExportPattern").mockResolvedValue(initial);
+  render(<ExportNamePatternWindow />);
+  const field = screen.getByRole("textbox", { name: "Patterns" });
+  await waitFor(() => expect(field).toHaveValue(initial.pattern));
+  fireEvent.change(field, { target: { value: "{database}-{table}" } });
+  act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+  expect(screen.getByRole("textbox", { name: "Pola" })).toHaveValue("{database}-{table}");
+  expect(screen.getByLabelText("Pratinjau nama berkas")).toHaveTextContent("app-users");
+  expect(screen.getByText("Pola yang tersedia")).toBeInTheDocument();
+});
 
 it("opens the native filename editor from its one-shot request in StrictMode", async () => {
   const take = vi
@@ -56,6 +72,22 @@ it("opens the native filename editor from its one-shot request in StrictMode", a
   fireEvent.change(textarea, { target: { value: "{database}-{table}" } });
   fireEvent.click(screen.getByRole("button", { name: "OK" }));
   expect(finish).toHaveBeenCalledExactlyOnceWith("{database}-{table}");
+});
+
+it("inserts a token at the selection and keeps the caret in the native editor", async () => {
+  vi.spyOn(ipc.windows, "takeExportPattern").mockResolvedValue(initial);
+  render(<ExportNamePatternWindow />);
+  const field = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Patterns" });
+  await waitFor(() => expect(field).toHaveValue(initial.pattern));
+  fireEvent.change(field, { target: { value: "{table}-draft-{database}" } });
+  field.setSelectionRange(8, 13);
+  fireEvent.click(screen.getByRole("button", { name: "schema name" }));
+
+  expect(field).toHaveValue("{table}-{schema}-{database}");
+  expect(field).toHaveFocus();
+  expect(field.selectionStart).toBe(16);
+  expect(field.selectionEnd).toBe(16);
+  expect(screen.getByLabelText("File name preview")).toHaveTextContent("users-public-app");
 });
 
 it.each(["succeeds", "fails"] as const)(
@@ -161,6 +193,12 @@ it.each(["apply", "close"] as const)(
       expect(textarea).toHaveValue(draft);
       expect(textarea).not.toHaveAttribute("readonly");
       expect(confirm).toBeEnabled();
+      act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+      expect(error).toHaveTextContent("Filename editor bridge unavailable");
+      expect(error).toHaveTextContent(
+        action === "apply" ? "Klik OK untuk mencoba lagi" : "Tekan Escape untuk mencoba lagi",
+      );
+      expect(textarea).toHaveValue(draft);
 
       submit();
       const result = action === "apply" ? draft : null;

@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 import { ensureSavedQueries } from "@/features/queries/store";
 import { schemaKeys } from "@/features/sidebar/useSchemaTree";
 import { has, useCaps } from "@/lib/caps";
+import { useUiLocale } from "@/lib/i18n/messages";
 import { ipc, type TableRef } from "@/lib/ipc";
 import { useConnectionsStore } from "@/stores/connections";
 import { usePrefsStore } from "@/stores/prefs";
@@ -18,6 +19,7 @@ import {
   type LanguageConfig,
 } from "./cmExtensions";
 import { completionDefaultSchema, completionNamespace } from "./completion";
+import { editorPhrases, editorPhrasesConf, localizeEditor } from "./cmPhrases";
 import {
   editorMountShouldFocus,
   registerView,
@@ -42,6 +44,10 @@ export function SqlEditor({
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const locale = useUiLocale();
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+  const appliedLocale = useRef(locale);
   const dialect = coreLanguage(language);
   const lane = typeof language === "string" ? undefined : language;
 
@@ -117,8 +123,12 @@ export function SqlEditor({
     const host = hostRef.current;
     if (!host) return;
     const entry = takeEditorState(tabId, languageRef.current);
+    const state = entry.state.update({
+      effects: editorPhrasesConf.reconfigure(editorPhrases(localeRef.current)),
+    }).state;
+    appliedLocale.current = localeRef.current;
     const view = new EditorView({
-      state: entry.state,
+      state,
       parent: host,
       scrollTo: entry.scroll ?? undefined,
     });
@@ -134,6 +144,13 @@ export function SqlEditor({
     // autoFocus only matters when the view is created.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabId]);
+
+  useEffect(() => {
+    if (viewRef.current && appliedLocale.current !== locale) {
+      localizeEditor(viewRef.current, locale);
+      appliedLocale.current = locale;
+    }
+  }, [locale]);
 
   useEffect(() => {
     viewRef.current?.dispatch({ effects: languageConf.reconfigure(languageExtension(config)) });

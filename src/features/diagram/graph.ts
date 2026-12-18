@@ -31,6 +31,33 @@ export function withNeighbours(diagram: DiagramSchema, names: ReadonlySet<string
   return out;
 }
 
+/** Tables reachable from the selection through local foreign keys. */
+export function connectedTables(diagram: DiagramSchema, names: ReadonlySet<string>): Set<string> {
+  const adjacent = new Map<string, string[]>();
+  const link = (from: string, to: string) => {
+    const neighbours = adjacent.get(from);
+    if (neighbours) neighbours.push(to);
+    else adjacent.set(from, [to]);
+  };
+  for (const r of diagram.relations) {
+    if (!isLocal(r, diagram.schema)) continue;
+    const from = r.from.name;
+    const to = r.to.name;
+    link(from, to);
+    link(to, from);
+  }
+  const found = new Set(names);
+  const queue = [...names];
+  for (const name of queue) {
+    for (const next of adjacent.get(name) ?? []) {
+      if (found.has(next)) continue;
+      found.add(next);
+      queue.push(next);
+    }
+  }
+  return found;
+}
+
 /**
  * The tables drawn: all of them, or, with "Show only selected tables + neighbours" on and a
  * selection, the selected tables and their neighbours.

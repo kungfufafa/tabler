@@ -1,6 +1,9 @@
 import { toast } from "sonner";
 import { writeClipboard } from "@/features/datagrid/clipboard";
 import { ipc, isMock, toIpcError } from "@/lib/ipc";
+import { basename, dirname, joinFilePath, safeExportName } from "@/lib/filePaths";
+import { uiText } from "@/lib/i18n/messages";
+import type { UiLocale } from "@/lib/i18n/languages";
 import type { Scene } from "./scene";
 import { sceneToSvg, type ChartTheme } from "./svg";
 
@@ -18,16 +21,16 @@ export function currentTheme(): ChartTheme {
 export function chartFileName(scene: Scene, ext: "png" | "svg"): string {
   const cleaned = scene.title.replace(/[\\/:*?"<>|\p{Cc}\p{Cs}]+/gu, " ").trim();
   const base = Array.from(cleaned).slice(0, 80).join("").trim() || "chart";
-  return `${base}.${ext}`;
+  return `${safeExportName(base)}.${ext}`;
 }
 
 /** Copy as SVG: the chart as a standalone SVG document, in the current theme's colors. */
-export async function copyChartSvg(scene: Scene): Promise<void> {
+export async function copyChartSvg(scene: Scene, locale: UiLocale = "en-US"): Promise<void> {
   try {
     await writeClipboard(sceneToSvg(scene, currentTheme()));
-    toast.success("Copied the chart as SVG");
+    toast.success(uiText("Copied the chart as SVG", locale));
   } catch (e) {
-    toast.error("Could not copy the chart", { description: toIpcError(e).message });
+    toast.error(uiText("Could not copy the chart", locale), { description: toIpcError(e).message });
   }
 }
 
@@ -55,18 +58,17 @@ export async function svgToPngBase64(
 let lastDir: string | null = null;
 
 /** The native save panel for a PNG; null when cancelled. */
-async function pickPngPath(fileName: string): Promise<string | null> {
+async function pickPngPath(fileName: string, locale: UiLocale): Promise<string | null> {
   const { save } = await import("@tauri-apps/plugin-dialog");
   const picked = await save({
-    title: "Export Chart",
-    defaultPath: lastDir ? `${lastDir}/${fileName}` : fileName,
+    title: uiText("Export Chart", locale),
+    defaultPath: lastDir ? joinFilePath(lastDir, fileName) : fileName,
     filters: [{ name: "PNG", extensions: ["png"] }],
     canCreateDirectories: true,
   });
   const path = picked?.trim();
   if (!path) return null;
-  const slash = path.lastIndexOf("/");
-  if (slash > 0) lastDir = path.slice(0, slash);
+  lastDir = dirname(path) ?? lastDir;
   return /\.png$/i.test(path) ? path : `${path}.png`;
 }
 
@@ -74,7 +76,7 @@ async function pickPngPath(fileName: string): Promise<string | null> {
  * Export PNG…: a 2× PNG of the chart in the current theme. The desktop app asks where to save it
  * (written by `write_binary_file`); the browser downloads it.
  */
-export async function exportChartPng(scene: Scene): Promise<void> {
+export async function exportChartPng(scene: Scene, locale: UiLocale = "en-US"): Promise<void> {
   const name = chartFileName(scene, "png");
   try {
     if (isMock) {
@@ -89,7 +91,7 @@ export async function exportChartPng(scene: Scene): Promise<void> {
       a.click();
       return;
     }
-    const path = await pickPngPath(name);
+    const path = await pickPngPath(name, locale);
     if (!path) return;
     const base64 = await svgToPngBase64(
       sceneToSvg(scene, currentTheme()),
@@ -97,8 +99,10 @@ export async function exportChartPng(scene: Scene): Promise<void> {
       scene.height,
     );
     await ipc.diagram.writeBinaryFile(path, base64);
-    toast.success(`Exported ${path.split("/").pop() ?? name}`);
+    toast.success(uiText("Exported {name}", locale, { name: basename(path) || name }));
   } catch (e) {
-    toast.error("Could not export the chart", { description: toIpcError(e).message });
+    toast.error(uiText("Could not export the chart", locale), {
+      description: toIpcError(e).message,
+    });
   }
 }

@@ -17,6 +17,7 @@ import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
 import { hasSingleHost, useSingleHost } from "@/features/export/singleHost";
 import { ipc, isMock, toIpcError, type SqliteSshEvent, type SshPromptRequest } from "@/lib/ipc";
 import { listenEvent, listenWindowEvent, type Unlisten } from "@/lib/ipc/events";
+import { REVEAL_LABEL } from "@/lib/platform";
 import {
   answerSshPrompt,
   cancelSshPrompts,
@@ -72,7 +73,7 @@ function Questions({
     >
       <AlertDialogHeader>
         <AlertDialogTitle className="flex items-center gap-2 text-sm">
-          <KeyRound aria-hidden className="text-brand size-4 shrink-0" />
+          <KeyRound aria-hidden className="text-brand-foreground size-4 shrink-0" />
           {title}
         </AlertDialogTitle>
         <AlertDialogDescription className="text-xs">
@@ -290,7 +291,7 @@ function showSqliteSshStatus(e: SqliteSshEvent): void {
         description: e.localPath ?? e.remote,
         duration: Infinity,
         ...(e.localPath
-          ? { action: { label: "Show in Finder", onClick: () => void reveal(e.localPath!) } }
+          ? { action: { label: REVEAL_LABEL, onClick: () => void reveal(e.localPath!) } }
           : {}),
       });
       break;

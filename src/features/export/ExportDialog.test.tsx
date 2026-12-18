@@ -164,6 +164,68 @@ afterEach(() => {
 });
 
 describe("ExportDialog", () => {
+  it("localizes table source details without changing column names", async () => {
+    const tabId = await setup();
+    useTableTabsStore.getState().update(tabId, {
+      filters: [newFilterRow("id", "gt", "10")],
+      sort: [{ column: "name", dir: "desc", nulls: null }],
+    });
+    const dialog = await openFromShortcut();
+    const form = within(dialog);
+    expect(form.getByText(/1 filter/)).toBeInTheDocument();
+    expect(form.getByText(/sorted by name ↓/)).toBeInTheDocument();
+
+    act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+    expect(form.getByText("public.users")).toBeInTheDocument();
+    expect(form.getByText(/1 filter/)).toBeInTheDocument();
+    expect(form.getByText(/diurutkan menurut name ↓/)).toBeInTheDocument();
+  });
+
+  it("keeps table selection and search when the export language changes", async () => {
+    await setup();
+    act(() => openExportTables(info.connectionId, [{ schema: "public", name: "users" }]));
+    const dialog = await screen.findByRole("dialog");
+    const form = within(dialog);
+    await waitFor(() => expect(form.getByText(/· 1 of \d+ tables/)).toBeInTheDocument());
+    const format = form.getByRole("radio", { name: "CSV" });
+    const fileName = form.getByRole("textbox", { name: "File name preview" });
+    expect(
+      format.compareDocumentPosition(fileName) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.change(form.getByRole("textbox", { name: "Search tables" }), {
+      target: { value: "users" },
+    });
+
+    act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+    expect(form.getByRole("textbox", { name: "Cari tabel" })).toHaveValue("users");
+    expect(form.getByText(/1 dari \d+ tabel/)).toBeInTheDocument();
+    expect(form.getByRole("button", { name: /Ekspor satu tabel/ })).toBeInTheDocument();
+
+    act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "en-US" }));
+    expect(form.getByRole("textbox", { name: "Search tables" })).toHaveValue("users");
+  });
+
+  it("updates export labels without changing the draft when the UI language changes", async () => {
+    const user = userEvent.setup();
+    await setup();
+    const dialog = await openFromShortcut();
+    const form = within(dialog);
+    const name = form.getByRole("textbox", { name: "File name" });
+    fireEvent.change(name, { target: { value: "weekly-report" } });
+    await user.click(form.getByRole("checkbox", { name: "Convert line break to space" }));
+    expect(form.getByRole("checkbox", { name: "Convert line break to space" })).toBeChecked();
+
+    act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+    expect(form.getByRole("textbox", { name: "Nama berkas" })).toHaveValue("weekly-report");
+    expect(form.getByRole("checkbox", { name: "Ubah pemisah baris menjadi spasi" })).toBeChecked();
+    expect(form.getByRole("button", { name: "Sesuaikan" })).toBeInTheDocument();
+    expect(form.getByRole("combobox", { name: "Pengodean" })).toBeInTheDocument();
+
+    act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "en-US" }));
+    expect(form.getByRole("textbox", { name: "File name" })).toHaveValue("weekly-report");
+    expect(form.getByRole("checkbox", { name: "Convert line break to space" })).toBeChecked();
+  });
+
   it.each([
     { format: "CSV", fileName: "Customer report.v2.CSV" },
     { format: "SQL", fileName: "Nightly snapshot.SQL.GZ" },
@@ -243,6 +305,32 @@ describe("ExportDialog", () => {
         path: "/tmp/weekly-users.json",
         format: { format: "json" },
       });
+    },
+  );
+
+  it.each(["single table", "multiple tables"])(
+    "inserts filename tokens at the selection for %s",
+    async (source) => {
+      const user = userEvent.setup();
+      await setup();
+      vi.spyOn(patternWindow, "editExportNamePattern").mockResolvedValue({ kind: "unavailable" });
+      const dialog = source === "single table" ? await openFromShortcut() : await openExportKey();
+      if (source === "multiple tables")
+        await user.click(within(dialog).getByRole("radio", { name: "CSV" }));
+      await user.click(within(dialog).getByRole("button", { name: "Customize" }));
+      const customize = await screen.findByRole("dialog", { name: "Customize file name" });
+      const field = within(customize).getByRole<HTMLTextAreaElement>("textbox", {
+        name: "Patterns",
+      });
+      await waitFor(() => expect(field).toHaveFocus());
+      fireEvent.change(field, { target: { value: "{table}-draft-{database}" } });
+      field.setSelectionRange(8, 13);
+      await user.click(within(customize).getByRole("button", { name: "schema name" }));
+      expect(field).toHaveValue("{table}-{schema}-{database}");
+      expect(field).toHaveFocus();
+      expect(field.selectionStart).toBe(16);
+      expect(field.selectionEnd).toBe(16);
+      await user.keyboard("{Escape}");
     },
   );
 

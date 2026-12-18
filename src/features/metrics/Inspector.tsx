@@ -18,6 +18,7 @@ import { paintVar } from "@/features/charts/svg";
 import type { Dialect } from "@/lib/ipc";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { radioGroupKeyDown } from "@/lib/radioKeys";
 import { isNumericKind } from "@/lib/values";
 import { cn } from "@/lib/utils";
 import { BoardSqlEditor } from "./BoardSqlEditor";
@@ -239,10 +240,12 @@ function SwatchRow({
             type="button"
             role="radio"
             aria-checked={s === slot}
+            tabIndex={s === slot ? 0 : -1}
             aria-label={`Color ${s + 1}`}
+            onKeyDown={radioGroupKeyDown}
             onClick={() => onPick(s)}
             className={cn(
-              "ring-offset-surface size-3.5 rounded-[3px] ring-offset-1",
+              "ring-offset-surface focus-visible:ring-ring size-3.5 rounded-[3px] ring-offset-1 outline-none focus-visible:ring-2",
               s === slot && "ring-foreground ring-2",
             )}
             style={{ background: paintVar(`series-${s + 1}` as Paint) }}

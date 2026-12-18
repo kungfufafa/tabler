@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Toggle } from "@/components/ui/toggle";
 import type { CharsetInfo, Dialect, TableOptions } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { cn } from "@/lib/utils";
 import { ChoiceCell } from "./cells";
 import type { TableOptionField } from "./objects";
@@ -61,6 +62,7 @@ export function StructureHeader({
   onToggleTriggers: () => void;
   onInfo: () => void;
 }) {
+  const t = useUiText();
   const info = view.info;
   const pk = view.primaryKey;
   const candidates = view.columns
@@ -69,11 +71,11 @@ export function StructureHeader({
   return (
     <div
       role="group"
-      aria-label="Table"
+      aria-label={t("Table")}
       className="border-border bg-surface-2 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b px-3 py-1.5"
     >
       <div className="flex min-w-0 items-center gap-1.5">
-        <Label>Name</Label>
+        <Label>{t("Name")}</Label>
         <div
           className={cn(
             "border-border w-44 rounded-md border",
@@ -85,17 +87,17 @@ export function StructureHeader({
             onCommit={onRename}
             cell="0|tableName"
             cellKey="table:name"
-            label="Table name"
+            label={t("Table name")}
             readOnly={!editable}
             className="font-mono font-medium"
           />
         </div>
       </div>
       <div className="flex min-w-0 items-center gap-1.5">
-        <Label>Primary</Label>
+        <Label>{t("Primary")}</Label>
         <div
           role="list"
-          aria-label="Primary key"
+          aria-label={t("Primary key")}
           className="border-border flex min-h-6 min-w-24 flex-wrap items-center gap-1 rounded-md border px-1 py-0.5"
         >
           {pk.map((c) => (
@@ -108,7 +110,7 @@ export function StructureHeader({
               {editable && (
                 <button
                   type="button"
-                  aria-label={`Remove ${c} from the primary key`}
+                  aria-label={t("Remove {column} from the primary key", { column: c })}
                   onClick={() => onSetPrimaryKey(pk.filter((x) => x !== c))}
                   className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/50 -mr-0.5 rounded-sm transition-colors outline-none focus-visible:ring-2"
                 >
@@ -123,7 +125,7 @@ export function StructureHeader({
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
-                  aria-label="Add a column to the primary key"
+                  aria-label={t("Add a column to the primary key")}
                   className="text-muted-foreground hover:text-foreground hover:bg-accent aria-expanded:bg-accent focus-visible:ring-ring/50 flex size-5 items-center justify-center rounded-sm transition-colors outline-none focus-visible:ring-2"
                 >
                   <Plus className="size-3" />
@@ -146,7 +148,7 @@ export function StructureHeader({
       </div>
       {dialect !== "sqlite" && (
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <Label>Comment</Label>
+          <Label>{t("Comment")}</Label>
           <div
             className={cn(
               "border-border min-w-32 flex-1 rounded-md border",
@@ -158,9 +160,9 @@ export function StructureHeader({
               onCommit={onSetComment}
               cell="0|tableComment"
               cellKey="table:comment"
-              label="Table comment"
+              label={t("Table comment")}
               readOnly={!editable}
-              placeholder={editable ? "No comment" : undefined}
+              placeholder={editable ? t("No comment") : undefined}
             />
           </div>
         </div>
@@ -182,11 +184,11 @@ export function StructureHeader({
           size="sm"
           pressed={showTriggers}
           onPressedChange={onToggleTriggers}
-          aria-label="Triggers"
-          className="hover:bg-accent aria-pressed:bg-brand-soft aria-pressed:text-brand data-[state=on]:bg-brand-soft data-[state=on]:text-brand h-6 gap-1 px-2 text-xs"
+          aria-label={t("Triggers")}
+          className="hover:bg-accent aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground data-[state=on]:bg-brand-soft data-[state=on]:text-brand-foreground h-6 gap-1 px-2 text-xs"
         >
           <Zap />
-          Triggers
+          {t("Triggers")}
           {triggerCount > 0 && (
             <span className="text-muted-foreground tabular-nums">{triggerCount}</span>
           )}
@@ -195,11 +197,11 @@ export function StructureHeader({
           variant="ghost"
           size="xs"
           onClick={onInfo}
-          aria-label="Info"
-          title="The CREATE statement"
+          aria-label={t("Info")}
+          title={t("The CREATE statement")}
           className={BAR_BUTTON}
         >
-          <FileCode2 /> Info
+          <FileCode2 /> {t("Info")}
         </Button>
       </div>
     </div>
@@ -238,6 +240,7 @@ function OptionsButton({
   engines: readonly string[];
   onSet: (field: TableOptionField, value: string | number | null) => void;
 }) {
+  const t = useUiText();
   const aiId = useId();
   const [open, setOpen] = useState(false);
   const [ai, setAi] = useState("");
@@ -263,26 +266,26 @@ function OptionsButton({
         <Button
           variant="ghost"
           size="xs"
-          aria-label="Table options"
+          aria-label={t("Table options")}
           className={cn(BAR_BUTTON, changed && "bg-changed")}
         >
-          <Settings2 /> Options
+          <Settings2 /> {t("Options")}
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-80 gap-2 p-3 text-xs">
-        <SectionLabel>Table options</SectionLabel>
+        <SectionLabel>{t("Table options")}</SectionLabel>
         <div className="grid grid-cols-[5.5rem_minmax(0,1fr)] items-center gap-x-3 gap-y-1.5">
-          <span className="text-muted-foreground text-xs">Engine</span>
+          <span className="text-muted-foreground text-xs">{t("Engine")}</span>
           <ChoiceCell
             value={o?.engine ?? null}
             options={list(engines, o?.engine)}
             onChange={(v) => onSet("engine", v)}
-            label="Engine"
+            label={t("Engine")}
             disabled={!editable}
             placeholder="—"
             className="border-border font-mono"
           />
-          <span className="text-muted-foreground text-xs">Charset</span>
+          <span className="text-muted-foreground text-xs">{t("Charset")}</span>
           <ChoiceCell
             value={o?.charset ?? null}
             options={list(
@@ -290,23 +293,23 @@ function OptionsButton({
               o?.charset,
             )}
             onChange={(v) => onSet("charset", v)}
-            label="Charset"
+            label={t("Charset")}
             disabled={!editable}
             placeholder="—"
             className="border-border font-mono"
           />
-          <span className="text-muted-foreground text-xs">Collation</span>
+          <span className="text-muted-foreground text-xs">{t("Collation")}</span>
           <ChoiceCell
             value={collation}
             options={list(charset?.collations ?? [], collation)}
             onChange={(v) => onSet("collation", v)}
-            label="Collation"
+            label={t("Collation")}
             disabled={!editable}
             placeholder="—"
             className="border-border font-mono"
           />
           <label htmlFor={aiId} className="text-muted-foreground text-xs">
-            Auto increment
+            {t("Auto increment")}
           </label>
           <Input
             id={aiId}
@@ -321,22 +324,22 @@ function OptionsButton({
             onKeyDown={(e) => {
               if (e.key === "Enter") (e.target as HTMLInputElement).blur();
             }}
-            placeholder="Next value"
+            placeholder={t("Next value")}
             className="h-6 rounded-md font-mono text-xs md:text-xs"
           />
-          <span className="text-muted-foreground text-xs">Row format</span>
+          <span className="text-muted-foreground text-xs">{t("Row format")}</span>
           <ChoiceCell
             value={rowFormat}
             options={list(ROW_FORMATS, rowFormat)}
             onChange={(v) => onSet("rowFormat", v)}
-            label="Row format"
+            label={t("Row format")}
             disabled={!editable}
             placeholder="—"
             className="border-border font-mono"
           />
         </div>
         <p className="text-muted-foreground text-xs leading-4">
-          A new charset or collation converts every text column (CONVERT TO CHARACTER SET).
+          {t("A new charset or collation converts every text column (CONVERT TO CHARACTER SET).")}
         </p>
       </PopoverContent>
     </Popover>

@@ -5,6 +5,8 @@
 
 #![allow(clippy::result_large_err)]
 
+mod common;
+
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,6 +17,88 @@ use tabler_lib::backup::{detect, discover, run};
 use tabler_lib::types::backup::{BackupEvent, DumpTool, RestoreFileKind, VersionFlavor};
 use tabler_lib::types::profile::{Driver, SslMode};
 use tokio_util::sync::CancellationToken;
+
+// The Windows restore path starts the current executable in its private worker mode.
+// This suite must dispatch that mode before a test runner can parse its arguments.
+fn main() {
+    #[cfg(windows)]
+    if let Some(code) = tabler_lib::backup::run_postgres_worker() {
+        std::process::exit(code);
+    }
+
+    let mut list = false;
+    let mut ignored = false;
+    let mut exact = false;
+    let mut filter = None;
+    let mut skips = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--list" => list = true,
+            "--ignored" => ignored = true,
+            "--exact" => exact = true,
+            "--skip" => skips.extend(args.next()),
+            "--test-threads" | "--format" => {
+                args.next();
+            }
+            _ if arg.starts_with("--") || arg == "-q" => {}
+            _ => filter = Some(arg),
+        }
+    }
+    let tests = [
+        "postgres_dump_and_restore_round_trip",
+        "mysql_dump_and_restore_round_trip",
+    ];
+    let selected: Vec<_> = tests
+        .into_iter()
+        .filter(|name| {
+            !ignored
+                && filter
+                    .as_ref()
+                    .is_none_or(|f| if exact { *name == f } else { name.contains(f) })
+                && !skips.iter().any(|s| name.contains(s))
+        })
+        .collect();
+    if list {
+        for name in selected {
+            println!("{name}: test");
+        }
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("create test runtime");
+    println!("\nrunning {} tests", selected.len());
+    let mut failures = 0;
+    for name in &selected {
+        let result = runtime.block_on(async {
+            if *name == "postgres_dump_and_restore_round_trip" {
+                AssertUnwindSafe(postgres_dump_and_restore_round_trip())
+                    .catch_unwind()
+                    .await
+            } else {
+                AssertUnwindSafe(mysql_dump_and_restore_round_trip())
+                    .catch_unwind()
+                    .await
+            }
+        });
+        if result.is_err() {
+            failures += 1;
+            println!("test {name} ... FAILED");
+        } else {
+            println!("test {name} ... ok");
+        }
+    }
+    println!(
+        "\ntest result: {}. {} passed; {failures} failed",
+        if failures == 0 { "ok" } else { "FAILED" },
+        selected.len() - failures
+    );
+    if failures != 0 {
+        std::process::exit(1);
+    }
+}
 
 struct Url {
     user: Option<String>,
@@ -67,16 +151,13 @@ fn conn(driver: Driver, url: &Url, database: &str) -> ConnParams {
     }
 }
 
-async fn tool(driver: Driver, tool: DumpTool) -> Option<ToolInfo> {
+async fn tool(driver: Driver, tool: DumpTool, flavor: Option<VersionFlavor>) -> Option<ToolInfo> {
     let path = std::env::var_os("PATH");
     let found = discover::discover(Path::new("/"), path.as_deref(), driver).await;
     // The newest binary of the tool (the servers here are current); MySQL's own client for MySQL.
     let b = found.into_iter().find(|b| {
         b.tool == tool
-            && (driver != Driver::Mysql
-                || b.version
-                    .as_ref()
-                    .is_some_and(|v| v.flavor == VersionFlavor::Mysql))
+            && flavor.is_none_or(|flavor| b.version.as_ref().is_some_and(|v| v.flavor == flavor))
     })?;
     Some(ToolInfo {
         path: PathBuf::from(&b.path),
@@ -142,7 +223,6 @@ fn admin(client: &ToolInfo, driver: Driver, url: &Url, sql: &str) -> std::proces
     out
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn postgres_dump_and_restore_round_trip() {
     let Ok(raw) = std::env::var("TABLER_TEST_PG_URL") else {
         eprintln!("skipped: TABLER_TEST_PG_URL is not set");
@@ -150,9 +230,9 @@ async fn postgres_dump_and_restore_round_trip() {
     };
     let url = parse_url(&raw, 5432);
     let (Some(dump), Some(psql), Some(restore)) = (
-        tool(Driver::Postgres, DumpTool::PgDump).await,
-        tool(Driver::Postgres, DumpTool::Psql).await,
-        tool(Driver::Postgres, DumpTool::PgRestore).await,
+        tool(Driver::Postgres, DumpTool::PgDump, None).await,
+        tool(Driver::Postgres, DumpTool::Psql, None).await,
+        tool(Driver::Postgres, DumpTool::PgRestore, None).await,
     ) else {
         eprintln!("skipped: pg_dump / psql / pg_restore not installed");
         return;
@@ -265,16 +345,24 @@ async fn postgres_dump_and_restore_round_trip() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn mysql_dump_and_restore_round_trip() {
     let Ok(raw) = std::env::var("TABLER_TEST_MYSQL_URL") else {
         eprintln!("skipped: TABLER_TEST_MYSQL_URL is not set");
         return;
     };
     let url = parse_url(&raw, 3306);
+    let Some((session, _)) = common::open("TABLER_TEST_MYSQL_URL").await else {
+        return;
+    };
+    let flavor = if session.is_mariadb() {
+        VersionFlavor::Mariadb
+    } else {
+        VersionFlavor::Mysql
+    };
+    session.close().await;
     let (Some(dump), Some(client)) = (
-        tool(Driver::Mysql, DumpTool::Mysqldump).await,
-        tool(Driver::Mysql, DumpTool::Mysql).await,
+        tool(Driver::Mysql, DumpTool::Mysqldump, Some(flavor)).await,
+        tool(Driver::Mysql, DumpTool::Mysql, Some(flavor)).await,
     ) else {
         eprintln!("skipped: mysqldump / mysql not installed");
         return;
@@ -293,17 +381,13 @@ async fn mysql_dump_and_restore_round_trip() {
                  INSERT INTO {source}.sample VALUES (1, 'O''Reilly'), (2, NULL)"
             ),
         );
-        let inv = args::build_backup(
-            &dump,
-            &conn(Driver::Mysql, &url, &source),
-            &[
-                "--skip-lock-tables".into(),
-                // A GTID-enabled server refuses its own GTID_PURGED back.
-                "--set-gtid-purged=OFF".into(),
-            ],
-            true,
-        )
-        .unwrap();
+        let mut flags = vec!["--skip-lock-tables".into()];
+        if flavor == VersionFlavor::Mysql {
+            // A GTID-enabled MySQL server refuses its own GTID_PURGED back.
+            flags.push("--set-gtid-purged=OFF".into());
+        }
+        let inv =
+            args::build_backup(&dump, &conn(Driver::Mysql, &url, &source), &flags, true).unwrap();
         let target = dir.path().join("backup.sql.gz");
         let (emit, _) = collector();
         let out = run::run(inv, Some(target.clone()), emit, CancellationToken::new())

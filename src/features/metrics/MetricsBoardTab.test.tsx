@@ -97,8 +97,9 @@ describe("Metrics Board tab", () => {
       title: "Metrics Board",
     });
     expect(useUiStore.getState().view).toBe("workspace");
-    const list = await screen.findByRole("listbox", { name: "Boards" });
-    expect(await within(list).findByText("Sales overview")).toBeInTheDocument();
+    const list = await screen.findByRole("list", { name: "Boards" });
+    const selectedBoard = await within(list).findByRole("button", { name: /Sales overview/ });
+    expect(selectedBoard).toHaveAttribute("aria-pressed", "true");
     // The demo board's scoreboards show a number once their queries ran.
     const users = await screen.findByRole("group", { name: "Users" });
     await waitFor(() => expect(within(users).getByText(/^\d[\d,.]*K?$/)).toBeInTheDocument());

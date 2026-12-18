@@ -806,8 +806,19 @@ async function rewriteQuery(
     activeEditorKey(tabId) === key &&
     getEditorView(key) === view &&
     document.activeElement === focused;
-  const out = await rewrite(sub.sql, info.dialect);
-  if (out === sub.sql) return;
+  // Closed tabs can retain their editor for Reopen Closed Tab. A pending format must not
+  // modify that retained draft, even if the user reopens it before formatting finishes.
+  let closed = false;
+  const stop = useTabsStore.subscribe((next, previous) => {
+    if (next.tabs !== previous.tabs && !next.tabs.some((tab) => tab.id === tabId)) closed = true;
+  });
+  let out: string;
+  try {
+    out = await rewrite(sub.sql, info.dialect);
+  } finally {
+    stop();
+  }
+  if (closed || queryTab(tabId)?.connectionId !== info.connectionId || out === sub.sql) return;
   const from = sub.baseOffset;
   const to = from + sub.sql.length;
   const applied = applyToEditor(key, (s) => {

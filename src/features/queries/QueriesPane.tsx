@@ -176,7 +176,7 @@ function RenameInput({
         }
       }}
       onClick={(e) => e.stopPropagation()}
-      className="bg-background border-ring h-5 min-w-0 flex-1 rounded-sm border px-1 text-xs outline-none"
+      className="bg-background border-ring focus-visible:ring-ring/50 h-5 min-w-0 flex-1 rounded-sm border px-1 text-xs outline-none focus-visible:ring-2"
     />
   );
 }

@@ -27,6 +27,7 @@ import { Segmented } from "@/features/settings/controls";
 import { useProfiles } from "@/features/connections/useConnections";
 import { runSchemaOf } from "@/features/editor/runSchema";
 import { connectionCaps, useCaps } from "@/lib/caps";
+import { useUiText } from "@/lib/i18n/messages";
 import { toIpcError } from "@/lib/ipc";
 import { capturePickerFocus } from "@/lib/pickerFocus";
 import { isReadOnlyStatement } from "@/lib/sql/statement";
@@ -98,33 +99,45 @@ import { TablesExportForm } from "./TablesExportForm";
 import { editExportNamePattern } from "./patternWindow";
 import { useConnectionCharset } from "./useConnectionCharset";
 import { useExportButtonFocus } from "./useExportButtonFocus";
+import { useExportPatternTokens } from "./useExportPatternTokens";
 import { useExportSource, type ResolvedExportSource } from "./useExportSource";
 
-const problemHint = (problem: ExportProblem) =>
+type UiText = ReturnType<typeof useUiText>;
+
+const problemHint = (problem: ExportProblem, t: UiText) =>
   problem.severity === "fix" ? (
-    <span className="text-warning">{problem.message}</span>
+    <span className="text-warning">{t(problem.message)}</span>
   ) : (
-    problem.message
+    t(problem.message)
   );
 
 function rowsHint(
   src: ResolvedExportSource,
   scope: RowScope,
   problem: ExportProblem | null,
+  t: UiText,
 ): ReactNode {
-  if (problem?.field === "rows") return problemHint(problem);
+  if (problem?.field === "rows") return problemHint(problem, t);
   if (scope === "page") {
     if (!src.page) return null;
     // Not loaded yet (the next page is on its way): the export reads from the page's first row.
     if (src.page.rows === null)
-      return `Up to ${formatCount(src.page.limit)} rows from row ${formatCount(src.page.first)}`;
-    if (src.page.rows === 0) return "The current page is empty.";
-    return `Rows ${formatCount(src.page.first)}–${formatCount(src.page.first + src.page.rows - 1)}`;
+      return t("Up to {count} rows from row {first}", {
+        count: formatCount(src.page.limit),
+        first: formatCount(src.page.first),
+      });
+    if (src.page.rows === 0) return t("The current page is empty.");
+    return t("Rows {first}–{last}", {
+      first: formatCount(src.page.first),
+      last: formatCount(src.page.first + src.page.rows - 1),
+    });
   }
   if (!src.count) return null;
   const n = `${src.count.exact ? "" : "~"}${formatCount(src.count.count)}`;
-  const what = src.count.count === 1 && src.count.exact ? "row" : "rows";
-  return src.filtered ? `${n} ${what} match the filter` : `${n} ${what}`;
+  const what = t(src.count.count === 1 && src.count.exact ? "{count} row" : "{count} rows", {
+    count: n,
+  });
+  return src.filtered ? t("{rows} match the filter", { rows: what }) : what;
 }
 
 /**
@@ -149,6 +162,7 @@ function SlidingSegment() {
 }
 
 export function Progress({ run }: { run: ExportRun }) {
+  const t = useUiText();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 500);
@@ -160,11 +174,11 @@ export function Progress({ run }: { run: ExportRun }) {
     <div role="status" aria-live="polite" className="flex min-w-0 flex-col gap-1">
       <div className="flex min-w-0 items-center gap-2 text-xs">
         <span className="tabular-nums">
-          {formatCount(run.rows)} row{run.rows === 1 ? "" : "s"}
+          {t(run.rows === 1 ? "{count} row" : "{count} rows", { count: formatCount(run.rows) })}
         </span>
         <span className="text-muted-foreground truncate tabular-nums">
           {formatBytes(run.bytes)} · {formatElapsed(now - run.startedAt)}
-          {run.cancelling ? " · canceling…" : ""}
+          {run.cancelling ? ` · ${t("canceling…")}` : ""}
         </span>
       </div>
       <div className="bg-surface-2 h-1 w-44 overflow-hidden rounded-full">
@@ -205,47 +219,64 @@ function heldRowsHint(
   canRerun: boolean,
   capped: boolean,
   problem: ExportProblem | null,
+  t: UiText,
 ): ReactNode {
   if (rerun)
     return capped
-      ? "Runs the statement again; the file gets every row it returns, binary values in full."
-      : "Runs the statement again; the file gets every row it returns.";
+      ? t("Runs the statement again; the file gets every row it returns, binary values in full.")
+      : t("Runs the statement again; the file gets every row it returns.");
   if (problem?.field === "rows")
     return (
       <span className="text-warning">
         {problem.message}{" "}
-        {canRerun ? "Export all rows to read it in full." : "Export its table instead."}
+        {t(canRerun ? "Export all rows to read it in full." : "Export its table instead.")}
       </span>
     );
   if (held.stopped === "cancelled")
-    return "The statement was canceled: only the rows that arrived before it stopped are written.";
+    return t(
+      "The statement was canceled: only the rows that arrived before it stopped are written.",
+    );
   if (held.stopped === "error")
-    return "The statement failed partway: only the rows that arrived before the error are written.";
-  return "The result stopped at the row limit; only the rows shown are written.";
+    return t(
+      "The statement failed partway: only the rows that arrived before the error are written.",
+    );
+  return t("The result stopped at the row limit; only the rows shown are written.");
 }
 
 /** Under the "All results" choice: where the results go, and which of them are not whole. */
-function allResultsHint(format: FormatKind, ext: string, results: readonly RunResult[]): ReactNode {
+function allResultsHint(
+  format: FormatKind,
+  ext: string,
+  results: readonly RunResult[],
+  t: UiText,
+): ReactNode {
   const cut = results.filter((r) => r.truncated && r.stopped === null).length;
   const stopped = results.filter((r) => r.stopped !== null).length;
-  const plural = (n: number) => `${n} result${n === 1 ? "" : "s"}`;
+  const plural = (n: number) =>
+    t(n === 1 ? "{count} result" : "{count} results", { count: String(n) });
   const where =
     format === "xlsx"
-      ? "One workbook with a sheet per result"
+      ? t("One workbook with a sheet per result")
       : format === "html"
-        ? "One page with a heading per result"
+        ? t("One page with a heading per result")
         : format === "sqlInsert"
-          ? "One script; each result's INSERTs name its table, or untitled"
-          : `One .${ext} file per result in the folder you choose`;
+          ? t("One script; each result's INSERTs name its table, or untitled")
+          : t("One .{ext} file per result in the folder you choose", { ext });
   return (
     <>
       <div>{where}</div>
       {cut > 0 && (
-        <div>{plural(cut)} stopped at the row limit: only the rows shown are written.</div>
+        <div>
+          {t("{results} stopped at the row limit: only the rows shown are written.", {
+            results: plural(cut),
+          })}
+        </div>
       )}
       {stopped > 0 && (
         <div>
-          {plural(stopped)} canceled or failed partway: only the rows that arrived are written.
+          {t("{results} canceled or failed partway: only the rows that arrived are written.", {
+            results: plural(stopped),
+          })}
         </div>
       )}
     </>
@@ -253,6 +284,7 @@ function allResultsHint(format: FormatKind, ext: string, results: readonly RunRe
 }
 
 function ExportForm({ target }: { target: OpenExportArgs }) {
+  const t = useUiText();
   const run = useExportStore((s) => s.run);
   const error = useExportStore((s) => s.error);
   const failedSave = useExportStore((s) => s.failedSave);
@@ -338,6 +370,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
   const [patternOpen, setPatternOpen] = useState(false);
   const patternButton = useRef<HTMLButtonElement>(null);
   const [editingPattern, setEditingPattern] = useState(namePattern);
+  const { patternRef, insertToken } = useExportPatternTokens(editingPattern, setEditingPattern);
   const [patternOpening, setPatternOpening] = useState(false);
   useEffect(() => {
     if (!fileNameTouched) setFileNameText(suggestedStem);
@@ -691,12 +724,12 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
     >
       <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
         <DialogTitle className="flex items-center gap-2 text-sm">
-          <FileDown aria-hidden className="text-brand size-4 shrink-0" />
-          {resultDialog ? "Export result" : "Export"}
+          <FileDown aria-hidden className="text-brand-foreground size-4 shrink-0" />
+          {t(resultDialog ? "Export result" : "Export")}
         </DialogTitle>
         {resultDialog ? (
           <DialogDescription className="sr-only">
-            Export the current page of {src.title}.
+            {t("Export the current page of {name}.", { name: src.title })}
           </DialogDescription>
         ) : (
           <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">
@@ -715,7 +748,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
         )}
         {!resultDialog && statementText !== null && (
           <pre className="border-border bg-surface-2 text-muted-foreground mt-1 line-clamp-3 max-h-16 overflow-hidden rounded-md border px-2 py-1 font-mono text-[11.5px] leading-4 whitespace-pre-wrap">
-            {statementText.trim() || <span className="text-null italic">(empty query)</span>}
+            {statementText.trim() || <span className="text-null italic">{t("(empty query)")}</span>}
           </pre>
         )}
       </DialogHeader>
@@ -726,7 +759,10 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
           <Row
             id="export-file-name"
             label={resultsFiles ? "File prefix" : "File name"}
-            hint={resultsFiles ? `${extension} will be added` : `${extension} is added if missing`}
+            hint={t(
+              resultsFiles ? "{extension} will be added" : "{extension} is added if missing",
+              { extension },
+            )}
           >
             <div className="flex w-full min-w-0 items-center gap-2">
               <Input
@@ -753,24 +789,26 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
                 className="aria-disabled:opacity-50"
                 onClick={() => void openNamePattern()}
               >
-                Customize
+                {t("Customize")}
               </Button>
             </div>
           </Row>
           {src.fromTab && !currentPageExport && (
-            <Row id="export-rows" label="Rows" hint={rowsHint(src, scope, problem)}>
+            <Row id="export-rows" label="Rows" hint={rowsHint(src, scope, problem, t)}>
               <Segmented<RowScope>
                 id="export-rows"
                 value={scope}
                 onChange={setScope}
                 options={[
-                  { value: "all", label: "All rows", title: "Every row matching the filter" },
+                  { value: "all", label: t("All rows"), title: t("Every row matching the filter") },
                   {
                     value: "page",
-                    label: "Current page",
-                    title: src.pageExportable
-                      ? "Only the rows on screen"
-                      : "Load the page first to export it",
+                    label: t("Current page"),
+                    title: t(
+                      src.pageExportable
+                        ? "Only the rows on screen"
+                        : "Load the page first to export it",
+                    ),
                   },
                 ]}
               />
@@ -783,8 +821,8 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
               hint={
                 allResults ? (
                   <>
-                    {allResultsHint(options.format, fileExtension(options), allResults)}
-                    {problem?.field === "rows" && problemHint(problem)}
+                    {allResultsHint(options.format, fileExtension(options), allResults, t)}
+                    {problem?.field === "rows" && problemHint(problem, t)}
                   </>
                 ) : undefined
               }
@@ -796,13 +834,13 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
                 options={[
                   {
                     value: "this",
-                    label: "This result",
-                    title: `Only ${held.label}, as shown`,
+                    label: t("This result"),
+                    title: t("Only {result}, as shown", { result: held.label }),
                   },
                   {
                     value: "all",
-                    label: `All results (${runResults.length})`,
-                    title: "Every finished result of the run",
+                    label: t("All results ({count})", { count: String(runResults.length) }),
+                    title: t("Every finished result of the run"),
                   },
                 ]}
               />
@@ -817,7 +855,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
               <Row
                 id="export-result-rows"
                 label="Rows"
-                hint={heldRowsHint(held, rerun, rerunSql !== null, capped, problem)}
+                hint={heldRowsHint(held, rerun, rerunSql !== null, capped, problem, t)}
               >
                 {rerunSql !== null ? (
                   <Segmented<"shown" | "all">
@@ -827,19 +865,21 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
                     options={[
                       {
                         value: "shown",
-                        label: `The ${formatCount(held.rows.length)} rows shown`,
-                        title: "Write the rows the result holds",
+                        label: t("The {count} rows shown", {
+                          count: formatCount(held.rows.length),
+                        }),
+                        title: t("Write the rows the result holds"),
                       },
                       {
                         value: "all",
-                        label: "All rows",
-                        title: "All rows — runs the statement again",
+                        label: t("All rows"),
+                        title: t("All rows — runs the statement again"),
                       },
                     ]}
                   />
                 ) : (
                   <span id="export-result-rows" className="pt-1.5 text-xs leading-4">
-                    The {formatCount(held.rows.length)} rows shown
+                    {t("The {count} rows shown", { count: formatCount(held.rows.length) })}
                   </span>
                 )}
               </Row>
@@ -847,13 +887,13 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
           {offersFields && (
             <div className="flex min-w-0 flex-col gap-1.5">
               <label htmlFor="export-fields" className="text-xs">
-                Select fields to export (separate by , and without space)
+                {t("Select fields to export (separate by , and without space)")}
               </label>
               <Textarea
                 id="export-fields"
                 value={fieldsText}
                 onChange={(e) => setFieldsText(e.target.value)}
-                placeholder="Export all fields..."
+                placeholder={t("Export all fields...")}
                 rows={3}
                 autoFocus={target.focus === "fields"}
                 aria-invalid={fieldsIssue ? true : undefined}
@@ -864,17 +904,20 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
               />
               {fieldsIssue ? (
                 <span id="export-fields-issue" className="text-warning text-xs">
-                  {fieldsIssue}
+                  {t(fieldsIssue)}
                 </span>
               ) : fields.length > 0 ? (
                 <span className="text-muted-foreground text-xs">
-                  {fields.length} of {src.fieldNames!.length} fields, in the order typed
+                  {t("{count} of {total} fields, in the order typed", {
+                    count: String(fields.length),
+                    total: String(src.fieldNames!.length),
+                  })}
                 </span>
               ) : null}
             </div>
           )}
           <span id="export-format-label" className="sr-only">
-            Format
+            {t("Format")}
           </span>
           <Segmented<FormatKind>
             id="export-format"
@@ -884,7 +927,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
               setOptions((o) => ({ ...o, format }));
               useExportStore.setState({ error: null, failedSave: null });
             }}
-            options={formats}
+            options={formats.map((format) => ({ ...format, title: t(format.title) }))}
             variant="tabs"
           />
 
@@ -892,7 +935,11 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
             options={options}
             setOptions={setOptions}
             tableSource={tableSource}
-            encodingFollows={following ? `Follows View Using Encoding (${charset})` : undefined}
+            encodingFollows={
+              following
+                ? t("Follows View Using Encoding ({charset})", { charset: charset ?? "" })
+                : undefined
+            }
             onEncodingChange={() => setEncodingTouched(true)}
             sqlExtra={
               options.sql.content && (
@@ -942,12 +989,13 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
           />
           {jsonRenamesDuplicateColumns && (
             <p role="status" className="text-muted-foreground text-xs leading-4">
-              JSON keeps the first occurrence of each column name and adds suffixes such as _2 and
-              _3 to repeats.
+              {t(
+                "JSON keeps the first occurrence of each column name and adds suffixes such as _2 and _3 to repeats.",
+              )}
             </p>
           )}
           {problem?.field === "options" && (
-            <div className="text-warning text-xs leading-4">{problem.message}</div>
+            <div className="text-warning text-xs leading-4">{t(problem.message)}</div>
           )}
         </fieldset>
       </div>
@@ -967,7 +1015,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
           ) : src.loading || src.error || retryingDetails ? (
             <div className="flex flex-col items-start gap-0.5">
               {src.loading || retryingDetails ? (
-                <QuietStatus delay={400}>Loading table details</QuietStatus>
+                <QuietStatus delay={400}>{t("Loading table details")}</QuietStatus>
               ) : src.error ? (
                 <FormError clamp title={src.error}>
                   {src.error}
@@ -982,7 +1030,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
                   className="h-auto px-0 aria-disabled:opacity-50"
                   onClick={(e) => void retryTableDetails(e.currentTarget)}
                 >
-                  Retry Table Details
+                  {t("Retry Table Details")}
                 </Button>
               )}
             </div>
@@ -999,12 +1047,12 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
             onClick={() => void cancelExport()}
             disabled={run.cancelling}
           >
-            Cancel Export
+            {t("Cancel Export")}
           </Button>
         ) : (
           <>
             <Button type="button" variant="outline" size="sm" onClick={closeExport}>
-              Cancel
+              {t("Cancel")}
             </Button>
             <Button
               ref={exportButton}
@@ -1014,7 +1062,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
               aria-disabled={submitPhase === "picking" || undefined}
               className="aria-disabled:opacity-50"
             >
-              Export…
+              {t("Export…")}
               <KbdHint combo="Mod+Enter" />
             </Button>
           </>
@@ -1023,6 +1071,11 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
       <Dialog modal={false} open={patternOpen} onOpenChange={setPatternOpen}>
         <DialogContent
           className="sm:max-w-xl"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            patternRef.current?.focus();
+            patternRef.current?.select();
+          }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             if (useExportStore.getState().open && document.activeElement === document.body)
@@ -1040,12 +1093,12 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
           }}
         >
           <DialogHeader>
-            <DialogTitle>Customize file name</DialogTitle>
+            <DialogTitle>{t("Customize file name")}</DialogTitle>
           </DialogHeader>
           <div className="flex min-w-0 items-center gap-3 text-xs">
-            <span className="text-muted-foreground shrink-0">File name:</span>
+            <span className="text-muted-foreground shrink-0">{t("File name:")}</span>
             <code
-              aria-label="File name preview"
+              aria-label={t("File name preview")}
               className="bg-surface-2 min-w-0 truncate rounded px-1.5 py-1 font-mono"
             >
               {editingPreview || "—"}
@@ -1053,11 +1106,12 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
           </div>
           <div className="flex min-h-0 flex-col gap-2">
             <label htmlFor="export-file-name-pattern" className="text-xs font-medium">
-              Patterns
+              {t("Patterns")}
             </label>
             <textarea
+              ref={patternRef}
               id="export-file-name-pattern"
-              aria-label="Patterns"
+              aria-label={t("Patterns")}
               value={editingPattern}
               onChange={(event) => setEditingPattern(event.target.value)}
               spellCheck={false}
@@ -1066,7 +1120,7 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
             />
           </div>
           <div className="flex flex-col gap-2">
-            <h3 className="text-xs font-medium">Available patterns</h3>
+            <h3 className="text-xs font-medium">{t("Available patterns")}</h3>
             <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
               {EXPORT_NAME_PATTERN_TOKENS.map((token) => (
                 <Button
@@ -1074,9 +1128,10 @@ function ExportForm({ target }: { target: OpenExportArgs }) {
                   type="button"
                   variant="outline"
                   size="xs"
-                  onClick={() => setEditingPattern((pattern) => `${pattern}{${token.key}}`)}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => insertToken(token.key)}
                 >
-                  {token.label}
+                  {t(token.label)}
                 </Button>
               ))}
             </div>

@@ -7,6 +7,7 @@ import { commitTabSoon, isSaveKey } from "@/features/datagrid/editors/saveKey";
 import { insertAtCaret } from "@/features/datagrid/editors/useGrabFocus";
 import { useDraftWork, useRestoreEditGuard } from "@/features/datagrid/useDraftWork";
 import { comboFromEvent } from "@/lib/keys/combo";
+import { radioGroupKeyDown } from "@/lib/radioKeys";
 import { cn } from "@/lib/utils";
 import {
   documentChanges,
@@ -187,8 +188,10 @@ export function JsonDocumentEditor({
                 variant={f === format ? "secondary" : "ghost"}
                 role="radio"
                 aria-checked={f === format}
+                tabIndex={f === format ? 0 : -1}
                 disabled={f !== format && "error" in read}
                 title={f !== format && "error" in read ? "Fix the document first" : undefined}
+                onKeyDown={radioGroupKeyDown}
                 onClick={() => switchTo(f)}
               >
                 {f.label}

@@ -21,6 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import type { Dialect, FkDef, TableRef } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { isMac } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
@@ -130,6 +131,7 @@ export function ColumnsSection({
   collations: readonly string[];
   handlers: ColumnHandlers;
 }) {
+  const t = useUiText();
   const typesId = useId();
   const newTypesId = useId();
   const collationsId = useId();
@@ -144,11 +146,11 @@ export function ColumnsSection({
   const liveNames = rows.filter((r) => r.status !== "dropped").map((r) => r.name);
   const picked = selected ? rows.filter((r) => selected.has(r.key)) : [];
   return (
-    <section aria-label="Columns">
+    <section aria-label={t("Columns")}>
       <SectionHeader title="Columns" count={live}>
         {editable && (
           <Button variant="ghost" size="xs" onClick={() => handlers.onAdd()} className={BAR_BUTTON}>
-            <Plus /> Column
+            <Plus /> {t("Column")}
             {newKeys && <Kbd combo={newKeys} />}
           </Button>
         )}
@@ -316,7 +318,7 @@ function ColumnRowView({
                   aria-label="Primary key"
                   className={cn(
                     "mr-1 size-3 shrink-0",
-                    r.meta && !r.meta.isPk ? "text-brand" : "text-warning",
+                    r.meta && !r.meta.isPk ? "text-brand-foreground" : "text-warning",
                   )}
                 />
               )}
@@ -706,7 +708,7 @@ function FkCell({
     >
       {/* TablePlus shows a muted EMPTY, so the blank cell reads as something to click. */}
       {fk ? (
-        <span className="text-brand truncate">{label}</span>
+        <span className="text-brand-foreground truncate">{label}</span>
       ) : canEdit ? (
         <span className="text-null truncate italic">EMPTY</span>
       ) : null}
@@ -798,7 +800,7 @@ function DetailsButton({
           aria-label="Column details"
           className={cn(
             "text-muted-foreground hover:text-foreground hover:bg-accent dark:hover:bg-accent",
-            r.changed.includes("collation") && "text-brand",
+            r.changed.includes("collation") && "text-brand-foreground",
           )}
         >
           <SlidersHorizontal />

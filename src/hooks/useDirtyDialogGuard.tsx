@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { useCallback, useRef, useState } from "react";
 import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import { useUiText } from "@/lib/i18n/messages";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -42,6 +43,7 @@ export function useDirtyDialogGuard({
   /** Named in the prompt: "Discard <what>?" body text. */
   what?: string;
 }): DirtyDialogGuard {
+  const text = useUiText();
   const [asking, setAsking] = useState(false);
   const dirtyRef = useRef(dirty);
   dirtyRef.current = dirty;
@@ -81,12 +83,12 @@ export function useDirtyDialogGuard({
     <NativePromptGate
       requestId={asking ? "dirty-dialog-close" : null}
       spec={{
-        title: "Discard unsaved changes?",
-        message: `Closing now throws away ${what}.`,
+        title: text("Discard unsaved changes?"),
+        message: text("Closing now throws away {what}.", { what: text(what) }),
         defaultButtonId: "keep",
         buttons: [
-          { id: "keep", label: "Keep Editing", variant: "outline" },
-          { id: "discard", label: "Discard", variant: "destructive" },
+          { id: "keep", label: text("Keep Editing"), variant: "outline" },
+          { id: "discard", label: text("Discard"), variant: "destructive" },
         ],
         width: 500,
         height: 230,
@@ -118,14 +120,16 @@ export function useDirtyDialogGuard({
           }}
         >
           <AlertDialogHeader>
-            <AlertDialogTitle className="text-sm">Discard unsaved changes?</AlertDialogTitle>
+            <AlertDialogTitle className="text-sm">
+              {text("Discard unsaved changes?")}
+            </AlertDialogTitle>
             <AlertDialogDescription className="text-xs">
-              Closing now throws away {what}.
+              {text("Closing now throws away {what}.", { what: text(what) })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel size="sm" autoFocus>
-              Keep Editing
+              {text("Keep Editing")}
             </AlertDialogCancel>
             <AlertDialogAction
               size="sm"
@@ -135,7 +139,7 @@ export function useDirtyDialogGuard({
                 discard();
               }}
             >
-              Discard
+              {text("Discard")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

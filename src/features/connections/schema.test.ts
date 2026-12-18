@@ -9,7 +9,6 @@ import {
   defaultConnectionName,
   defaultUserOf,
   formToProfileInput,
-  isDefaultUser,
   mergeUrlIntoForm,
   MYSQL_VERSION_LABEL,
   MYSQL_VERSIONS,
@@ -503,7 +502,7 @@ describe("conn3a: SQLCipher, resource file, driver options, encoding, tags", () 
   it("SQLite over SSH keeps the SSH settings (no local port) and the upload switch", () => {
     const v = {
       ...lite,
-      sqlitePath: "/srv/app.sqlite",
+      sqliteRemotePath: "/srv/app.sqlite",
       sshEnabled: true,
       sshHost: "box",
       sshLocalPort: "15432",
@@ -514,13 +513,18 @@ describe("conn3a: SQLCipher, resource file, driver options, encoding, tags", () 
     expect(input.profile.ssh).toMatchObject({ host: "box", localPort: null });
     expect(input.profile.sqlitePath).toBe("/srv/app.sqlite");
     expect(input.profile.options.sqliteSshUpload).toBe(true);
-    expect(profileToForm(input.profile)).toMatchObject({ sshEnabled: true, sqliteSshUpload: true });
+    expect(profileToForm(input.profile)).toMatchObject({
+      sshEnabled: true,
+      sqliteSshUpload: true,
+      sqlitePath: "",
+      sqliteRemotePath: "/srv/app.sqlite",
+    });
     // The remote path is required, and so is the SSH host.
-    const r = connectionFormSchema.safeParse({ ...v, sqlitePath: "", sshHost: "" });
+    const r = connectionFormSchema.safeParse({ ...v, sqliteRemotePath: "", sshHost: "" });
     const issues = r.success ? [] : r.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`);
     expect(issues).toEqual(
       expect.arrayContaining([
-        "sqlitePath: Enter the path of the database file on the SSH server",
+        "sqliteRemotePath: Enter the path of the database file on the SSH server",
         "sshHost: SSH host is required",
       ]),
     );
@@ -662,13 +666,6 @@ describe("defaults instead of placeholders", () => {
     expect(defaultUserOf("cockroachdb")).toBe("root");
   });
 
-  it("only a default or empty user follows a switch of database", () => {
-    expect(isDefaultUser("")).toBe(true);
-    expect(isDefaultUser("postgres")).toBe(true);
-    expect(isDefaultUser("root")).toBe(true);
-    expect(isDefaultUser("reader")).toBe(false);
-  });
-
   it("a URL without a user stays without one", () => {
     const parsed = { values: { driver: "mysql" as const, host: "db" }, password: null };
     expect(urlToForm(parsed, 60).user).toBe("");
@@ -693,6 +690,18 @@ describe("defaults instead of placeholders", () => {
     expect(
       defaultConnectionName({ ...base, driver: "sqlite", sqlitePath: "C:\\db\\w.db" }, "SQLite"),
     ).toBe("w.db");
+    expect(
+      defaultConnectionName(
+        {
+          ...base,
+          driver: "sqlite",
+          sshEnabled: true,
+          sqliteRemotePath: "/srv/db/remote.sqlite",
+          sqlitePath: "",
+        },
+        "SQLite",
+      ),
+    ).toBe("remote.sqlite");
   });
 });
 
@@ -723,6 +732,27 @@ describe("Import from URL over typed input", () => {
       port: "3307",
       user: "app",
       database: "shop",
+    });
+  });
+
+  it("imports a plain SQLite URL into the remote path when the typed form uses SSH", () => {
+    const current = {
+      ...newProfileForm(60),
+      sshEnabled: true,
+      sshHost: "bastion",
+      sqlitePath: "C:\\data\\local.sqlite",
+    };
+    const merged = mergeUrlIntoForm(
+      current,
+      parseConnectionUrl("sqlite:///srv/data/remote.sqlite"),
+      60,
+    );
+
+    expect(merged).toMatchObject({
+      sshEnabled: true,
+      sshHost: "bastion",
+      sqlitePath: "C:\\data\\local.sqlite",
+      sqliteRemotePath: "/srv/data/remote.sqlite",
     });
   });
 

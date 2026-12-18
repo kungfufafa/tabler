@@ -13,6 +13,72 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("previews PostgreSQL table privileges from the schema grid", async () => {
+  const account = { ...newUserState("postgres"), name: "reader" };
+  useConnectionsStore.getState().add({
+    connectionId: "c1",
+    profileId: "p1",
+    driver: "postgres",
+    name: "Scratch PostgreSQL",
+    color: null,
+    serverVersion: "17",
+    currentDatabase: "sandbox",
+    currentUser: "qa",
+    tunnel: null,
+    readOnly: false,
+  });
+  vi.spyOn(ipc.admin, "users").mockResolvedValue([
+    { name: account.name, host: account.host, canLogin: true, superuser: false },
+  ]);
+  vi.spyOn(ipc.admin, "user").mockResolvedValue({ state: account, schemas: ["public"] });
+  vi.spyOn(ipc.schema, "databases").mockResolvedValue([
+    { name: "sandbox", owner: null, encoding: "UTF8", isCurrent: true },
+  ]);
+  const preview = vi
+    .spyOn(ipc.admin, "previewUser")
+    .mockResolvedValue([
+      'GRANT TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA "public" TO "reader"',
+    ]);
+  const apply = vi.spyOn(ipc.admin, "applyUser");
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <UserManagementDialog
+        connectionId="c1"
+        driver="postgres"
+        connectionName="Scratch PostgreSQL"
+        currentDatabase="sandbox"
+        currentUser="qa"
+        onClose={vi.fn()}
+      />
+    </QueryClientProvider>,
+  );
+  const dialog = await screen.findByRole("dialog", { name: "User Management" });
+  const editor = within(dialog);
+  fireEvent.click(await editor.findByRole("option", { name: /^reader/ }));
+  await editor.findByLabelText("Role name");
+  fireEvent.keyDown(editor.getByRole("tab", { name: "Database Privileges" }), { key: "Enter" });
+  for (const privilege of ["TRUNCATE", "REFERENCES", "TRIGGER"]) {
+    fireEvent.click(
+      await editor.findByRole("checkbox", { name: `${privilege} on all tables in public` }),
+    );
+  }
+  fireEvent.click(editor.getByRole("button", { name: "Preview SQL" }));
+  await waitFor(() =>
+    expect(dialog.querySelector("pre")).toHaveTextContent("GRANT TRUNCATE, REFERENCES, TRIGGER"),
+  );
+  expect(preview).toHaveBeenCalledWith(
+    "c1",
+    expect.objectContaining({
+      edited: expect.objectContaining({
+        tablePrivileges: [{ object: "public", privileges: ["TRUNCATE", "REFERENCES", "TRIGGER"] }],
+      }),
+    }),
+    { database: "sandbox" },
+  );
+  expect(apply).not.toHaveBeenCalled();
+});
+
 it("hides the previous MySQL SQL preview while the edited draft is loading or fails", async () => {
   const account = { ...newUserState("mysql"), name: "reader", host: "localhost" };
   useConnectionsStore.getState().add({

@@ -257,7 +257,10 @@ async fn postgres_admin() {
         }),
         database_privileges: vec![privs(&current_db, &["CONNECT", "TEMPORARY"])],
         schema_privileges: vec![privs(&schema, &["USAGE"])],
-        table_privileges: vec![privs(&schema, &["SELECT", "INSERT"])],
+        table_privileges: vec![privs(
+            &schema,
+            &["SELECT", "INSERT", "TRUNCATE", "REFERENCES", "TRIGGER"],
+        )],
         ..UserState::default()
     };
     let create = UserChange {
@@ -305,10 +308,13 @@ async fn postgres_admin() {
     assert_eq!(got.schema_privileges, [privs(&schema, &["USAGE"])]);
     assert_eq!(
         got.table_privileges,
-        [privs(&schema, &["SELECT", "INSERT"])]
+        [privs(
+            &schema,
+            &["SELECT", "INSERT", "TRUNCATE", "REFERENCES", "TRIGGER"]
+        )]
     );
 
-    // Rename, change attributes, revoke INSERT, add CREATE on the schema.
+    // Rename, change attributes, revoke table privileges, add CREATE on the schema.
     state = got.clone();
     state.name = role2.clone();
     state.attributes = Some(RoleAttributes {
@@ -547,7 +553,7 @@ async fn mysql_admin() {
         session.clone(),
         format!("SELECT SLEEP(30) /* {marker} */"),
         marker,
-        false,
+        s.is_mariadb(),
     )
     .await;
 

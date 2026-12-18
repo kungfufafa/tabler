@@ -21,6 +21,8 @@ export interface QuickLookWindowContext {
   columns: GridColumn[];
   column: GridColumn;
   value: Value;
+  /** The source driver distinguishes absent fields from SQL NULL. */
+  lacksFields?: boolean;
   rowCells: Value[];
   original: Value[] | null;
   editable: boolean;

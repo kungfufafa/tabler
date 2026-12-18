@@ -5,8 +5,10 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toolbar } from "@/app/Toolbar";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { CommitTestHost } from "@/features/commit/testHost";
 import { openSqlFile } from "@/features/deeplink/openSqlFiles";
 import * as nativePrompt from "@/features/dialogs/nativePrompt";
+import { InspectorPanel } from "@/features/inspector/InspectorPanel";
 import { actions } from "@/features/palette/actions";
 import { CommandPalette } from "@/features/palette/CommandPalette";
 import { useDefaultActions } from "@/features/palette/defaultActions";
@@ -24,6 +26,7 @@ import { isMac } from "@/lib/keys/combo";
 import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { installActiveSync } from "@/stores/activeSync";
 import { useConnectionsStore } from "@/stores/connections";
+import { useInspectorStore } from "@/stores/inspector";
 import { EMPTY_PINS } from "@/stores/pins";
 import { getQueryTab, updateQueryTab } from "@/stores/queryTabs";
 import { newFilterRow, useTableTabsStore } from "@/stores/tableTabs";
@@ -198,6 +201,136 @@ it.each([false, true])(
     }
   },
 );
+
+it("restores the selected cell and inspected row after switching Data → Structure → Data", async () => {
+  const connection = await ipc.connections.connect("p-sample-sqlite");
+  useConnectionsStore.setState({ byId: {}, order: [], activeId: null });
+  // The sample SQLite profile is read-only by default; enable row staging in this local renderer
+  // fixture so the test can exercise the same edit → Discard sequence as the native repro.
+  useConnectionsStore.getState().add({ ...connection, readOnly: false });
+  useTabsStore.setState({ tabs: [], activeId: null, closeRequest: null, splits: {} });
+  useTableTabsStore.setState({ slices: {} });
+  useInspectorStore.getState().set(null);
+  useUiStore.getState().setView("workspace");
+  const tabId = useTabsStore
+    .getState()
+    .openTable(connection.connectionId, { schema: "main", name: "users" });
+
+  const pointerCapture = (
+    ["hasPointerCapture", "setPointerCapture", "releasePointerCapture"] as const
+  ).map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)] as const);
+  const rangeRects = (["getClientRects", "getBoundingClientRect"] as const).map(
+    (name) => [name, Object.getOwnPropertyDescriptor(Range.prototype, name)] as const,
+  );
+  Element.prototype.hasPointerCapture ??= () => false;
+  Element.prototype.setPointerCapture ??= () => {};
+  Element.prototype.releasePointerCapture ??= () => {};
+  Range.prototype.getClientRects ??= (() => ({
+    length: 0,
+    item: () => null,
+    [Symbol.iterator]: [][Symbol.iterator],
+  })) as unknown as Range["getClientRects"];
+  Range.prototype.getBoundingClientRect ??= () => new DOMRect();
+  const size = (["clientWidth", "offsetWidth", "clientHeight", "offsetHeight"] as const).map(
+    (property) => vi.spyOn(HTMLElement.prototype, property, "get").mockReturnValue(800),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const user = userEvent.setup();
+  const { unmount } = render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <WorkspaceWithCloseShortcut toolbar>
+          <InspectorPanel />
+        </WorkspaceWithCloseShortcut>
+        <CommitTestHost />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+
+  try {
+    // Match the native repro's nonzero row and staged-edit discard before inspecting its field.
+    const emailCell = (await screen.findByText("putri15@example.com")).closest("[data-cell]")!;
+    const row = emailCell.closest("[data-row]")!;
+    const nameCell = row.querySelector<HTMLElement>('[data-cell][data-c="2"]')!;
+    fireEvent.pointerDown(nameCell, { button: 0 });
+    fireEvent.pointerUp(nameCell, { button: 0 });
+    const grid = nameCell.closest<HTMLElement>('[data-scope="grid"]')!;
+    fireEvent.keyDown(grid, { key: "Enter" });
+    const editor = await screen.findByRole("textbox", { name: "Edit name" });
+    fireEvent.change(editor, { target: { value: "QA discard probe" } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const discard = screen.getByRole("button", { name: "Discard changes" });
+    await waitFor(() => expect(actions.has("grid.discard")).toBe(true));
+    await waitFor(() => expect(discard).toBeEnabled());
+    await user.click(discard);
+    await waitFor(() => expect(discard).toBeDisabled());
+
+    const restoredRow = (await screen.findByText("putri15@example.com")).closest("[data-row]")!;
+    const nicknameCell = restoredRow.querySelector<HTMLElement>('[data-cell][data-c="3"]')!;
+    await user.click(nicknameCell);
+    await waitFor(() => {
+      expect(useTableTabsStore.getState().slices[tabId]?.viewport.selection?.focus).toMatchObject({
+        r: expect.any(Number),
+        c: expect.any(Number),
+      });
+      expect(useInspectorStore.getState().cell?.row?.cells).toBeDefined();
+    });
+    const inspectorField = screen.getByRole("textbox", { name: "nickname" });
+    await user.click(inspectorField);
+    await waitFor(() => expect(inspectorField).toHaveFocus());
+    const selected = {
+      ...useTableTabsStore.getState().slices[tabId]!.viewport.selection!.focus!,
+    };
+    const inspected = useInspectorStore.getState().cell!;
+    expect(selected.r).toBe(15);
+    expect(inspected.row?.cells[0]).toEqual({ t: "int", v: 16 });
+    const inspectedBefore = {
+      rowIndex: inspected.rowIndex,
+      columnName: inspected.column.name,
+      value: inspected.value,
+    };
+    const gridScroller = document.querySelector<HTMLElement>('[data-scope="grid"]')!;
+    gridScroller.scrollTop = 120;
+    gridScroller.scrollLeft = 80;
+    fireEvent.scroll(gridScroller);
+
+    await user.click(screen.getByRole("radio", { name: "Structure" }));
+    expect(useTabsStore.getState().tabs.find((tab) => tab.id === tabId)?.kind).toBe("structure");
+    await user.click(screen.getByRole("radio", { name: "Data" }));
+
+    await waitFor(() => {
+      expect(useTableTabsStore.getState().slices[tabId]?.viewport.selection?.focus).toEqual(
+        selected,
+      );
+      const restoredInspector = useInspectorStore.getState().cell;
+      expect(restoredInspector?.rowIndex).toBe(inspectedBefore.rowIndex);
+      expect(restoredInspector?.column.name).toBe(inspectedBefore.columnName);
+      expect(restoredInspector?.value).toEqual(inspectedBefore.value);
+      const grid = document.querySelector<HTMLElement>('[data-scope="grid"]');
+      expect(grid?.scrollTop).toBe(120);
+      expect(grid?.scrollLeft).toBe(80);
+      expect(grid?.querySelector(`[data-row="${selected.r}"]`)).toHaveAttribute("data-selected");
+      expect(grid?.querySelector("[data-focus-ring]")).toBeInTheDocument();
+    });
+  } finally {
+    try {
+      unmount();
+      client.clear();
+      size.forEach((mock) => mock.mockRestore());
+      useInspectorStore.getState().set(null);
+      await ipc.connections.disconnect(connection.connectionId);
+    } finally {
+      for (const [name, descriptor] of pointerCapture) {
+        if (descriptor) Object.defineProperty(Element.prototype, name, descriptor);
+        else Reflect.deleteProperty(Element.prototype, name);
+      }
+      for (const [name, descriptor] of rangeRects) {
+        if (descriptor) Object.defineProperty(Range.prototype, name, descriptor);
+        else Reflect.deleteProperty(Range.prototype, name);
+      }
+    }
+  }
+});
 
 it.each([
   { promptKind: "inline", trigger: "keyboard", field: "email" },

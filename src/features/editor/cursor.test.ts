@@ -51,4 +51,15 @@ describe("cursorLabel", () => {
       "Line 1, Column 25, Location 25 (7 characters selected)",
     );
   });
+
+  it("localizes cursor coordinates and selection counts", () => {
+    const doc = "a\nbcd";
+    expect(cursorLabel(null, "id")).toBe("Baris 1, Kolom 1, Posisi 1");
+    expect(cursorLabel(state(doc, EditorSelection.single(2, 5)), "id")).toBe(
+      "Baris 2, Kolom 4, Posisi 6 (3 karakter dipilih)",
+    );
+    expect(cursorLabel(state("x".repeat(1500), EditorSelection.single(0, 1500)), "de")).toContain(
+      "(1.500 Zeichen ausgewählt)",
+    );
+  });
 });

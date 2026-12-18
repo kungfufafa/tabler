@@ -20,7 +20,7 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { cssColor } from "@/features/connections/colors";
+import { badgeContrastStyle } from "@/features/connections/badgeContrast";
 import { tagColorOf, tagLabel, tagShortLabel, useCustomTags } from "@/features/connections/tags";
 import { useDisconnect, useProfiles } from "@/features/connections/useConnections";
 import { keepCellEditorFocused } from "@/features/datagrid/useDraftWork";
@@ -87,6 +87,7 @@ function RailItem({
   // database (local and production) otherwise differ only by colour.
   const tag = profiles.data?.find((p) => p.id === info.profileId)?.options.tag ?? null;
   const tagShort = tagShortLabel(tag);
+  const tagColor = tag ? tagColorOf(tag, customTags) : null;
   const label = [
     connectionLabel,
     tagShort && tag ? tagLabel(tag) : null,
@@ -111,7 +112,7 @@ function RailItem({
               {...listeners}
               disabled={transitioning}
               onMouseDown={keepCellEditorFocused}
-              onClick={() => showWorkspace(connectionId)}
+              onClick={() => showWorkspace(connectionId, { focusTab: true })}
               className={cn(
                 "group/rail focus-visible:ring-ring/50 flex w-12 flex-col items-center gap-0.5 rounded-md py-1 outline-none focus-visible:ring-2 disabled:opacity-50",
                 active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
@@ -138,8 +139,8 @@ function RailItem({
                 {tagShort && tag && (
                   <span
                     data-slot="rail-tag"
-                    style={{ backgroundColor: cssColor(tagColorOf(tag, customTags)) }}
-                    className="ring-sidebar absolute -bottom-1.5 left-1/2 -translate-x-1/2 rounded-sm px-0.5 text-[7px] leading-[9px] font-semibold text-white ring-1"
+                    style={badgeContrastStyle(tagColor)}
+                    className="ring-sidebar absolute -bottom-1.5 left-1/2 -translate-x-1/2 rounded-sm bg-[var(--db-badge-bg)] px-0.5 text-[7px] leading-[9px] font-semibold text-[var(--db-badge-fg)] ring-1 dark:bg-[var(--db-badge-dark-bg)] dark:text-[var(--db-badge-dark-fg)] forced-colors:bg-[Canvas] forced-colors:text-[CanvasText]"
                   >
                     {tagShort}
                   </span>
@@ -314,7 +315,7 @@ export function WorkspaceRail() {
             }}
             className={cn(
               "border-border text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring/50 flex size-8 items-center justify-center rounded-lg border border-dashed transition-colors outline-none focus-visible:ring-2",
-              launcher && "border-brand text-brand bg-brand-soft border-solid",
+              launcher && "border-brand text-brand-foreground bg-brand-soft border-solid",
             )}
           >
             <Plus className="size-4" />

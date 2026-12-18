@@ -55,6 +55,11 @@ it("loads the saved language and follows another window without resetting the pr
   expect(screen.getByRole("button", { name: "Créer" })).toBeInTheDocument();
 });
 
+it("focuses Search when the provider picker opens", () => {
+  render(<ConnectionPickerWindow />);
+  expect(screen.getByRole("textbox", { name: "Search databases" })).toHaveFocus();
+});
+
 it("opens the matching connection form with Enter from search", () => {
   const select = vi.spyOn(ipc.windows, "selectConnectionKind").mockResolvedValue(undefined);
   const close = vi.spyOn(ipc.windows, "closeConnectionPicker").mockResolvedValue(undefined);

@@ -220,6 +220,60 @@ afterEach(() => {
 });
 
 describe("TableTab commit (the workspace commit, with this tab's rows)", () => {
+  it("carries a missing MongoDB field through Quick Look, undo, preview and commit", async () => {
+    await enableMockDrivers(["mongodb"]);
+    await loadAppInfo();
+    expect((await awaitDriverUi("mongodb"))?.Inspector).toBeDefined();
+    const open = vi.spyOn(quickLookWindow, "openQuickLookWindow").mockResolvedValue("opened");
+    try {
+      const { info, pending, slice } = await setup({
+        profile: "p-mock-mongodb",
+        table: { schema: "shop", name: "orders" },
+        stage: false,
+      });
+      const props = gridProps();
+      const col = colIndex("status");
+      expect(col).toBeGreaterThanOrEqual(0);
+      const r = Array.from({ length: props.rowCount }, (_, index) => index).find(
+        (index) => JSON.stringify(props.getRow(index)?.cells[col]) === JSON.stringify(MISSING),
+      );
+      expect(r).toBeDefined();
+      const row = props.getRow(r!)!;
+      await props.onOpenQuickLookWindow!(
+        row,
+        props.columns[col]!,
+        row.cells[col]!,
+        r!,
+        col,
+        quickLookIsCurrent,
+      );
+      expect(open).toHaveBeenCalledWith(
+        expect.objectContaining({ lacksFields: true, value: MISSING }),
+        quickLookIsCurrent,
+      );
+      const value: Value = { t: "text", v: "ready for QA" };
+      act(() => {
+        props.onEditCommit!(r!, col, value);
+      });
+      expect(pending()).toBe(1);
+      expect(collectWorkspace(info.connectionId).sources[0]?.group).toMatchObject({
+        request: { changes: [{ op: "update", changes: { status: value } }] },
+      });
+      act(() => gridProps().onAction!({ type: "undo" }));
+      expect(pending()).toBe(0);
+      await act(() => actions.run("grid.redo"));
+      expect(slice().staging.undo).toHaveLength(1);
+      await act(() => actions.run("grid.commit"));
+      expect(await screen.findByText("Preview Changes")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /^Commit/ }));
+      await waitFor(() => expect(pending()).toBe(0));
+      await waitFor(() => expect(gridProps().getRow(r!)?.cells[col]).toEqual(value));
+    } finally {
+      useAppInfoStore.setState({ info: null });
+      resetMockBuild();
+    }
+  });
+
   it("stages an unsampled MongoDB document field, retains it through undo, and commits it by name", async () => {
     await enableMockDrivers(["mongodb"]);
     await loadAppInfo();
@@ -534,7 +588,7 @@ describe("TableTab commit (the workspace commit, with this tab's rows)", () => {
         fireEvent.click(next);
       } else {
         await act(() => actions.run("grid.jump-column"));
-        const search = screen.getByRole("searchbox", { name: "Jump to a column, row, or value" });
+        const search = screen.getByRole("combobox", { name: "Jump to a column, row, or value" });
         fireEvent.change(search, { target: { value: "15" } });
         fireEvent.click(screen.getByRole("option", { name: "Go to row 15" }));
       }
@@ -1660,7 +1714,7 @@ describe("TableTab bottom bar", () => {
     });
     const jump = async (row: string, name: string) => {
       await act(() => actions.run("grid.jump-column"));
-      const search = screen.getByRole("searchbox", { name: "Jump to a column, row, or value" });
+      const search = screen.getByRole("combobox", { name: "Jump to a column, row, or value" });
       fireEvent.change(search, { target: { value: row } });
       fireEvent.click(screen.getByRole("option", { name }));
     };
@@ -1710,7 +1764,7 @@ describe("TableTab bottom bar", () => {
       expect(gridProps().getRow(0)?.key).toBe(first.key);
 
       await act(() => actions.run("grid.jump-column"));
-      const search = screen.getByRole("searchbox", { name: "Jump to a column, row, or value" });
+      const search = screen.getByRole("combobox", { name: "Jump to a column, row, or value" });
       fireEvent.change(search, { target: { value: email.v } });
       expect.soft(screen.queryByRole("option", { name: /Row 11/ })).toBeNull();
       fireEvent.change(search, { target: { value: "15" } });
@@ -1752,7 +1806,7 @@ describe("TableTab bottom bar", () => {
     );
 
     await act(() => actions.run("grid.jump-column"));
-    const search = screen.getByRole("searchbox", { name: "Jump to a column, row, or value" });
+    const search = screen.getByRole("combobox", { name: "Jump to a column, row, or value" });
     fireEvent.change(search, { target: { value: "15" } });
     fireEvent.click(screen.getByRole("option", { name: "Go to row 15" }));
 

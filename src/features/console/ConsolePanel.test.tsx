@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useUiStore } from "@/stores/ui";
+import { DEFAULT_PREFS, resetPrefsForTests, setPref } from "@/stores/prefs";
 import { ConsolePanel } from "./ConsolePanel";
 import { useConsoleStore, type ConsoleEntry } from "./store";
 
@@ -32,9 +33,25 @@ afterEach(() => {
   vi.restoreAllMocks();
   useConsoleStore.setState({ entries: [], filter: "all" });
   useUiStore.setState({ consoleOpen: false });
+  resetPrefsForTests();
 });
 
 describe("ConsolePanel", () => {
+  it("updates controls, counts and accessible names without losing the current log or filter", () => {
+    resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "en-US" });
+    render(<ConsolePanel />);
+    seed([entry({ id: 1, sql: "SELECT 1", rows: 2 })]);
+    act(() => useConsoleStore.getState().setFilter("data"));
+    act(() => setPref("uiLanguage", "id"));
+    expect(screen.getByRole("combobox", { name: "Filter konsol" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Salin SQL" })).toBeInTheDocument();
+    expect(screen.getByText("2 baris")).toBeInTheDocument();
+    expect(screen.getByText("1 entri")).toBeInTheDocument();
+    expect(sqlBlock("SELECT 1")).toBeInTheDocument();
+    expect(useConsoleStore.getState().filter).toBe("data");
+    act(() => setPref("uiLanguage", "en-US"));
+    expect(screen.getByRole("button", { name: "Copy SQL" })).toBeInTheDocument();
+  });
   it("shows an empty state until something is logged", () => {
     render(<ConsolePanel />);
     expect(screen.getByText("Nothing logged yet")).toBeInTheDocument();

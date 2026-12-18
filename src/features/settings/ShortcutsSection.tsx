@@ -128,7 +128,7 @@ function SlotKey({
       )}
     >
       {recording ? (
-        <span className="bg-brand-soft text-brand inline-flex h-4.5 items-center rounded px-1.5 text-[10px] font-medium">
+        <span className="bg-brand-soft text-brand-foreground inline-flex h-4.5 items-center rounded px-1.5 text-[10px] font-medium">
           Type a shortcut…
         </span>
       ) : keys ? (

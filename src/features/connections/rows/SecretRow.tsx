@@ -72,7 +72,7 @@ export function SecretRow({
                 : `Stored in the ${SECRET_STORE}`
         }
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
             id={`${uid}-password`}
             {...register("password")}
@@ -84,7 +84,7 @@ export function SecretRow({
                   ? "••••••••"
                   : ""
             }
-            className="font-mono text-sm"
+            className="min-w-32 flex-1 font-mono text-sm"
             autoComplete="new-password"
             disabled={clearPassword || !keychain}
           />
@@ -102,7 +102,7 @@ export function SecretRow({
                   if (mode !== "keychain") setValue("password", "");
                 }}
               >
-                <SelectTrigger aria-label={`${label} storage`} className="w-40 shrink-0">
+                <SelectTrigger aria-label={`${label} storage`} className="w-auto max-w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

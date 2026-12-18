@@ -58,6 +58,7 @@ import { MISSING } from "@/features/documents/formats";
 import {
   driverLabel,
   notAvailableFor,
+  rowsCanLackFields,
   sessionKind,
   usesNamedDocumentKeys,
   usesSqliteCellReads,
@@ -2022,6 +2023,7 @@ export function TableTab({ tab }: { tab: Extract<Tab, { kind: "table" }> }) {
                   columns: sourceColumns,
                   column: sourceColumn,
                   value,
+                  lacksFields: rowsCanLackFields(connection?.info),
                   rowCells: row.cells,
                   original: page?.rows[rowIndex] ?? null,
                   editable:

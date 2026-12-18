@@ -11,7 +11,6 @@ import { MongoInspector } from "./MongoInspector";
 
 afterEach(() => {
   vi.restoreAllMocks();
-  document.body.innerHTML = "";
 });
 
 describe("the lane module", () => {

@@ -61,6 +61,7 @@ import { openSqlInNewQueryTab } from "@/features/editor/openSql";
 import { openAddToQueries } from "@/features/queries/dialogStore";
 import { invalidateConnectionSchema, reportHeldTables } from "@/features/structure/invalidate";
 import { ipc, toIpcError, type HistoryEntry } from "@/lib/ipc";
+import { useUiLocale, useUiText } from "@/lib/i18n/messages";
 import { formatCombo } from "@/lib/keys/combo";
 import { REVEAL_LABEL } from "@/lib/platform";
 import { cn } from "@/lib/utils";
@@ -98,10 +99,13 @@ function useDebounced<T>(value: T, ms: number): T {
   return debounced;
 }
 
-function copySql(sql: string, count = 1) {
+function copySql(sql: string, count: number, t: ReturnType<typeof useUiText>) {
   void navigator.clipboard?.writeText(sql).then(
-    () => toast.success(count > 1 ? `Copied ${count} statements` : "Copied SQL"),
-    () => toast.error("Could not copy"),
+    () =>
+      toast.success(
+        count > 1 ? t("Copied {count} statements", { count: String(count) }) : t("Copied SQL"),
+      ),
+    () => toast.error(t("Could not copy")),
   );
 }
 
@@ -170,6 +174,8 @@ function historyRows(list: HTMLDivElement | null) {
  * Than…, Clear All History… and Show in Finder.
  */
 export function HistoryPane({ connection }: { connection: OpenConnection }) {
+  const t = useUiText();
+  const locale = useUiLocale();
   const qc = useQueryClient();
   const allConnections = useSidebarPrefs((s) => s.options.historyAllConnections);
   const retention = usePrefs((p) => p.historyRetention);
@@ -209,7 +215,7 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [history.data, historyError, searchingRegex, needle, options, profileId],
   );
-  const groups = useMemo(() => groupByDay(entries), [entries]);
+  const groups = useMemo(() => groupByDay(entries, new Date(), locale), [entries, locale]);
   const [selected, setSelected] = useState<ReadonlySet<number>>(() => new Set());
   const anchor = useRef<number | null>(null);
   const [clearRequest, setClearRequest] = useState<
@@ -278,9 +284,12 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
       void qc.invalidateQueries({ queryKey: HISTORY_KEY });
     },
     onError: (e, { ids }) =>
-      toast.error(ids.length > 1 ? "Could not delete the entries" : "Could not delete the entry", {
-        description: toIpcError(e).message,
-      }),
+      toast.error(
+        t(ids.length > 1 ? "Could not delete the entries" : "Could not delete the entry"),
+        {
+          description: toIpcError(e).message,
+        },
+      ),
   });
 
   /**
@@ -298,7 +307,8 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
     remove.mutate(
       { ids, after },
       {
-        onSuccess: () => toast.success(`Deleted ${ids.length.toLocaleString()} entries`),
+        onSuccess: () =>
+          toast.success(t("Deleted {count} entries", { count: ids.length.toLocaleString() })),
       },
     );
   };
@@ -310,10 +320,10 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
     void ipc.history.clear(activeClear.scope.profileId).then(
       () => {
         void qc.invalidateQueries({ queryKey: HISTORY_KEY });
-        toast.success("History cleared");
+        toast.success(t("History cleared"));
       },
       (e: unknown) =>
-        toast.error("Could not clear the history", { description: toIpcError(e).message }),
+        toast.error(t("Could not clear the history"), { description: toIpcError(e).message }),
     );
   };
   const clearOlder = (day = olderThan) => {
@@ -327,12 +337,14 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
         void qc.invalidateQueries({ queryKey: HISTORY_KEY });
         toast.success(
           n === 0
-            ? "Nothing that old"
-            : `Deleted ${n.toLocaleString()} ${n === 1 ? "entry" : "entries"}`,
+            ? t("Nothing that old")
+            : t(n === 1 ? "Deleted {count} entry" : "Deleted {count} entries", {
+                count: n.toLocaleString(),
+              }),
         );
       },
       (e: unknown) =>
-        toast.error("Could not clear the history", { description: toIpcError(e).message }),
+        toast.error(t("Could not clear the history"), { description: toIpcError(e).message }),
     );
   };
 
@@ -354,7 +366,7 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
 
   const copyEntries = (e: HistoryEntry) => {
     const list = targets(e);
-    copySql(list.length > 1 ? entriesSql(list) : e.sql, list.length);
+    copySql(list.length > 1 ? entriesSql(list) : e.sql, list.length, t);
   };
 
   const selectRange = (to: HistoryEntry) => {
@@ -447,19 +459,19 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
   /** Clear History Older Than…, Clear All History…, Show in Finder / File Explorer (both menus). */
   const clearActions = [
     {
-      label: "Clear History Older Than…",
+      label: t("Clear History Older Than…"),
       icon: <CalendarX />,
       run: () => setClearRequest({ kind: "older", scope: clearScope, day: monthAgo() }),
       variant: "default" as const,
     },
     {
-      label: "Clear All History…",
+      label: t("Clear All History…"),
       icon: <Trash2 />,
       run: () => setClearRequest({ kind: "all", scope: clearScope }),
       variant: "destructive" as const,
     },
     {
-      label: REVEAL_LABEL,
+      label: t(REVEAL_LABEL),
       icon: <FolderSearch />,
       run: revealHistoryStore,
       variant: "default" as const,
@@ -468,43 +480,45 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
 
   let body;
   if (invalidRegex) {
-    body = <EmptyState title="Invalid regular expression" description={historyError?.message} />;
+    body = (
+      <EmptyState title={t("Invalid regular expression")} description={historyError?.message} />
+    );
   } else if (historyError) {
     body = (
-      <EmptyState title="Could not load the history" description={historyError.message}>
+      <EmptyState title={t("Could not load the history")} description={historyError.message}>
         <Button size="sm" variant="outline" onClick={() => void history.refetch()}>
-          Retry
+          {t("Retry")}
         </Button>
       </EmptyState>
     );
   } else if (searchingRegex) {
-    body = <QuietStatus delay={400}>Searching history</QuietStatus>;
+    body = <QuietStatus delay={400}>{t("Searching history")}</QuietStatus>;
   } else if ((history.isPending || history.isPlaceholderData) && entries.length === 0) {
     // A read with no usable rows only shows "Loading…" when it is slow.
-    body = <QuietStatus delay={400}>Loading history</QuietStatus>;
+    body = <QuietStatus delay={400}>{t("Loading history")}</QuietStatus>;
   } else if (entries.length === 0 && settled) {
     body = (
       <EmptyState
         icon={History}
-        title={term ? "No matches" : "No history yet"}
+        title={t(term ? "No matches" : "No history yet")}
         description={
           term
-            ? `Nothing you ran contains “${term}”.`
+            ? t("Nothing you ran contains “{term}”.", { term })
             : allConnections
-              ? "Statements you run appear here."
-              : `Statements you run on ${connection.info.name} appear here.`
+              ? t("Statements you run appear here.")
+              : t("Statements you run on {name} appear here.", { name: connection.info.name })
         }
       />
     );
   } else {
     body = groups.map((g) => (
-      <div key={g.key} role="group" aria-label={g.label}>
+      <div key={g.key} role="group" aria-label={t(g.label)}>
         <SectionLabel
           as="div"
           aria-hidden
           className="bg-sidebar sticky top-0 z-10 flex h-6 items-center px-2.5"
         >
-          {g.label}
+          {t(g.label)}
         </SectionLabel>
         {g.entries.map((e) => {
           const isSelected = selected.has(e.id);
@@ -542,7 +556,7 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
                 >
                   <span
                     role="img"
-                    aria-label={e.success ? "Succeeded" : "Failed"}
+                    aria-label={t(e.success ? "Succeeded" : "Failed")}
                     className={cn(
                       "size-1.5 shrink-0 rounded-full",
                       e.success ? "bg-success" : "bg-error",
@@ -559,18 +573,19 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
               </ContextMenuTrigger>
               <ContextMenuContent className="w-56">
                 <ContextMenuItem onSelect={() => copyEntries(e)}>
-                  <Copy /> {many > 1 ? `Copy ${many} Statements` : "Copy SQL"}
+                  <Copy />{" "}
+                  {many > 1 ? t("Copy {count} Statements", { count: String(many) }) : t("Copy SQL")}
                   <ContextMenuShortcut>{formatCombo("Mod+C")}</ContextMenuShortcut>
                 </ContextMenuItem>
                 <ContextMenuItem onSelect={() => open(e, true)}>
-                  <Play /> Run in New Tab
+                  <Play /> {t("Run in New Tab")}
                   <ContextMenuShortcut>{formatCombo("Mod+Enter")}</ContextMenuShortcut>
                 </ContextMenuItem>
                 <ContextMenuItem onSelect={() => open(e)}>
-                  <SquareStack /> Open in New Tab
+                  <SquareStack /> {t("Open in New Tab")}
                 </ContextMenuItem>
                 <ContextMenuItem onSelect={() => insertEntry(qc, connection, e.sql)}>
-                  <TextCursorInput /> Insert to SQL Editor
+                  <TextCursorInput /> {t("Insert to SQL Editor")}
                 </ContextMenuItem>
                 <ContextMenuItem
                   onSelect={() =>
@@ -583,14 +598,17 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
                     })
                   }
                 >
-                  <BookmarkPlus /> Add to Queries…
+                  <BookmarkPlus /> {t("Add to Queries…")}
                 </ContextMenuItem>
                 <ContextMenuSeparator />
                 <ContextMenuItem
                   variant="destructive"
                   onSelect={() => removeEntries(targets(e).map((x) => x.id))}
                 >
-                  <Trash2 /> {many > 1 ? `Delete ${many} Entries` : "Delete Entry"}
+                  <Trash2 />{" "}
+                  {many > 1
+                    ? t("Delete {count} Entries", { count: String(many) })
+                    : t("Delete Entry")}
                   <ContextMenuShortcut>{formatCombo("Mod+Backspace")}</ContextMenuShortcut>
                 </ContextMenuItem>
                 <ContextMenuSeparator />
@@ -616,30 +634,30 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
           value={search}
           onChange={setSearch}
           onArrowDown={() => focusRow(0)}
-          placeholder={options.regex ? "Search history (regex)" : "Search history"}
-          label="Search history"
+          placeholder={t(options.regex ? "Search history (regex)" : "Search history")}
+          label={t("Search history")}
           kbdHint={false}
         />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
               type="button"
-              aria-label="History options"
+              aria-label={t("History options")}
               title={
                 filtering
                   ? [
-                      options.matchCase && "Match Case",
-                      options.wholeWord && "Whole Word",
-                      options.regex && "Regex",
+                      options.matchCase && t("Match Case"),
+                      options.wholeWord && t("Whole Word"),
+                      options.regex && t("Regex"),
                     ]
                       .filter(Boolean)
                       .join(", ")
-                  : "Search options, retention, clear"
+                  : t("Search options, retention, clear")
               }
               className={cn(
                 "focus-visible:ring-sidebar-ring flex size-6 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset",
                 filtering
-                  ? "bg-brand-soft text-brand"
+                  ? "bg-brand-soft text-brand-foreground"
                   : "text-muted-foreground hover:bg-accent hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground",
               )}
             >
@@ -647,31 +665,31 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-60">
-            <DropdownMenuLabel>Search</DropdownMenuLabel>
+            <DropdownMenuLabel>{t("Search")}</DropdownMenuLabel>
             <DropdownMenuCheckboxItem
               checked={options.matchCase}
               onCheckedChange={(v) => setOptions({ matchCase: v === true })}
               onSelect={(ev) => ev.preventDefault()}
             >
-              Match Case
+              {t("Match Case")}
             </DropdownMenuCheckboxItem>
             <DropdownMenuCheckboxItem
               checked={options.wholeWord}
               onCheckedChange={(v) => setOptions({ wholeWord: v === true })}
               onSelect={(ev) => ev.preventDefault()}
             >
-              Whole Word
+              {t("Whole Word")}
             </DropdownMenuCheckboxItem>
             <DropdownMenuCheckboxItem
               checked={options.regex}
               onCheckedChange={(v) => setOptions({ regex: v === true })}
               onSelect={(ev) => ev.preventDefault()}
             >
-              Regex
+              {t("Regex")}
             </DropdownMenuCheckboxItem>
             <DropdownMenuSeparator />
             <DropdownMenuSub>
-              <DropdownMenuSubTrigger>Keep History For</DropdownMenuSubTrigger>
+              <DropdownMenuSubTrigger>{t("Keep History For")}</DropdownMenuSubTrigger>
               <DropdownMenuSubContent className="w-36">
                 <DropdownMenuRadioGroup
                   value={retention}
@@ -679,7 +697,7 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
                 >
                   {HISTORY_RETENTIONS.map((r) => (
                     <DropdownMenuRadioItem key={r} value={r}>
-                      {HISTORY_RETENTION_LABELS[r]}
+                      {t(HISTORY_RETENTION_LABELS[r])}
                     </DropdownMenuRadioItem>
                   ))}
                 </DropdownMenuRadioGroup>
@@ -695,17 +713,19 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
         <button
           type="button"
           aria-pressed={allConnections}
-          aria-label="All connections"
+          aria-label={t("All connections")}
           title={
             allConnections
-              ? "Showing every connection's history"
-              : `Showing ${connection.info.name} only. Click to show every connection`
+              ? t("Showing every connection's history")
+              : t("Showing {name} only. Click to show every connection", {
+                  name: connection.info.name,
+                })
           }
           onClick={() => setSidebarOption("historyAllConnections", !allConnections)}
           className={cn(
             "focus-visible:ring-sidebar-ring flex size-6 shrink-0 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset",
             allConnections
-              ? "bg-brand-soft text-brand"
+              ? "bg-brand-soft text-brand-foreground"
               : "text-muted-foreground hover:bg-accent hover:text-foreground",
           )}
         >
@@ -715,7 +735,7 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
       <div
         ref={listRef}
         className="group/history relative min-h-0 flex-1 overflow-auto pb-1"
-        aria-label="Query history"
+        aria-label={t("Query history")}
         aria-multiselectable
         role="region"
       >
@@ -726,13 +746,16 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
         spec={
           activeRemove
             ? {
-                title: `Delete ${activeRemove.ids.length.toLocaleString()} history entries?`,
-                message:
+                title: t("Delete {count} history entries?", {
+                  count: activeRemove.ids.length.toLocaleString(),
+                }),
+                message: t(
                   "The selected statements are removed from the history. This cannot be undone.",
+                ),
                 defaultButtonId: "cancel",
                 buttons: [
-                  { id: "cancel", label: "Cancel", variant: "outline" },
-                  { id: "delete", label: "Delete", variant: "destructive" },
+                  { id: "cancel", label: t("Cancel"), variant: "outline" },
+                  { id: "delete", label: t("Delete"), variant: "destructive" },
                 ],
               }
             : null
@@ -748,16 +771,18 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
           <AlertDialogContent className="data-[size=default]:sm:max-w-md">
             <AlertDialogHeader>
               <AlertDialogTitle className="text-sm">
-                {`Delete ${activeRemove?.ids.length.toLocaleString() ?? ""} history entries?`}
+                {t("Delete {count} history entries?", {
+                  count: activeRemove?.ids.length.toLocaleString() ?? "",
+                })}
               </AlertDialogTitle>
               <AlertDialogDescription className="text-xs">
-                The selected statements are removed from the history. This cannot be undone.
+                {t("The selected statements are removed from the history. This cannot be undone.")}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogCancel size="sm">{t("Cancel")}</AlertDialogCancel>
               <AlertDialogAction size="sm" variant="destructive" onClick={confirmRemove}>
-                Delete
+                {t("Delete")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
@@ -768,12 +793,15 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
         spec={
           confirmClear
             ? {
-                title: "Clear all history?",
-                message: `Every statement recorded for ${clearScope.label} is deleted. This cannot be undone.`,
+                title: t("Clear all history?"),
+                message: t(
+                  "Every statement recorded for {scope} is deleted. This cannot be undone.",
+                  { scope: allConnections ? t("every connection") : connection.info.name },
+                ),
                 defaultButtonId: "cancel",
                 buttons: [
-                  { id: "cancel", label: "Cancel", variant: "outline" },
-                  { id: "clear", label: "Clear History", variant: "destructive" },
+                  { id: "cancel", label: t("Cancel"), variant: "outline" },
+                  { id: "clear", label: t("Clear History"), variant: "destructive" },
                 ],
               }
             : null
@@ -783,15 +811,17 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
         <AlertDialog open={confirmClear} onOpenChange={(o) => !o && cancelClear()}>
           <AlertDialogContent className="data-[size=default]:sm:max-w-md">
             <AlertDialogHeader>
-              <AlertDialogTitle className="text-sm">Clear all history?</AlertDialogTitle>
+              <AlertDialogTitle className="text-sm">{t("Clear all history?")}</AlertDialogTitle>
               <AlertDialogDescription className="text-xs">
-                {`Every statement recorded for ${clearScope.label} is deleted. This cannot be undone.`}
+                {t("Every statement recorded for {scope} is deleted. This cannot be undone.", {
+                  scope: allConnections ? t("every connection") : connection.info.name,
+                })}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogCancel size="sm">{t("Cancel")}</AlertDialogCancel>
               <AlertDialogAction size="sm" variant="destructive" onClick={clearAll}>
-                Clear History
+                {t("Clear History")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
@@ -802,12 +832,15 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
         spec={
           olderThan !== null
             ? {
-                title: "Clear older history?",
-                message: `Statements of ${clearScope.label} run before this day are deleted. This cannot be undone.`,
+                title: t("Clear older history?"),
+                message: t(
+                  "Statements of {scope} run before this day are deleted. This cannot be undone.",
+                  { scope: allConnections ? t("every connection") : connection.info.name },
+                ),
                 fields: [
                   {
                     id: "day",
-                    label: "Clear history before",
+                    label: t("Clear history before"),
                     type: "date",
                     value: olderThan,
                     max: dayKey(new Date()),
@@ -816,8 +849,8 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
                 ],
                 defaultButtonId: "cancel",
                 buttons: [
-                  { id: "cancel", label: "Cancel", variant: "outline" },
-                  { id: "clear", label: "Clear", variant: "destructive" },
+                  { id: "cancel", label: t("Cancel"), variant: "outline" },
+                  { id: "clear", label: t("Clear"), variant: "destructive" },
                 ],
               }
             : null
@@ -831,14 +864,17 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
         <AlertDialog open={olderThan !== null} onOpenChange={(o) => !o && cancelClear()}>
           <AlertDialogContent className="data-[size=default]:sm:max-w-[34rem]">
             <AlertDialogHeader>
-              <AlertDialogTitle className="text-sm">Clear older history?</AlertDialogTitle>
+              <AlertDialogTitle className="text-sm">{t("Clear older history?")}</AlertDialogTitle>
               <AlertDialogDescription className="text-xs">
-                {`Statements of ${clearScope.label} run before this day are deleted. This cannot be undone.`}
+                {t(
+                  "Statements of {scope} run before this day are deleted. This cannot be undone.",
+                  { scope: allConnections ? t("every connection") : connection.info.name },
+                )}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <input
               type="date"
-              aria-label="Clear history before"
+              aria-label={t("Clear history before")}
               value={olderThan ?? ""}
               max={dayKey(new Date())}
               onChange={(ev) =>
@@ -847,14 +883,14 @@ export function HistoryPane({ connection }: { connection: OpenConnection }) {
               className="border-input bg-background focus-visible:border-ring focus-visible:ring-ring/50 h-7 rounded-md border px-2 text-xs tabular-nums transition-colors outline-none focus-visible:ring-2"
             />
             <AlertDialogFooter>
-              <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+              <AlertDialogCancel size="sm">{t("Cancel")}</AlertDialogCancel>
               <AlertDialogAction
                 size="sm"
                 variant="destructive"
                 disabled={!olderThan}
                 onClick={() => clearOlder()}
               >
-                Clear
+                {t("Clear")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

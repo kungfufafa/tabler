@@ -119,7 +119,7 @@ function Header({ prompt }: { prompt: SafetyPrompt }) {
           aria-hidden
           className={cn(
             "mt-0.5 size-4 shrink-0",
-            prompt.kind === "password" ? "text-brand" : "text-warning",
+            prompt.kind === "password" ? "text-brand-foreground" : "text-warning",
           )}
         />
         <span className="min-w-0 break-words">{prompt.title}</span>

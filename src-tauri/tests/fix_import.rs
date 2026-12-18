@@ -437,7 +437,8 @@ async fn mysql_steps(s: &dyn DbSession, table: &TableRef, q: &str, created: &str
     .await;
     let failure = report.failure.expect("time dropped");
     assert!(
-        failure.message.contains("Incorrect date value"),
+        failure.message.contains("Incorrect date value")
+            || (s.is_mariadb() && failure.message.contains("Data truncated")),
         "{failure:?}"
     );
     assert_eq!(failure.first_row, Some(2), "{failure:?}");

@@ -46,8 +46,7 @@ export function CustomColorSwatch({
       <PopoverTrigger asChild>
         <button
           type="button"
-          role="radio"
-          aria-checked={custom !== null}
+          aria-pressed={custom !== null}
           aria-label="Custom…"
           title={custom ? `Custom: ${custom}` : "Custom…"}
           disabled={disabled}

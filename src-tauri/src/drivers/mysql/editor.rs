@@ -20,7 +20,7 @@ use mysql_async::{
     BinaryProtocol, Column, Conn, Opts, Params, Pool, QueryResult, Row, TextProtocol,
 };
 
-use super::decode::{kind_from_column, result_column, text_of, value_from_mysql};
+use super::decode::{result_column, text_of, value_from_mysql};
 use super::params::bind;
 use crate::drivers::{
     RowChunker, RowSink, StatementOutcome, cancel_safe_on_stop, cap_cancel_notice, is_dml,
@@ -83,6 +83,60 @@ pub(crate) struct Killer<'a> {
     pub pool: &'a Pool,
     pub opts: &'a Opts,
     pub conn_id: u32,
+    pub mariadb_trace: Option<&'a crate::drivers::SqlTrace>,
+}
+
+/// MariaDB reports JSON aliases as LONGTEXT on the wire. Resolve only direct column origins
+/// against their own table's checks so ordinary text and expressions remain text.
+async fn describe_mariadb_json(
+    columns: &mut [crate::types::query::ResultColumn],
+    killer: &Killer<'_>,
+) {
+    let Some(trace) = killer.mariadb_trace else {
+        return;
+    };
+    let mut tables = Vec::new();
+    for col in columns.iter() {
+        if col.kind == ValueKind::Text
+            && let Some(origin) = &col.origin
+            && origin
+                .table
+                .schema
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            && !tables.contains(&origin.table)
+        {
+            tables.push(origin.table.clone());
+        }
+    }
+    if tables.is_empty() {
+        return;
+    }
+    let Ok(Ok(mut conn)) = tokio::time::timeout(KILL_TIMEOUT, killer.pool.get_conn()).await else {
+        return;
+    };
+    let mut traced = super::introspect::Traced::new(&mut conn, trace);
+    for table in tables {
+        let Some(schema) = table.schema.as_deref() else {
+            continue;
+        };
+        let Ok(checks) =
+            super::introspect::checks(&mut traced, schema, &table.name, &[], true).await
+        else {
+            continue;
+        };
+        for col in columns.iter_mut() {
+            if col.kind == ValueKind::Text
+                && let Some(origin) = &col.origin
+                && origin.table == table
+                && checks.iter().any(|check| {
+                    super::introspect::is_mariadb_json_check(&check.expression, &origin.column)
+                })
+            {
+                col.kind = ValueKind::Json;
+            }
+        }
+    }
 }
 
 impl Killer<'_> {
@@ -226,8 +280,9 @@ async fn consume(
     loop {
         match result.columns() {
             Some(columns) if !columns.is_empty() => {
-                let described: Vec<_> = columns.iter().map(result_column).collect();
-                let kinds: Vec<ValueKind> = columns.iter().map(kind_from_column).collect();
+                let mut described: Vec<_> = columns.iter().map(result_column).collect();
+                describe_mariadb_json(&mut described, killer).await;
+                let kinds: Vec<ValueKind> = described.iter().map(|c| c.kind).collect();
                 outcome.kind = StatementKind::Rows;
                 outcome.result_sets += 1;
                 if chunker.begin_set(described).is_break() {

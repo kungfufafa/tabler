@@ -61,7 +61,7 @@ function renderInline(nodes: Inline[], key = "i"): ReactNode[] {
             key={k}
             href={n.href}
             title={n.href}
-            className="text-brand underline underline-offset-2"
+            className="text-brand-foreground underline underline-offset-2"
             onClick={(e) => {
               e.preventDefault();
               void openLink(n.href);

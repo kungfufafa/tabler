@@ -91,8 +91,16 @@ pub mod shell {
     /// Menu items that run a renderer action: (action id = menu item id, label, accelerator).
     const MENU_ACTIONS: &[(&str, &str, &str)] = &[
         ("settings.open", "Settings…", "CmdOrCtrl+,"),
-        // File ▸ New Workspace (TablePlus ⌘N / Ctrl+N).
-        ("window.new", "New Workspace", "CmdOrCtrl+N"),
+        // TablePlus on Windows opens the provider picker with Ctrl+N.
+        (
+            "window.new",
+            if cfg!(target_os = "windows") {
+                "New Connection…"
+            } else {
+                "New Workspace"
+            },
+            "CmdOrCtrl+N",
+        ),
         ("tab.new-query", "New Tab", "CmdOrCtrl+T"),
         ("query.open", "Open…", "CmdOrCtrl+O"),
         // Ctrl+W with no tab left closes the window on macOS only (TablePlus for Windows keeps it).

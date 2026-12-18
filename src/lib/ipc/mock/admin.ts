@@ -836,7 +836,15 @@ const MYSQL_DB_ORDER = [
   "EVENT",
   "TRIGGER",
 ];
-const PG_TABLE_ORDER = ["SELECT", "INSERT", "UPDATE", "DELETE"];
+const PG_TABLE_ORDER = [
+  "SELECT",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "TRUNCATE",
+  "REFERENCES",
+  "TRIGGER",
+];
 const PG_DB_ORDER = ["CONNECT", "CREATE", "TEMPORARY"];
 const PG_SCHEMA_ORDER = ["USAGE", "CREATE"];
 

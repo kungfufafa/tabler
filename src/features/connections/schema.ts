@@ -172,8 +172,8 @@ export const GROUP_PATH_MAX = 200;
 export const CONNECTION_TAGS = [
   "local",
   "testing",
-  "development",
   "staging",
+  "development",
   "production",
 ] as const;
 export type BuiltinTag = (typeof CONNECTION_TAGS)[number];
@@ -183,10 +183,7 @@ export const connectionFormSchema = z
     name: z.string().trim().min(1, "Name is required").max(80),
     /** A preset name, or a `#rrggbb` custom colour ("Custom…": colour picker / Hex). */
     color: z.union([z.enum(ACCENT_PRESETS), z.string().regex(HEX_COLOR)]),
-    /**
-     * A built-in tag or a custom tag's name. Null only for profiles saved before tags existed
-     * (until they are edited).
-     */
+    /** A built-in tag, a custom tag's name, or null when the profile has no tag. */
     tag: z.string().trim().min(1).max(TAG_NAME_MAX).nullable(),
     /** A group path, levels separated by " / " (nested groups). */
     group: z
@@ -214,6 +211,8 @@ export const connectionFormSchema = z
     sslKeyPath: z.string().trim(),
     sslCertPath: z.string().trim(),
     sqlitePath: z.string().trim(),
+    /** SQLite: keep the SSH server's file path separate from the local file draft. */
+    sqliteRemotePath: z.string().trim(),
     password: z.string(),
     passwordMode: z.enum(PASSWORD_MODES),
     /** "Command Line (IAM authentication)": the shell command that prints the password. */
@@ -289,6 +288,7 @@ export const connectionFormSchema = z
     pgParams: z.string(),
   })
   .superRefine((v, ctx) => {
+    const descriptor = DESCRIPTORS[v.driver];
     if (v.sshEnabled && !v.sshHost)
       ctx.addIssue({ code: "custom", path: ["sshHost"], message: "SSH host is required" });
     // A driver beyond the core three requires what its descriptor says (its lane's own checks
@@ -298,11 +298,13 @@ export const connectionFormSchema = z
         ctx.addIssue({ code: "custom", ...issue });
       return;
     }
-    if (v.driver === "sqlite") {
-      if (!v.sqlitePath)
+    if (descriptor.location === "file") {
+      const pathField =
+        v.sshEnabled && descriptor.ssh === "sftp" ? "sqliteRemotePath" : "sqlitePath";
+      if (!v[pathField])
         ctx.addIssue({
           code: "custom",
-          path: ["sqlitePath"],
+          path: [pathField],
           message: v.sshEnabled
             ? "Enter the path of the database file on the SSH server"
             : "Choose a database file",
@@ -466,6 +468,7 @@ export const DEFAULT_FORM: ConnectionFormValues = {
   sslKeyPath: "",
   sslCertPath: "",
   sqlitePath: "",
+  sqliteRemotePath: "",
   password: "",
   passwordMode: "keychain",
   passwordCommand: "",
@@ -534,21 +537,25 @@ export function defaultUserOf(kind: DatabaseKind): string {
   return k.driver === "postgres" ? "postgres" : k.driver === "mysql" ? "root" : "";
 }
 
-/** Some database's default user (or empty): a switch of database may replace it with its own. */
-export function isDefaultUser(user: string): boolean {
-  return user === "" || KINDS.some((k) => defaultUserOf(k.kind) === user);
-}
-
 /**
  * The name a connection saved with a blank Name gets: the database file's name, the database,
  * the host, or else the database kind (`kindLabel`), so a form filled with only a host and a
  * password still saves.
  */
 export function defaultConnectionName(
-  v: Pick<ConnectionFormValues, "driver" | "sqlitePath" | "database" | "host">,
+  v: Pick<
+    ConnectionFormValues,
+    "driver" | "sqlitePath" | "sqliteRemotePath" | "sshEnabled" | "database" | "host"
+  >,
   kindLabel: string,
 ): string {
-  const file = isFileProfile(v) ? (v.sqlitePath.split(/[\\/]/).filter(Boolean).at(-1) ?? "") : "";
+  const descriptor = DESCRIPTORS[v.driver];
+  const path =
+    v.sshEnabled && descriptor.location === "file" && descriptor.ssh === "sftp"
+      ? v.sqliteRemotePath
+      : v.sqlitePath;
+  const file =
+    descriptor.location === "file" ? (path.split(/[\\/]/).filter(Boolean).at(-1) ?? "") : "";
   const name = file.trim() || v.database.trim() || v.host.trim() || kindLabel;
   return name.slice(0, 80);
 }
@@ -565,6 +572,10 @@ export function profileToForm(p: ConnectionProfile, kindUi?: KindUi | null): Con
 }
 
 function coreProfileToForm(p: ConnectionProfile): ConnectionFormValues {
+  const remoteSftpFile =
+    p.ssh !== null &&
+    DESCRIPTORS[p.driver].location === "file" &&
+    DESCRIPTORS[p.driver].ssh === "sftp";
   return {
     ...DEFAULT_FORM,
     name: p.name,
@@ -585,7 +596,8 @@ function coreProfileToForm(p: ConnectionProfile): ConnectionFormValues {
     sslCaPath: p.sslCaPath ?? "",
     sslKeyPath: p.options.sslKeyPath ?? "",
     sslCertPath: p.options.sslCertPath ?? "",
-    sqlitePath: p.sqlitePath ?? "",
+    sqlitePath: remoteSftpFile ? "" : (p.sqlitePath ?? ""),
+    sqliteRemotePath: remoteSftpFile ? (p.sqlitePath ?? "") : "",
     passwordMode: p.options.passwordMode ?? "keychain",
     passwordCommand: p.options.passwordCommand ?? "",
     useSocket: p.driver === "mysql" && p.options.useSocket === true,
@@ -710,6 +722,7 @@ function coreFormToProfileInput(
   const sslFiles = desc.tls !== "none" && v.ssl !== "disable";
   const socket = desc.socket && v.useSocket;
   const sshOn = v.sshEnabled && desc.ssh !== "none";
+  const filePath = file && sshOn && desc.ssh === "sftp" ? v.sqliteRemotePath : v.sqlitePath;
   const flag = (on: boolean) => (on ? true : null);
   const driverParams =
     existing && existing.driver !== v.driver && isCoreDriver(v.driver) ? {} : { ...v.driverParams };
@@ -751,7 +764,7 @@ function coreFormToProfileInput(
     database: file ? null : orNull(v.database),
     ssl: v.ssl,
     sslCaPath: orNull(v.sslCaPath),
-    sqlitePath: file ? orNull(v.sqlitePath) : null,
+    sqlitePath: file ? orNull(filePath) : null,
     ssh: sshOn
       ? {
           host: v.sshHost,
@@ -890,6 +903,20 @@ export function mergeUrlIntoForm(
   if (current.name.trim() !== "") next.name = current.name;
   for (const field of KEPT_FROM_FORM) if (set[field] === undefined) next[field] = typed[field];
   if (set.sshEnabled === undefined) for (const field of SSH_FIELDS) next[field] = typed[field];
+  // A plain SQLite URL inherits the form's SSH choice. In that case its path is the remote
+  // file, matching the former single-path field, while the local draft remains available.
+  const parsedDriver = parsed.values.driver;
+  if (
+    parsedDriver !== undefined &&
+    DESCRIPTORS[parsedDriver].location === "file" &&
+    DESCRIPTORS[parsedDriver].ssh === "sftp" &&
+    set.sshEnabled === undefined &&
+    current.sshEnabled &&
+    typeof parsed.values.sqlitePath === "string"
+  ) {
+    next.sqliteRemotePath = parsed.values.sqlitePath;
+    next.sqlitePath = current.sqlitePath;
+  }
   return next as ConnectionFormValues;
 }
 

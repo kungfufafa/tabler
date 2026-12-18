@@ -1,5 +1,5 @@
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { EditorState } from "@codemirror/state";
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers, placeholder } from "@codemirror/view";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { FormField } from "@/components/FormField";
@@ -7,6 +7,7 @@ import { KbdHint } from "@/components/KbdHint";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { NativePromptGate } from "@/features/dialogs/NativePromptGate";
+import { FieldTabs } from "@/features/dialogs/FieldTabs";
 import type { NativePromptFieldValue, NativePromptSpec } from "@/features/dialogs/nativePrompt";
 import {
   Dialog,
@@ -26,6 +27,7 @@ import { languageExtension } from "@/features/editor/cmExtensions";
 import { sqlEditorTheme } from "@/features/editor/cmTheme";
 import { useDirtyDialogGuard } from "@/hooks/useDirtyDialogGuard";
 import type { Driver } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { isWindows } from "@/lib/platform";
 
 const SCRIPT_EXAMPLE: Record<CoreDriver, string> = {
@@ -33,14 +35,6 @@ const SCRIPT_EXAMPLE: Record<CoreDriver, string> = {
   mysql: "cloud-sql-proxy my-project:region:db --port 3307 &>/tmp/proxy.log &\nsleep 2",
   sqlite: 'rsync -a server:/var/lib/app/app.sqlite "$TABLER_SQLITE_PATH"',
 };
-
-const SCRIPT_HELP = [
-  "The shell script runs before every connect and test (60 s limit). A failure stops the connection and shows its output.",
-  isWindows
-    ? "Windows uses cmd.exe by default. Keep cmd.exe scripts on one line. Set SHELL to the full path of another shell executable to use it. Use %TABLER_HOST% in cmd.exe, $env:TABLER_HOST in PowerShell or $TABLER_HOST in a POSIX shell."
-    : "The script runs in your login shell. Use $TABLER_HOST to read the connection host.",
-  "Connection variables include TABLER_CONNECTION, TABLER_HOST, TABLER_PORT, TABLER_DATABASE and TABLER_SQLITE_PATH.",
-].join(" ");
 
 type BootstrapDraft = { sql: string; script: string };
 
@@ -90,6 +84,20 @@ export function BootstrapCommandsDialog({
   windowCloseRequest?: RefObject<(() => void) | null>;
   onSave: (sql: string, script: string) => void;
 }) {
+  const text = useUiText();
+  const scriptHelp = [
+    text(
+      "The shell script runs before every connect and test (60 s limit). A failure stops the connection and shows its output.",
+    ),
+    isWindows
+      ? text(
+          "Windows uses cmd.exe by default. Keep cmd.exe scripts on one line. Set SHELL to the full path of another shell executable to use it. Use %TABLER_HOST% in cmd.exe, $env:TABLER_HOST in PowerShell or $TABLER_HOST in a POSIX shell.",
+        )
+      : text("The script runs in your login shell. Use $TABLER_HOST to read the connection host."),
+    text(
+      "Connection variables include TABLER_CONNECTION, TABLER_HOST, TABLER_PORT, TABLER_DATABASE and TABLER_SQLITE_PATH.",
+    ),
+  ].join(" ");
   const viewRef = useRef<EditorView | null>(null);
   const scriptRef = useRef<HTMLTextAreaElement | null>(null);
   const inlineDialog = useRef<HTMLDivElement | null>(null);
@@ -99,12 +107,25 @@ export function BootstrapCommandsDialog({
   const supportsStartup = startup !== "none";
   const dialect = startup === "sql" ? coreDialect(driver) : null;
   const commandLanguage = language === "cql" ? "CQL" : "SQL";
-  const commandLabel = startup === "commands" ? "Commands" : `${commandLanguage} commands`;
+  const commandLabel =
+    startup === "commands"
+      ? text("Commands")
+      : text("{language} commands", { language: commandLanguage });
   const commandHelp =
     startup === "commands"
-      ? `${label} runs these commands after login on every connection, including reconnects. Separate commands with newlines or semicolons.`
-      : `${commandLanguage} runs right after login on every connection, including reconnects. Separate statements with semicolons.`;
+      ? text(
+          "{driver} runs these commands after login on every connection, including reconnects. Separate commands with newlines or semicolons.",
+          { driver: label },
+        )
+      : text(
+          "{language} runs right after login on every connection, including reconnects. Separate statements with semicolons.",
+          { language: commandLanguage },
+        );
   const commandExample = bootstrapCommandExample(driver);
+  const editorLabel = dialect ? text("Bootstrap commands") : commandLabel;
+  const editorPresentation = useRef({ commandExample, editorLabel });
+  editorPresentation.current = { commandExample, editorLabel };
+  const labelAccess = useRef(new Compartment());
   const scriptExample =
     isWindows || !dialect ? "echo Starting connection" : SCRIPT_EXAMPLE[dialect];
   const [dirty, setDirty] = useState(false);
@@ -151,7 +172,7 @@ export function BootstrapCommandsDialog({
       setResume((previous) => ({ attempt: (previous?.attempt ?? 0) + 1, draft: confirmDraft }));
       setConfirmDraft(null);
     },
-    what: "the edited commands",
+    what: text("the edited commands"),
   });
   useEffect(() => {
     if (open && confirmDraft) requestClose();
@@ -214,7 +235,6 @@ export function BootstrapCommandsDialog({
                   return true;
                 },
               })),
-              indentWithTab,
               ...defaultKeymap,
               ...historyKeymap,
             ]),
@@ -224,25 +244,35 @@ export function BootstrapCommandsDialog({
             EditorView.updateListener.of((update) => {
               if (update.docChanged) checkDirty();
             }),
-            placeholder(commandExample),
-            EditorView.contentAttributes.of({
-              "aria-label": dialect ? "Bootstrap commands" : commandLabel,
-            }),
+            placeholder(editorPresentation.current.commandExample),
+            labelAccess.current.of(
+              EditorView.contentAttributes.of({
+                "aria-label": editorPresentation.current.editorLabel,
+              }),
+            ),
           ],
         }),
       });
       viewRef.current = view;
       view.focus();
     },
-    [checkDirty, commandExample, commandLabel, dialect, draftChanged, resume],
+    [checkDirty, dialect, draftChanged, resume],
   );
+  useLayoutEffect(() => {
+    viewRef.current?.dispatch({
+      effects: labelAccess.current.reconfigure(
+        EditorView.contentAttributes.of({ "aria-label": editorLabel }),
+      ),
+    });
+  }, [editorLabel]);
 
   const fields: NonNullable<NativePromptSpec["fields"]> = [];
   if (supportsStartup) {
     fields.push({
       id: "sql",
       label: commandLabel,
-      type: "textarea",
+      type: dialect ? "sql" : "textarea",
+      dialect: dialect ?? undefined,
       value: resume?.draft.sql ?? value,
       placeholder: commandExample,
       rows: 10,
@@ -251,7 +281,7 @@ export function BootstrapCommandsDialog({
   if (supportsScript) {
     fields.push({
       id: "script",
-      label: "Shell script",
+      label: text("Shell script"),
       type: "textarea",
       value: resume?.draft.script ?? script,
       placeholder: scriptExample,
@@ -259,24 +289,25 @@ export function BootstrapCommandsDialog({
     });
   }
   const nativeSpec: NativePromptSpec = {
-    title: "Bootstrap commands",
-    message: [supportsStartup ? commandHelp : "", supportsScript ? SCRIPT_HELP : ""]
+    title: text("Bootstrap commands"),
+    message: [supportsStartup ? commandHelp : "", supportsScript ? scriptHelp : ""]
       .filter(Boolean)
       .join("\n\n"),
     fields,
+    fieldTabs: fields.length > 1,
     defaultButtonId: "save",
     shortcuts: [
       { combo: "Mod+Enter", buttonId: "save" },
       { combo: "Mod+S", buttonId: "save" },
     ],
     buttons: [
-      { id: "cancel", label: "Cancel", variant: "outline" },
-      { id: "save", label: "Save" },
+      { id: "cancel", label: text("Cancel"), variant: "outline" },
+      { id: "save", label: text("Save") },
     ],
     width: 820,
-    height: fields.length === 2 ? 740 : 480,
+    height: fields.length === 2 ? 560 : 480,
     minWidth: 640,
-    minHeight: fields.length === 2 ? 480 : 360,
+    minHeight: 360,
     resizable: true,
   };
 
@@ -321,50 +352,59 @@ export function BootstrapCommandsDialog({
             onCloseAutoFocus={onCloseAutoFocus}
           >
             <DialogHeader>
-              <DialogTitle className="text-sm">Bootstrap commands</DialogTitle>
+              <DialogTitle className="text-sm">{text("Bootstrap commands")}</DialogTitle>
               <DialogDescription className="text-xs">
-                {supportsStartup ? commandHelp : "The shell script runs before connecting."}
+                {supportsStartup ? commandHelp : text("The shell script runs before connecting.")}
               </DialogDescription>
             </DialogHeader>
-            {supportsStartup && (
-              <div
-                ref={mount}
-                data-testid="bootstrap-editor"
-                className="border-border h-44 overflow-hidden rounded-md border text-sm"
-              />
-            )}
-            {supportsScript && (
-              <FormField
-                label="Shell script, run before connecting"
-                htmlFor="bootstrap-script"
-                hint={SCRIPT_HELP}
-              >
-                <Textarea
-                  id="bootstrap-script"
-                  aria-describedby="bootstrap-script-hint"
-                  ref={scriptRef}
-                  defaultValue={resume?.draft.script ?? script}
-                  placeholder={scriptExample}
-                  rows={4}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className="min-h-0 resize-none rounded-md font-mono text-xs md:text-xs"
-                  onChange={checkDirty}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && (e.key === "s" || e.key === "Enter")) {
-                      e.preventDefault();
-                      save();
-                    }
-                  }}
+            <FieldTabs
+              enabled={supportsStartup && supportsScript}
+              tabs={[
+                ...(supportsStartup ? [{ id: "sql", label: commandLabel }] : []),
+                ...(supportsScript ? [{ id: "script", label: text("Shell script") }] : []),
+              ]}
+            >
+              {supportsStartup && (
+                <div
+                  key={driver}
+                  ref={mount}
+                  data-testid="bootstrap-editor"
+                  className="border-border h-44 overflow-hidden rounded-md border text-sm"
                 />
-              </FormField>
-            )}
+              )}
+              {supportsScript && (
+                <FormField
+                  label={text("Shell script, run before connecting")}
+                  htmlFor="bootstrap-script"
+                  hint={scriptHelp}
+                >
+                  <Textarea
+                    id="bootstrap-script"
+                    aria-describedby="bootstrap-script-hint"
+                    ref={scriptRef}
+                    defaultValue={resume?.draft.script ?? script}
+                    placeholder={scriptExample}
+                    rows={4}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className="min-h-0 resize-none rounded-md font-mono text-xs md:text-xs"
+                    onChange={checkDirty}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && (e.key === "s" || e.key === "Enter")) {
+                        e.preventDefault();
+                        save();
+                      }
+                    }}
+                  />
+                </FormField>
+              )}
+            </FieldTabs>
             <DialogFooter>
               <Button type="button" variant="outline" size="sm" onClick={requestClose}>
-                Cancel
+                {text("Cancel")}
               </Button>
               <Button type="button" size="sm" onClick={save}>
-                Save
+                {text("Save")}
                 <KbdHint combo="Mod+Enter" />
               </Button>
             </DialogFooter>

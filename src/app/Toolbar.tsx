@@ -3,7 +3,6 @@ import {
   ChartNoAxesColumnIncreasing,
   Command,
   Database,
-  Info,
   LayoutGrid,
   Lock,
   LockKeyhole,
@@ -50,7 +49,7 @@ import {
 } from "@/features/safety/levels";
 import { changeSafeModeLevel } from "@/features/safety/setLevel";
 import { wheelToScrollLeft } from "@/features/tabs/wheel";
-import { openAvailableUpdate, useUpdaterStore } from "@/features/updater/store";
+import { AvailableUpdateButton } from "@/features/updater/AvailableUpdateButton";
 import { useWindowFullscreen } from "@/hooks/useWindowFullscreen";
 import { toIpcError, type ConnectionProfile, type Driver, type SafeModeLevel } from "@/lib/ipc";
 import { has } from "@/lib/caps";
@@ -156,7 +155,7 @@ function SafeModeLock() {
             disabled={!active}
             className={cn(
               TOOLBAR_BUTTON,
-              "data-[level=safe]:text-brand data-[level=safeNonSelect]:text-brand relative",
+              "data-[level=safe]:text-brand-foreground data-[level=safeNonSelect]:text-brand-foreground relative",
             )}
           >
             <Icon {...TOOLBAR_ICON} />
@@ -214,7 +213,7 @@ function SafeModeLock() {
             data-slot="read-only-note"
             className="text-muted-foreground flex items-start gap-1.5 px-1.5 py-1 text-xs"
           >
-            <Lock className="text-brand mt-px size-3 shrink-0" aria-hidden />
+            <Lock className="text-brand-foreground mt-px size-3 shrink-0" aria-hidden />
             Read-only connection: edits and DDL are disabled.
           </p>
         )}
@@ -416,31 +415,6 @@ function EntryItem({ id, text }: { id: Entry; text: boolean }) {
   return <ToolbarItem id={id} text={text} />;
 }
 
-/**
- * The info button beside the status pill reopens a known update or starts a check. Gives way
- * in a narrow window, where the app menu still offers Check for Updates.
- */
-function InfoButton() {
-  const available = useUpdaterStore((s) => s.availableUpdate !== null);
-  return (
-    <span data-slot="toolbar-info" className="flex shrink-0 @max-3xl/toolbar:hidden">
-      <ToolbarButton
-        label={available ? "Update available" : "Check for updates"}
-        action="app.check-updates"
-        onClick={available ? openAvailableUpdate : undefined}
-        className={cn(
-          "size-8 shrink-0",
-          available
-            ? "text-warning hover:text-warning"
-            : "text-muted-foreground hover:text-foreground",
-        )}
-      >
-        <Info className="size-5" strokeWidth={1.5} />
-      </ToolbarButton>
-    </span>
-  );
-}
-
 /** The entries in order, each run of adjacent groupable ones in one capsule. */
 function Items({ items, text }: { items: readonly Entry[]; text: boolean }): ReactNode {
   const keys = itemKeys(items);
@@ -593,7 +567,7 @@ export function Toolbar({
                       SIDE_FLEX,
                     )}
                   >
-                    {connected && ownTitleBar && <InfoButton />}
+                    {connected && ownTitleBar && <AvailableUpdateButton />}
                     <Items items={rows.right} text={text} />
                   </div>
                 </>
@@ -603,6 +577,7 @@ export function Toolbar({
                   className={cn("flex h-full min-w-0 flex-1 items-center", ITEM_GAP)}
                 >
                   <LeftItems items={rows.left} text={text} />
+                  {connected && ownTitleBar && <AvailableUpdateButton />}
                 </div>
               )}
             </div>

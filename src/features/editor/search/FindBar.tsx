@@ -83,7 +83,7 @@ function OptionToggle({
           pressed={pressed}
           onPressedChange={onPressedChange}
           aria-label={label}
-          className="text-muted-foreground hover:bg-accent data-[state=on]:bg-brand-soft data-[state=on]:text-brand h-6 min-w-6 rounded-md px-1 [&_svg:not([class*='size-'])]:size-3.5"
+          className="text-muted-foreground hover:bg-accent data-[state=on]:bg-brand-soft data-[state=on]:text-brand-foreground h-6 min-w-6 rounded-md px-1 [&_svg:not([class*='size-'])]:size-3.5"
         >
           {children}
         </Toggle>

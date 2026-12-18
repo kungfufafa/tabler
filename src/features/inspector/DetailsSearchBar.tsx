@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { formatCombo } from "@/lib/keys/combo";
+import { useUiText } from "@/lib/i18n/messages";
 import { shortcutFor } from "@/lib/keys/keymap";
 import type { InspectorMode } from "@/stores/inspector";
 import { useUiStore } from "@/stores/ui";
@@ -33,6 +34,7 @@ export function DetailsSearchBar({
   mode: InspectorMode;
   onMode: (mode: InspectorMode) => boolean;
 }) {
+  const t = useUiText();
   const toggle = useUiStore((s) => s.toggleInspector);
   const closeKeys = shortcutFor("ui.toggle-inspector");
   const controls = useRef<HTMLDivElement>(null);
@@ -58,8 +60,8 @@ export function DetailsSearchBar({
                 onQuery("");
               }
             }}
-            placeholder="Search for field"
-            aria-label="Search for field"
+            placeholder={t("Search for field")}
+            aria-label={t("Search for field")}
             spellCheck={false}
             autoComplete="off"
             className="bg-field text-foreground placeholder:text-muted-foreground focus-visible:ring-ring/50 h-6 w-full min-w-0 rounded-full border border-transparent pr-2.5 pl-[31px] text-[12px] transition-colors outline-none focus-visible:ring-2 [&::-webkit-search-cancel-button]:hidden"
@@ -71,8 +73,8 @@ export function DetailsSearchBar({
           <Button
             variant="ghost"
             size="icon-xs"
-            aria-label="Details options"
-            title="Details options"
+            aria-label={t("Details options")}
+            title={t("Details options")}
             className="text-foreground hover:bg-accent dark:hover:bg-accent size-6 shrink-0 rounded-md"
           >
             <SlidersHorizontal className="size-[18px]" strokeWidth={1.5} />
@@ -95,8 +97,8 @@ export function DetailsSearchBar({
               rejected.current = !onMode(v === "cell" ? "cell" : "row");
             }}
           >
-            <DropdownMenuRadioItem value="row">Details</DropdownMenuRadioItem>
-            <DropdownMenuRadioItem value="cell">Cell View</DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="row">{t("Details")}</DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="cell">{t("Cell View")}</DropdownMenuRadioItem>
           </DropdownMenuRadioGroup>
           <DropdownMenuSeparator />
           <DropdownMenuItem
@@ -104,7 +106,7 @@ export function DetailsSearchBar({
               rejected.current = !toggle();
             }}
           >
-            Close Row Details
+            {t("Close Row Details")}
             {closeKeys && <DropdownMenuShortcut>{formatCombo(closeKeys)}</DropdownMenuShortcut>}
           </DropdownMenuItem>
         </DropdownMenuContent>

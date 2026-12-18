@@ -29,6 +29,7 @@ export function StructureSqlEditor({
   onPreview,
   autoFocus = false,
   readOnly = false,
+  tabNavigation = false,
   className,
 }: {
   value: string;
@@ -40,6 +41,8 @@ export function StructureSqlEditor({
   onPreview?: () => void;
   autoFocus?: boolean;
   readOnly?: boolean;
+  /** Allow Tab to move focus between fields in a dialog. */
+  tabNavigation?: boolean;
   className?: string;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -88,7 +91,11 @@ export function StructureSqlEditor({
               { key: "Mod-Shift-p", preventDefault: true, run: run("onPreview") },
             ]),
           ),
-          keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
+          keymap.of([
+            ...defaultKeymap,
+            ...historyKeymap,
+            ...(tabNavigation ? [] : [indentWithTab]),
+          ]),
         ],
       }),
     });
@@ -100,7 +107,7 @@ export function StructureSqlEditor({
     };
     // The editor is created once per mount (and per reset); later prop changes go through refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dialect, label]);
+  }, [dialect, label, tabNavigation]);
 
   useLayoutEffect(() => {
     viewRef.current?.dispatch({

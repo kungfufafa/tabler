@@ -739,15 +739,32 @@ export function DataGrid({
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
   const bounds = useMemo(() => ({ rows: rowCount, cols: cols.length }), [rowCount, cols.length]);
+  // A Data/Structure switch can unmount this grid before its passive viewport effect runs.
+  const saveViewportSelection = useCallback(
+    (next: SelectionState) => {
+      if (!viewport) return;
+      if (viewport.scope !== viewportScope) {
+        viewport.scrollTop = scrollerRef.current?.scrollTop ?? 0;
+        viewport.scrollLeft = scrollerRef.current?.scrollLeft ?? 0;
+      }
+      viewport.scope = viewportScope;
+      viewport.selection = next;
+      viewport.selectionColumns = selectionColumns;
+      viewport.selectionRows = rememberSelectedRows(next, getRow);
+    },
+    [viewport, viewportScope, selectionColumns, getRow],
+  );
   const dispatch = useCallback(
     (action: SelectionAction): boolean => {
       if (waitingForViewportRows && action.type !== "clamp") setViewportRestore(null);
+      const next = selectionReducer(selectionRef.current, action, bounds);
       if (!onBeforeLeaveInspectedRow || action.type === "clamp") {
-        setSelection((s) => selectionReducer(s, action, bounds));
+        selectionRef.current = next;
+        if (!waitingForViewportRows || action.type !== "clamp") saveViewportSelection(next);
+        setSelection(next);
         return true;
       }
       const current = selectionRef.current;
-      const next = selectionReducer(current, action, bounds);
       const row = current.focus?.r;
       if (row !== undefined) {
         const entersBulk =
@@ -757,10 +774,11 @@ export function DataGrid({
         if ((next.focus?.r !== row || entersBulk) && !onBeforeLeaveInspectedRow()) return false;
       }
       selectionRef.current = next;
+      saveViewportSelection(next);
       setSelection(next);
       return true;
     },
-    [bounds, onBeforeLeaveInspectedRow, waitingForViewportRows],
+    [bounds, onBeforeLeaveInspectedRow, saveViewportSelection, waitingForViewportRows],
   );
   useEffect(() => {
     dispatch({ type: "clamp" });
@@ -819,9 +837,12 @@ export function DataGrid({
     [columns, getRow, rowCount],
   );
   const quickLookCell = quickLook && resolveCell(quickLook);
-  // Move the editor without changing its opening position, which keys the mounted draft.
+  // Move the editor with its record and column without remounting the draft.
   const inlineCell = editing && resolveCell({ ...editing, r: editing.pos.r });
-  const editorPos = editing && { r: inlineCell?.r ?? editing.pos.r, c: editing.pos.c };
+  const editorPos = editing && {
+    r: inlineCell?.r ?? editing.pos.r,
+    c: colIndexById.get(editing.column.id) ?? editing.pos.c,
+  };
   if (
     quickLook &&
     !quickLookDirty &&
@@ -1073,16 +1094,19 @@ export function DataGrid({
   const finishEdit = (value: Value | null, exit: EditorExit) => {
     const current = editing;
     if (current && value) {
-      const { pos, source, column, previous } = current;
-      const liveColumn = cols[pos.c];
+      const { column, previous } = current;
+      const liveSource = inlineCell?.source;
+      const liveColumn = editorPos && cols[editorPos.c];
       if (
         !editable ||
         !inlineCell ||
-        !canEditViewCell(inlineCell.row, source) ||
+        liveSource === undefined ||
+        !canEditViewCell(inlineCell.row, liveSource) ||
         liveColumn?.id !== column.id ||
         liveColumn.kind !== column.kind ||
         !liveColumn.editable ||
-        src[pos.c] !== source ||
+        !editorPos ||
+        src[editorPos.c] !== liveSource ||
         (inlineCell.value !== previous && !valuesEqual(inlineCell.value, previous))
       ) {
         toast.message(
@@ -1094,7 +1118,7 @@ export function DataGrid({
         );
         return false;
       }
-      if (onEditCommit?.(inlineCell.r, source, value) === false) return false;
+      if (onEditCommit?.(inlineCell.r, liveSource, value) === false) return false;
     }
     setEditing(null);
     focusGrid();
@@ -1107,7 +1131,11 @@ export function DataGrid({
     window.setTimeout(refocus, 0);
     window.setTimeout(refocus, 50);
     if (!current || !editorPos) return;
-    if (editorPos.r !== current.pos.r && selectionRef.current.focus?.r !== editorPos.r)
+    if (
+      (editorPos.r !== current.pos.r || editorPos.c !== current.pos.c) &&
+      (selectionRef.current.focus?.r !== editorPos.r ||
+        selectionRef.current.focus?.c !== editorPos.c)
+    )
       dispatch({ type: "set", pos: editorPos });
     if (exit === "enter") dispatch({ type: "move", dr: 1, dc: 0, shift: false, jump: false });
     else if (exit === "tab" || exit === "shiftTab") {
@@ -2552,7 +2580,7 @@ export function DataGrid({
                       col.align === "right" && "flex-row-reverse",
                       reorder?.id === col.id && "opacity-50",
                       jumpFlashId === col.id &&
-                        "bg-brand-soft text-brand ring-brand/50 ring-1 ring-inset",
+                        "bg-brand-soft text-brand-foreground ring-brand/50 ring-1 ring-inset",
                     )}
                     style={{ left: vc.start, width: vc.size }}
                   >
@@ -2571,7 +2599,7 @@ export function DataGrid({
                           role="img"
                           aria-label={t(s.dir === "asc" ? "Sorted ascending" : "Sorted descending")}
                           className={cn(
-                            "text-brand flex shrink-0 items-center tabular-nums",
+                            "text-brand-foreground flex shrink-0 items-center tabular-nums",
                             col.align === "right" && "order-first",
                           )}
                         >

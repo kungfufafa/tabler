@@ -143,6 +143,50 @@ afterEach(() => {
 });
 
 it.each([false, true])(
+  "updates CSV controls and mapping options when the language changes (windowed %s)",
+  async (windowed) => {
+    await openWizard("/Downloads/users.csv", "csv", windowed);
+    await screen.findByText("user0@example.com");
+    act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+    expect(screen.getByRole("heading", { name: "Impor CSV" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Opsi impor" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Pratinjau berkas" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Batal" })).toBeInTheDocument();
+    const strategy = screen.getByRole("combobox", { name: "Strategi pencocokan" });
+    fireEvent.keyDown(strategy, { key: "Enter" });
+    expect(
+      await screen.findByRole("option", { name: "Cocokkan kolom berdasarkan urutan" }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(
+      await screen.findByRole("option", { name: "Cocokkan kolom berdasarkan urutan" }),
+      { key: "Enter" },
+    );
+    act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "en-US" }));
+    expect(screen.getByRole("combobox", { name: "Matching strategy" })).toHaveTextContent(
+      "Match Columns by Order",
+    );
+  },
+);
+
+it("localizes the partial JSON import warning and restart confirmation", async () => {
+  const run = vi.spyOn(ipc.imports, "json").mockResolvedValueOnce(failedImport(2));
+  await openWizard("/Downloads/users.json", "json", true);
+  await screen.findByText("user0@example.com");
+  fireEvent.click(screen.getByRole("button", { name: /^Import/ }));
+  await screen.findByRole("alert");
+  act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "2 baris dari batch sebelumnya tetap tersimpan.",
+  );
+  fireEvent.click(screen.getByRole("button", { name: /^Mulai ulang impor…/ }));
+  const confirmation = await screen.findByRole("alertdialog", { name: "Mulai ulang impor?" });
+  expect(confirmation).toHaveTextContent(/2 baris.*menggandakan baris/);
+  fireEvent.click(within(confirmation).getByRole("button", { name: "Batal" }));
+  await waitFor(() => expect(confirmation).not.toBeInTheDocument());
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])(
   "keeps actions outside the scrolling import panels (windowed %s)",
   async (windowed) => {
     await openWizard("/Downloads/users.csv", "csv", windowed);
@@ -163,6 +207,35 @@ it.each([false, true])(
     expect(preview).not.toContainElement(footer);
   },
 );
+
+it("defaults unmatched CSV headers to Do not import and disables Import", async () => {
+  vi.spyOn(ipc.imports, "previewCsv").mockImplementation(async (request) => ({
+    path: request.path,
+    fileName: "unmatched.csv",
+    size: 48,
+    delimiter: ",",
+    encoding: "utf8",
+    columns: ["source_email", "source_name", "source_role"].map((name) => ({
+      name,
+      detected: { name, ty: "text", precision: null, scale: null },
+    })),
+    rows: [["qa@example.invalid", "Tabler QA", "viewer"]],
+    sampledRows: 1,
+    more: false,
+  }));
+  await openWizard("/Downloads/unmatched.csv");
+  await screen.findByText(/CSV 3 columns, table \d+ columns, matched 0 columns/);
+
+  for (const index of [1, 2, 3]) {
+    expect(screen.getByRole("combobox", { name: `Target of column ${index}` })).toHaveTextContent(
+      "Do not import",
+    );
+  }
+  expect(screen.getByRole("button", { name: /^Import/ })).toBeDisabled();
+  expect(
+    screen.getByText(/CSV 3 columns, table \d+ columns, matched 0 columns/),
+  ).toBeInTheDocument();
+});
 
 it.each([
   { decision: "status", target: "status" },
@@ -448,6 +521,12 @@ describe("restarting a failed import", () => {
         ),
       );
       if (outcome === "failure") fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      else {
+        expect(await screen.findByRole("status")).toHaveTextContent("Import canceled");
+        expect(screen.getByRole("status")).toHaveTextContent(/2 rows .* stay imported/);
+        expect(screen.getByRole("button", { name: /^Restart Import/ })).toBeEnabled();
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      }
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
       cleanup();
 
@@ -475,9 +554,14 @@ describe("restarting a failed import", () => {
     },
   );
 
-  it.each(["csv", "json"] as const)(
-    "restarts a partial %s import into the table it already created",
-    async (kind) => {
+  it.each([
+    { kind: "csv", cancelled: false },
+    { kind: "json", cancelled: false },
+    { kind: "csv", cancelled: true },
+    { kind: "json", cancelled: true },
+  ] as const)(
+    "restarts a partial $kind import into the table it already created (canceled: $cancelled)",
+    async ({ kind, cancelled }) => {
       const user = userEvent.setup();
       const users = { schema: "public", name: "users" };
       const created = { ...users, name: "retry_import_users" };
@@ -527,9 +611,20 @@ describe("restarting a failed import", () => {
       await screen.findByRole("button", { name: "Cancel Import" });
       expect(start).not.toBeInTheDocument();
       screen.getByRole("dialog").focus();
-      await act(async () => finishImport({ ...failedImport(2), createdTable: true }));
+      if (cancelled) {
+        vi.spyOn(ipc.imports, "cancel").mockResolvedValue(undefined);
+        fireEvent.click(screen.getByRole("button", { name: "Cancel Import" }));
+      }
+      await act(async () =>
+        finishImport({
+          ...failedImport(2),
+          createdTable: true,
+          ...(cancelled && { cancelled: true, failure: null }),
+        }),
+      );
 
-      const failure = await screen.findByRole("alert");
+      const failure = await screen.findByRole(cancelled ? "status" : "alert");
+      if (cancelled) expect(failure).toHaveTextContent("Import canceled");
       expect(failure).toHaveTextContent(/2 rows .* stay imported/);
       expect(failure).toHaveTextContent(
         "The destination table was created and is selected for retry",
@@ -1496,6 +1591,100 @@ describe("CSV import wizard: keeping the user's settings", () => {
     await openWizard("/Users/me/Downloads/users.csv");
     await screen.findByText("user0@example.com");
     pressEscape();
+    await waitFor(() => expect(useImportStore.getState().request).toBeNull());
+  });
+
+  it.each([false, true])(
+    "closes without a warning after restoring settings (windowed=%s)",
+    async (windowed) => {
+      const onClose = vi.fn();
+      await openWizard("/Users/me/Downloads/users.csv", "csv", windowed, undefined, undefined, {
+        onClose,
+        onNativeReady: vi.fn(),
+      });
+      await screen.findByText("user0@example.com");
+      const emptyAsNull = screen.getByRole("checkbox", { name: "Empty unquoted field as NULL" });
+      const create = screen.getByRole("checkbox", { name: "Create new table" });
+      fireEvent.click(emptyAsNull);
+      fireEvent.click(create);
+      fireEvent.click(emptyAsNull);
+      fireEvent.click(create);
+
+      pressEscape();
+      await waitFor(() => {
+        expect(screen.queryByRole("alertdialog")).toBeNull();
+        if (windowed) expect(onClose).toHaveBeenCalledOnce();
+        else expect(useImportStore.getState().request).toBeNull();
+      });
+    },
+  );
+
+  it("still warns when another setting remains changed", async () => {
+    await openWizard("/Users/me/Downloads/users.csv");
+    await screen.findByText("user0@example.com");
+    const emptyAsNull = screen.getByRole("checkbox", { name: "Empty unquoted field as NULL" });
+    fireEvent.click(emptyAsNull);
+    fireEvent.click(screen.getByRole("checkbox", { name: "First line is header" }));
+    fireEvent.click(emptyAsNull);
+    pressEscape();
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("Discard unsaved changes?");
+  });
+
+  it("allows a native close after settings are restored", async () => {
+    const onClose = vi.fn();
+    const onNativeReady = vi.fn<(close: NativeFeatureClose) => void>();
+    await openWizard("/Users/me/Downloads/users.csv", "csv", true, undefined, undefined, {
+      onClose,
+      onNativeReady,
+    });
+    await screen.findByText("user0@example.com");
+    await waitFor(() => expect(onNativeReady).toHaveBeenCalledOnce());
+    const checkbox = screen.getByRole("checkbox", { name: "Empty unquoted field as NULL" });
+    fireEvent.click(checkbox);
+    fireEvent.click(checkbox);
+    act(() => onNativeReady.mock.calls[0]![0]());
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("closes after restoring a column mapping and a new table name", async () => {
+    await openWizard("/Users/me/Downloads/users.csv");
+    await screen.findByText("user0@example.com");
+    const target = screen.getByRole("combobox", { name: "Target of column 1" });
+    await waitFor(() => expect(target).toHaveTextContent("id"));
+    const selectTarget = async (name: string) => {
+      fireEvent.keyDown(target, { key: "Enter" });
+      fireEvent.keyDown(await screen.findByRole("option", { name }), { key: "Enter" });
+    };
+    await selectTarget("Do not import");
+    await selectTarget("id");
+    const create = screen.getByRole("checkbox", { name: "Create new table" });
+    fireEvent.click(create);
+    const name = screen.getByRole("textbox", { name: "New table name" });
+    const original = (name as HTMLInputElement).value;
+    fireEvent.change(name, { target: { value: "temporary_name" } });
+    fireEvent.change(name, { target: { value: original } });
+    fireEvent.click(create);
+    pressEscape();
+    await waitFor(() => expect(useImportStore.getState().request).toBeNull());
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("closes an open column menu before Escape closes the wizard", async () => {
+    const user = userEvent.setup();
+    await openWizard("/Users/me/Downloads/users.csv");
+    await screen.findByText("user0@example.com");
+
+    screen.getByRole("combobox", { name: "Target of column 1" }).focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("listbox")).toBeVisible();
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(useImportStore.getState().request).not.toBeNull();
+
+    await user.keyboard("{Escape}");
     await waitFor(() => expect(useImportStore.getState().request).toBeNull());
   });
 

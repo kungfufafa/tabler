@@ -67,6 +67,7 @@ impl Workers {
             pool: &self.pool,
             opts: &self.opts,
             conn_id,
+            mariadb_trace: None,
         }
     }
 }
@@ -329,6 +330,7 @@ async fn worker_literal_mode(
 struct LeasedDdlWorker<'a> {
     conn: Mutex<Conn>,
     mode: MysqlLiteralMode,
+    is_mariadb: bool,
     trace: &'a SqlTrace,
     _lease: MutexGuard<'a, ()>,
 }
@@ -341,7 +343,12 @@ impl MysqlDdlWorker for LeasedDdlWorker<'_> {
 
     async fn table_meta(&self, table: &TableRef) -> Result<TableMeta, AppError> {
         let mut conn = self.conn.lock().await;
-        introspect::table_meta(&mut introspect::Traced::new(&mut conn, self.trace), table).await
+        introspect::table_meta(
+            &mut introspect::Traced::new(&mut conn, self.trace),
+            table,
+            self.is_mariadb,
+        )
+        .await
     }
 
     async fn transaction(
@@ -452,7 +459,12 @@ impl DbSession for MySession {
 
     async fn table_meta(&self, table: &TableRef) -> Result<TableMeta, AppError> {
         let mut conn = self.conn().await?;
-        introspect::table_meta(&mut introspect::Traced::new(&mut conn, &self.trace), table).await
+        introspect::table_meta(
+            &mut introspect::Traced::new(&mut conn, &self.trace),
+            table,
+            self.is_mariadb,
+        )
+        .await
     }
 
     async fn view_definition(&self, table: &TableRef) -> Result<Option<String>, AppError> {
@@ -575,6 +587,7 @@ impl DbSession for MySession {
         Ok(Box::new(LeasedDdlWorker {
             conn: Mutex::new(conn),
             mode,
+            is_mariadb: self.is_mariadb,
             trace: &self.trace,
             _lease: lease,
         }))
@@ -593,7 +606,8 @@ impl DbSession for MySession {
         }
         let conn = guard.as_mut().ok_or(AppError::NotConnected)?;
         let workers = self.workers();
-        let killer = workers.killer(self.editor_conn_id);
+        let mut killer = workers.killer(self.editor_conn_id);
+        killer.mariadb_trace = self.is_mariadb.then_some(&self.trace);
         let result = {
             let _armed = arm_cancel(
                 &cancel,
@@ -651,7 +665,8 @@ impl DbSession for MySession {
         let mut conn = self.conn().await?;
         let conn_id = conn.id();
         let workers = self.workers();
-        let killer = workers.killer(conn_id);
+        let mut killer = workers.killer(conn_id);
+        killer.mariadb_trace = self.is_mariadb.then_some(&self.trace);
         let result = {
             let _armed = arm_cancel(&cancel, CancelHandle::Mysql { conn_id })?;
             self.trace

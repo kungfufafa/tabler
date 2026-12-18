@@ -33,6 +33,8 @@ const native = vi.hoisted(() => ({
   destroy: vi.fn(async (_label: string): Promise<void> => undefined),
   currentMonitor: vi.fn<() => Promise<Pick<Monitor, "scaleFactor" | "workArea"> | null>>(),
   primaryMonitor: vi.fn<() => Promise<Pick<Monitor, "scaleFactor" | "workArea"> | null>>(),
+  ownerPosition: vi.fn<Window["outerPosition"]>(),
+  ownerSize: vi.fn<Window["outerSize"]>(),
   outerPosition: vi.fn<Window["outerPosition"]>(),
   outerSize: vi.fn<Window["outerSize"]>(),
   innerSize: vi.fn<Window["innerSize"]>(),
@@ -78,6 +80,8 @@ vi.mock("@tauri-apps/api/window", async () => ({
       isMinimized: async () => false,
       isFocused: () => native.focused(label),
       setFocus: () => native.ownerFocus(label),
+      outerPosition: native.ownerPosition,
+      outerSize: native.ownerSize,
     };
   },
 }));
@@ -130,6 +134,8 @@ beforeEach(() => {
   native.destroy.mockReset().mockResolvedValue(undefined);
   native.currentMonitor.mockReset().mockResolvedValue(null);
   native.primaryMonitor.mockReset().mockResolvedValue(null);
+  native.ownerPosition.mockReset().mockResolvedValue(new PhysicalPosition(0, 0));
+  native.ownerSize.mockReset().mockResolvedValue(new PhysicalSize(1440, 852));
   native.outerPosition.mockReset().mockResolvedValue(new PhysicalPosition(0, 0));
   native.outerSize.mockReset().mockResolvedValue(new PhysicalSize(936, 969));
   native.innerSize.mockReset().mockResolvedValue(new PhysicalSize(920, 930));
@@ -278,12 +284,53 @@ it.each(["prompt", "feature"] as const)(
   },
 );
 
+it.each(["prompt", "feature"] as const)(
+  "centers the native %s frame on its owner and clamps it to the owner's monitor",
+  async (kind) => {
+    native.currentMonitor.mockResolvedValue({
+      scaleFactor: 1.5,
+      workArea: {
+        position: new PhysicalPosition(-1920, 40),
+        size: new PhysicalSize(1920, 1040),
+      },
+    });
+    native.ownerPosition.mockResolvedValue(new PhysicalPosition(-500, 100));
+    native.ownerSize.mockResolvedValue(new PhysicalSize(1000, 700));
+    native.outerPosition.mockResolvedValue(new PhysicalPosition(-1100, 100));
+    native.outerSize.mockResolvedValue(new PhysicalSize(600, 400));
+    native.innerSize.mockResolvedValue(new PhysicalSize(576, 350));
+    native.scaleFactor.mockResolvedValue(1.5);
+    native.setPosition.mockImplementation(async (position) => {
+      if (position instanceof PhysicalPosition) native.outerPosition.mockResolvedValue(position);
+    });
+    const controller = new AbortController();
+    const opening = openModal(kind, controller.signal);
+    let child: ReturnType<typeof childReady> | undefined;
+    try {
+      await waitFor(() => expect(native.create).toHaveBeenCalledOnce());
+      child = childReady(0, kind);
+      await waitFor(() => expect(native.show).toHaveBeenCalledOnce());
+      expect(native.setPosition).toHaveBeenCalledExactlyOnceWith(new PhysicalPosition(-600, 250));
+      expect(native.setSize).not.toHaveBeenCalled();
+      expect(native.setPosition.mock.invocationCallOrder[0]!).toBeLessThan(
+        native.show.mock.invocationCallOrder[0]!,
+      );
+    } finally {
+      controller.abort();
+      child?.channel.close();
+      await opening;
+    }
+  },
+);
+
 it("waits for the hidden prompt to reach its owner's higher-DPI monitor", async () => {
   const destination = new PhysicalPosition(-1440, 30);
   native.currentMonitor.mockResolvedValue({
     scaleFactor: 2,
     workArea: { ...ownerMonitor.workArea, position: destination },
   });
+  native.ownerPosition.mockResolvedValue(destination);
+  native.ownerSize.mockResolvedValue(new PhysicalSize(1440, 852));
   native.setPosition.mockImplementationOnce(async () => {
     native.outerPosition.mockResolvedValue(destination);
     native.outerSize.mockResolvedValue(new PhysicalSize(1440, 852));
@@ -954,6 +1001,56 @@ it.each(["prompt", "feature"] as const)(
     }
   },
 );
+
+it("keeps another workspace's modal disabled and focused when a prompt completes", async () => {
+  const first = new AbortController();
+  const second = new AbortController();
+  native.owner.mockReturnValue("workspace-a");
+  const opening = openModal("prompt", first.signal);
+  let next: Promise<unknown> | undefined;
+  let prompt: ReturnType<typeof childReady> | undefined;
+  let feature: ReturnType<typeof childReady> | undefined;
+  try {
+    await waitFor(() => expect(native.create).toHaveBeenCalledOnce());
+    prompt = childReady(0);
+    await waitFor(() => expect(native.ownerEnabled).toHaveBeenCalledWith("workspace-a", false));
+
+    native.owner.mockReturnValue("workspace-b");
+    next = openModal("feature", second.signal);
+    await waitFor(() => expect(native.create).toHaveBeenCalledTimes(2));
+    feature = childReady(1, "feature");
+    await waitFor(() => expect(native.ownerEnabled).toHaveBeenCalledWith("workspace-b", false));
+    expect(native.create.mock.calls.map(([, options]) => options?.parent)).toEqual([
+      expect.objectContaining({ label: "workspace-a" }),
+      expect.objectContaining({ label: "workspace-b" }),
+    ]);
+
+    native.liveWindows.mockResolvedValue(["workspace-a", "workspace-b", feature.label]);
+    native.focused.mockImplementation(
+      async (label) => label === prompt!.label || label === feature!.label,
+    );
+    const answer = { buttonId: "create", values: { name: "reports" } };
+    prompt.channel.postMessage({ type: "result", label: prompt.label, result: answer });
+    await expect(opening).resolves.toEqual(answer);
+    expect(native.ownerEnabled.mock.calls).toEqual([
+      ["workspace-a", false],
+      ["workspace-b", false],
+      ["workspace-a", true],
+    ]);
+    expect(native.destroy).toHaveBeenCalledExactlyOnceWith(prompt.label);
+    expect(native.ownerFocus).not.toHaveBeenCalled();
+
+    second.abort();
+    await expect(next).resolves.toBeNull();
+    expect(native.ownerEnabled).toHaveBeenLastCalledWith("workspace-b", true);
+  } finally {
+    first.abort();
+    second.abort();
+    prompt?.channel.close();
+    feature?.channel.close();
+    await Promise.allSettled([opening, next]);
+  }
+});
 
 it("cancels a waiting prompt without enabling an owner held by another modal", async () => {
   native.ownerIsEnabled.mockResolvedValue(false);

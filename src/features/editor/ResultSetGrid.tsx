@@ -683,7 +683,7 @@ export function ResultGrid({
 
 /** A pressed bar toggle is a selection: it keeps its brand tint under the pointer too. */
 const PRESSED =
-  "bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand dark:hover:bg-brand-soft";
+  "bg-brand-soft text-brand-foreground hover:bg-brand-soft hover:text-brand-foreground dark:hover:bg-brand-soft";
 
 /** TablePlus's results footer: row count, time, Show Message, Pin, row numbers, Export…. */
 export function ResultFooter({

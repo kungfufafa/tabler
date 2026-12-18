@@ -40,6 +40,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { guardExecution } from "@/features/safety/guard";
+import { useUiText } from "@/lib/i18n/messages";
 import { ipc, type Driver, type KillScope, type ProcessRow } from "@/lib/ipc";
 import { formatCombo, isMac } from "@/lib/keys/combo";
 import { cn } from "@/lib/utils";
@@ -70,18 +71,19 @@ export function ProcessListDialog({
   connectionName: string;
   onClose: () => void;
 }) {
+  const t = useUiText();
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="flex h-[min(680px,calc(100dvh-4rem))] flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(1120px,calc(100%-2rem))]">
         <DialogHeader className="shrink-0 gap-1 border-b px-4 py-3 pr-12">
-          <DialogTitle className="text-sm">Running Queries</DialogTitle>
+          <DialogTitle className="text-sm">{t("Running Queries")}</DialogTitle>
           <DialogDescription className="truncate text-xs">{connectionName}</DialogDescription>
         </DialogHeader>
         {driver === "sqlite" ? (
           <EmptyState
             icon={Server}
-            title="Process list is not available"
-            description="SQLite runs inside Tabler: it has no server sessions to list or kill."
+            title={t("Process list is not available")}
+            description={t("SQLite runs inside Tabler: it has no server sessions to list or kill.")}
           />
         ) : (
           <ProcessListBody connectionId={connectionId} driver={driver} />
@@ -121,6 +123,7 @@ function killTargetsMatch({ scope, targets }: KillRequest, rows: readonly Proces
 }
 
 function ProcessListBody({ connectionId, driver }: { connectionId: string; driver: Driver }) {
+  const t = useUiText();
   const qc = useQueryClient();
   const [auto, setAuto] = useState(false);
   const [hideIdle, setHideIdle] = useState(false);
@@ -176,8 +179,8 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
   };
 
   const reportChangedTargets = () =>
-    toast.error("Could not kill", {
-      description: "The selected processes changed. Review the list and try again.",
+    toast.error(t("Could not kill"), {
+      description: t("The selected processes changed. Review the list and try again."),
     });
 
   const onRowClick = (e: MouseEvent, key: string) => {
@@ -242,9 +245,20 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
       return;
     }
     setKilling(true);
-    const label = `Kill ${scope === "query" ? "the query" : "the connection"} of ${
-      targets.length === 1 ? `process ${targets[0]}` : `${targets.length} processes`
-    }`;
+    const label =
+      targets.length === 1
+        ? t(
+            scope === "query"
+              ? "Kill the query of process {id}"
+              : "Kill the connection of process {id}",
+            { id: targets[0] ?? "" },
+          )
+        : t(
+            scope === "query"
+              ? "Kill the query of {count} processes"
+              : "Kill the connection of {count} processes",
+            { count: String(targets.length) },
+          );
     let dispatched = false;
     try {
       const approved = await guardExecution(
@@ -255,8 +269,8 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
       if (!approved || signal.aborted) return;
       const current = qc.getQueryState<ProcessRow[]>(listKey);
       if (current?.status !== "success" || current.errorUpdateCount !== before.errorUpdateCount) {
-        toast.error("Could not kill", {
-          description: "The process list could not be refreshed. Review the list and try again.",
+        toast.error(t("Could not kill"), {
+          description: t("The process list could not be refreshed. Review the list and try again."),
         });
         return;
       }
@@ -266,13 +280,13 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
       }
       dispatched = true;
       const outcomes = await ipc.admin.kill(connectionId, targets, scope);
-      const summary = killSummary(outcomes, scope);
+      const summary = killSummary(outcomes, scope, t);
       const description = summary.failed.map((f) => `${f.id}: ${f.message}`).join("\n");
       if (summary.failed.length === 0) toast.success(summary.title);
       else toast.error(summary.title, { description });
     } catch (e) {
       if (dispatched || !signal.aborted)
-        toast.error("Could not kill", { description: errorInfo(e).message });
+        toast.error(t("Could not kill"), { description: errorInfo(e).message });
     } finally {
       if (!signal.aborted) setKilling(false);
       if (dispatched) {
@@ -288,14 +302,14 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
     <>
       <div className="border-border flex h-10 shrink-0 items-center gap-3 border-b px-3 text-xs">
         <label className="flex items-center gap-1.5 whitespace-nowrap">
-          <span className="text-muted-foreground">Database</span>
+          <span className="text-muted-foreground">{t("Database")}</span>
           <NativeSelect
-            aria-label="Database filter"
+            aria-label={t("Database filter")}
             value={database ?? ""}
             onChange={(e) => setDatabase(e.target.value === "" ? null : e.target.value)}
             className="w-40"
           >
-            <option value="">All databases</option>
+            <option value="">{t("All databases")}</option>
             {databases.map((d) => (
               <option key={d} value={d}>
                 {d}
@@ -305,11 +319,11 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
         </label>
         <label className="flex h-7 items-center gap-2 whitespace-nowrap">
           <Checkbox checked={hideIdle} onCheckedChange={(v) => setHideIdle(v === true)} />
-          Hide idle
+          {t("Hide idle")}
         </label>
         <label className="flex h-7 items-center gap-2 whitespace-nowrap">
           <Checkbox checked={auto} onCheckedChange={(v) => setAuto(v === true)} />
-          Auto-refresh (2 s)
+          {t("Auto-refresh (2 s)")}
         </label>
         <span className="flex-1" />
         <Button
@@ -319,13 +333,13 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
           disabled={list.isFetching}
         >
           <RefreshCw />
-          Refresh
+          {t("Refresh")}
         </Button>
       </div>
 
       <div
         role="grid"
-        aria-label="Processes"
+        aria-label={t("Processes")}
         aria-multiselectable
         tabIndex={0}
         onKeyDown={onKeyDown}
@@ -334,15 +348,15 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
         {list.isError ? (
           <EmptyState
             icon={TriangleAlert}
-            title="Could not list the processes"
+            title={t("Could not list the processes")}
             description={errorInfo(list.error).message}
           >
             <Button variant="outline" size="xs" onClick={() => void list.refetch()}>
-              Try Again
+              {t("Try Again")}
             </Button>
           </EmptyState>
         ) : list.isPending ? (
-          <QuietStatus delay={400}>Loading processes</QuietStatus>
+          <QuietStatus delay={400}>{t("Loading processes")}</QuietStatus>
         ) : (
           <table className="w-full min-w-[900px] table-fixed border-collapse text-xs">
             <colgroup>
@@ -368,7 +382,7 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
                         c.numeric && "justify-end",
                       )}
                     >
-                      {c.label}
+                      {t(c.label)}
                       {sort.column === c.id &&
                         (sort.desc ? (
                           <ArrowDown aria-hidden className="size-3" />
@@ -391,6 +405,7 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
                   onClick={(e) => onRowClick(e, key)}
                   onContextMenu={() => onRowContextMenu(key)}
                   onKill={requestKill}
+                  t={t}
                 />
               ))}
               {rows.length === 0 && (
@@ -399,7 +414,7 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
                     colSpan={columns.length}
                     className="text-muted-foreground py-6 text-center text-xs"
                   >
-                    {all.length === 0 ? "No sessions" : "No sessions match the filter"}
+                    {t(all.length === 0 ? "No sessions" : "No sessions match the filter")}
                   </td>
                 </tr>
               )}
@@ -418,8 +433,10 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
 
       <DialogFooter className="m-0 shrink-0 items-center">
         <div className="text-muted-foreground min-w-0 flex-1 text-xs tabular-nums">
-          {rows.length} {rows.length === 1 ? "session" : "sessions"}
-          {picked.length > 0 && ` · ${picked.length} selected`}
+          {t(rows.length === 1 ? "{count} session" : "{count} sessions", {
+            count: String(rows.length),
+          })}
+          {picked.length > 0 && ` · ${t("{count} selected", { count: String(picked.length) })}`}
         </div>
         <Button
           variant="outline"
@@ -427,7 +444,7 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
           disabled={picked.length === 0 || killing}
           onClick={() => requestKill("query")}
         >
-          Kill Query
+          {t("Kill Query")}
         </Button>
         <Button
           variant="destructive"
@@ -435,7 +452,7 @@ function ProcessListBody({ connectionId, driver }: { connectionId: string; drive
           disabled={picked.length === 0 || killing}
           onClick={() => requestKill("connection")}
         >
-          Kill Connection
+          {t("Kill Connection")}
         </Button>
       </DialogFooter>
 
@@ -460,6 +477,7 @@ function ProcessTableRow({
   onClick,
   onContextMenu,
   onKill,
+  t,
 }: {
   row: ProcessRow;
   columns: ProcessColumnId[];
@@ -468,6 +486,7 @@ function ProcessTableRow({
   onClick: (e: MouseEvent) => void;
   onContextMenu: () => void;
   onKill: (scope: KillScope) => void;
+  t: ReturnType<typeof useUiText>;
 }) {
   return (
     <ContextMenu>
@@ -487,40 +506,42 @@ function ProcessTableRow({
             selected ? "bg-brand-soft" : "hover:bg-row-hover",
           )}
         >
-          <ProcessCells row={row} columns={columns} numeric={numeric} />
+          <ProcessCells row={row} columns={columns} numeric={numeric} t={t} />
         </tr>
       </ContextMenuTrigger>
       <ContextMenuContent>
         <ContextMenuItem onSelect={() => onKill("query")}>
-          Kill Query…
+          {t("Kill Query…")}
           <ContextMenuShortcut>{formatCombo(isMac ? "Backspace" : "Delete")}</ContextMenuShortcut>
         </ContextMenuItem>
         <ContextMenuItem variant="destructive" onSelect={() => onKill("connection")}>
-          Kill Connection…
+          {t("Kill Connection…")}
         </ContextMenuItem>
         <ContextMenuSeparator />
         <ContextMenuItem
           disabled={!row.query}
-          onSelect={() => row.query && copyToClipboard(row.query)}
+          onSelect={() => row.query && copyToClipboard(row.query, t)}
         >
-          Copy Query
+          {t("Copy Query")}
         </ContextMenuItem>
-        <ContextMenuItem onSelect={() => copyToClipboard(row.id)}>Copy ID</ContextMenuItem>
+        <ContextMenuItem onSelect={() => copyToClipboard(row.id, t)}>
+          {t("Copy ID")}
+        </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>
   );
 }
 
 /** The rows are not selectable text: the menu's Copy items put a query or id on the clipboard. */
-function copyToClipboard(text: string): void {
+function copyToClipboard(text: string, t: ReturnType<typeof useUiText>): void {
   const clip = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
   if (!clip) {
-    toast.error("Could not copy");
+    toast.error(t("Could not copy"));
     return;
   }
   void clip.writeText(text).then(
-    () => toast.success("Copied"),
-    () => toast.error("Could not copy"),
+    () => toast.success(t("Copied")),
+    () => toast.error(t("Could not copy")),
   );
 }
 
@@ -528,10 +549,12 @@ function ProcessCells({
   row,
   columns,
   numeric,
+  t,
 }: {
   row: ProcessRow;
   columns: ProcessColumnId[];
   numeric: ProcessColumnId[];
+  t: ReturnType<typeof useUiText>;
 }) {
   return (
     <>
@@ -556,12 +579,12 @@ function ProcessCells({
           >
             {c === "id" && row.own && (
               <span
-                className="bg-brand-soft text-brand mr-1 inline-flex h-4 items-center rounded-sm px-1 font-sans text-[10px] leading-none font-medium"
-                title={
+                className="bg-brand-soft text-brand-foreground mr-1 inline-flex h-4 items-center rounded-sm px-1 font-sans text-[10px] leading-none font-medium"
+                title={t(
                   row.current
                     ? "The session listing these processes"
-                    : "One of Tabler's own sessions"
-                }
+                    : "One of Tabler's own sessions",
+                )}
               >
                 Tabler
               </span>
@@ -601,31 +624,44 @@ function KillConfirm({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const t = useUiText();
   const own = targets.filter((t) => t.own);
-  const what = scope === "query" ? "query" : "connection";
   const title =
     targets.length === 1
-      ? `Kill the ${what} of process ${targets[0]?.id}?`
-      : `Kill the ${what === "query" ? "queries" : "connections"} of ${targets.length} processes?`;
+      ? t(
+          scope === "query"
+            ? "Kill the query of process {id}?"
+            : "Kill the connection of process {id}?",
+          { id: targets[0]?.id ?? "" },
+        )
+      : t(
+          scope === "query"
+            ? "Kill the queries of {count} processes?"
+            : "Kill the connections of {count} processes?",
+          { count: String(targets.length) },
+        );
+  const help = KILL_TEXT[driver]?.[scope];
+  const warning =
+    own.length > 0
+      ? t(
+          driver === "mysql"
+            ? "Possibly Tabler's own sessions selected: {count}. Stopping them interrupts Tabler, which reconnects on its next query."
+            : "Tabler's own sessions selected: {count}. Stopping them interrupts Tabler, which reconnects on its next query.",
+          { count: String(own.length) },
+        )
+      : null;
   return (
     <NativePromptGate
       requestId={`${scope}:${targets.map((target) => target.id).join(":")}`}
       spec={{
         title,
-        message: [
-          KILL_TEXT[driver]?.[scope],
-          own.length > 0
-            ? `${own.length === targets.length && own.length === 1 ? "This is " : `${own.length} of them ${own.length === 1 ? "is" : "are"} `}${driver === "mysql" ? "probably " : ""}Tabler's own ${own.length === 1 ? "session" : "sessions"} (browsing, the SQL editor or this list). Killing ${own.length === 1 ? "it" : "them"} interrupts Tabler, which reconnects on its next query.`
-            : null,
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
+        message: [help ? t(help) : null, warning].filter(Boolean).join("\n\n"),
         defaultButtonId: "confirm",
         buttons: [
-          { id: "cancel", label: "Cancel", variant: "outline" },
+          { id: "cancel", label: t("Cancel"), variant: "outline" },
           {
             id: "confirm",
-            label: scope === "query" ? "Kill Query" : "Kill Connection",
+            label: t(scope === "query" ? "Kill Query" : "Kill Connection"),
             variant: "destructive",
           },
         ],
@@ -636,9 +672,7 @@ function KillConfirm({
         <AlertDialogContent className="data-[size=default]:sm:max-w-md">
           <AlertDialogHeader>
             <AlertDialogTitle className="text-sm">{title}</AlertDialogTitle>
-            <AlertDialogDescription className="text-xs">
-              {KILL_TEXT[driver]?.[scope]}
-            </AlertDialogDescription>
+            <AlertDialogDescription className="text-xs">{help && t(help)}</AlertDialogDescription>
           </AlertDialogHeader>
           {own.length > 0 && (
             <p
@@ -646,21 +680,13 @@ function KillConfirm({
               className="border-warning/40 bg-warning/10 flex gap-2 rounded-md border px-2.5 py-2 text-xs"
             >
               <TriangleAlert aria-hidden className="text-warning mt-0.5 size-3.5 shrink-0" />
-              <span>
-                {own.length === targets.length && own.length === 1
-                  ? "This is "
-                  : `${own.length} of them ${own.length === 1 ? "is" : "are"} `}
-                {driver === "mysql" ? "probably " : ""}
-                Tabler&apos;s own {own.length === 1 ? "session" : "sessions"} (browsing, the SQL
-                editor or this list). Killing {own.length === 1 ? "it" : "them"} interrupts Tabler,
-                which reconnects on its next query.
-              </span>
+              <span>{warning}</span>
             </p>
           )}
           <AlertDialogFooter>
-            <AlertDialogCancel size="sm">Cancel</AlertDialogCancel>
+            <AlertDialogCancel size="sm">{t("Cancel")}</AlertDialogCancel>
             <Button variant="destructive" size="sm" autoFocus onClick={onConfirm}>
-              {scope === "query" ? "Kill Query" : "Kill Connection"}
+              {t(scope === "query" ? "Kill Query" : "Kill Connection")}
             </Button>
           </AlertDialogFooter>
         </AlertDialogContent>

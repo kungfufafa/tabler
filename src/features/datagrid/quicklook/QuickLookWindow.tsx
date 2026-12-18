@@ -10,6 +10,7 @@ import {
 import { LockHost } from "@/features/lock/LockHost";
 import { useLockStore } from "@/features/lock/store";
 import { useAction } from "@/features/palette/actions";
+import { LacksFieldsContext } from "@/features/datagrid/lacksFields";
 import {
   referencedColumns,
   referencedFilter,
@@ -319,65 +320,67 @@ export function QuickLookWindow() {
   return (
     <div className="bg-background text-foreground flex h-screen w-screen flex-col overflow-hidden">
       {context && snapshot ? (
-        <CellDraftTableContext.Provider value={context}>
-          <QuickLook
-            key={snapshot.id}
-            column={context.column}
-            value={context.value}
-            rowNumber={rowPosition ? (rowPosition.rowNumber ?? undefined) : context.rowNumber}
-            windowMode
-            replacementRequestId={replacement}
-            onReplacementReady={finishReplacement}
-            onSave={context.editable && context.column.editable ? saveValue : undefined}
-            onClose={close}
-            onDirtyChange={reportDirty}
-            restoreStatusRef={restoreStatusRef}
-            restoreRefresh={restoreRefresh}
-            isRestoreRefreshBlocked={isRestoreRefreshBlocked}
-            loadReferenced={
-              context.column.fk
-                ? async (value) => {
-                    const fk = context.column.fk!;
-                    const filter = referencedFilter(context.column, value);
-                    if (!filter) return { table: fk.table, columns: [], rows: [] };
-                    const table = { schema: fk.schema ?? context.table.schema, name: fk.table };
-                    const page = await readFromSnapshot(snapshot.id, () =>
-                      ipc.browse.rows(
-                        context.connectionId,
-                        { table, columns: null, filter, sort: [], limit: 5, offset: 0 },
-                        { databaseTarget: { database: context.database } },
-                      ),
-                    );
-                    return {
-                      table: qualifiedName(table),
-                      columns: referencedColumns(page.columns),
-                      rows: page.rows,
-                    };
-                  }
-                : undefined
-            }
-            onOpenReferenced={
-              context.column.fk
-                ? (value) =>
-                    tell({ type: "open-referenced", rendererId, contextId: snapshot.id, value })
-                : undefined
-            }
-            loadFull={
-              readKey
-                ? (signal) =>
-                    readFromSnapshot(snapshot.id, () =>
-                      ipc.browse.cell(
-                        context.connectionId,
-                        context.table,
-                        readKey,
-                        context.column.name,
-                        { signal, databaseTarget: { database: context.database } },
-                      ),
-                    )
-                : undefined
-            }
-          />
-        </CellDraftTableContext.Provider>
+        <LacksFieldsContext.Provider value={context.lacksFields === true}>
+          <CellDraftTableContext.Provider value={context}>
+            <QuickLook
+              key={snapshot.id}
+              column={context.column}
+              value={context.value}
+              rowNumber={rowPosition ? (rowPosition.rowNumber ?? undefined) : context.rowNumber}
+              windowMode
+              replacementRequestId={replacement}
+              onReplacementReady={finishReplacement}
+              onSave={context.editable && context.column.editable ? saveValue : undefined}
+              onClose={close}
+              onDirtyChange={reportDirty}
+              restoreStatusRef={restoreStatusRef}
+              restoreRefresh={restoreRefresh}
+              isRestoreRefreshBlocked={isRestoreRefreshBlocked}
+              loadReferenced={
+                context.column.fk
+                  ? async (value) => {
+                      const fk = context.column.fk!;
+                      const filter = referencedFilter(context.column, value);
+                      if (!filter) return { table: fk.table, columns: [], rows: [] };
+                      const table = { schema: fk.schema ?? context.table.schema, name: fk.table };
+                      const page = await readFromSnapshot(snapshot.id, () =>
+                        ipc.browse.rows(
+                          context.connectionId,
+                          { table, columns: null, filter, sort: [], limit: 5, offset: 0 },
+                          { databaseTarget: { database: context.database } },
+                        ),
+                      );
+                      return {
+                        table: qualifiedName(table),
+                        columns: referencedColumns(page.columns),
+                        rows: page.rows,
+                      };
+                    }
+                  : undefined
+              }
+              onOpenReferenced={
+                context.column.fk
+                  ? (value) =>
+                      tell({ type: "open-referenced", rendererId, contextId: snapshot.id, value })
+                  : undefined
+              }
+              loadFull={
+                readKey
+                  ? (signal) =>
+                      readFromSnapshot(snapshot.id, () =>
+                        ipc.browse.cell(
+                          context.connectionId,
+                          context.table,
+                          readKey,
+                          context.column.name,
+                          { signal, databaseTarget: { database: context.database } },
+                        ),
+                      )
+                  : undefined
+              }
+            />
+          </CellDraftTableContext.Provider>
+        </LacksFieldsContext.Provider>
       ) : (
         <main className="p-4 text-sm">
           {loadError ? (

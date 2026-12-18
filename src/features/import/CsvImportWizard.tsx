@@ -89,12 +89,12 @@ import {
   matchedCount,
   QUOTES,
   saveCsvPrefs,
-  statusLine,
   tableNameFromFile,
   type MatchStrategy,
 } from "./mapping";
 import { fromCsvPreview, fromJsonPreview, layoutLabel, type WizardPreview } from "./jsonPreview";
 import { ImportTarget, importTargetText } from "./ImportTarget";
+import { useUiLocale, useUiText } from "@/lib/i18n/messages";
 import {
   partialImportKey,
   readPartialImport,
@@ -107,6 +107,22 @@ import { importDatabase, useImportActive, type ImportRequest } from "./store";
 /** "Do not import" in the per-column header menus (Radix Select needs a non-empty value). */
 const SKIP = "\u0000skip";
 const CUSTOM_CSV_CHARACTER = "__custom_csv_character__";
+type ImportEditKey =
+  | "newName"
+  | "table"
+  | "creating"
+  | "allText"
+  | "strategy"
+  | "mode"
+  | "header"
+  | "emptyAsNull"
+  | "blankLines"
+  | "delimiter"
+  | "quote"
+  | "encoding"
+  | "skipped"
+  | "definitions"
+  | "mapping";
 // The current backend discovers JSON keys in the first SAMPLE_ROWS objects.
 const JSON_KEY_SAMPLE_LIMIT = 1_000;
 const CONNECTION_NOTICES: Record<Exclude<ConnStatus, "connected"> | "switching", string> = {
@@ -123,9 +139,12 @@ const isTableKind = (kind: string) =>
   kind === "table" || kind === "partitioned" || kind === "foreignTable";
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
+  const t = useUiText();
   return (
     <div className="flex min-w-0 items-center gap-3">
-      <span className="text-muted-foreground w-[5.5rem] shrink-0 text-right text-xs">{label}</span>
+      <span className="text-muted-foreground w-[5.5rem] shrink-0 text-right text-xs">
+        {t(label)}
+      </span>
       <div className="flex min-w-0 flex-1 items-center gap-2">{children}</div>
     </div>
   );
@@ -142,6 +161,7 @@ function Toggle({
   disabled?: boolean;
   children: ReactNode;
 }) {
+  const t = useUiText();
   return (
     <label
       className={cn(
@@ -154,7 +174,7 @@ function Toggle({
         disabled={disabled}
         onCheckedChange={(v) => onChange(v === true)}
       />
-      {children}
+      {typeof children === "string" ? t(children) : children}
     </label>
   );
 }
@@ -174,15 +194,25 @@ function Choice<T extends string>({
   disabled?: boolean;
   className?: string;
 }) {
+  const t = useUiText();
   return (
     <Select value={value} onValueChange={(v) => onChange(v as T)} disabled={disabled}>
-      <SelectTrigger size="sm" aria-label={label} className={cn("bg-surface text-xs", className)}>
+      <SelectTrigger
+        size="sm"
+        aria-label={t(label)}
+        className={cn("bg-surface text-xs", className)}
+      >
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
         {options.map((o) => (
-          <SelectItem key={o.value} value={o.value} title={o.title} className="text-xs">
-            {o.label}
+          <SelectItem
+            key={o.value}
+            value={o.value}
+            title={o.title && t(o.title)}
+            className="text-xs"
+          >
+            {t(o.label)}
           </SelectItem>
         ))}
       </SelectContent>
@@ -266,7 +296,10 @@ function latestPartialImport(
 }
 
 interface ImportOutcome {
-  summary: string;
+  cancelled: boolean;
+  imported: number;
+  skipped: number;
+  retainedEmptyTable: boolean;
   target: string;
   warnings: string[];
 }
@@ -297,6 +330,8 @@ export function CsvImportWizard({
   onNativeReady?: (requestClose: NativeFeatureClose) => void;
   checkConnection?: () => Promise<boolean>;
 }) {
+  const locale = useUiLocale();
+  const t = useUiText();
   const { connectionId } = request;
   const isActive = useImportActive(session);
   const currentConnectionId = useRef(connectionId);
@@ -413,6 +448,9 @@ export function CsvImportWizard({
     destination: string;
     text: string;
     imported: number;
+    cancelled: boolean;
+    retainedTable: boolean;
+    notes: string[];
   } | null>(null);
   const [partialImports, setPartialImports] = useState<Record<string, PartialImport>>({});
   const [review, setReview] = useState<ImportReview | null>(null);
@@ -425,13 +463,16 @@ export function CsvImportWizard({
   // Set before the safety guard is awaited: a second ⌘↩ or click meanwhile does not start twice.
   const starting = useRef(false);
   const [guarding, setGuarding] = useState(false);
-  // Set by the user's own choices only (not by detection or the first table picked), so a quick
-  // look still closes with one Escape while hand-made mappings are not thrown away by accident.
-  const [edited, setEdited] = useState(false);
+  // Capture each setting when the user first edits it. Detection and the initial table choice
+  // should not make the wizard dirty, and restoring a setting should clear its warning.
+  const [initialEdits, setInitialEdits] = useState<Partial<Record<ImportEditKey, string>>>({});
   const edit =
-    <A extends unknown[]>(fn: (...args: A) => void) =>
+    <A extends unknown[]>(key: ImportEditKey, fn: (...args: A) => void) =>
     (...args: A) => {
-      setEdited(true);
+      const initial = JSON.stringify(editValues[key]) ?? "";
+      setInitialEdits((previous) =>
+        Object.hasOwn(previous, key) ? previous : { ...previous, [key]: initial },
+      );
       fn(...args);
     };
   const nameInput = useRef<HTMLInputElement>(null);
@@ -870,23 +911,39 @@ export function CsvImportWizard({
     format.encoding !== null;
   const failureMessage =
     failure?.destination === destination
-      ? `${failure.text}. ${
+      ? `${failure.text === "Import canceled" ? t("Import canceled") : failure.text}${
+          failure.retainedTable
+            ? `. ${t("The destination table was created and is selected for retry")}`
+            : ""
+        }${failure.notes.length ? `. ${failure.notes.join(" ")}` : ""}. ${
           failure.imported > 0
-            ? `${formatCount(failure.imported)} rows of earlier chunks stay imported.`
+            ? t(
+                failure.imported === 1
+                  ? "{count} row of earlier chunks stays imported."
+                  : "{count} rows of earlier chunks stay imported.",
+                { count: formatCount(failure.imported) },
+              )
             : partialRows > 0
-              ? `No rows were imported in the latest attempt. ${formatCount(partialRows)} rows from a previous attempt stay imported.`
-              : "Nothing was imported."
+              ? t(
+                  partialRows === 1
+                    ? "No rows were imported in the latest attempt. {count} row from a previous attempt stays imported."
+                    : "No rows were imported in the latest attempt. {count} rows from a previous attempt stay imported.",
+                  { count: formatCount(partialRows) },
+                )
+              : t("Nothing was imported.")
         }`
       : null;
   const formError = [
-    startError,
-    scanError?.scope === scanScope ? scanError.message : null,
-    failureMessage,
+    startError && t(startError),
+    scanError?.scope === scanScope
+      ? t("Could not scan JSON keys. {message}", { message: scanError.message })
+      : null,
+    failure?.cancelled ? null : failureMessage,
     unnamedColumns.size > 0 && !mappingDisabled
-      ? "Each selected column needs a name. Enter a name or uncheck the marked columns."
+      ? t("Each selected column needs a name. Enter a name or uncheck the marked columns.")
       : null,
     duplicateNames.size > 0 && !mappingDisabled
-      ? "Column names must be unique. Rename or uncheck the marked columns."
+      ? t("Column names must be unique. Rename or uncheck the marked columns.")
       : null,
   ]
     .filter(Boolean)
@@ -940,7 +997,7 @@ export function CsvImportWizard({
       const { code, message } = toIpcError(error);
       if (code === "CANCELLED") return;
       if (code === "IMPORT_SOURCE_CHANGED") setSourceChanged(true);
-      setScanError({ scope: scanScope, message: `Could not scan JSON keys. ${message}` });
+      setScanError({ scope: scanScope, message });
     } finally {
       if (activeScan.current === job) {
         activeScan.current = null;
@@ -958,7 +1015,27 @@ export function CsvImportWizard({
   const close = () => {
     if (!importing) closeWizard();
   };
-  // Escape, a click outside and ✕ ask first once settings were changed; the Cancel button is an
+  const editValues: Record<ImportEditKey, unknown> = {
+    newName,
+    table: tableName,
+    creating,
+    allText,
+    strategy,
+    mode: effectiveMode,
+    header: format.header,
+    emptyAsNull,
+    blankLines: format.includeBlankLines === true,
+    delimiter: [customDelimiter, customDelimiter ? customDelimiterText : effectiveDelimiter],
+    quote: [customQuote, customQuote ? customQuoteText : format.quote],
+    encoding: format.encoding ?? data?.encoding ?? "utf8",
+    skipped: [...skipped].sort((a, b) => a - b),
+    definitions: createDefs.map(({ name, ty }) => [name, ty]),
+    mapping: [mapping, [...pendingTargetChoices]],
+  };
+  const edited = Object.entries(initialEdits).some(
+    ([key, initial]) => JSON.stringify(editValues[key as ImportEditKey]) !== initial,
+  );
+  // Escape, a click outside and ✕ ask first when settings differ; the Cancel button is an
   // explicit choice and still closes at once.
   const guard = useDirtyDialogGuard({
     dirty: edited && !importing && outcome === null,
@@ -1236,7 +1313,9 @@ export function CsvImportWizard({
         }
       }
       if (!isCurrentConnection()) return;
-      const rows = `${formatCount(report.rowsImported)} row${report.rowsImported === 1 ? "" : "s"}`;
+      const rows = t(report.rowsImported === 1 ? "{count} row" : "{count} rows", {
+        count: formatCount(report.rowsImported),
+      });
       const retainedEmptyTable =
         report.cancelled && report.createdTable && report.rowsImported === 0;
       if (!report.cancelled)
@@ -1245,7 +1324,7 @@ export function CsvImportWizard({
             ? { title: `Could not import the ${kindLabel} file`, body: report.failure.message }
             : { title: `Imported ${rows}`, body: `${data.fileName} → ${table.name}` },
         );
-      if (report.failure) {
+      if (report.failure || (report.cancelled && report.rowsImported > 0)) {
         importFailureFocus.current = focusedDialog;
         const retainedTable =
           importTarget.kind === "create" &&
@@ -1260,42 +1339,39 @@ export function CsvImportWizard({
           setOverrides(Object.fromEntries(effective.entries()));
           setMode(effectiveMode);
         }
-        const retained = retainedTable
-          ? ". The destination table was created and is selected for retry"
-          : "";
-        const notes = report.notes.length > 0 ? `. ${report.notes.join(" ")}` : "";
         setFailure({
           destination: retainedTable ? catalogDestination : destination,
-          text: failureText(report.failure) + retained + notes,
+          text: report.failure ? failureText(report.failure) : "Import canceled",
           imported: report.rowsImported,
+          cancelled: !report.failure && report.cancelled,
+          retainedTable,
+          notes: report.notes,
         });
       } else if (retainedEmptyTable || report.rowsSkipped > 0 || report.notes.length > 0) {
-        const skippedRows =
-          report.rowsSkipped > 0
-            ? `, skipped ${formatCount(report.rowsSkipped)} row${report.rowsSkipped === 1 ? "" : "s"}`
-            : "";
         const warnings = importWarnings(report);
         if (retainedEmptyTable)
           warnings.unshift(
             "The destination table was created and still exists. Select it as an existing table to retry.",
           );
-        const imported = retainedEmptyTable ? "No rows were imported" : `Imported ${rows}`;
         setOutcome({
-          summary: `${report.cancelled ? "Import canceled. " : ""}${imported}${skippedRows}.`,
-          target: `${data.fileName} → ${table.name} · ${importTargetText(connection?.info, table.schema)}`,
+          cancelled: report.cancelled,
+          imported: report.rowsImported,
+          skipped: report.rowsSkipped,
+          retainedEmptyTable,
+          target: `${data.fileName} → ${table.name} · ${importTargetText(connection?.info, table.schema, null, locale)}`,
           warnings,
         });
       } else if (report.cancelled) {
-        toast.message("Import canceled", {
+        toast.message(t("Import canceled"), {
           description:
             report.rowsImported > 0
-              ? `${rows} were already imported into ${table.name}.`
-              : "Nothing was imported.",
+              ? t("{rows} were already imported into {table}.", { rows, table: table.name })
+              : t("Nothing was imported."),
         });
         closeWizard();
       } else {
-        toast.success(`Imported ${rows}`, {
-          description: `${data.fileName} → ${table.name}${report.createdTable ? " (new table)" : ""} · ${importTargetText(connection?.info, table.schema)}`,
+        toast.success(t("Imported {rows}", { rows }), {
+          description: `${data.fileName} → ${table.name}${report.createdTable ? " (new table)" : ""} · ${importTargetText(connection?.info, table.schema, null, locale)}`,
         });
         closeWizard();
       }
@@ -1303,7 +1379,7 @@ export function CsvImportWizard({
       if (!isCurrentConnection()) return;
       const { code, message } = toIpcError(e);
       if (code === "CANCELLED") {
-        toast.message("Import canceled", { description: "Nothing was imported." });
+        toast.message(t("Import canceled"), { description: t("Nothing was imported.") });
         closeWizard();
         return;
       }
@@ -1375,6 +1451,23 @@ export function CsvImportWizard({
       ? Math.min(100, Math.round((100 * scan.progress.bytes) / scan.progress.totalBytes))
       : null;
   const width = Math.max(csvNames.length, ...(data?.rows ?? []).map((r) => r.length));
+  const countLabel = (count: number, unit: "column" | "key") =>
+    t(
+      unit === "column"
+        ? count === 1
+          ? "{count} column"
+          : "{count} columns"
+        : count === 1
+          ? "{count} key"
+          : "{count} keys",
+      { count: formatCount(count) },
+    );
+  const mappingStatus = t("{kind} {source}, table {table}, matched {matched}", {
+    kind: kindLabel,
+    source: countLabel(csvNames.length, json ? "key" : "column"),
+    table: countLabel(creating ? createDefs.length : tableColumns.length, "column"),
+    matched: countLabel(matchCount, "column"),
+  });
 
   return (
     <Dialog open onOpenChange={guard.onOpenChange}>
@@ -1407,8 +1500,8 @@ export function CsvImportWizard({
       >
         <DialogHeader className="border-border shrink-0 gap-1 border-b px-4 py-3 pr-12">
           <DialogTitle className="flex items-center gap-2 text-sm">
-            <FileUp aria-hidden className="text-brand size-4 shrink-0" />
-            Import {kindLabel}
+            <FileUp aria-hidden className="text-brand-foreground size-4 shrink-0" />
+            {t("Import {kind}", { kind: kindLabel })}
           </DialogTitle>
           <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">
             <span className="text-foreground truncate font-mono" title={path}>
@@ -1416,12 +1509,14 @@ export function CsvImportWizard({
             </span>
             {data && <span className="shrink-0">· {formatBytes(data.size)}</span>}
             {json && layoutLabel(data?.layout ?? null) && (
-              <span className="shrink-0">· {layoutLabel(data?.layout ?? null)}</span>
+              <span className="shrink-0">· {t(layoutLabel(data?.layout ?? null) ?? "")}</span>
             )}
             {data && (
               <span className="shrink-0">
-                · {data.more ? "first " : ""}
-                {formatCount(data.rows.length)} rows shown
+                ·{" "}
+                {t(data.more ? "first {count} rows shown" : "{count} rows shown", {
+                  count: formatCount(data.rows.length),
+                })}
               </span>
             )}
           </DialogDescription>
@@ -1433,6 +1528,7 @@ export function CsvImportWizard({
         </DialogHeader>
         {connectionStatus !== "connected" && (
           <DialogConnectionNotice
+            key={connectionId}
             status={connectionStatus}
             message={CONNECTION_NOTICES[connectionStatus]}
             checkConnection={checkConnection}
@@ -1442,21 +1538,18 @@ export function CsvImportWizard({
 
         <fieldset
           disabled={running}
-          aria-label="Import options"
+          aria-label={t("Import options")}
           className="border-border grid min-h-0 grid-cols-1 gap-3 overflow-y-auto border-b px-4 py-3 md:grid-cols-2"
         >
-          <section aria-label="Destination" className="flex min-w-0 flex-col gap-1.5">
-            <h3 className="text-muted-foreground text-xs font-medium">Destination</h3>
+          <section aria-label={t("Destination")} className="flex min-w-0 flex-col gap-1.5">
+            <h3 className="text-muted-foreground text-xs font-medium">{t("Destination")}</h3>
             <Field label="Table">
               {creating ? (
                 <Input
                   ref={nameInput}
-                  aria-label="New table name"
+                  aria-label={t("New table name")}
                   value={newName}
-                  onChange={(e) => {
-                    setEdited(true);
-                    setNewName(e.target.value);
-                  }}
+                  onChange={edit("newName", (e) => setNewName(e.target.value))}
                   spellCheck={false}
                   autoComplete="off"
                   className="h-7 min-w-0 flex-1 rounded-md font-mono text-xs md:text-xs"
@@ -1464,19 +1557,18 @@ export function CsvImportWizard({
               ) : (
                 <Select
                   value={tableName ?? ""}
-                  onValueChange={(v) => {
-                    setEdited(true);
+                  onValueChange={edit("table", (v) => {
                     setTableName(v);
                     setOverrides({});
-                  }}
+                  })}
                 >
                   <SelectTrigger
                     ref={tableTrigger}
                     size="sm"
-                    aria-label="Table"
+                    aria-label={t("Table")}
                     className="bg-surface min-w-0 flex-1 font-mono text-xs"
                   >
-                    <SelectValue placeholder="Choose a table">{tableName}</SelectValue>
+                    <SelectValue placeholder={t("Choose a table")}>{tableName}</SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     {tableList.map((t) => (
@@ -1489,7 +1581,7 @@ export function CsvImportWizard({
               )}
               <Toggle
                 checked={creating}
-                onChange={edit((on: boolean) => {
+                onChange={edit("creating", (on: boolean) => {
                   tableListRetryFocus.current = null;
                   focusName.current = on;
                   setCreating(on);
@@ -1519,7 +1611,7 @@ export function CsvImportWizard({
                   }}
                   onClick={(event) => void retryTableList(event.currentTarget)}
                 >
-                  Retry Table List
+                  {t("Retry Table List")}
                 </Button>
               </div>
             )}
@@ -1545,13 +1637,13 @@ export function CsvImportWizard({
                     void refreshTable(importTable);
                   }}
                 >
-                  Retry Table Details
+                  {t("Retry Table Details")}
                 </Button>
               </div>
             )}
             {creating && (
               <Field label="Types">
-                <Toggle checked={allText} onChange={edit(setAllText)}>
+                <Toggle checked={allText} onChange={edit("allText", setAllText)}>
                   All columns as text
                 </Toggle>
               </Field>
@@ -1561,7 +1653,7 @@ export function CsvImportWizard({
                 label="Matching strategy"
                 value={strategy}
                 options={MATCH_STRATEGIES}
-                onChange={edit((v: MatchStrategy) => {
+                onChange={edit("strategy", (v: MatchStrategy) => {
                   setStrategy(v);
                   setOverrides({});
                 })}
@@ -1574,19 +1666,19 @@ export function CsvImportWizard({
                 label="Insert option"
                 value={effectiveMode}
                 options={INSERT_MODES.filter((m) => modes.includes(m.value))}
-                onChange={edit(setMode)}
+                onChange={edit("mode", setMode)}
                 disabled={modes.length === 1}
                 className="w-52"
               />
             </Field>
             {upsertPrimaryKey !== undefined && (
               <p className="text-muted-foreground text-xs">
-                Primary key: {upsertPrimaryKey.join(", ") || "None"}
+                {t("Primary key: {key}", { key: upsertPrimaryKey.join(", ") || t("None") })}
               </p>
             )}
           </section>
-          <section aria-label="File format" className="flex min-w-0 flex-col gap-1.5">
-            <h3 className="text-muted-foreground text-xs font-medium">File format</h3>
+          <section aria-label={t("File format")} className="flex min-w-0 flex-col gap-1.5">
+            <h3 className="text-muted-foreground text-xs font-medium">{t("File format")}</h3>
             {json ? (
               <p
                 className={cn(
@@ -1599,8 +1691,11 @@ export function CsvImportWizard({
                 )}
                 <span>
                   {sampledKeys
-                    ? `Keys are detected in the first ${formatCount(JSON_KEY_SAMPLE_LIMIT)} objects. Keys that first appear later will be skipped.`
-                    : "Mapped keys become columns. Null and missing values become SQL NULL."}
+                    ? t(
+                        "Keys are detected in the first {count} objects. Keys that first appear later will be skipped.",
+                        { count: formatCount(JSON_KEY_SAMPLE_LIMIT) },
+                      )
+                    : t("Mapped keys become columns. Null and missing values become SQL NULL.")}
                 </span>
               </p>
             ) : (
@@ -1608,16 +1703,18 @@ export function CsvImportWizard({
                 <div className="flex flex-wrap items-center gap-x-4">
                   <Toggle
                     checked={format.header}
-                    onChange={edit((header: boolean) => setFormat((f) => ({ ...f, header })))}
+                    onChange={edit("header", (header: boolean) =>
+                      setFormat((f) => ({ ...f, header })),
+                    )}
                   >
                     First line is header
                   </Toggle>
-                  <Toggle checked={emptyAsNull} onChange={edit(setEmptyAsNull)}>
+                  <Toggle checked={emptyAsNull} onChange={edit("emptyAsNull", setEmptyAsNull)}>
                     Empty unquoted field as NULL
                   </Toggle>
                   <Toggle
                     checked={format.includeBlankLines === true}
-                    onChange={edit((includeBlankLines: boolean) =>
+                    onChange={edit("blankLines", (includeBlankLines: boolean) =>
                       setFormat((f) => ({
                         ...f,
                         includeBlankLines: includeBlankLines || undefined,
@@ -1629,7 +1726,7 @@ export function CsvImportWizard({
                 </div>
                 {format.includeBlankLines && (
                   <p className="text-muted-foreground text-xs">
-                    In a one-column CSV, blank lines count as empty fields.
+                    {t("In a one-column CSV, blank lines count as empty fields.")}
                   </p>
                 )}
               </>
@@ -1641,7 +1738,7 @@ export function CsvImportWizard({
                     label="Delimiter"
                     value={customDelimiter ? CUSTOM_CSV_CHARACTER : effectiveDelimiter}
                     options={[...DELIMITERS, { value: CUSTOM_CSV_CHARACTER, label: "Custom…" }]}
-                    onChange={edit((delimiter: string) => {
+                    onChange={edit("delimiter", (delimiter: string) => {
                       if (delimiter === CUSTOM_CSV_CHARACTER) {
                         setCustomDelimiter(true);
                         setCustomDelimiterText("");
@@ -1654,14 +1751,14 @@ export function CsvImportWizard({
                   />
                   {customDelimiter && (
                     <Input
-                      aria-label="Custom delimiter"
+                      aria-label={t("Custom delimiter")}
                       aria-invalid={customDelimiterIssue !== null}
                       value={customDelimiterText}
                       maxLength={1}
-                      placeholder="Character"
+                      placeholder={t("Character")}
                       spellCheck={false}
                       autoComplete="off"
-                      onChange={edit((e) => setCustomDelimiterText(e.target.value))}
+                      onChange={edit("delimiter", (e) => setCustomDelimiterText(e.target.value))}
                       className="h-7 w-16 rounded-md text-center font-mono text-xs md:text-xs"
                     />
                   )}
@@ -1671,7 +1768,7 @@ export function CsvImportWizard({
                     label="Quote"
                     value={customQuote ? CUSTOM_CSV_CHARACTER : format.quote}
                     options={[...QUOTES, { value: CUSTOM_CSV_CHARACTER, label: "Custom…" }]}
-                    onChange={edit((quote: string) => {
+                    onChange={edit("quote", (quote: string) => {
                       if (quote === CUSTOM_CSV_CHARACTER) {
                         setCustomQuote(true);
                         setCustomQuoteText("");
@@ -1684,21 +1781,21 @@ export function CsvImportWizard({
                   />
                   {customQuote && (
                     <Input
-                      aria-label="Custom quote"
+                      aria-label={t("Custom quote")}
                       aria-invalid={quoteIssue !== null}
                       value={customQuoteText}
                       maxLength={1}
-                      placeholder="Character"
+                      placeholder={t("Character")}
                       spellCheck={false}
                       autoComplete="off"
-                      onChange={edit((e) => setCustomQuoteText(e.target.value))}
+                      onChange={edit("quote", (e) => setCustomQuoteText(e.target.value))}
                       className="h-7 w-16 rounded-md text-center font-mono text-xs md:text-xs"
                     />
                   )}
                 </Field>
                 {csvIssue && (
                   <p role="status" className="text-warning pl-[6.25rem] text-xs leading-4">
-                    {csvIssue}
+                    {t(csvIssue)}
                   </p>
                 )}
               </>
@@ -1708,7 +1805,9 @@ export function CsvImportWizard({
                 label="Encoding"
                 value={format.encoding ?? data?.encoding ?? "utf8"}
                 options={ENCODINGS}
-                onChange={edit((encoding: TextEncoding) => setFormat((f) => ({ ...f, encoding })))}
+                onChange={edit("encoding", (encoding: TextEncoding) =>
+                  setFormat((f) => ({ ...f, encoding })),
+                )}
                 className="w-48"
               />
             </Field>
@@ -1719,7 +1818,7 @@ export function CsvImportWizard({
                 tabIndex={-1}
                 className="text-muted-foreground rounded-sm text-xs leading-4"
               >
-                All JSON keys detected. Review the column mapping before importing.
+                {t("All JSON keys detected. Review the column mapping before importing.")}
                 {addedKeys.size > 0 &&
                   ` ${formatCount(addedKeys.size)} new ${addedKeys.size === 1 ? "key" : "keys"} found.`}
               </p>
@@ -1732,14 +1831,14 @@ export function CsvImportWizard({
           className="min-h-[min(10rem,25dvh)] flex-1 overflow-auto"
           data-testid="csv-preview"
           role="region"
-          aria-label="File preview"
+          aria-label={t("File preview")}
           tabIndex={-1}
           aria-busy={readingPreview}
         >
           {preview.isError ? (
             <FormError className="p-4">{preview.error.message}</FormError>
           ) : !data ? (
-            <QuietStatus delay={400}>Reading the file</QuietStatus>
+            <QuietStatus delay={400}>{t("Reading the file")}</QuietStatus>
           ) : (
             <table className="w-max min-w-full border-separate border-spacing-0 text-xs">
               <thead className="bg-surface sticky top-0 z-10">
@@ -1759,10 +1858,10 @@ export function CsvImportWizard({
                           <div className="flex flex-col gap-1">
                             <div className="flex items-center gap-1">
                               <Checkbox
-                                aria-label={`Import column ${i + 1}`}
+                                aria-label={t("Import column {column}", { column: String(i + 1) })}
                                 checked={!skipped.has(i)}
                                 disabled={mappingDisabled || createDefs[i] === undefined}
-                                onCheckedChange={edit((v: boolean | "indeterminate") =>
+                                onCheckedChange={edit("skipped", (v: boolean | "indeterminate") =>
                                   setSkipped((s) => {
                                     const next = new Set(s);
                                     if (v === true) next.delete(i);
@@ -1772,7 +1871,7 @@ export function CsvImportWizard({
                                 )}
                               />
                               <Input
-                                aria-label={`Name of column ${i + 1}`}
+                                aria-label={t("Name of column {column}", { column: String(i + 1) })}
                                 aria-invalid={
                                   unnamedColumns.has(i) ||
                                   duplicateNames.has(createNameKeys[i] ?? "") ||
@@ -1782,7 +1881,7 @@ export function CsvImportWizard({
                                 disabled={
                                   mappingDisabled || skipped.has(i) || createDefs[i] === undefined
                                 }
-                                onChange={edit((e) => {
+                                onChange={edit("definitions", (e) => {
                                   const name = e.target.value;
                                   setDefinitionEdits((previous) => ({
                                     ...previous,
@@ -1794,7 +1893,7 @@ export function CsvImportWizard({
                               />
                             </div>
                             <Choice<ImportType>
-                              label={`Type of column ${i + 1}`}
+                              label={t("Type of column {column}", { column: String(i + 1) })}
                               value={allText ? "text" : (createDefs[i]?.ty ?? "text")}
                               options={COLUMN_TYPES}
                               disabled={
@@ -1803,7 +1902,7 @@ export function CsvImportWizard({
                                 skipped.has(i) ||
                                 createDefs[i] === undefined
                               }
-                              onChange={edit((ty: ImportType) =>
+                              onChange={edit("definitions", (ty: ImportType) =>
                                 setDefinitionEdits((previous) => ({
                                   ...previous,
                                   [i]: { ...previous[i], ty },
@@ -1820,14 +1919,14 @@ export function CsvImportWizard({
                                 : (mapping[i] ?? SKIP)
                             }
                             disabled={mappingDisabled || i >= csvNames.length}
-                            onValueChange={edit((v: string) => {
+                            onValueChange={edit("mapping", (v: string) => {
                               if (reviewMappings) setStartError(null);
                               setOverrides((o) => assignColumnTarget(o, i, v === SKIP ? null : v));
                             })}
                           >
                             <SelectTrigger
                               size="sm"
-                              aria-label={`Target of column ${i + 1}`}
+                              aria-label={t("Target of column {column}", { column: String(i + 1) })}
                               aria-invalid={
                                 (reviewMappings && missingTargets[i]) ||
                                 (reviewAmbiguity && pendingTargetChoices.has(i))
@@ -1838,14 +1937,14 @@ export function CsvImportWizard({
                               )}
                             >
                               <SelectValue
-                                placeholder={
-                                  missingTargets[i] ? "Choose a new target" : "Choose a target"
-                                }
+                                placeholder={t(
+                                  missingTargets[i] ? "Choose a new target" : "Choose a target",
+                                )}
                               />
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value={SKIP} className="text-xs italic">
-                                Do not import
+                                {t("Do not import")}
                               </SelectItem>
                               <SelectSeparator />
                               {tableColumns.map((c) => (
@@ -1915,26 +2014,26 @@ export function CsvImportWizard({
           <div className="min-w-0 flex-1">
             {scan ? (
               <div role="status" aria-live="polite" className="flex flex-col gap-1 text-xs">
-                <span>Scanning JSON keys…</span>
+                <span>{t("Scanning JSON keys…")}</span>
                 {scan.progress && (
                   <span className="text-muted-foreground tabular-nums">
-                    {formatCount(scan.progress.rowsRead)} objects scanned
+                    {t("{count} objects scanned", { count: formatCount(scan.progress.rowsRead) })}
                     {scanPercent === null ? "" : ` · ${scanPercent}%`}
                   </span>
                 )}
               </div>
             ) : refreshingDestination ? (
-              <QuietStatus delay={400}>Refreshing table details</QuietStatus>
+              <QuietStatus delay={400}>{t("Refreshing table details")}</QuietStatus>
             ) : importRun ? (
               <div role="status" aria-live="polite" className="flex min-w-0 flex-col gap-1">
                 <div className="flex items-center gap-2 text-xs">
                   <span className="tabular-nums">
-                    {progress?.phase === "writing" ? "Writing" : "Reading"} ·{" "}
-                    {formatCount(progress?.rowsRead ?? 0)} rows read
+                    {t(progress?.phase === "writing" ? "Writing" : "Reading")} ·{" "}
+                    {t("{count} rows read", { count: formatCount(progress?.rowsRead ?? 0) })}
                     {progress && progress.rowsImported > 0
-                      ? ` · ${formatCount(progress.rowsImported)} imported`
+                      ? ` · ${t("{count} imported", { count: formatCount(progress.rowsImported) })}`
                       : ""}
-                    {importRun.cancelling ? " · canceling…" : ""}
+                    {importRun.cancelling ? ` · ${t("canceling…")}` : ""}
                   </span>
                 </div>
                 <div className="bg-surface-2 h-1 w-56 overflow-hidden rounded-full">
@@ -1951,33 +2050,38 @@ export function CsvImportWizard({
               </div>
             ) : reviewMappings && !sourceChanged ? (
               <FormError>
-                Destination columns changed. Choose new targets or Do not import.
+                {t("Destination columns changed. Choose new targets or Do not import.")}
               </FormError>
             ) : reviewAmbiguity ? (
               <FormError>
-                Some {json ? "keys" : "headers"} match multiple destination columns. Choose a target
-                or Do not import.
+                {t(
+                  json
+                    ? "Some keys match multiple destination columns. Choose a target or Do not import."
+                    : "Some headers match multiple destination columns. Choose a target or Do not import.",
+                )}
               </FormError>
             ) : formError ? (
               <FormError clamp title={formError}>
                 {formError}
               </FormError>
+            ) : failure?.cancelled && failureMessage ? (
+              <span role="status" className="text-warning block text-xs">
+                {failureMessage}
+              </span>
             ) : partialRows > 0 ? (
               <span role="status" className="text-muted-foreground block truncate text-xs">
-                An earlier attempt committed {formatCount(partialRows)}{" "}
-                {partialRows === 1 ? "row" : "rows"} to this table.
+                {t("An earlier attempt committed {rows} to this table.", {
+                  rows: t(partialRows === 1 ? "{count} row" : "{count} rows", {
+                    count: formatCount(partialRows),
+                  }),
+                })}
               </span>
             ) : (
               <span
                 className="text-muted-foreground block truncate text-xs"
                 data-testid="csv-status"
               >
-                {statusLine(
-                  csvNames.length,
-                  creating ? createDefs.length : tableColumns.length,
-                  matchCount,
-                  kindLabel,
-                )}
+                {mappingStatus}
               </span>
             )}
           </div>
@@ -1989,12 +2093,12 @@ export function CsvImportWizard({
               onClick={() => void cancel()}
               disabled={importRun.cancelling || activeImportId.current !== importRun.importId}
             >
-              Cancel Import
+              {t("Cancel Import")}
             </Button>
           ) : (
             <>
               <Button type="button" variant="outline" size="sm" onClick={close}>
-                Cancel
+                {t("Cancel")}
               </Button>
               {(sampledKeys || scan) && (
                 <Button
@@ -2007,7 +2111,7 @@ export function CsvImportWizard({
                   }}
                   onClick={scan ? cancelScan : (event) => void scanJson(event.currentTarget)}
                 >
-                  {scan ? "Cancel Scan" : "Scan All Keys"}
+                  {t(scan ? "Cancel Scan" : "Scan All Keys")}
                 </Button>
               )}
               {(preview.isError || sourceChanged || canRefreshPreview) && (
@@ -2022,7 +2126,7 @@ export function CsvImportWizard({
                   }}
                   onClick={(event) => retryPreview(event.currentTarget)}
                 >
-                  {preview.isError || sourceChanged ? "Retry Preview" : "Refresh Preview"}
+                  {t(preview.isError || sourceChanged ? "Retry Preview" : "Refresh Preview")}
                 </Button>
               )}
               <Button
@@ -2036,7 +2140,7 @@ export function CsvImportWizard({
                 }}
                 onClick={() => void start()}
               >
-                {partialRows > 0 ? "Restart Import…" : sampledKeys ? "Import…" : "Import"}
+                {t(partialRows > 0 ? "Restart Import…" : sampledKeys ? "Import…" : "Import")}
                 <KbdHint combo="Mod+Enter" />
               </Button>
             </>
@@ -2058,29 +2162,38 @@ export function CsvImportWizard({
         >
           <AlertDialogHeader>
             <AlertDialogTitle className="text-sm">
-              {reviewedRows > 0 ? "Restart import?" : "Import detected JSON keys?"}
+              {t(reviewedRows > 0 ? "Restart import?" : "Import detected JSON keys?")}
             </AlertDialogTitle>
             <AlertDialogDescription className="text-xs">
               {reviewedRows > 0 && (
                 <span className="block">
-                  {review?.updated ? "A newer import attempt" : "An earlier attempt"} committed{" "}
-                  {reviewedRows === 1 ? "one row" : `${formatCount(reviewedRows)} rows`} to this
-                  table. Restarting reads the file from the beginning and can duplicate rows already
-                  imported.
+                  {t(
+                    "{attempt} committed {rows} to this table. Restarting reads the file from the beginning and can duplicate rows already imported.",
+                    {
+                      attempt: t(review?.updated ? "A newer import attempt" : "An earlier attempt"),
+                      rows:
+                        reviewedRows === 1
+                          ? t("one row")
+                          : t("{count} rows", { count: formatCount(reviewedRows) }),
+                    },
+                  )}
                 </span>
               )}
               {sampledKeys && (
                 <span className={cn("block", reviewedRows > 0 && "mt-2")}>
-                  The import uses the mapped keys detected in the first{" "}
-                  {formatCount(JSON_KEY_SAMPLE_LIMIT)} objects. Keys that first appear later will be
-                  skipped.
+                  {t(
+                    "The import uses the mapped keys detected in the first {count} objects. Keys that first appear later will be skipped.",
+                    {
+                      count: formatCount(JSON_KEY_SAMPLE_LIMIT),
+                    },
+                  )}
                 </span>
               )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel ref={reviewCancelButton} size="sm">
-              Cancel
+              {t("Cancel")}
             </AlertDialogCancel>
             <Button
               size="sm"
@@ -2089,7 +2202,7 @@ export function CsvImportWizard({
               }
               onClick={() => review && void start(review)}
             >
-              {reviewedRows > 0 ? "Restart Import" : "Import Detected Keys"}
+              {t(reviewedRows > 0 ? "Restart Import" : "Import Detected Keys")}
             </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -2101,24 +2214,44 @@ export function CsvImportWizard({
           onInteractOutside={(event) => event.preventDefault()}
         >
           <DialogHeader>
-            <DialogTitle className="text-sm">{kindLabel} Import Report</DialogTitle>
+            <DialogTitle className="text-sm">
+              {t("{kind} Import Report", { kind: kindLabel })}
+            </DialogTitle>
             <DialogDescription className="text-xs wrap-anywhere">
               {outcome?.target}
             </DialogDescription>
           </DialogHeader>
           <div className="min-h-0 space-y-2 overflow-auto text-xs">
-            <p className="font-medium">{outcome?.summary}</p>
+            {outcome && (
+              <p className="font-medium">
+                {outcome.cancelled && `${t("Import canceled.")} `}
+                {outcome.retainedEmptyTable
+                  ? t("No rows were imported")
+                  : t("Imported {rows}", {
+                      rows: t(outcome.imported === 1 ? "{count} row" : "{count} rows", {
+                        count: formatCount(outcome.imported),
+                      }),
+                    })}
+                {outcome.skipped > 0 &&
+                  `, ${t("skipped {rows}", {
+                    rows: t(outcome.skipped === 1 ? "{count} row" : "{count} rows", {
+                      count: formatCount(outcome.skipped),
+                    }),
+                  })}`}
+                .
+              </p>
+            )}
             <ul className="list-disc space-y-1 pl-4 wrap-anywhere">
               {outcome?.warnings.map((warning, i) => (
                 <li key={i} className="marker:text-warning">
-                  {warning}
+                  {t(warning)}
                 </li>
               ))}
             </ul>
           </div>
           <DialogFooter>
             <Button size="sm" onClick={closeWizard}>
-              Done
+              {t("Done")}
             </Button>
           </DialogFooter>
         </DialogContent>

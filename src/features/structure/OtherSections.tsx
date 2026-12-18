@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { Kbd } from "@/components/Kbd";
 import { Button } from "@/components/ui/button";
 import type { Dialect, IndexDef, TableRef } from "@/lib/ipc";
+import { useUiText } from "@/lib/i18n/messages";
 import { shortcutFor } from "@/lib/keys/keymap";
 import { cn } from "@/lib/utils";
 import { ChoiceCell, ColumnsCell } from "./cells";
@@ -53,10 +54,11 @@ export type BlankKind = "columns" | "indexes" | "triggers";
 
 /** "No indexes" on a grid that cannot be changed (an editable one says it in its `BlankRow`). */
 export function EmptyRow({ span, text }: { span: number; text: string }) {
+  const t = useUiText();
   return (
     <tr>
       <td colSpan={span} className="text-muted-foreground px-3 py-2 text-xs">
-        {text}
+        {t(text)}
       </td>
     </tr>
   );
@@ -78,16 +80,17 @@ export function BlankRow({
   text: string;
   empty?: string;
 }) {
+  const t = useUiText();
   return (
     <tr data-blank-row={kind} className="h-7">
       <td colSpan={span} className="text-muted-foreground px-3 text-xs select-none">
         {empty && (
           <>
-            <span>{empty}</span>
+            <span>{t(empty)}</span>
             {" · "}
           </>
         )}
-        {text}
+        {t(text)}
       </td>
     </tr>
   );
@@ -180,6 +183,7 @@ export function IndexesSection({
   onDrop: (key: string) => void;
   onRestore: (key: string) => void;
 }) {
+  const t = useUiText();
   const partial = supportsPartialIndex(dialect);
   const comments = supportsIndexComment(dialect);
   const include = supportsIncludeColumns(dialect);
@@ -212,11 +216,11 @@ export function IndexesSection({
     ...new Set([...columns, ...r.columns.filter((e) => !mysql || !columns.includes(entryBase(e)))]),
   ];
   return (
-    <section aria-label="Indexes">
+    <section aria-label={t("Indexes")}>
       <SectionHeader title="Indexes" count={rows.filter((r) => r.status !== "dropped").length}>
         {editable && (
           <Button variant="ghost" size="xs" onClick={onAdd} className={BAR_BUTTON}>
-            <Plus /> Index
+            <Plus /> {t("Index")}
             {newKeys && <Kbd combo={newKeys} />}
           </Button>
         )}
@@ -297,7 +301,7 @@ export function IndexesSection({
                     <div className="flex items-center">
                       {text("name")}
                       {r.primary && (
-                        <span className="bg-brand-soft text-brand mr-1 inline-flex h-4 shrink-0 items-center rounded-sm px-1 font-sans text-[10px] leading-none font-medium no-underline">
+                        <span className="bg-brand-soft text-brand-foreground mr-1 inline-flex h-4 shrink-0 items-center rounded-sm px-1 font-sans text-[10px] leading-none font-medium no-underline">
                           PRIMARY
                         </span>
                       )}
@@ -405,8 +409,9 @@ export function ChecksSection({
   onDrop: (key: string) => void;
   onRestore: (key: string) => void;
 }) {
+  const t = useUiText();
   return (
-    <section aria-label="Checks">
+    <section aria-label={t("Checks")}>
       <SectionHeader title="Checks" count={rows.filter((r) => r.status !== "dropped").length}>
         {editable && (
           <Button variant="ghost" size="xs" onClick={onAdd} className={BAR_BUTTON}>
@@ -535,15 +540,16 @@ export function ForeignKeysSection({
   onRestore: (key: string) => void;
   onOpenTable: (table: TableRef) => void;
 }) {
+  const t = useUiText();
   // An existing key without a name (SQLite) cannot be dropped, so it cannot be replaced either.
   const changeable = (r: FkRow) =>
     editable && r.status !== "dropped" && (r.status !== "existing" || !!r.name);
   return (
-    <section aria-label="Foreign keys">
+    <section aria-label={t("Foreign keys")}>
       <SectionHeader title="Foreign keys" count={rows.filter((r) => r.status !== "dropped").length}>
         {editable && (
           <Button variant="ghost" size="xs" onClick={onAdd} className={BAR_BUTTON}>
-            <Plus /> Foreign Key
+            <Plus /> {t("Foreign Key")}
           </Button>
         )}
       </SectionHeader>
@@ -612,7 +618,7 @@ export function ForeignKeysSection({
                     <td className="truncate px-3 font-mono">
                       <button
                         type="button"
-                        className="text-brand hover:underline"
+                        className="text-brand-foreground hover:underline"
                         onClick={() => onOpenTable(r.refTable)}
                         title="Open structure"
                       >
@@ -681,13 +687,14 @@ export function TriggersSection({
   onRestore: (key: string) => void;
   onSetEnabled?: (key: string, enabled: boolean) => void;
 }) {
+  const t = useUiText();
   const enabledColumn = supportsTriggerToggle(dialect);
   return (
-    <section aria-label="Triggers" className="pb-6">
+    <section aria-label={t("Triggers")} className="pb-6">
       <SectionHeader title="Triggers" count={rows.filter((r) => r.status !== "dropped").length}>
         {editable && (
           <Button variant="ghost" size="xs" onClick={onAdd} className={BAR_BUTTON}>
-            <Plus /> Trigger
+            <Plus /> {t("Trigger")}
           </Button>
         )}
       </SectionHeader>

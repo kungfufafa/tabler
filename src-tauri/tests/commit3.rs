@@ -954,6 +954,11 @@ async fn mysql_a_routine_the_account_cannot_create_again_is_kept_or_handed_back(
         return;
     };
     let root = session(&url, "mysql").await;
+    if root.is_mariadb() {
+        println!("skipped: SHOW_ROUTINE is a MySQL privilege");
+        root.close().await;
+        return;
+    }
     let sfx = suffix();
     let db = format!("commit3_r_{sfx}");
     // owner: the definer of the routine; a: may read it but not assume its definer; b: may

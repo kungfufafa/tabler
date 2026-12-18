@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/context-menu";
 import { copyChartSvg, exportChartPng } from "@/features/charts/export";
 import type { Scene } from "@/features/charts/scene";
+import { uiText, useUiLocale } from "@/lib/i18n/messages";
 import { cn } from "@/lib/utils";
 import { BoardChart } from "./BoardChart";
 import { isChart, KIND_INFO, runsQuery, type BoardObject } from "./model";
@@ -58,6 +59,7 @@ export function ObjectCard({
   runtime: BoardRuntime;
   handlers: CardHandlers;
 }) {
+  const locale = useUiLocale();
   const run = useMetricsStore((s) => boardRuntime(s, scope).runs[object.id]);
   const box = useRef<HTMLDivElement>(null);
   const scene = useRef<Scene | null>(null);
@@ -197,37 +199,41 @@ export function ObjectCard({
       </ContextMenuTrigger>
       <ContextMenuContent className="w-48">
         {runsQuery(object) && (
-          <ContextMenuItem onSelect={() => runtime.refresh(object.id)}>Refresh</ContextMenuItem>
+          <ContextMenuItem onSelect={() => runtime.refresh(object.id)}>
+            {uiText("Refresh", locale)}
+          </ContextMenuItem>
         )}
         {object.kind === "button" && !editing && (
           <ContextMenuItem disabled={running} onSelect={() => void runtime.click(object.id)}>
-            Click
+            {uiText("Click", locale)}
           </ContextMenuItem>
         )}
-        <ContextMenuItem onSelect={() => handlers.onEdit(object.id)}>Edit…</ContextMenuItem>
+        <ContextMenuItem onSelect={() => handlers.onEdit(object.id)}>
+          {uiText("Edit…", locale)}
+        </ContextMenuItem>
         {chart && (
           <>
             <ContextMenuSeparator />
             <ContextMenuItem
               disabled={!result}
-              onSelect={() => scene.current && void copyChartSvg(scene.current)}
+              onSelect={() => scene.current && void copyChartSvg(scene.current, locale)}
             >
-              Copy as SVG
+              {uiText("Copy as SVG", locale)}
             </ContextMenuItem>
             <ContextMenuItem
               disabled={!result}
-              onSelect={() => scene.current && void exportChartPng(scene.current)}
+              onSelect={() => scene.current && void exportChartPng(scene.current, locale)}
             >
-              Export PNG…
+              {uiText("Export PNG…", locale)}
             </ContextMenuItem>
           </>
         )}
         <ContextMenuSeparator />
         <ContextMenuItem onSelect={() => handlers.onDuplicate(object.id)}>
-          Duplicate
+          {uiText("Duplicate", locale)}
         </ContextMenuItem>
         <ContextMenuItem variant="destructive" onSelect={() => handlers.onDelete(object.id)}>
-          Delete
+          {uiText("Delete", locale)}
         </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>

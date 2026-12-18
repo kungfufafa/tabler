@@ -369,7 +369,7 @@ export function FieldBlock({
           onClick={onViewCell}
           aria-label={`Show ${col.name} in the Cell view`}
           title="Hex dump and full value in the Cell view"
-          className="text-brand focus-visible:ring-ring/50 shrink-0 rounded-sm font-sans text-xs outline-none hover:underline focus-visible:ring-2"
+          className="text-brand-foreground focus-visible:ring-ring/50 shrink-0 rounded-sm font-sans text-xs outline-none hover:underline focus-visible:ring-2"
         >
           View
         </button>
@@ -555,7 +555,7 @@ export function FieldBlock({
                 onClick={() => changeSort(!sortKeys)}
                 className={cn(
                   "hover:text-foreground hover:bg-accent focus-visible:ring-ring/50 flex size-4 shrink-0 items-center justify-center rounded opacity-60 outline-none group-hover/field:opacity-100 focus-visible:opacity-100 focus-visible:ring-2",
-                  sortKeys ? "text-brand" : "text-muted-foreground",
+                  sortKeys ? "text-brand-foreground" : "text-muted-foreground",
                 )}
               >
                 <ArrowDownAZ className="size-3" />
@@ -570,7 +570,7 @@ export function FieldBlock({
                 onClick={() => setPrettyJson(!prettyJson)}
                 className={cn(
                   "hover:text-foreground hover:bg-accent focus-visible:ring-ring/50 flex size-4 shrink-0 items-center justify-center rounded opacity-60 outline-none group-hover/field:opacity-100 focus-visible:opacity-100 focus-visible:ring-2",
-                  prettyJson ? "text-brand" : "text-muted-foreground",
+                  prettyJson ? "text-brand-foreground" : "text-muted-foreground",
                 )}
               >
                 <Braces className="size-3" />

@@ -63,13 +63,14 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 | Primary text                                                  | `text-foreground`                                                                                                        |
 | Secondary text, meta, labels, icons                           | `text-muted-foreground`                                                                                                  |
 | NULL, DEFAULT and absent values                               | `text-null`                                                                                                              |
-| Link or accent text, title icons                              | `text-brand` (not `text-primary`)                                                                                        |
+| Link or accent text, title icons                              | `text-brand-foreground` (not `text-primary`)                                                                             |
 | Primary button, the selected tile, the Data/Structure segment | `bg-primary text-primary-foreground`                                                                                     |
 | Captions on a selected brand tile                             | `text-primary-foreground/80`                                                                                             |
 | Error text, icon, invalid field                               | `text-error` / `border-error`; write `text-error`, never `text-destructive` (same colour, one name)                      |
 | Error or warning tint                                         | `bg-error/10`, `bg-warning/10`                                                                                           |
 | Warning, success                                              | `text-warning`, `text-success` (replaces `amber-*` and `emerald-*`)                                                      |
 | Text on an error fill                                         | `text-primary-foreground` (replaces `text-white`)                                                                        |
+| Text or icons on a success fill                               | `text-success-foreground`                                                                                                |
 | Page, content, bars                                           | `bg-background`, `bg-surface`, `bg-surface-2` (toolbar, tab strip, bottom bar, editor bar, find and filter bars, tracks) |
 | Sidebar, overlays                                             | `bg-sidebar`, `bg-popover`                                                                                               |
 | Hairlines                                                     | `border-border`; grid lines `border-gridline`; an emphasised edge `border-border-strong`                                 |
@@ -79,6 +80,8 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
   - The exceptions are `text-primary-foreground/80` on brand tiles, `text-error/80` for the second line of an error block, and the EmptyState icon (inside the component).
   - Placeholders use the primitive's plain muted colour.
 - **Disabled.** Use `opacity-50`, the primitives' value. Do not use 40, 45, 60 or 70.
+- Connection accent text and icons use `text-brand-foreground`, a theme-adaptive blend checked at 4.5:1 on built-in surfaces and tinted selection surfaces. Button labels use black or white at 4.5:1 or higher. Filled controls and indicator marks keep the connection's raw `brand` colour.
+- Filled database and tag badges use `badgeContrastStyle` or `badgeForeground` from `features/connections/badgeContrast.ts`; do not force white text over a user or driver colour.
 
 **State tokens.** Use one token for each role.
 
@@ -90,7 +93,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 | Selected row, option or active palette or combobox item                                                      | `bg-brand-soft` (`bg-sidebar-accent` is the same colour in the sidebar)     | Selection is a brand role                                                                                       |
 | Selection while the pane is not focused                                                                      | `bg-accent`, which turns `bg-brand-soft` on focus                           | macOS inactive selection; ConnectionRow and SchemaTree already do this                                          |
 | Current item in the sidebar tree or Launcher                                                                 | `bg-brand-soft` plus the 2px brand `before:` bar                            | Only these two places                                                                                           |
-| Pressed or on toggle (Filters, find options, `data-[state=on]`)                                              | `bg-brand-soft text-brand`                                                  | A pressed toggle is a selection                                                                                 |
+| Pressed or on toggle (Filters, find options, `data-[state=on]`)                                              | `bg-brand-soft text-brand-foreground`                                       | A pressed toggle is a selection                                                                                 |
 | Drop target                                                                                                  | `bg-brand-soft ring-1 ring-inset ring-brand/50`                             | One recipe instead of three                                                                                     |
 | Brand hover                                                                                                  | Only for the FK jump arrow in a cell and the column resize handle           | Everywhere else hover is neutral                                                                                |
 
@@ -98,8 +101,11 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 
 - Standard focus ring: `outline-none focus-visible:ring-2 focus-visible:ring-ring/50`. Add `ring-inset` inside lists and clipped groups.
 - Thin chrome ring: the sidebar, tab strip, data grid and list rows use `focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring`. This is TablePlus's thin ring.
-- Never show focus as a fill. This affects QueriesPane, HistoryPane and WindowControls, which use `focus-visible:bg-*` today.
-- Every `role="listbox"` must be focusable and show a ring, either on the list (with `aria-activedescendant`) or on the row. UserManagement's users list and BoardList lack one.
+- Never show focus as a fill; use a visible ring. `SchemaTree.test.tsx` guards the schema tree against `focus-visible:bg-*` regressions.
+- Every `role="listbox"` must be focusable and show a ring, either on the list (with `aria-activedescendant`) or on the row. Use a plain list with focusable buttons when each item is an independent action; UserManagement's user list uses an active descendant and focus ring.
+- Do not nest independent controls inside a `role="option"`; use a plain list with a selection button and sibling controls.
+- Search popups that keep focus in the input connect to the list with `aria-controls` and announce the active option with `aria-activedescendant`; their options are not extra tab stops.
+- When an empty, loading, or error state replaces search results, render that state outside the listbox and remove the listbox from the accessibility tree. Clear `aria-controls` and `aria-activedescendant`, and report `aria-expanded="false"` until options are shown.
 - An `outline-none` with no replacement ring is a bug.
 
 ## 3. Dialogs
@@ -109,7 +115,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 | Part                          | Write                                                                                                                                                                                                           | Why                                                                                                                                |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | Title                         | `<DialogTitle className="text-sm">` (13px, medium)                                                                                                                                                              | Majority (46 of 83); dense                                                                                                         |
-| Title with icon               | `<DialogTitle className="flex items-center gap-2 text-sm">` with `<Icon aria-hidden className="size-4 shrink-0 text-brand" />`                                                                                  |                                                                                                                                    |
+| Title with icon               | `<DialogTitle className="flex items-center gap-2 text-sm">` with `<Icon aria-hidden className="size-4 shrink-0 text-brand-foreground" />`                                                                       |                                                                                                                                    |
 | Description                   | `<DialogDescription className="text-xs">`; do not restate `text-muted-foreground`                                                                                                                               | Majority (50 of 83)                                                                                                                |
 | Header, padded dialog         | `<DialogHeader>` with no class (gap 8px)                                                                                                                                                                        | Default                                                                                                                            |
 | Header bar, full-bleed dialog | `<DialogHeader className="gap-1 border-b px-4 py-3 pr-12">`                                                                                                                                                     | Majority bar; `pr-12` keeps the title clear of the close X                                                                         |
@@ -122,7 +128,7 @@ Use tokens only. Tailwind palette colours (`amber-*`, `emerald-*`, `black`, `whi
 
 **Title icons.**
 
-- Tool windows (Export, Import, Backup, Restore, History) and credential prompts use `text-brand`.
+- Tool windows (Export, Import, Backup, Restore, History) and credential prompts use `text-brand-foreground`.
 - Risk prompts (host key, deep-link filter, plugin permission) use `text-warning`.
 - A changed host key uses `text-error` on the icon only; the title text stays foreground.
 - A finished-run popup uses `text-success`.
@@ -277,7 +283,7 @@ These are the parity tiers (`tableplus-parity.md`).
 **Chips and badges.**
 
 - Neutral: `inline-flex h-4 items-center rounded-sm border border-border px-1 text-[10px] font-medium leading-none text-muted-foreground`.
-- State: `bg-brand-soft text-brand` with no border.
+- State: `bg-brand-soft text-brand-foreground` with no border.
 - Warning: `border-warning/50 text-warning`.
 - The text is the data or a sentence-case word, never CSS-uppercased.
 - This replaces 13 variants.
@@ -291,7 +297,7 @@ These are the parity tiers (`tableplus-parity.md`).
 | Grid bottom bar, inspector field actions, sort arrows, key markers, inline meta                                                      | `size-3`                                                                                                    |
 | Inside `<Button>`                                                                                                                    | Leave it unset; the size variant picks it (xs and icon-xs 12px, sm and icon-sm 14px, default and icon 16px) |
 
-Fix the outliers: size-4 in size-7 buttons (ResultsPane, EditorBar Format and Explain), size-4 in size-6 buttons (TabStrip), and size-3 chevrons in QueriesPane.
+The previously identified size outliers are resolved: ResultsPane toolbar and plan-strip controls, EditorBar controls, TabStrip controls, and QueriesPane disclosure chevrons render 14px icons. EditorBar buttons use the `sm` variant so their 28px height and icon size come from the shared Button styles.
 
 **Buttons in chrome.**
 
@@ -401,5 +407,5 @@ Fix the outliers: size-4 in size-7 buttons (ResultsPane, EditorBar Format and Ex
 ## 9. Constraints for editors
 
 - Never edit `src/components/ui/**` or `src/lib/ipc/bindings/**`.
-- Do not change behaviour, shortcuts, stores, IPC, `data-testid` or aria roles. Adding a missing `aria-label` or focus ring is fine.
+- Do not change product behaviour, shortcuts, stores, IPC or `data-testid` during visual polish. Preserve ARIA roles unless their semantics or keyboard interaction are incorrect; accessibility fixes may update roles, focus order and keyboard behaviour.
 - Tests that assert classes or labels move with the change. `DataGrid.test.tsx` locks `text-[12px]` on GridCell and the id header.

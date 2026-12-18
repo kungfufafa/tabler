@@ -750,9 +750,9 @@ export function BackupDialog({ workspace }: { workspace?: RestoreWorkspace }) {
         <DialogHeader className="shrink-0 gap-1 border-b px-4 py-3 pr-12">
           <DialogTitle className="flex items-center gap-2 text-sm">
             {mode === "backup" ? (
-              <DatabaseBackup aria-hidden className="text-brand size-4 shrink-0" />
+              <DatabaseBackup aria-hidden className="text-brand-foreground size-4 shrink-0" />
             ) : (
-              <FileUp aria-hidden className="text-brand size-4 shrink-0" />
+              <FileUp aria-hidden className="text-brand-foreground size-4 shrink-0" />
             )}
             {mode === "backup" ? "Backup database" : "Restore database"}
           </DialogTitle>

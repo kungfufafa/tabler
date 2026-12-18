@@ -16,16 +16,16 @@ import {
 const table = ["id", "email", "name", "created_at"];
 
 describe("matchColumns", () => {
-  it("matches by name, then the rest by position (the default)", () => {
+  it("matches by name and leaves unmatched headers unassigned by default", () => {
     expect(matchColumns(["email", "ID", "x", "y"], table, "nameAndOrder", true)).toEqual({
-      targets: ["email", null, "name", "created_at"], // position 1 is taken
+      targets: ["email", null, null, null],
       ambiguousIndexes: [],
     });
   });
 
   it("case-insensitive variants match ID to id", () => {
     expect(matchColumns(["email", "ID", "x"], table, "nameAndOrderCi", true)).toEqual({
-      targets: ["email", "id", "name"],
+      targets: ["email", "id", null],
       ambiguousIndexes: [],
     });
     expect(matchColumns(["EMAIL", "Name", "zzz"], table, "nameCi", true)).toEqual({
@@ -59,9 +59,9 @@ describe("matchColumns", () => {
     },
   );
 
-  it("keeps positional fallback for ordinary unmatched and duplicate headers", () => {
+  it("does not use positional fallback for unmatched or duplicate headers", () => {
     expect(matchColumns(["ID", "ID", "other"], table, "nameAndOrderCi", true)).toEqual({
-      targets: ["id", "email", "name"],
+      targets: ["id", null, null],
       ambiguousIndexes: [],
     });
   });
@@ -84,14 +84,18 @@ describe("matchColumns", () => {
       ambiguousIndexes: [],
     });
     expect(matchColumns(["column_1", "column_2"], table, "nameAndOrder", false)).toEqual({
+      targets: [null, null],
+      ambiguousIndexes: [],
+    });
+    expect(matchColumns(["column_1", "column_2"], table, "order", false)).toEqual({
       targets: ["id", "email"],
       ambiguousIndexes: [],
     });
   });
 
-  it("fills each table column once", () => {
+  it("does not assign one table column to repeated headers twice", () => {
     expect(matchColumns(["id", "id", "x"], table, "nameAndOrder", true)).toEqual({
-      targets: ["id", "email", "name"],
+      targets: ["id", null, null],
       ambiguousIndexes: [],
     });
   });

@@ -113,9 +113,9 @@ export function BoardList({
           <Plus />
         </Button>
       </div>
-      <ul role="listbox" aria-label="Boards" className="min-h-0 flex-1 overflow-y-auto p-1.5">
+      <ul aria-label="Boards" className="min-h-0 flex-1 overflow-y-auto p-1.5">
         {boards.map((b) => (
-          <li key={b.id} role="option" aria-selected={b.id === selectedId}>
+          <li key={b.id}>
             {renamingId === b.id ? (
               <Input
                 autoFocus
@@ -138,6 +138,7 @@ export function BoardList({
                 <ContextMenuTrigger asChild>
                   <button
                     type="button"
+                    aria-pressed={b.id === selectedId}
                     onClick={() => actions.onSelect(b.id)}
                     onDoubleClick={() => setRenamingId(b.id)}
                     className={cn(

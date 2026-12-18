@@ -33,6 +33,7 @@ import { useUiText } from "@/lib/i18n/messages";
 import type { ColumnMeta, Conjunction, Dialect, FilterOp, RawFilter } from "@/lib/ipc";
 import { formatCombo } from "@/lib/keys/combo";
 import { shortcutFor } from "@/lib/keys/keymap";
+import { radioGroupKeyDown } from "@/lib/radioKeys";
 import { cn } from "@/lib/utils";
 import {
   FILTER_DEFAULT_COLUMNS,
@@ -164,11 +165,13 @@ function SqlButton({
       type="button"
       role="radio"
       aria-checked={view === id}
+      tabIndex={view === id ? 0 : -1}
+      onKeyDown={radioGroupKeyDown}
       onClick={() => setView(id)}
       className={cn(
         "focus-visible:ring-ring/50 rounded px-1.5 text-xs leading-5 transition-colors outline-none focus-visible:ring-2",
         view === id
-          ? "bg-brand-soft text-brand"
+          ? "bg-brand-soft text-brand-foreground"
           : "text-muted-foreground hover:bg-accent hover:text-foreground",
       )}
     >
@@ -720,7 +723,7 @@ export function FilterBar({
                     {i > 0 && (
                       <button
                         type="button"
-                        className="text-brand hover:bg-accent focus-visible:ring-ring/50 rounded px-1 font-mono text-xs leading-5 transition-colors outline-none focus-visible:ring-2"
+                        className="text-brand-foreground hover:bg-accent focus-visible:ring-ring/50 rounded px-1 font-mono text-xs leading-5 transition-colors outline-none focus-visible:ring-2"
                         title={t("Toggle AND / OR for all conditions")}
                         onClick={() => onChange(rows, conjunction === "and" ? "or" : "and")}
                       >

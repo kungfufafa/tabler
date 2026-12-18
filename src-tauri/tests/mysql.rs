@@ -125,6 +125,44 @@ fn text(v: &Value) -> String {
 }
 
 #[tokio::test]
+async fn mariadb_json_alias_and_checks_are_scoped_to_the_table() {
+    let Some((s, profile)) = session().await else {
+        return;
+    };
+    if !s.is_mariadb() {
+        println!("skipped: MariaDB JSON alias");
+        s.close().await;
+        return;
+    }
+    let db = db_of(&profile);
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a = format!("tabler_json_a_{}", &suffix[..8]);
+    let b = format!("tabler_json_b_{}", &suffix[..8]);
+    for sql in [
+        format!("CREATE TABLE `{a}` (`doc` JSON)"),
+        format!("CREATE TABLE `{b}` (`doc` LONGTEXT, CONSTRAINT `doc` CHECK (length(`doc`) > 0))"),
+    ] {
+        s.execute(&sql, &[]).await.unwrap();
+    }
+    let json = s.table_meta(&TableRef::new(Some(&db), &a)).await;
+    let text = s.table_meta(&TableRef::new(Some(&db), &b)).await;
+    for table in [&a, &b] {
+        s.execute(&format!("DROP TABLE IF EXISTS `{table}`"), &[])
+            .await
+            .unwrap();
+    }
+    s.close().await;
+    let json = json.unwrap();
+    let text = text.unwrap();
+    assert_eq!(json.columns[0].kind, ValueKind::Json);
+    assert_eq!(text.columns[0].kind, ValueKind::Text);
+    assert_eq!(json.checks.len(), 1);
+    assert_eq!(text.checks.len(), 1);
+    assert!(json.checks[0].expression.contains("json_valid"));
+    assert!(text.checks[0].expression.contains("length"));
+}
+
+#[tokio::test]
 async fn connects_and_introspects() {
     let Some((s, profile)) = session().await else {
         return;
@@ -463,11 +501,21 @@ async fn execute_transaction_and_table_meta() {
             assert!(id.is_pk && id.is_auto_increment && id.is_unsigned);
             assert_eq!(id.pk_ordinal, Some(1));
             assert_eq!(id.kind, ValueKind::BigInt);
-            assert_eq!(id.data_type, "bigint unsigned");
+            assert_eq!(
+                id.data_type,
+                if s.is_mariadb() {
+                    "bigint(20) unsigned"
+                } else {
+                    "bigint unsigned"
+                }
+            );
             assert_eq!(id.extra.as_deref(), Some("auto_increment"));
             let name = &meta.columns[1];
             assert_eq!(name.comment.as_deref(), Some("display name"));
-            assert_eq!(name.default_expr.as_deref(), Some("anon"));
+            assert_eq!(
+                name.default_expr.as_deref(),
+                Some(if s.is_mariadb() { "'anon'" } else { "anon" })
+            );
             assert_eq!(name.char_max_len, Some(50));
             assert!(!name.nullable && name.collation.is_some());
             let role = &meta.columns[2];

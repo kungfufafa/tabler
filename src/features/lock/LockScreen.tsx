@@ -149,7 +149,7 @@ export function LockScreen() {
         onSubmit={(e) => void submit(e)}
         className="bg-popover text-popover-foreground border-border flex w-72 flex-col items-center gap-3 rounded-xl border px-6 py-6 shadow-xl"
       >
-        <div className="bg-brand-soft text-brand flex size-11 items-center justify-center rounded-full">
+        <div className="bg-brand-soft text-brand-foreground flex size-11 items-center justify-center rounded-full">
           <LockKeyhole className="size-5" aria-hidden />
         </div>
         <div className="flex flex-col items-center gap-0.5 text-center">

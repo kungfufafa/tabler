@@ -20,6 +20,7 @@ import { useProfiles } from "@/features/connections/useConnections";
 import { useCurrentSchema, useDatabases, useSchemas } from "@/features/sidebar/useSchemaTree";
 import { Segmented } from "@/features/settings/controls";
 import { connectionCaps, useCaps } from "@/lib/caps";
+import { useUiText } from "@/lib/i18n/messages";
 import {
   ipc,
   toIpcError,
@@ -77,6 +78,7 @@ import {
 } from "./store";
 import { useConnectionCharset } from "./useConnectionCharset";
 import { useExportButtonFocus } from "./useExportButtonFocus";
+import { useExportPatternTokens } from "./useExportPatternTokens";
 import { editExportNamePattern } from "./patternWindow";
 import {
   databaseFileBase,
@@ -223,6 +225,7 @@ export function TablesExportForm({
   actions?: TablesExportActions;
   onDraftChange?: (session: number, draft: TablesExportDraft) => void;
 }) {
+  const text = useUiText();
   const source = target.source as TablesSource;
   const { connectionId } = target;
   const run = useExportStore((s) => s.run);
@@ -327,6 +330,7 @@ export function TablesExportForm({
   const [patternOpen, setPatternOpen] = useState(false);
   const patternButton = useRef<HTMLButtonElement>(null);
   const [editingPattern, setEditingPattern] = useState(namePattern);
+  const { patternRef, insertToken } = useExportPatternTokens(editingPattern, setEditingPattern);
   const [patternOpening, setPatternOpening] = useState(false);
   const [picking, setPicking] = useState(false);
   const [fileDestination, setFileDestination] = useState(draft?.fileDestination);
@@ -627,7 +631,7 @@ export function TablesExportForm({
             if (!waiting) void retryInventory(target, query.refetch, event.currentTarget);
           }}
         >
-          Retry
+          {text("Retry")}
         </Button>
       </li>
     );
@@ -817,18 +821,18 @@ export function TablesExportForm({
         layout === "singleFile"
           ? options.format === "xlsx"
             ? severalDbs
-              ? "One workbook per database, with a sheet per table"
-              : "One workbook with a sheet per table"
+              ? text("One workbook per database, with a sheet per table")
+              : text("One workbook with a sheet per table")
             : options.format === "html"
               ? severalDbs
-                ? "One page per database, with an HTML table for each database table"
-                : "One page with a table per table"
+                ? text("One page per database, with an HTML table for each database table")
+                : text("One page with a table per table")
               : severalDbs
-                ? "One script per database, with referenced tables first"
-                : "One script with every table, parents before the tables that reference them"
+                ? text("One script per database, with referenced tables first")
+                : text("One script with every table, parents before the tables that reference them")
           : severalDbs
-            ? `One .${extension} file per table in a folder for each database`
-            : `One .${extension} file per table in the folder you choose`
+            ? text("One .{extension} file per table in a folder for each database", { extension })
+            : text("One .{extension} file per table in the folder you choose", { extension })
       }
     >
       <Segmented<"one" | "each">
@@ -849,8 +853,8 @@ export function TablesExportForm({
           }))
         }
         options={[
-          { value: "one", label: severalDbs ? "One file per database" : "One file" },
-          { value: "each", label: "One file per table" },
+          { value: "one", label: text(severalDbs ? "One file per database" : "One file") },
+          { value: "each", label: text("One file per table") },
         ]}
       />
     </Row>
@@ -882,13 +886,17 @@ export function TablesExportForm({
           )}
         </label>
         {options.format === "sqlInsert" && (
-          <div role="group" aria-label={`Script parts of ${label}`} className="flex shrink-0 pr-1">
+          <div
+            role="group"
+            aria-label={text("Script parts of {table}", { table: label })}
+            className="flex shrink-0 pr-1"
+          >
             {SCRIPT_PARTS.map(([field, name]) => (
               <span key={field} className="flex w-9 justify-center">
                 {checked.has(t.key) && !isView(t.summary) && (
                   <Checkbox
-                    aria-label={`${name} of ${label}`}
-                    title={name}
+                    aria-label={text("{part} of {table}", { part: text(name), table: label })}
+                    title={text(name)}
                     checked={flagsOf(t.key)[field]}
                     onCheckedChange={(v) => setFlag(t.key, { [field]: v === true })}
                   />
@@ -918,7 +926,7 @@ export function TablesExportForm({
     return (
       <ul
         className={leveled ? undefined : "py-0.5"}
-        aria-label={leveled ? `Tables of ${db}` : "Tables"}
+        aria-label={leveled ? text("Tables of {database}", { database: db ?? "" }) : text("Tables")}
       >
         {options.format === "sqlInsert" && shownCount(all, search) > 0 && (
           <li
@@ -927,7 +935,7 @@ export function TablesExportForm({
           >
             {SCRIPT_PARTS.map(([field, name]) => (
               <span key={field} className="w-9 text-center">
-                {name}
+                {text(name)}
               </span>
             ))}
           </li>
@@ -935,7 +943,7 @@ export function TablesExportForm({
         {q?.isPending && (
           <li>
             <QuietStatus delay={400} className={cn("block", leveled ? "pl-8" : "pl-3")}>
-              Loading tables
+              {text("Loading tables")}
             </QuietStatus>
           </li>
         )}
@@ -943,10 +951,16 @@ export function TablesExportForm({
           (inventoryRetries.includes(db) ||
             q.isError ||
             (q.isSuccess && pending.get(db)?.kind === "tables")) &&
-          inventoryRetryRow(db, db === null ? "Retry tables" : `Retry tables for ${db}`, q)}
+          inventoryRetryRow(
+            db,
+            db === null
+              ? text("Retry tables")
+              : text("Retry tables for {database}", { database: db }),
+            q,
+          )}
         {q?.isSuccess && shown.length === 0 && (
           <li className={cn("text-muted-foreground py-2 pr-3 text-xs", leveled ? "pl-8" : "pl-3")}>
-            {all.length === 0 ? "No tables" : "No matches"}
+            {text(all.length === 0 ? "No tables" : "No matches")}
           </li>
         )}
         {shown.map((t) => tableRow(t, multiSchema))}
@@ -955,7 +969,7 @@ export function TablesExportForm({
   };
 
   const title = severalDbs
-    ? `${formatCount(groups.length)} databases`
+    ? text("{count} databases", { count: formatCount(groups.length) })
     : leveled
       ? (groups[0]?.database ?? currentDb ?? "—")
       : (schema ?? "—");
@@ -986,14 +1000,20 @@ export function TablesExportForm({
         className={cn("border-border shrink-0 gap-1 border-b px-4 py-3", !actions && "pr-12")}
       >
         <DialogTitle className="flex items-center gap-2 text-sm">
-          <FileDown aria-hidden className="text-brand size-4 shrink-0" />
-          Export
+          <FileDown aria-hidden className="text-brand-foreground size-4 shrink-0" />
+          {text("Export")}
         </DialogTitle>
         <DialogDescription className="flex min-w-0 items-center gap-1.5 text-xs">
           <span className="text-foreground truncate font-mono">{title}</span>
           <span className="shrink-0">
-            · {formatCount(chosen.length)} of {formatCount(loadedCount)} table
-            {loadedCount === 1 ? "" : "s"}
+            ·{" "}
+            {text(
+              loadedCount === 1 ? "{selected} of {total} table" : "{selected} of {total} tables",
+              {
+                selected: formatCount(chosen.length),
+                total: formatCount(loadedCount),
+              },
+            )}
           </span>
         </DialogDescription>
       </DialogHeader>
@@ -1004,12 +1024,12 @@ export function TablesExportForm({
       <div className="min-h-0 flex-1 overflow-y-auto sm:overflow-hidden">
         <fieldset
           disabled={running}
-          className="flex min-w-0 flex-col gap-3 p-4 sm:grid sm:h-full sm:grid-cols-[minmax(0,18rem)_minmax(0,1fr)] sm:gap-4"
+          className="flex min-w-0 flex-col gap-3 p-4 sm:grid sm:h-full sm:grid-cols-[minmax(0,11fr)_minmax(19rem,9fr)] sm:gap-4"
         >
           <div className="border-border flex flex-col overflow-hidden rounded-md border sm:min-h-0">
             <div className="border-border bg-surface-2 flex items-center gap-2 border-b px-2 py-1">
               <Checkbox
-                aria-label="Select all tables"
+                aria-label={text("Select all tables")}
                 checked={allState}
                 onCheckedChange={(v) => selectTables(shownTables, v === true)}
               />
@@ -1020,14 +1040,14 @@ export function TablesExportForm({
                 />
                 <Input
                   ref={searchInput}
-                  aria-label="Search tables"
+                  aria-label={text("Search tables")}
                   value={search}
                   onChange={(e) => {
                     const next = e.target.value;
                     if (next.trim().toLowerCase() !== searchQuery) setSearchExpansion(new Map());
                     setSearch(next);
                   }}
-                  placeholder={leveled ? "Search tables and databases" : "Search tables"}
+                  placeholder={text(leveled ? "Search tables and databases" : "Search tables")}
                   spellCheck={false}
                   className="focus-visible:ring-ring h-6 rounded-md border-0 bg-transparent pl-6 text-xs shadow-none focus-visible:ring-1 focus-visible:ring-inset md:text-xs"
                 />
@@ -1035,9 +1055,9 @@ export function TablesExportForm({
             </div>
             <div className="max-h-56 min-h-16 overflow-y-auto py-0.5 sm:max-h-none sm:flex-1">
               {leveled ? (
-                <ul aria-label="Databases">
+                <ul aria-label={text("Databases")}>
                   {(dbList.isError || inventoryRetries.includes(DATABASE_LIST)) &&
-                    inventoryRetryRow(DATABASE_LIST, "Retry databases", dbList)}
+                    inventoryRetryRow(DATABASE_LIST, text("Retry databases"), dbList)}
                   {shownDbs.map((db) => {
                     const isOpen = isDatabaseOpen(db);
                     const tables = loaded.get(db);
@@ -1047,7 +1067,9 @@ export function TablesExportForm({
                         <div className="hover:bg-row-hover flex h-7 items-center gap-1 pr-2 text-xs">
                           <button
                             type="button"
-                            aria-label={`${isOpen ? "Close" : "Open"} ${db}`}
+                            aria-label={text(isOpen ? "Close {database}" : "Open {database}", {
+                              database: db ?? "",
+                            })}
                             aria-expanded={isOpen}
                             onClick={() => toggleOpen(db)}
                             className="text-muted-foreground hover:text-foreground focus-visible:ring-ring/50 flex size-6 shrink-0 items-center justify-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset"
@@ -1061,7 +1083,9 @@ export function TablesExportForm({
                             />
                           </button>
                           <Checkbox
-                            aria-label={`Select all tables of ${db}`}
+                            aria-label={text("Select all tables of {database}", {
+                              database: db ?? "",
+                            })}
                             checked={databaseState(
                               tables,
                               checked,
@@ -1081,7 +1105,7 @@ export function TablesExportForm({
                           </span>
                           {db === currentDb && (
                             <span className="border-border text-muted-foreground inline-flex h-4 shrink-0 items-center rounded-sm border px-1 text-[10px] leading-none font-medium">
-                              Current
+                              {text("Current")}
                             </span>
                           )}
                           {tables && (
@@ -1102,83 +1126,97 @@ export function TablesExportForm({
             </div>
           </div>
 
-          <div className="flex min-w-0 flex-col gap-3 sm:min-h-0 sm:overflow-y-auto sm:pr-1">
-            {layout === "filePerTable" && (
-              <Row
-                id="export-file-name-preview"
-                label="File name"
-                hint={patternProblem ?? `One file per table · .${fileExtension(options)} is added`}
-              >
-                <div className="flex w-full min-w-0 gap-2">
-                  <Input
-                    id="export-file-name-preview"
-                    aria-label="File name preview"
-                    readOnly
-                    value={patternPreview ? `${patternPreview}.${fileExtension(options)}` : ""}
-                    placeholder="Preview"
-                    className="h-7 min-w-0 flex-1 rounded-md font-mono text-xs md:text-xs"
-                  />
-                  <Button
-                    ref={patternButton}
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    aria-disabled={patternOpening || undefined}
-                    className="aria-disabled:opacity-50"
-                    onClick={() => void openNamePattern()}
-                  >
-                    Customize
-                  </Button>
+          <div className="flex min-w-0 flex-col gap-3 sm:min-h-0 sm:pr-1">
+            <div className="flex min-w-0 flex-col gap-3 sm:min-h-0 sm:flex-1 sm:overflow-y-auto">
+              <span id="export-format-label" className="sr-only">
+                {text("Format")}
+              </span>
+              <Segmented<FormatKind>
+                id="export-format"
+                value={options.format}
+                onChange={(format) => {
+                  if (format === options.format) return;
+                  setOptions((o) => ({ ...o, format }));
+                  if (!error) return;
+                  if (actions) actions.dismissError(error);
+                  else dismissTablesExportError(session, error);
+                }}
+                options={formats.map((format) => ({ ...format, title: text(format.title) }))}
+                variant="tabs"
+              />
+              {layoutRow}
+              <FormatOptions
+                options={options}
+                setOptions={setOptions}
+                tableSource
+                onScriptFlagChange={setFlagForAllTables}
+                encodingFollows={
+                  following
+                    ? text("Follows View Using Encoding ({charset})", { charset: charset ?? "" })
+                    : undefined
+                }
+                onEncodingChange={() => setEncodingTouched(true)}
+                sqlExtra={
+                  options.sql.content && (
+                    <Row id="export-batch" label="Batch size" hint="Rows per INSERT statement">
+                      <Input
+                        id="export-batch"
+                        type="number"
+                        inputMode="numeric"
+                        min={BATCH_SIZE_RANGE.min}
+                        max={BATCH_SIZE_RANGE.max}
+                        value={batchText}
+                        onChange={(e) => setBatchText(e.target.value)}
+                        onBlur={() =>
+                          setBatchText(String(clampBatchSize(Number.parseInt(batchText, 10))))
+                        }
+                        className="h-7 w-24 rounded-md font-mono text-xs tabular-nums md:text-xs"
+                      />
+                    </Row>
+                  )
+                }
+              />
+              {nothing && (
+                <div className="text-warning text-xs leading-4">
+                  {text("Nothing to export: include the table structure or its content.")}
                 </div>
-              </Row>
-            )}
-            <span id="export-format-label" className="sr-only">
-              Format
-            </span>
-            <Segmented<FormatKind>
-              id="export-format"
-              value={options.format}
-              onChange={(format) => {
-                if (format === options.format) return;
-                setOptions((o) => ({ ...o, format }));
-                if (!error) return;
-                if (actions) actions.dismissError(error);
-                else dismissTablesExportError(session, error);
-              }}
-              options={formats}
-              variant="tabs"
-            />
-            {layoutRow}
-            <FormatOptions
-              options={options}
-              setOptions={setOptions}
-              tableSource
-              onScriptFlagChange={setFlagForAllTables}
-              encodingFollows={following ? `Follows View Using Encoding (${charset})` : undefined}
-              onEncodingChange={() => setEncodingTouched(true)}
-              sqlExtra={
-                options.sql.content && (
-                  <Row id="export-batch" label="Batch size" hint="Rows per INSERT statement">
+              )}
+            </div>
+            {layout === "filePerTable" && (
+              <div className="shrink-0 pt-2">
+                <Row
+                  id="export-file-name-preview"
+                  label="File name"
+                  hint={
+                    patternProblem
+                      ? text(patternProblem)
+                      : text("One file per table · .{extension} is added", {
+                          extension: fileExtension(options),
+                        })
+                  }
+                >
+                  <div className="flex w-full min-w-0 gap-2">
                     <Input
-                      id="export-batch"
-                      type="number"
-                      inputMode="numeric"
-                      min={BATCH_SIZE_RANGE.min}
-                      max={BATCH_SIZE_RANGE.max}
-                      value={batchText}
-                      onChange={(e) => setBatchText(e.target.value)}
-                      onBlur={() =>
-                        setBatchText(String(clampBatchSize(Number.parseInt(batchText, 10))))
-                      }
-                      className="h-7 w-24 rounded-md font-mono text-xs tabular-nums md:text-xs"
+                      id="export-file-name-preview"
+                      aria-label={text("File name preview")}
+                      readOnly
+                      value={patternPreview ? `${patternPreview}.${fileExtension(options)}` : ""}
+                      placeholder={text("Preview")}
+                      className="h-7 min-w-0 flex-1 rounded-md font-mono text-xs md:text-xs"
                     />
-                  </Row>
-                )
-              }
-            />
-            {nothing && (
-              <div className="text-warning text-xs leading-4">
-                Nothing to export: include the table structure or its content.
+                    <Button
+                      ref={patternButton}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      aria-disabled={patternOpening || undefined}
+                      className="aria-disabled:opacity-50"
+                      onClick={() => void openNamePattern()}
+                    >
+                      {text("Customize")}
+                    </Button>
+                  </div>
+                </Row>
               </div>
             )}
           </div>
@@ -1187,11 +1225,11 @@ export function TablesExportForm({
 
       {!run && tablesRecovery && (
         <section
-          aria-label="Files already saved"
+          aria-label={text("Files already saved")}
           className="border-border shrink-0 border-t px-4 py-2"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="text-muted-foreground text-xs">Files already saved</span>
+            <span className="text-muted-foreground text-xs">{text("Files already saved")}</span>
             {matchingRecovery && (
               <Button
                 type="button"
@@ -1201,7 +1239,7 @@ export function TablesExportForm({
                 aria-disabled={picking || undefined}
                 onClick={() => void submitNew()}
               >
-                Start new export…
+                {text("Start new export…")}
               </Button>
             )}
           </div>
@@ -1220,7 +1258,10 @@ export function TablesExportForm({
             <div className="flex min-w-0 flex-col gap-0.5">
               {run.table && (
                 <span className="text-muted-foreground truncate text-xs">
-                  Table {run.table.index + 1} of {run.table.count}:{" "}
+                  {text("Table {index} of {count}:", {
+                    index: String(run.table.index + 1),
+                    count: String(run.table.count),
+                  })}{" "}
                   <span className="text-foreground font-mono">
                     {run.table.database ? `${run.table.database} · ` : ""}
                     {run.table.name}
@@ -1231,13 +1272,15 @@ export function TablesExportForm({
             </div>
           ) : incompleteSelection ? (
             loadingSelection ? (
-              <QuietStatus delay={400}>Loading selected tables</QuietStatus>
+              <QuietStatus delay={400}>{text("Loading selected tables")}</QuietStatus>
             ) : (
               <div className="flex flex-col items-start gap-0.5">
                 <FormError>
-                  {waitingForSchema
-                    ? "Could not determine the current schema."
-                    : "Some selected tables are unavailable."}
+                  {text(
+                    waitingForSchema
+                      ? "Could not determine the current schema."
+                      : "Some selected tables are unavailable.",
+                  )}
                 </FormError>
                 {waitingForSchema && (
                   <Button
@@ -1247,7 +1290,7 @@ export function TablesExportForm({
                     className="h-auto px-0"
                     onClick={() => void schemaList.refetch({ cancelRefetch: false })}
                   >
-                    Retry schema lookup
+                    {text("Retry schema lookup")}
                   </Button>
                 )}
                 <Button
@@ -1257,7 +1300,7 @@ export function TablesExportForm({
                   className="h-auto px-0"
                   onClick={() => setSelection({ checked: chosenKeys, pending: new Map() })}
                 >
-                  Clear unavailable selections
+                  {text("Clear unavailable selections")}
                 </Button>
               </div>
             )
@@ -1269,24 +1312,32 @@ export function TablesExportForm({
               variant="link"
               size="xs"
               className="h-auto px-0"
-              title="Export this table with a filter, a column choice or the current page"
+              title={text("Export this table with a filter, a column choice or the current page")}
               onClick={() =>
                 actions
                   ? actions.single(connectionId, singleTable)
                   : openExport({ connectionId, source: { kind: "table", table: singleTable } })
               }
             >
-              Export Single Table…
+              {text("Export Single Table…")}
             </Button>
           ) : (
             <span className="text-muted-foreground block truncate text-xs">
               {chosen.length === 0
-                ? "Choose the tables to export"
+                ? text("Choose the tables to export")
                 : severalDbs
-                  ? `${formatCount(chosen.length)} tables of ${formatCount(groups.length)} databases into a folder, ${layout === "singleFile" ? "a file" : "a folder"} per database`
+                  ? text(
+                      layout === "singleFile"
+                        ? "{tables} tables of {databases} databases into a folder, a file per database"
+                        : "{tables} tables of {databases} databases into a folder, a folder per database",
+                      { tables: formatCount(chosen.length), databases: formatCount(groups.length) },
+                    )
                   : layout === "singleFile"
-                    ? `${formatCount(chosen.length)} tables into one .${fileExtension(options)} file`
-                    : `${formatCount(chosen.length)} files into a folder`}
+                    ? text("{count} tables into one .{extension} file", {
+                        count: formatCount(chosen.length),
+                        extension: fileExtension(options),
+                      })
+                    : text("{count} files into a folder", { count: formatCount(chosen.length) })}
             </span>
           )}
         </div>
@@ -1301,7 +1352,7 @@ export function TablesExportForm({
             }
             disabled={run.cancelling}
           >
-            Cancel Export
+            {text("Cancel Export")}
           </Button>
         ) : (
           <>
@@ -1311,18 +1362,18 @@ export function TablesExportForm({
               size="sm"
               onClick={actions?.close ?? closeExport}
             >
-              Cancel
+              {text("Cancel")}
             </Button>
             <Button
               ref={exportButton}
               type="submit"
               size="sm"
               disabled={!canSubmit}
-              aria-label={matchingRecovery ? "Retry remaining" : undefined}
+              aria-label={matchingRecovery ? text("Retry remaining") : undefined}
               aria-disabled={picking || undefined}
               className="aria-disabled:opacity-50"
             >
-              {matchingRecovery ? "Retry remaining" : "Export…"}
+              {text(matchingRecovery ? "Retry remaining" : "Export…")}
               <KbdHint combo="Mod+Enter" />
             </Button>
           </>
@@ -1331,6 +1382,11 @@ export function TablesExportForm({
       <Dialog modal={false} open={patternOpen} onOpenChange={setPatternOpen}>
         <DialogContent
           className="sm:max-w-xl"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            patternRef.current?.focus();
+            patternRef.current?.select();
+          }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             if (useExportStore.getState().open && document.activeElement === document.body)
@@ -1348,12 +1404,12 @@ export function TablesExportForm({
           }}
         >
           <DialogHeader>
-            <DialogTitle>Customize file name</DialogTitle>
+            <DialogTitle>{text("Customize file name")}</DialogTitle>
           </DialogHeader>
           <div className="flex min-w-0 items-center gap-3 text-xs">
-            <span className="text-muted-foreground shrink-0">File name:</span>
+            <span className="text-muted-foreground shrink-0">{text("File name:")}</span>
             <code
-              aria-label="File name preview"
+              aria-label={text("File name preview")}
               className="bg-muted min-w-0 flex-1 truncate rounded px-2 py-1 font-mono"
             >
               {editingPreview || "—"}
@@ -1361,11 +1417,12 @@ export function TablesExportForm({
           </div>
           <div className="flex min-h-0 flex-col gap-2">
             <label htmlFor="export-file-name-pattern" className="text-xs font-medium">
-              Patterns
+              {text("Patterns")}
             </label>
             <textarea
+              ref={patternRef}
               id="export-file-name-pattern"
-              aria-label="Patterns"
+              aria-label={text("Patterns")}
               value={editingPattern}
               onChange={(event) => setEditingPattern(event.target.value)}
               spellCheck={false}
@@ -1374,7 +1431,7 @@ export function TablesExportForm({
             />
           </div>
           <div className="flex flex-col gap-2">
-            <h3 className="text-xs font-medium">Available patterns</h3>
+            <h3 className="text-xs font-medium">{text("Available patterns")}</h3>
             <div className="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
               {EXPORT_NAME_PATTERN_TOKENS.map((token) => (
                 <Button
@@ -1382,16 +1439,17 @@ export function TablesExportForm({
                   type="button"
                   variant="outline"
                   size="xs"
-                  onClick={() => setEditingPattern((pattern) => `${pattern}{${token.key}}`)}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => insertToken(token.key)}
                 >
-                  {token.label}
+                  {text(token.label)}
                 </Button>
               ))}
             </div>
           </div>
           <DialogFooter className="justify-center">
             <Button type="button" disabled={!editingPattern.trim()} onClick={acceptNamePattern}>
-              OK
+              {text("OK")}
             </Button>
           </DialogFooter>
         </DialogContent>

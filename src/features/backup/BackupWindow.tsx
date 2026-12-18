@@ -148,15 +148,15 @@ export function BackupWindow() {
     <main className="bg-background flex h-dvh min-h-0 flex-col overflow-hidden">
       <header className="border-border flex h-12 shrink-0 items-center gap-2 border-b px-4">
         {mode === "backup" ? (
-          <DatabaseBackup aria-hidden className="text-brand size-4 shrink-0" />
+          <DatabaseBackup aria-hidden className="text-brand-foreground size-4 shrink-0" />
         ) : (
-          <FileUp aria-hidden className="text-brand size-4 shrink-0" />
+          <FileUp aria-hidden className="text-brand-foreground size-4 shrink-0" />
         )}
         <h1 className="min-w-0 flex-1 truncate text-sm font-medium">
           {mode === "backup" ? "Backup database" : "Restore database"}
         </h1>
         <Button type="button" size="sm" variant="outline" onClick={() => void openSync()}>
-          <ArrowDownToLine className="text-emerald-600" /> Sync Database
+          <ArrowDownToLine className="text-success" /> Sync Database
         </Button>
       </header>
       {request ? (

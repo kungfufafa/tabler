@@ -126,7 +126,15 @@ pub const MYSQL_DB_PRIVILEGES: &[(&str, &str)] = &[
 /// PostgreSQL privileges on a database, a schema, and on all tables of a schema.
 pub const PG_DATABASE_PRIVILEGES: &[&str] = &["CONNECT", "CREATE", "TEMPORARY"];
 pub const PG_SCHEMA_PRIVILEGES: &[&str] = &["USAGE", "CREATE"];
-pub const PG_TABLE_PRIVILEGES: &[&str] = &["SELECT", "INSERT", "UPDATE", "DELETE"];
+pub const PG_TABLE_PRIVILEGES: &[&str] = &[
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PgPrivilegeScope {
@@ -584,7 +592,8 @@ pub const PG_TABLE_GRANTS: &str = "SELECT n.nspname::text, p.priv, count(*)::tex
          WHERE a.grantee = r.oid AND a.privilege_type = p.priv)))::text \
      FROM pg_namespace n \
      JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
-     CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) AS p(priv) \
+     CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE'), \
+         ('TRUNCATE'), ('REFERENCES'), ('TRIGGER')) AS p(priv) \
      CROSS JOIN (SELECT oid FROM pg_catalog.pg_roles \
          WHERE oid::text = $2::text OR ($2::text IS NULL AND rolname::text = $1::text)) r \
      WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' \
@@ -1591,6 +1600,41 @@ mod tests {
             attributes: Some(attributes),
             ..UserState::default()
         }
+    }
+
+    #[test]
+    fn pg_table_privileges_can_be_granted_and_revoked() {
+        let mut original = pg_role("app", RoleAttributes::default());
+        let mut edited = original.clone();
+        edited.table_privileges = vec![privs("public", &["TRUNCATE", "REFERENCES", "TRIGGER"])];
+        let grant = UserChange {
+            original: Some(original.clone()),
+            edited: Some(edited.clone()),
+            password: None,
+        };
+        let statements = user_statements(PG, &grant, &ctx()).unwrap();
+        assert_eq!(
+            sql(&statements),
+            [r#"GRANT TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA "public" TO "app""#]
+        );
+        let check = statements[0].pg_privilege_check.as_ref().unwrap();
+        assert!(check.granted);
+        assert_eq!(check.scope, PgPrivilegeScope::TablesInSchema);
+        let (query, _) = pg_privilege_postcondition(check, "app", Some("42"));
+        assert!(query.contains(PG_TABLE_GRANTS));
+
+        original.table_privileges = edited.table_privileges;
+        let revoke = UserChange {
+            original: Some(original),
+            edited: Some(pg_role("app", RoleAttributes::default())),
+            password: None,
+        };
+        let statements = user_statements(PG, &revoke, &ctx()).unwrap();
+        assert_eq!(
+            sql(&statements),
+            [r#"REVOKE TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA "public" FROM "app""#]
+        );
+        assert!(!statements[0].pg_privilege_check.as_ref().unwrap().granted);
     }
 
     #[test]

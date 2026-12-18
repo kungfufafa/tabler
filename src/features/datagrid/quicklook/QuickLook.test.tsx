@@ -11,12 +11,14 @@ import {
 import { actions } from "@/features/palette/actions";
 import type { Value } from "@/lib/ipc";
 import { KeyboardProvider } from "@/lib/keys/useShortcuts";
+import { DEFAULT_PREFS, resetPrefsForTests } from "@/stores/prefs";
 import { windowWork } from "@/stores/tabs";
 import type { GridColumn } from "../types";
 import { CellDraftTableContext } from "../useDraftWork";
 import { sortKeysStorageKey } from "./jsonPrefs";
 import { resetQuickLookPanelForTests } from "./floatPanel";
 import { QuickLook, type QuickLookProps, type QuickLookRestoreStatus } from "./QuickLook";
+import { LacksFieldsContext } from "../lacksFields";
 
 // CodeMirror can measure the selection while an asynchronous modal action is pending.
 Range.prototype.getClientRects ??= () => [] as unknown as DOMRectList;
@@ -85,12 +87,83 @@ function typeText(text: string) {
 }
 
 afterEach(() => {
+  resetPrefsForTests();
   vi.restoreAllMocks();
   localStorage.clear();
   resetQuickLookPanelForTests();
 });
 
 describe("QuickLook", () => {
+  it("edits an absent document field using its column type", () => {
+    const onSave = vi.fn();
+    render(
+      <LacksFieldsContext.Provider value>
+        <KeyboardProvider>
+          <QuickLook
+            column={col("note", "other")}
+            value={{ t: "other", v: { ty: "missing", text: "" } }}
+            onSave={onSave}
+            onClose={vi.fn()}
+          />
+        </KeyboardProvider>
+      </LacksFieldsContext.Provider>,
+    );
+    expect(screen.getByText("Missing field")).toBeInTheDocument();
+    typeText("new note");
+    fireEvent.click(screen.getByRole("button", { name: /Save/ }));
+    expect(onSave).toHaveBeenCalledWith({ t: "other", v: { ty: "other", text: "new note" } });
+  });
+
+  it("preserves a real type named missing on a core SQL session", () => {
+    const { onSave } = mount({
+      column: col("note", "other"),
+      value: { t: "other", v: { ty: "missing", text: "old" } },
+    });
+    typeText("new");
+    fireEvent.click(screen.getByRole("button", { name: /Save/ }));
+    expect(onSave).toHaveBeenCalledWith({ t: "other", v: { ty: "missing", text: "new" } });
+  });
+
+  it("opens a document draft in a separate window with the column type", async () => {
+    const onOpenWindow = vi.fn(async () => "opened" as const);
+    const onSave = vi.fn();
+    render(
+      <LacksFieldsContext.Provider value>
+        <KeyboardProvider>
+          <QuickLook
+            column={col("note", "other")}
+            value={{ t: "other", v: { ty: "missing", text: "" } }}
+            onOpenWindow={onOpenWindow}
+            onSave={onSave}
+            onClose={vi.fn()}
+          />
+        </KeyboardProvider>
+      </LacksFieldsContext.Provider>,
+    );
+    typeText("draft");
+    fireEvent.click(screen.getByRole("button", { name: "Open in Window" }));
+    const expected = { t: "other", v: { ty: "other", text: "draft" } };
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expected));
+    expect(onOpenWindow).toHaveBeenCalledWith(expected, expect.any(Function));
+  });
+
+  it("updates value controls and accessible labels when the UI language changes", () => {
+    mount({
+      column: col("email", "text"),
+      value: { t: "text", v: "alice@example.com" },
+      onDetach: vi.fn(),
+      onOpenWindow: vi.fn(),
+    });
+    act(() => resetPrefsForTests({ ...DEFAULT_PREFS, uiLanguage: "id" }));
+    const dialog = screen.getByRole("dialog", { name: /^email/ });
+    expect(dialog).toBeVisible();
+    expect(screen.getByRole("button", { name: "Bungkus" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Tampilkan mentah" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Buka di Jendela" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Batal" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Simpan/ })).toBeDisabled();
+  });
+
   it("keeps the current text read-only after native release until the cell refreshes", () => {
     const target = {
       connectionId: "restoring-session",

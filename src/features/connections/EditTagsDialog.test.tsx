@@ -68,6 +68,23 @@ it("waits for existing tags before treating the editor as an editable list", asy
   expect(name).toHaveValue("Customer QA");
 });
 
+it("uses one Tab stop and arrow-key selection for each editable tag color", async () => {
+  vi.spyOn(ipc.settings, "get").mockResolvedValue({ [TAGS_SETTING]: storedTags });
+  renderTags();
+  const dialog = within(await screen.findByRole("dialog", { name: "Edit Tags" }));
+  const group = await dialog.findByRole("radiogroup", { name: "Color of Customer A" });
+  const teal = within(group).getByRole("radio", { name: "teal" });
+  const blue = within(group).getByRole("radio", { name: "blue" });
+  expect(teal).toHaveAttribute("tabindex", "0");
+  expect(within(group).getByRole("radio", { name: "red" })).toHaveAttribute("tabindex", "-1");
+
+  teal.focus();
+  fireEvent.keyDown(teal, { key: "ArrowRight" });
+
+  expect(blue).toHaveFocus();
+  expect(blue).toHaveAttribute("aria-checked", "true");
+});
+
 it("offers a retry when tags could not be read and loads the existing list on success", async () => {
   const read = vi
     .spyOn(ipc.settings, "get")

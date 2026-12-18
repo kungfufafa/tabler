@@ -10,12 +10,17 @@ export function ask(q: Question): Promise<string | null> {
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
+    let finished = false;
     const done = (answer: string | null) => {
-      resolve(answer);
-      // Unmounted after the closing animation's frame.
+      if (finished) return;
+      finished = true;
+      // Finish closing the dialog before continuing the operation.
       setTimeout(() => {
-        root.unmount();
-        host.remove();
+        if (typeof window !== "undefined" && window.document === host.ownerDocument) {
+          root.unmount();
+          host.remove();
+        }
+        resolve(answer);
       }, 200);
     };
     root.render(createElement(QuestionDialog, { q, done }));
