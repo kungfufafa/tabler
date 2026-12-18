@@ -191,6 +191,7 @@ fn lane_suites_are_built_only_with_their_lane() {
     let lanes: serde_json::Value = serde_json::from_str(&lanes).expect("lanes.json is JSON");
     let manifest = manifest();
     let mut targets = std::collections::BTreeMap::new();
+    let mut custom_harnesses = Vec::new();
     for block in manifest.split("[[test]]").skip(1) {
         let fields: Vec<&str> = block
             .lines()
@@ -208,8 +209,19 @@ fn lane_suites_are_built_only_with_their_lane() {
             .find(|l| l.starts_with("required-features = "))
             .map(|l| features(l))
             .unwrap_or_default();
+        if fields.contains(&"harness = false") {
+            // The backup executable dispatches its PostgreSQL worker before the test harness.
+            assert_eq!(name, "backup", "unexpected custom test harness");
+            assert!(
+                required.is_empty(),
+                "the backup test must run in every build"
+            );
+            custom_harnesses.push(name);
+            continue;
+        }
         targets.insert(name.to_string(), required);
     }
+    assert_eq!(custom_harnesses, ["backup"]);
     let mut suites = 0;
     for (lane, spec) in lanes["lanes"].as_object().expect("a lanes object") {
         let features: Vec<&str> = spec["features"]
@@ -243,6 +255,6 @@ fn lane_suites_are_built_only_with_their_lane() {
     assert_eq!(
         suites,
         targets.len(),
-        "every [[test]] is a lane suite: {targets:?}"
+        "every standard [[test]] is a lane suite: {targets:?}"
     );
 }
