@@ -72,6 +72,7 @@
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
   /* Workspace chrome (TablePlus look): see the token definitions in :root / .dark. */
+  --spacing-toolbar: 54px;
   --color-toolbar: var(--toolbar);
   --color-pane-divider: var(--pane-divider);
   --color-capsule-border: var(--capsule-border);

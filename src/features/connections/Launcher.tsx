@@ -1046,7 +1046,7 @@ export function Launcher() {
           data-tauri-drag-region={windowed || undefined}
           className={cn(
             "border-border bg-sidebar flex min-w-64 shrink-0 flex-col overflow-y-auto border-r px-4",
-            !ownTitleBar && (windowed ? "pt-12" : "pt-4"),
+            !ownTitleBar && (windowed ? "pt-toolbar" : "pt-4"),
             compactSidebar && "max-[560px]:w-[44%] max-[560px]:min-w-0",
           )}
         >
@@ -1127,10 +1127,10 @@ export function Launcher() {
               data-tauri-drag-region
               data-slot="welcome-toolbar"
               className={cn(
-                "border-border flex h-12 shrink-0 items-center gap-1 border-b pl-3",
+                "border-border flex shrink-0 items-center gap-1 border-b pl-3",
                 ownTitleBar
-                  ? "max-[704px]:grid max-[704px]:h-auto max-[704px]:grid-cols-[auto_auto_auto_minmax(0,1fr)] max-[704px]:grid-rows-[3rem_auto] max-[704px]:gap-y-0 max-[704px]:pb-2"
-                  : "pr-3",
+                  ? "h-12 max-[704px]:grid max-[704px]:h-auto max-[704px]:grid-cols-[auto_auto_auto_minmax(0,1fr)] max-[704px]:grid-rows-[3rem_auto] max-[704px]:gap-y-0 max-[704px]:pb-2"
+                  : "h-toolbar pr-3",
               )}
             >
               <Button

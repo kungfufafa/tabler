@@ -10,7 +10,8 @@ Prepare: `cp .env.example .env`, `pnpm dev:db:seed`, `pnpm dev:sqlite:build`, `p
 
 ## Window & chrome
 
-- [ ] Traffic lights sit inside the 40px toolbar; dragging empty toolbar space moves the window; double-click zooms.
+- [ ] The red, yellow, and green window buttons align vertically with the Welcome search field, the workspace sidebar toggle, and the Connection Manager title. Check again after resizing and leaving fullscreen.
+- [ ] Dragging empty toolbar space moves the window. Double-clicking it zooms the window.
 - [ ] Fullscreen (⌃⌘F): the left inset disappears, tabs start at the edge.
 - [ ] Window size and position are restored after quitting and relaunching.
 - [ ] Startup shows no blank or resizing window: the first thing seen is the Welcome window (or the restored workspace) at its final size (the main window is built hidden, `tauri.macos.conf.json`; a renderer that never shows it is overruled after 2.5 s, log: "was still hidden: showing it"). Quit with a zoomed workspace, relaunch, connect: the workspace is zoomed again. Quit in full screen and relaunch: the window shows.

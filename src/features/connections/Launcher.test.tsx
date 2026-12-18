@@ -37,9 +37,12 @@ vi.mock("sonner", () => ({
     dismiss: vi.fn(),
   }),
 }));
+const titleBar = vi.hoisted(() => ({ own: true }));
 vi.mock("@/app/titleBar", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/app/titleBar")>()),
-  ownTitleBar: true,
+  get ownTitleBar() {
+    return titleBar.own;
+  },
 }));
 
 function renderLauncher() {
@@ -103,6 +106,7 @@ beforeAll(async () => {
 
 describe("Launcher", () => {
   beforeEach(() => {
+    titleBar.own = true;
     resetMockSettings();
     resetMockUpdater();
     resetUpdaterStore();
@@ -230,6 +234,21 @@ describe("Launcher", () => {
         expect(ready).not.toBeInTheDocument();
       },
     );
+
+    it("aligns the Welcome window toolbar and sidebar inset with the macOS traffic lights", async () => {
+      titleBar.own = false;
+      useWindowShape.setState({ shape: "welcome" });
+      renderLauncher();
+
+      const sidebarElement = screen.getByRole("complementary");
+      expect(sidebarElement).toHaveClass("pt-toolbar");
+      expect(sidebarElement.querySelector('[data-slot="launcher-actions"]')).toBeNull();
+
+      const search = await screen.findByRole("textbox", { name: "Search connections" });
+      const listToolbar = search.closest<HTMLElement>('[data-slot="welcome-toolbar"]')!;
+      expect(listToolbar).toHaveClass("h-toolbar", "border-b");
+      expect(listToolbar.querySelector('[data-slot="window-controls"]')).toBeNull();
+    });
 
     it("Backup… / Restore… open the backup window for the selected connection", async () => {
       const user = userEvent.setup();
