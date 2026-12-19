@@ -183,8 +183,16 @@ describe("Launcher", () => {
           expect(listToolbar.lastElementChild).toBe(caption);
           expect(listToolbar).toContainElement(more);
           expect(listToolbar).toHaveClass("max-[704px]:grid", "max-[704px]:grid-rows-[3rem_auto]");
-          expect(listToolbar.children[2]).toContainElement(search);
-          expect(listToolbar.children[2]).toHaveClass(
+          const actionsCapsule = listToolbar.children[0] as HTMLElement;
+          expect(actionsCapsule).toHaveAttribute("data-slot", "welcome-actions-capsule");
+          expect(actionsCapsule).toContainElement(
+            screen.getByRole("button", { name: "New connection" }),
+          );
+          expect(actionsCapsule).toContainElement(
+            screen.getByRole("button", { name: "New group" }),
+          );
+          expect(listToolbar.children[1]).toContainElement(search);
+          expect(listToolbar.children[1]).toHaveClass(
             "max-[704px]:row-start-2",
             "max-[704px]:col-span-full",
           );

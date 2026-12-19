@@ -945,7 +945,7 @@ export function Launcher() {
         onKeyDown={onSearchKeyDown}
         aria-label={t("Search connections")}
         placeholder={t("Search connections")}
-        className={cn("pr-12 pl-8 text-sm", windowed && "h-7 rounded-full")}
+        className="glass-well h-8 rounded-full pr-12 pl-8 text-sm"
         spellCheck={false}
         autoComplete="off"
       />
@@ -962,7 +962,7 @@ export function Launcher() {
       size={windowed ? "icon-sm" : "icon"}
       aria-label={t("New group")}
       title={t("New group")}
-      className="transition-colors"
+      className="rounded-full transition-colors"
       onClick={() => openGroupDialog({ kind: "new", parent: "", moveIds: [] })}
     >
       <FolderPlus />
@@ -977,7 +977,7 @@ export function Launcher() {
           size={windowed ? "icon-sm" : "icon"}
           aria-label={t("More connection actions")}
           title={t("More connection actions")}
-          className="transition-colors"
+          className="rounded-full transition-colors"
         >
           <MoreHorizontal />
         </Button>
@@ -991,35 +991,37 @@ export function Launcher() {
     <div
       data-slot="launcher-actions"
       data-tauri-drag-region={windowed || undefined}
-      className="flex h-12 shrink-0 items-center gap-0.5"
+      className="flex h-12 shrink-0 items-center gap-1"
     >
       <AppMenuButton />
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-sm"
-        aria-label={t("Connections")}
-        aria-current="page"
-        title={t("Connections")}
-        className="bg-muted transition-colors"
-        onClick={() => {
-          setQuery("");
-          searchRef.current?.focus();
-        }}
-      >
-        <Plug />
-      </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-sm"
-        aria-label={t("Backups")}
-        title={t("Backups and scheduled tasks")}
-        className="transition-colors"
-        onClick={() => void actions.run("sync.schedules")}
-      >
-        <History />
-      </Button>
+      <div className="glass-capsule inline-flex h-8 items-center gap-0.5 rounded-full p-0.5">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label={t("Connections")}
+          aria-current="page"
+          title={t("Connections")}
+          className="bg-accent/70 rounded-full shadow-2xs transition-colors"
+          onClick={() => {
+            setQuery("");
+            searchRef.current?.focus();
+          }}
+        >
+          <Plug />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label={t("Backups")}
+          title={t("Backups and scheduled tasks")}
+          className="rounded-full transition-colors"
+          onClick={() => void actions.run("sync.schedules")}
+        >
+          <History />
+        </Button>
+      </div>
       <AvailableUpdateButton />
     </div>
   );
@@ -1037,22 +1039,18 @@ export function Launcher() {
         data-windowed={windowed || undefined}
         className={cn(
           "flex min-h-0 w-full overflow-hidden",
-          flush
-            ? "h-full"
-            : "border-border h-[608px] max-h-full max-w-[920px] rounded-2xl border shadow-sm dark:shadow-none",
+          flush ? "h-full" : "glass-card h-[608px] max-h-full max-w-[920px] rounded-2xl shadow-lg",
         )}
       >
         <aside
           data-tauri-drag-region={windowed || undefined}
           className={cn(
-            "border-border bg-sidebar flex min-w-64 shrink-0 flex-col overflow-y-auto border-r px-4",
+            "border-border bg-sidebar glass-sidebar flex min-w-64 shrink-0 flex-col overflow-hidden border-r px-4",
             !ownTitleBar && (windowed ? "pt-toolbar" : "pt-4"),
             compactSidebar && "max-[560px]:w-[44%] max-[560px]:min-w-0",
           )}
         >
-          <header
-            className={cn("flex shrink-0 flex-col", ownTitleBar && "bg-sidebar sticky top-0 z-10")}
-          >
+          <header className="flex shrink-0 flex-col">
             {launcherActions}
             <div className="flex items-center gap-2">
               <img src={appIcon} alt="" draggable={false} className="size-12 shrink-0" />
@@ -1066,7 +1064,10 @@ export function Launcher() {
               </div>
             </div>
           </header>
-          <nav aria-label={t("Connection setup")} className="mt-6 flex flex-col gap-1">
+          <nav
+            aria-label={t("Connection setup")}
+            className="mt-6 flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto"
+          >
             <WelcomeAction
               icon={Plus}
               combo={shortcutFor("connection.new")}
@@ -1096,14 +1097,14 @@ export function Launcher() {
           <nav
             aria-label={t("Backup and restore")}
             className={cn(
-              "border-border mt-auto grid grid-cols-2 gap-1 border-t py-3",
-              compactSidebar && "max-[560px]:grid-cols-1",
+              "glass-capsule mt-auto mb-3 grid shrink-0 grid-cols-2 gap-0.5 rounded-full p-1",
+              compactSidebar && "max-[560px]:grid-cols-1 max-[560px]:rounded-2xl",
             )}
           >
             <Button
               type="button"
               variant="ghost"
-              className="justify-start gap-2 px-2 transition-colors"
+              className="h-7 justify-center gap-1.5 rounded-full px-2 text-xs transition-colors"
               onClick={() => backup("backup")}
               title={t("Back up a database with its native dump tool")}
             >
@@ -1112,7 +1113,7 @@ export function Launcher() {
             <Button
               type="button"
               variant="ghost"
-              className="justify-start gap-2 px-2 transition-colors"
+              className="h-7 justify-center gap-1.5 rounded-full px-2 text-xs transition-colors"
               onClick={() => backup("restore")}
               title={t("Restore a database from a dump file")}
             >
@@ -1127,24 +1128,29 @@ export function Launcher() {
               data-tauri-drag-region
               data-slot="welcome-toolbar"
               className={cn(
-                "border-border flex shrink-0 items-center gap-1 border-b pl-3",
+                "border-border glass-toolbar flex shrink-0 items-center gap-1.5 border-b pl-3",
                 ownTitleBar
-                  ? "h-12 max-[704px]:grid max-[704px]:h-auto max-[704px]:grid-cols-[auto_auto_auto_minmax(0,1fr)] max-[704px]:grid-rows-[3rem_auto] max-[704px]:gap-y-0 max-[704px]:pb-2"
+                  ? "h-12 max-[704px]:grid max-[704px]:h-auto max-[704px]:grid-cols-[auto_auto_minmax(0,1fr)] max-[704px]:grid-rows-[3rem_auto] max-[704px]:gap-y-0 max-[704px]:pb-2"
                   : "h-toolbar pr-3",
               )}
             >
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label={t("New connection")}
-                title={t("Create a new connection")}
-                className="transition-colors"
-                onClick={() => openConnectionPicker()}
+              <div
+                data-slot="welcome-actions-capsule"
+                className="glass-capsule flex h-8 shrink-0 items-center gap-0.5 rounded-full px-0.5"
               >
-                <Plus />
-              </Button>
-              {newGroupButton}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={t("New connection")}
+                  title={t("Create a new connection")}
+                  className="rounded-full transition-colors"
+                  onClick={() => openConnectionPicker()}
+                >
+                  <Plus />
+                </Button>
+                {newGroupButton}
+              </div>
               <div
                 className={cn(
                   "ml-1 flex min-w-0 flex-1",
@@ -1157,7 +1163,7 @@ export function Launcher() {
               {moreButton}
               {ownTitleBar && (
                 <WindowControls
-                  className="ml-2 max-[704px]:col-start-4 max-[704px]:row-start-1 max-[704px]:justify-self-end"
+                  className="ml-2 max-[704px]:col-start-3 max-[704px]:row-start-1 max-[704px]:justify-self-end"
                   maximizable={false}
                 />
               )}

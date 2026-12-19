@@ -178,9 +178,12 @@ export function SettingsPanel({
       value={section}
       onValueChange={(v) => setSection(v as SettingsSection)}
       data-slot="settings-panel"
-      className={cn("flex min-h-0 min-w-0 flex-1", className)}
+      className={cn("bg-background flex min-h-0 min-w-0 flex-1", className)}
     >
-      <div className="border-border bg-sidebar flex w-44 shrink-0 flex-col gap-1 border-r p-2">
+      <div
+        data-slot="settings-sidebar"
+        className="glass-sidebar m-2 mr-0 flex w-48 shrink-0 flex-col gap-1.5 rounded-2xl border p-2.5"
+      >
         <div {...{ [SETTINGS_DRAG_ATTR]: "" }} className={cn(variant === "window" && "pt-1")}>
           {title}
         </div>
@@ -196,11 +199,11 @@ export function SettingsPanel({
                   triggerRefs.current[id] = el;
                 }}
                 aria-keyshortcuts={`${isMac ? "Meta" : "Control"}+${i + 1}`}
-                className="group text-foreground hover:bg-row-hover focus-visible:ring-ring data-[state=active]:bg-brand-soft flex h-7 items-center gap-2 rounded-md px-2 text-left text-sm transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset"
+                className="group text-foreground hover:bg-foreground/[0.06] focus-visible:ring-ring data-[state=active]:bg-brand data-[state=active]:text-primary-foreground flex h-8 items-center gap-2.5 rounded-lg px-2.5 text-left text-sm font-normal transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset data-[state=active]:font-medium data-[state=active]:shadow-[inset_0_1px_0_0_rgb(255_255_255/0.25),0_1px_2px_0_rgb(0_0_0/0.16)]"
               >
                 <Icon
                   aria-hidden
-                  className="text-muted-foreground group-data-[state=active]:text-brand-foreground size-3.5 shrink-0"
+                  className="text-muted-foreground group-data-[state=active]:text-primary-foreground size-4 shrink-0"
                 />
                 <span className="flex-1 truncate">{t(label)}</span>
                 <span aria-hidden="true">
@@ -215,7 +218,7 @@ export function SettingsPanel({
       </div>
       {/* Panels get tabIndex -1: each section starts with a focusable control, so Radix's
           default tab stop on the panel itself would be an invisible extra Tab press. */}
-      <div className="bg-background flex min-w-0 flex-1 flex-col">
+      <div data-slot="settings-content" className="bg-background flex min-w-0 flex-1 flex-col">
         <TabsPrimitive.Content value="general" tabIndex={-1} className={CONTENT_CLASS}>
           <GeneralSection />
         </TabsPrimitive.Content>

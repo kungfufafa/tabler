@@ -90,7 +90,7 @@ function PaneSwitch({ pane }: { pane: SidebarPaneId }) {
             className={cn(
               "focus-visible:ring-sidebar-ring mx-1 h-[19px] min-w-0 truncate rounded-[4px] border-0 px-1 text-xs leading-[19px] font-normal transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset",
               checked
-                ? "bg-pill text-foreground forced-colors:outline forced-colors:outline-1 forced-colors:outline-[Highlight]"
+                ? "bg-pill text-foreground shadow-[inset_0_1px_0_0_var(--glass-highlight),0_1px_2px_0_rgb(0_0_0/0.12)] forced-colors:outline forced-colors:outline-1 forced-colors:outline-[Highlight]"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -327,7 +327,7 @@ export function Sidebar() {
   return (
     <aside
       aria-label="Database sidebar"
-      className="bg-sidebar text-sidebar-foreground flex h-full flex-col"
+      className="bg-sidebar text-sidebar-foreground glass-sidebar flex h-full flex-col"
       data-scope="sidebar"
     >
       {active ? (

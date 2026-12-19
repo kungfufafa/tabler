@@ -930,6 +930,25 @@ describe("Toolbar", () => {
     expect(screen.getByRole("group", { name: "Panels" })).toBeInTheDocument();
   });
 
+  it("renders optical glass capsules without applying backdrop-filter to the grid or editor", () => {
+    useConnectionsStore.getState().add(info("a"));
+    const { container } = wrap(<Toolbar launcher={false} />);
+    expect(container.querySelector("[data-slot=toolbar]")).toHaveClass("glass-toolbar");
+    const groups = Array.from(document.querySelectorAll("[data-slot=toolbar-group]"));
+    expect(groups.length).toBeGreaterThan(0);
+    for (const group of groups) expect(group).toHaveClass("glass-capsule");
+    expect(document.querySelector("[data-slot=action-control]")).toHaveClass("glass-capsule");
+
+    const indexCss = readFileSync(path.resolve(import.meta.dirname, "../index.css"), "utf8");
+    const reducedTransparencyMatch = indexCss.match(
+      /@media \(prefers-reduced-transparency: no-preference\)\s*\{[\s\S]*?backdrop-filter:\s*blur\([^)]+\)[^;]*;[\s\S]*?\n\}/,
+    );
+    expect(reducedTransparencyMatch?.[0]).toContain('[data-slot="popover-content"]');
+    expect(reducedTransparencyMatch?.[0]).not.toContain('[data-scope="grid"]');
+    expect(reducedTransparencyMatch?.[0]).not.toContain(".cm-editor");
+    expect(indexCss).toContain("@media (prefers-reduced-transparency: reduce)");
+  });
+
   it("hides a capsule whose items all give way in a narrow window", () => {
     useConnectionsStore.getState().add(info("a"));
     setPref("toolbarItems", ["openAnything", "status", "refresh"]);

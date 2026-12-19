@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -417,5 +419,27 @@ describe("SettingsDialog", () => {
       await user.tab();
       expect(first()).toHaveFocus();
     }
+  });
+
+  it("applies glass styling only to the Settings sidebar and leaves setting controls non-glass", async () => {
+    const user = userEvent.setup();
+    renderDialog();
+    act(() => useSettingsDialog.setState({ open: true }));
+    const dialog = await screen.findByRole("dialog");
+
+    const sidebar = dialog.querySelector('[data-slot="settings-sidebar"]');
+    const content = dialog.querySelector('[data-slot="settings-content"]');
+    expect(sidebar).toHaveClass("glass-sidebar");
+    expect(content).not.toBeNull();
+    expect(content?.querySelector('[class*="glass-"]')).toBeNull();
+
+    await user.click(within(dialog).getByRole("tab", { name: /Editor/ }));
+    expect(content?.querySelector('[class*="glass-"]')).toBeNull();
+
+    await user.click(within(dialog).getByRole("tab", { name: /Shortcuts/ }));
+    expect(content?.querySelector('[class*="glass-"]')).toBeNull();
+
+    const indexCss = readFileSync(path.resolve(import.meta.dirname, "../../index.css"), "utf8");
+    expect(indexCss).not.toContain('[data-slot="select-trigger"]');
   });
 });

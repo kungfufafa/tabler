@@ -78,7 +78,7 @@ const GROUP_BUTTONS =
 
 /** The short divider between the segments of a capsule (the action control, the panel switches). */
 export function ToolbarSeparator() {
-  return <span aria-hidden className="bg-foreground/[0.09] h-4 w-px shrink-0" />;
+  return <span aria-hidden className="bg-foreground/[0.14] h-4 w-px shrink-0" />;
 }
 
 /**
@@ -92,7 +92,7 @@ export function ToolbarGroup({ className, children, ...props }: ComponentProps<"
       data-slot="toolbar-group"
       {...props}
       className={cn(
-        "border-capsule-border flex h-9 shrink-0 items-center gap-0 rounded-full border bg-transparent px-px",
+        "glass-capsule flex h-9 shrink-0 items-center gap-0 rounded-full px-0.5",
         GROUP_BUTTONS,
         className,
       )}

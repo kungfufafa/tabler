@@ -37,22 +37,29 @@ const PILL =
 
 /** Without a connection: a faint capsule with a centred note. */
 const NEUTRAL =
-  "bg-foreground/[0.06] hover:bg-foreground/10 aria-expanded:bg-foreground/10 text-muted-foreground font-sans justify-center";
+  "glass-capsule hover:bg-[var(--glass-fill-hover)] aria-expanded:bg-[var(--glass-fill-hover)] text-muted-foreground font-sans justify-center";
+
+const PILL_GLASS_RIM =
+  "[background-image:linear-gradient(180deg,rgb(255_255_255/0.14)_0%,rgb(255_255_255/0.02)_50%,rgb(255_255_255/0.07)_100%)] shadow-[inset_0_1px_0.5px_0_rgb(255_255_255/0.34),inset_0_-1px_0.5px_0_rgb(255_255_255/0.12),inset_0_0_10px_0_rgb(255_255_255/0.08),0_2px_6px_-1px_rgb(0_0_0/0.28)] ring-1 ring-inset ring-white/20";
 
 /**
  * Connected: filled solid with the connection colour (`--pill-accent`, a touch deeper), as
  * TablePlus fills its pill with it, the "which server am I on" cue at a glance. The text takes
  * `--pill-fg`: white, or near-black on a light colour.
  */
-const FILLED =
-  "bg-[color-mix(in_oklab,var(--pill-accent)_85%,black)] hover:bg-[color-mix(in_oklab,var(--pill-accent)_92%,white)] aria-expanded:bg-[color-mix(in_oklab,var(--pill-accent)_92%,white)] text-[var(--pill-fg)]";
+const FILLED = cn(
+  PILL_GLASS_RIM,
+  "bg-[color-mix(in_oklab,var(--pill-accent)_85%,black)] hover:bg-[color-mix(in_oklab,var(--pill-accent)_92%,white)] aria-expanded:bg-[color-mix(in_oklab,var(--pill-accent)_92%,white)] text-[var(--pill-fg)]",
+);
 
 /**
  * A connection with no colour of its own: TablePlus's default solid green (`--status-pill-local`),
  * as its local sample shows it, not the app accent.
  */
-const DEFAULT_FILL =
-  "bg-status-pill-local hover:bg-[color-mix(in_oklab,var(--status-pill-local)_92%,white)] aria-expanded:bg-[color-mix(in_oklab,var(--status-pill-local)_92%,white)] text-[var(--pill-fg)]";
+const DEFAULT_FILL = cn(
+  PILL_GLASS_RIM,
+  "bg-status-pill-local hover:bg-[color-mix(in_oklab,var(--status-pill-local)_92%,white)] aria-expanded:bg-[color-mix(in_oklab,var(--status-pill-local)_92%,white)] text-[var(--pill-fg)]",
+);
 
 /** Lost / reconnecting: the warning colour, whatever the connection's own. */
 const WARNING =
@@ -163,7 +170,16 @@ export function StatusPill() {
           </button>
         </PopoverTrigger>
       </ToolbarTip>
-      <PopoverContent align="center" sideOffset={6} className="w-80 p-3">
+      <PopoverContent
+        align="center"
+        sideOffset={6}
+        className="w-[21rem] rounded-2xl [background-image:radial-gradient(120%_55%_at_50%_0%,color-mix(in_oklab,var(--pill-accent)_14%,transparent),transparent_72%)] p-3.5"
+        style={
+          {
+            "--pill-accent": color ? accentColor(color) : "var(--status-pill-local)",
+          } as CSSProperties
+        }
+      >
         <StatusDetails
           conn={active}
           profile={profile}

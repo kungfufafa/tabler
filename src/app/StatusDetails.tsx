@@ -145,10 +145,12 @@ export function StatusDetails({
         <span className="min-w-0 truncate text-sm font-medium">{info.name}</span>
         {tag && <TagPill tag={tag} />}
       </div>
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+      <dl className="glass-well grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-xl px-3 py-2.5">
         <Row label="Server">{info.serverVersion || "—"}</Row>
-        <Row label="User">{info.currentUser ?? "—"}</Row>
         <Row label={file ? "File" : "Host"}>{hostLabel(profile) ?? "—"}</Row>
+      </dl>
+      <dl className="glass-well grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-xl px-3 py-2.5">
+        <Row label="User">{info.currentUser ?? "—"}</Row>
         {info.driver !== "sqlite" && <Row label="Database">{databaseLabel(info) || "—"}</Row>}
         <Row label="Schema">{conn.currentSchema ?? "—"}</Row>
         <Row label="Encoding">{details?.encoding ?? "…"}</Row>
@@ -156,11 +158,13 @@ export function StatusDetails({
         <Row label="Tunnel">{tunnelLabel(conn, profile)}</Row>
         <Row label="Connected">{at === null ? "—" : sinceLabel(at)}</Row>
       </dl>
-      <ColorRow conn={conn} />
+      <div className="px-0.5">
+        <ColorRow conn={conn} />
+      </div>
       {/* Wraps: with Reconnect (Reconnecting…) the three buttons are wider than the w-80 popover. */}
-      <div className="border-border flex flex-wrap items-center justify-end gap-1.5 border-t pt-2.5">
+      <div className="border-border/70 flex flex-wrap items-center justify-end gap-1.5 border-t pt-2.5">
         <Button
-          variant="ghost"
+          variant="outline"
           size="xs"
           disabled={!profile}
           onClick={() => {

@@ -12,4 +12,4 @@ export const TOOLBAR_ICON = { className: "size-4.5", strokeWidth: 1.5 } as const
  * TablePlus for Windows.
  */
 export const TOOLBAR_BUTTON =
-  "rounded-full text-foreground hover:bg-foreground/[0.08] hover:text-foreground dark:hover:bg-foreground/[0.08] aria-expanded:bg-foreground/[0.08] aria-expanded:text-foreground disabled:opacity-35 transition-colors";
+  "rounded-full text-foreground hover:bg-foreground/[0.1] hover:text-foreground dark:hover:bg-foreground/[0.12] aria-expanded:bg-foreground/[0.12] aria-expanded:text-foreground disabled:opacity-35 transition-colors";
