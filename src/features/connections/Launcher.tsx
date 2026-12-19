@@ -1052,16 +1052,23 @@ export function Launcher() {
         >
           <header className="flex shrink-0 flex-col">
             {launcherActions}
-            <div className="flex items-center gap-2">
-              <img src={appIcon} alt="" draggable={false} className="size-12 shrink-0" />
-              <div>
-                <h1 className="text-lg leading-6 font-semibold">Tabler</h1>
-                {version && (
-                  <p className="text-muted-foreground text-xs">
-                    {t("Version")} {version}
-                  </p>
-                )}
-              </div>
+            <div
+              data-slot="welcome-brand"
+              data-tauri-drag-region={windowed || undefined}
+              className="flex flex-col items-center pt-4 text-center"
+            >
+              <img
+                src={appIcon}
+                alt=""
+                draggable={false}
+                className="pointer-events-none size-24 shrink-0"
+              />
+              <h1 className="pointer-events-none mt-1 text-2xl leading-8 font-bold">Tabler</h1>
+              {version && (
+                <p className="text-muted-foreground pointer-events-none mt-0.5 text-xs">
+                  {t("Version")} {version}
+                </p>
+              )}
             </div>
           </header>
           <nav

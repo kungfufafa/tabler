@@ -4427,6 +4427,44 @@ fn center_outer_frame_on_work_area<R: Runtime>(
     }
 }
 
+/// macOS draws a disabled minimize or zoom button as an empty grey ring. They are hidden instead,
+/// as in TablePlus: the fixed-size Welcome window keeps its close button only, and any other
+/// window loses the buttons it cannot use. Called on the main thread (window events).
+#[cfg(target_os = "macos")]
+fn sync_traffic_lights<R: Runtime>(window: &Window<R>) {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+
+    /// `NSWindowMiniaturizeButton` and `NSWindowZoomButton` (`NSWindowButton`, an `NSUInteger`).
+    const MINIATURIZE_BUTTON: usize = 1;
+    const ZOOM_BUTTON: usize = 2;
+
+    let welcome = !is_aux_window(window.label()) && !window.is_resizable().unwrap_or(true);
+    let hide_minimize = welcome || !window.is_minimizable().unwrap_or(true);
+    let hide_zoom = welcome || !window.is_maximizable().unwrap_or(true);
+    let Ok(ns_window) = window.ns_window() else {
+        return;
+    };
+    let ns_window: *mut AnyObject = ns_window.cast();
+    if ns_window.is_null() {
+        return;
+    }
+    for (kind, hidden) in [
+        (MINIATURIZE_BUTTON, hide_minimize),
+        (ZOOM_BUTTON, hide_zoom),
+    ] {
+        // SAFETY: `ns_window` is this live window's NSWindow and this is the main thread.
+        // `-standardWindowButton:` takes an NSUInteger and returns an NSButton or nil;
+        // `-setHidden:` takes a BOOL and returns nothing.
+        unsafe {
+            let button: *mut AnyObject = msg_send![ns_window, standardWindowButton: kind];
+            if !button.is_null() {
+                let _: () = msg_send![button, setHidden: Bool::new(hidden)];
+            }
+        }
+    }
+}
+
 /// Window events the registry follows: focus (menu items act on the focused window) and a window
 /// going away (its connections are closed; a quit waiting on it may go on).
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
@@ -4434,6 +4472,12 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     let Some(registry) = app.try_state::<WindowRegistry>() else {
         return;
     };
+    // The renderer turns a window into the Welcome shape and back (`applyShape`), and no event
+    // says so: its traffic lights follow the next time it is sized or comes to the front.
+    #[cfg(target_os = "macos")]
+    if matches!(event, WindowEvent::Focused(true) | WindowEvent::Resized(_)) {
+        sync_traffic_lights(window);
+    }
     match event {
         WindowEvent::Focused(true) => registry.set_focused(window.label()),
         #[cfg(target_os = "windows")]
