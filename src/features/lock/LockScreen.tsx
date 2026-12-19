@@ -143,8 +143,7 @@ export function LockScreen() {
       className="bg-background/55 fixed inset-0 z-[2147483000] flex items-center justify-center backdrop-blur-3xl backdrop-saturate-50"
       style={{ pointerEvents: "auto" }}
     >
-      {/* The window still drags by its top edge. */}
-      <div data-tauri-drag-region className="absolute inset-x-0 top-0 h-10" />
+      <div data-tauri-drag-region className="h-toolbar absolute inset-x-0 top-0" />
       <form
         onSubmit={(e) => void submit(e)}
         className="bg-popover text-popover-foreground border-border flex w-72 flex-col items-center gap-3 rounded-xl border px-6 py-6 shadow-xl"

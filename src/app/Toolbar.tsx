@@ -489,7 +489,7 @@ export function Toolbar({
         <header
           data-tauri-drag-region
           data-slot="toolbar"
-          className="bg-toolbar flex h-10 shrink-0 items-center pl-2"
+          className="bg-toolbar glass-toolbar flex h-10 shrink-0 items-center pl-2"
         >
           <div data-tauri-drag-region className="h-full flex-1" />
           <WindowControls />
@@ -500,7 +500,7 @@ export function Toolbar({
       <header
         data-tauri-drag-region
         data-slot="toolbar"
-        className="border-border bg-surface-2 flex h-10 shrink-0 items-center justify-center border-b"
+        className="border-border bg-surface-2 glass-toolbar h-toolbar flex shrink-0 items-center justify-center border-b"
         // Mirrored inset: the title stays centred in the window.
         style={{ paddingLeft: inset, paddingRight: inset }}
       >
@@ -525,7 +525,7 @@ export function Toolbar({
             data-slot="toolbar"
             data-display={display}
             className={cn(
-              "border-pane-divider bg-toolbar @container/toolbar flex h-[54px] shrink-0 items-center overflow-hidden border-b",
+              "border-pane-divider bg-toolbar glass-toolbar h-toolbar @container/toolbar flex shrink-0 items-center overflow-hidden border-b",
               !ownTitleBar && "pr-2",
             )}
             style={{ paddingLeft: inset }}

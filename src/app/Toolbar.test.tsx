@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -252,6 +254,50 @@ describe("Toolbar", () => {
     const { container } = wrap(<Toolbar launcher={false} />);
     expect(container.querySelector<HTMLElement>("[data-slot=toolbar]")?.style.paddingLeft).toBe(
       "80px",
+    );
+  });
+
+  it("centres macOS traffic lights vertically inside the 54px toolbar across windows", () => {
+    const root = path.resolve(import.meta.dirname, "../..");
+    const indexCss = readFileSync(path.join(root, "src/index.css"), "utf8");
+    const toolbarHeight = Number(indexCss.match(/--spacing-toolbar:\s*(\d+)px;/)?.[1]);
+    expect(toolbarHeight).toBe(54);
+    const macOsButtonHeight = 14;
+    const bottomBorder = 1;
+    const contentCenter = (toolbarHeight - bottomBorder) / 2;
+
+    for (const file of ["tauri.conf.json", "tauri.macos.conf.json"]) {
+      const conf = JSON.parse(readFileSync(path.join(root, "src-tauri", file), "utf8")) as {
+        app: {
+          windows: Array<{
+            label: string;
+            titleBarStyle?: string;
+            hiddenTitle?: boolean;
+            trafficLightPosition?: { x: number; y: number };
+          }>;
+        };
+      };
+      const main = conf.app.windows.find((w) => w.label === "main");
+      expect(main?.titleBarStyle, file).toBe("Overlay");
+      expect(main?.hiddenTitle, file).toBe(true);
+      expect(main?.trafficLightPosition?.x, file).toBe(16);
+      expect(((main?.trafficLightPosition?.y ?? 0) + macOsButtonHeight) / 2, file).toBe(
+        contentCenter,
+      );
+    }
+
+    const launcher = wrap(<Toolbar launcher />);
+    expect(launcher.container.querySelector("[data-slot=toolbar]")).toHaveClass(
+      "h-toolbar",
+      "border-b",
+    );
+    launcher.unmount();
+
+    useConnectionsStore.getState().add(info("a"));
+    const workspace = wrap(<Toolbar launcher={false} />);
+    expect(workspace.container.querySelector("[data-slot=toolbar]")).toHaveClass(
+      "h-toolbar",
+      "border-b",
     );
   });
 
@@ -882,6 +928,25 @@ describe("Toolbar", () => {
       document.querySelector("[data-slot=action-control]")?.closest("[data-slot=toolbar-group]"),
     ).toBeNull();
     expect(screen.getByRole("group", { name: "Panels" })).toBeInTheDocument();
+  });
+
+  it("renders optical glass capsules without applying backdrop-filter to the grid or editor", () => {
+    useConnectionsStore.getState().add(info("a"));
+    const { container } = wrap(<Toolbar launcher={false} />);
+    expect(container.querySelector("[data-slot=toolbar]")).toHaveClass("glass-toolbar");
+    const groups = Array.from(document.querySelectorAll("[data-slot=toolbar-group]"));
+    expect(groups.length).toBeGreaterThan(0);
+    for (const group of groups) expect(group).toHaveClass("glass-capsule");
+    expect(document.querySelector("[data-slot=action-control]")).toHaveClass("glass-capsule");
+
+    const indexCss = readFileSync(path.resolve(import.meta.dirname, "../index.css"), "utf8");
+    const reducedTransparencyMatch = indexCss.match(
+      /@media \(prefers-reduced-transparency: no-preference\)\s*\{[\s\S]*?backdrop-filter:\s*blur\([^)]+\)[^;]*;[\s\S]*?\n\}/,
+    );
+    expect(reducedTransparencyMatch?.[0]).toContain('[data-slot="popover-content"]');
+    expect(reducedTransparencyMatch?.[0]).not.toContain('[data-scope="grid"]');
+    expect(reducedTransparencyMatch?.[0]).not.toContain(".cm-editor");
+    expect(indexCss).toContain("@media (prefers-reduced-transparency: reduce)");
   });
 
   it("hides a capsule whose items all give way in a narrow window", () => {

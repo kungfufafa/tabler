@@ -106,7 +106,7 @@ export function SidebarSearch({
         title={hint}
         className={cn(
           // Room on the right for the clear button, or for the badge once it shows.
-          "bg-field dark:bg-field placeholder:text-muted-foreground focus-visible:ring-ring h-[25px] rounded-full border-0 pr-8 pl-[30px] text-xs shadow-none focus-visible:ring-1 md:text-xs",
+          "glass-well placeholder:text-muted-foreground focus-visible:ring-ring h-[25px] rounded-full pr-8 pl-[30px] text-xs focus-visible:ring-1 md:text-xs",
           kbdHint && !value && "@min-[15rem]/search:pr-24",
         )}
         data-scope="sidebar"

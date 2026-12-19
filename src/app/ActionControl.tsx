@@ -80,7 +80,7 @@ export function ActionControl() {
       role="group"
       aria-label="Staged changes"
       data-slot="action-control"
-      className="border-capsule-border flex h-9 shrink-0 items-center overflow-hidden rounded-full border bg-transparent px-px"
+      className="glass-capsule flex h-9 shrink-0 items-center overflow-hidden rounded-full px-0.5"
     >
       <Segment
         label="Discard changes"

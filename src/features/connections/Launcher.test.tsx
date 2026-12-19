@@ -37,9 +37,12 @@ vi.mock("sonner", () => ({
     dismiss: vi.fn(),
   }),
 }));
+const titleBar = vi.hoisted(() => ({ own: true }));
 vi.mock("@/app/titleBar", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/app/titleBar")>()),
-  ownTitleBar: true,
+  get ownTitleBar() {
+    return titleBar.own;
+  },
 }));
 
 function renderLauncher() {
@@ -103,6 +106,7 @@ beforeAll(async () => {
 
 describe("Launcher", () => {
   beforeEach(() => {
+    titleBar.own = true;
     resetMockSettings();
     resetMockUpdater();
     resetUpdaterStore();
@@ -179,8 +183,16 @@ describe("Launcher", () => {
           expect(listToolbar.lastElementChild).toBe(caption);
           expect(listToolbar).toContainElement(more);
           expect(listToolbar).toHaveClass("max-[704px]:grid", "max-[704px]:grid-rows-[3rem_auto]");
-          expect(listToolbar.children[2]).toContainElement(search);
-          expect(listToolbar.children[2]).toHaveClass(
+          const actionsCapsule = listToolbar.children[0] as HTMLElement;
+          expect(actionsCapsule).toHaveAttribute("data-slot", "welcome-actions-capsule");
+          expect(actionsCapsule).toContainElement(
+            screen.getByRole("button", { name: "New connection" }),
+          );
+          expect(actionsCapsule).toContainElement(
+            screen.getByRole("button", { name: "New group" }),
+          );
+          expect(listToolbar.children[1]).toContainElement(search);
+          expect(listToolbar.children[1]).toHaveClass(
             "max-[704px]:row-start-2",
             "max-[704px]:col-span-full",
           );
@@ -230,6 +242,21 @@ describe("Launcher", () => {
         expect(ready).not.toBeInTheDocument();
       },
     );
+
+    it("aligns the Welcome window toolbar and sidebar inset with the macOS traffic lights", async () => {
+      titleBar.own = false;
+      useWindowShape.setState({ shape: "welcome" });
+      renderLauncher();
+
+      const sidebarElement = screen.getByRole("complementary");
+      expect(sidebarElement).toHaveClass("pt-toolbar");
+      expect(sidebarElement.querySelector('[data-slot="launcher-actions"]')).toBeNull();
+
+      const search = await screen.findByRole("textbox", { name: "Search connections" });
+      const listToolbar = search.closest<HTMLElement>('[data-slot="welcome-toolbar"]')!;
+      expect(listToolbar).toHaveClass("h-toolbar", "border-b");
+      expect(listToolbar.querySelector('[data-slot="window-controls"]')).toBeNull();
+    });
 
     it("Backup… / Restore… open the backup window for the selected connection", async () => {
       const user = userEvent.setup();
