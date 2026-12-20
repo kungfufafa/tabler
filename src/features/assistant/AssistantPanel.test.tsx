@@ -69,6 +69,21 @@ describe("Assistant tab", () => {
     expect(inspector).not.toContainElement(moreHint);
   });
 
+  it("dismisses the send hint when the pointer moves to the context control", async () => {
+    await setup();
+    fireEvent.click(screen.getByRole("radio", { name: "Assistant" }));
+    const composer = screen.getByRole("textbox", { name: "Message the assistant" });
+    const context = screen.getByRole("button", { name: "Context: Auto" });
+
+    fireEvent.pointerMove(composer, { pointerType: "mouse" });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/Press .* to send/);
+    fireEvent.pointerOut(composer, { relatedTarget: context });
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    fireEvent.click(context);
+    expect(await screen.findByText(/Sent with each message/)).toBeInTheDocument();
+  });
+
   it("chats with ⌘↩ and offers Insert / Run / Copy on SQL blocks", async () => {
     const info = await setup();
     fireEvent.click(screen.getByRole("radio", { name: "Assistant" }));
