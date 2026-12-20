@@ -5,6 +5,8 @@ import { toast } from "sonner";
 import { EditorView } from "@codemirror/view";
 import { act } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { DATABASE_LOGOS } from "@/features/drivers/logos";
+import { PICKER_BADGE, TABLEPLUS_PICKER_ORDER } from "@/features/drivers/pickerTiles";
 import { usePaletteStore } from "@/features/palette/store";
 import { SafetyHost } from "@/features/safety/SafetyHost";
 import { UnsavedChangesDialog } from "@/features/tabs/UnsavedChangesDialog";
@@ -17,7 +19,7 @@ import { useConnectionsStore } from "@/stores/connections";
 import { resetPrefsForTests, setPref } from "@/stores/prefs";
 import { useTabsStore, windowWork } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
-import { ConnectionDialog } from "./ConnectionDialog";
+import { ConnectionDialog, DriverPicker } from "./ConnectionDialog";
 import { groupKeys, type GroupRecord } from "./groups";
 import { HostKeyPromptHost } from "./HostKeyPrompt";
 import { PasswordPromptHost } from "./PasswordPrompt";
@@ -161,6 +163,26 @@ describe("ConnectionDialog — new connection", () => {
     expect(within(form).getByLabelText("Ver.")).toHaveTextContent("Default");
     expect(within(form).getByLabelText("Port")).toHaveValue("3306");
     expect(within(form).getByLabelText("Name")).toHaveFocus();
+  });
+
+  it("renders a bundled database icon for every picker tile instead of an abbreviation", () => {
+    render(
+      <DriverPicker
+        kinds={TABLEPLUS_PICKER_ORDER}
+        value="mysql"
+        onChange={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+    const tiles = screen.getAllByRole("radio");
+    expect(tiles).toHaveLength(TABLEPLUS_PICKER_ORDER.length);
+    for (const [index, kind] of TABLEPLUS_PICKER_ORDER.entries()) {
+      const tile = tiles[index]!;
+      expect(tile).toHaveTextContent(PICKER_BADGE[kind].label);
+      expect(tile.querySelector('[data-slot="database-logo"]')).toHaveStyle({
+        maskImage: `url("${DATABASE_LOGOS[kind]}")`,
+      });
+    }
   });
 
   it("MariaDB has its own tile: the MySQL driver set to Ver. ▸ MariaDB", async () => {

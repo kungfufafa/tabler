@@ -26,6 +26,28 @@ function badgeKind(db: BadgeDatabase): DatabaseKind {
   return databaseKind(db.driver, db.mysqlVersion, db.pgFlavor);
 }
 
+/** Masked database logo tinted with `currentColor`. */
+export function DatabaseLogo({ kind, className }: { kind: DatabaseKind; className?: string }) {
+  const url = `url("${DATABASE_LOGOS[kind]}")`;
+  return (
+    <span
+      data-slot="database-logo"
+      className={cn("bg-current", className)}
+      // Prefixed too: WKWebView on macOS 12.0–12.2 (Safari < 15.4) knows only -webkit-mask.
+      style={{
+        maskImage: url,
+        maskSize: "contain",
+        maskPosition: "center",
+        maskRepeat: "no-repeat",
+        WebkitMaskImage: url,
+        WebkitMaskSize: "contain",
+        WebkitMaskPosition: "center",
+        WebkitMaskRepeat: "no-repeat",
+      }}
+    />
+  );
+}
+
 /**
  * Rounded square with the database's logo, tinted with a connection colour.
  */
@@ -54,21 +76,7 @@ export function DriverBadge(
         className,
       )}
     >
-      <span
-        data-slot="database-logo"
-        className={cn(logoClass, "bg-current")}
-        // Prefixed too: WKWebView on macOS 12.0–12.2 (Safari < 15.4) knows only -webkit-mask.
-        style={{
-          maskImage: `url("${DATABASE_LOGOS[kind]}")`,
-          maskSize: "contain",
-          maskPosition: "center",
-          maskRepeat: "no-repeat",
-          WebkitMaskImage: `url("${DATABASE_LOGOS[kind]}")`,
-          WebkitMaskSize: "contain",
-          WebkitMaskPosition: "center",
-          WebkitMaskRepeat: "no-repeat",
-        }}
-      />
+      <DatabaseLogo kind={kind} className={logoClass} />
     </span>
   );
 }
