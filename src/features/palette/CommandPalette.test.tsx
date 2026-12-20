@@ -7,6 +7,7 @@ import { useConnectionDialog } from "@/features/connections/store";
 import { emptyStaging, insertRow } from "@/features/staging/model";
 import { useStructureStore } from "@/features/structure/store";
 import { useDatabaseSwitchStore } from "@/features/sidebar/switchDatabase";
+import { showMetricsWorkspace } from "@/features/tabs/workspaces";
 import { BASE_CAPS } from "@/lib/caps";
 import { ipc, type ConnectionInfo, type DatabaseInfo, type TableSummary } from "@/lib/ipc";
 import { profile } from "@/lib/ipc/mock/fixtures";
@@ -434,6 +435,15 @@ describe("CommandPalette", () => {
     fireEvent.click(screen.getByRole("option", actionName));
     await waitFor(() => expect(useTabsStore.getState().activeId).toBe(id));
     expect(useTabsStore.getState().closed.some((tab) => tab.id === id)).toBe(false);
+  });
+
+  it("can close Metrics Boards through Open Anything with no database tabs", async () => {
+    expect(showMetricsWorkspace()).toBe(true);
+    expect(useTabsStore.getState().tabs).toHaveLength(0);
+    renderPalette(<DefaultActions />);
+    type(">Close Tab");
+    fireEvent.click(screen.getByRole("option", { name: /^Close Tab/ }));
+    await waitFor(() => expect(useUiStore.getState().view).toBe("workspace"));
   });
 
   it("matches strictly and highlights matched characters", () => {
