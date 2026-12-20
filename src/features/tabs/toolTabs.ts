@@ -5,7 +5,7 @@ import { prepareNewQueryTab, useTabsStore, type ToolTab } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 
 /**
- * Tool tabs: a feature's own tab kind (Item Overview, metrics boards, plugins…) without a new
+ * Tool tabs: a feature's own tab kind (Item Overview, plugins…) without a new
  * `Tab` variant. A feature registers its component once (at module load) and opens tabs with
  * `openToolTab`; the tab bar, Open Anything, session restore and the close guards treat them like
  * any other tab.

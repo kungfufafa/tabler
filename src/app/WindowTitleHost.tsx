@@ -18,8 +18,10 @@ async function setNativeTitle(title: string): Promise<void> {
  */
 export function WindowTitleHost({
   apply = setNativeTitle,
+  metricsTitle,
 }: {
   apply?: (title: string) => Promise<void>;
+  metricsTitle?: string;
 }) {
   const active = useActiveConnection();
   const tab = useActiveTab();
@@ -27,9 +29,9 @@ export function WindowTitleHost({
   const busy = useReconnectInFlight(active?.info.connectionId ?? null);
   const details = useSessionDetails(active);
   const tag = profiles.data?.find((p) => p.id === active?.info.profileId)?.options.tag ?? null;
-  const title = windowTitle(
-    active ? pillModel(active, tab, tag, busy, details?.tls ?? false) : null,
-  );
+  const title =
+    metricsTitle ??
+    windowTitle(active ? pillModel(active, tab, tag, busy, details?.tls ?? false) : null);
 
   useEffect(() => {
     if (!isTauri()) {

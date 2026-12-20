@@ -30,7 +30,6 @@ import {
 import { sessionKind } from "@/features/drivers/catalog";
 import { NotAvailable } from "@/features/drivers/NotAvailable";
 import { useAction } from "@/features/palette/actions";
-import type { ToolTabProps } from "@/features/tabs/toolTabs";
 import { connectionDialect, has } from "@/lib/caps";
 import { ipc, toIpcError, type Dialect, type MetricsBoard } from "@/lib/ipc";
 import { formatCombo } from "@/lib/keys/combo";
@@ -48,7 +47,7 @@ import {
   removeObject,
   type ObjectKind,
 } from "./model";
-import { openMetricsBoard, pickBoardOpenPath, type MetricsParams } from "./open";
+import { pickBoardOpenPath } from "./open";
 import {
   boardRuntime,
   boardScopeKey,
@@ -58,7 +57,9 @@ import {
   flushSave,
   loadBoards,
   renameBoard,
+  selectMetricsBoard,
   setBoardProfile,
+  shownBoard,
   updateObjects,
   useMetricsStore,
   type BoardDraft,
@@ -238,14 +239,14 @@ function BoardView({
 }
 
 /**
- * The Metrics Board tab (TablePlus's dashboards, spec §8.4) of a connection: the boards on the
+ * The metrics workspace (TablePlus's dashboards, spec §8.4) of a connection: the boards on the
  * left (this connection's and those shown on every connection), the chosen board on the right.
  */
-export function MetricsBoardTab({ tab, params }: ToolTabProps<MetricsParams>) {
-  const connectionId = tab.connectionId;
+export function MetricsWorkspace({ connectionId }: { connectionId: string }) {
   const info = useConnectionsStore((s) => s.byId[connectionId]?.info ?? null);
   const profileId = info?.profileId ?? "";
   const boards = useMetricsStore(useShallow((s) => boardsFor(s, profileId)));
+  const selectedId = useMetricsStore((s) => s.selectedByConnection[connectionId]);
   const status = useMetricsStore((s) => s.loaded[profileId]);
   const [editing, setEditing] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -257,12 +258,12 @@ export function MetricsBoardTab({ tab, params }: ToolTabProps<MetricsParams>) {
     if (profileId && status === undefined) void loadBoards(profileId);
   }, [profileId, status]);
 
-  const shown = boards.find((b) => b.id === params.boardId) ?? boards[0] ?? null;
+  const shown = shownBoard(boards, selectedId);
 
   const select = useCallback(
-    (id: string | null) => {
+    (id: string) => {
       setEditing(false);
-      openMetricsBoard(connectionId, id);
+      selectMetricsBoard(connectionId, id);
     },
     [connectionId],
   );
@@ -324,13 +325,16 @@ export function MetricsBoardTab({ tab, params }: ToolTabProps<MetricsParams>) {
 
   if (!info) return <EmptyState title="Not connected" />;
   // Its queries are split and classified by the session's core dialect, on a session that offers
-  // boards (a restored tab skips the opener's check): none for a Redshift session, although its
-  // driver is PostgreSQL's.
+  // boards: none for a Redshift session, although its driver is PostgreSQL's.
   const dialect = has(info, "metrics") ? connectionDialect(info) : null;
   if (!dialect) return <NotAvailable kind={sessionKind(info)} what="Metrics boards" />;
 
   return (
-    <div data-slot="metrics-board" className="bg-background flex h-full min-h-0">
+    <main
+      aria-label="Metrics Board"
+      data-slot="metrics-board"
+      className="bg-background flex min-h-0 min-w-0 flex-1"
+    >
       <BoardList
         boards={boards}
         selectedId={shown?.id ?? null}
@@ -383,6 +387,6 @@ export function MetricsBoardTab({ tab, params }: ToolTabProps<MetricsParams>) {
         onImported={imported}
         onClose={() => setImportPath(null)}
       />
-    </div>
+    </main>
   );
 }

@@ -25,6 +25,9 @@ import { LockHost } from "@/features/lock/LockHost";
 import { LanguageHost } from "@/features/settings/LanguageHost";
 import { LocationsHost } from "@/features/locations/LocationsHost";
 import { MetricsHost } from "@/features/metrics/MetricsHost";
+import { MetricsWorkspace } from "@/features/metrics/MetricsWorkspace";
+import { METRICS_TITLE } from "@/features/metrics/open";
+import { boardsFor, shownBoard, useMetricsStore } from "@/features/metrics/store";
 import { McpActivityHost } from "@/features/mcp/McpActivityHost";
 import { ObjectsHost } from "@/features/objects/ObjectsHost";
 import { CommandPalette } from "@/features/palette/CommandPalette";
@@ -159,6 +162,13 @@ export function AppShell() {
   const welcome = useIsWelcomeWindow();
   const preparingMove = useWindowShape((s) => s.preparingTabMove);
   const showLauncher = view === "launcher" || !active || welcome;
+  const metrics = !showLauncher && !preparingMove && view === "metrics" ? active?.info : null;
+  const metricsTitle = useMetricsStore((s) =>
+    metrics
+      ? (shownBoard(boardsFor(s, metrics.profileId), s.selectedByConnection[metrics.connectionId])
+          ?.name ?? METRICS_TITLE)
+      : undefined,
+  );
   // Window close / quit while tabs hold unsaved work (the dialog below asks).
   useUnsavedGuard(undefined, ownTitleBar);
   // A remapped shortcut re-renders the shell, so menus and tooltips show the new keys.
@@ -172,7 +182,9 @@ export function AppShell() {
 
   return (
     <div className="bg-background text-foreground flex h-screen w-screen flex-col overflow-hidden">
-      {!welcome && <Toolbar launcher={showLauncher} windowOnly={preparingMove} />}
+      {!welcome && (
+        <Toolbar launcher={showLauncher} windowOnly={preparingMove} metricsTitle={metricsTitle} />
+      )}
       <div className="flex min-h-0 flex-1">
         {!welcome && !preparingMove && <WorkspaceRail />}
         {preparingMove ? (
@@ -181,6 +193,8 @@ export function AppShell() {
           <main className="min-w-0 flex-1">
             <Launcher />
           </main>
+        ) : metrics ? (
+          <MetricsWorkspace key={metrics.connectionId} connectionId={metrics.connectionId} />
         ) : (
           <Workspace />
         )}
@@ -231,7 +245,7 @@ export function AppShell() {
       {/* macOS and Windows: the Welcome window while nothing is open, the workspace window otherwise. */}
       <WindowShapeHost />
       {/* The window's title: the connection and the visible tab (taskbar, Alt+Tab). */}
-      <WindowTitleHost />
+      <WindowTitleHost metricsTitle={metricsTitle} />
       {/* "Discard N uncommitted result changes and run?" before a SQL editor run. */}
       <RerunConfirmDialog />
       {/* Settings ▸ Data Decoder ▸ spatial values as WKT (sent to the backend). */}

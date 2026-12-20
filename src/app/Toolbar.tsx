@@ -471,9 +471,11 @@ function LeftItems({ items, text }: { items: readonly ToolbarItemId[]; text: boo
 export function Toolbar({
   launcher,
   windowOnly = false,
+  metricsTitle,
 }: {
   launcher: boolean;
   windowOnly?: boolean;
+  metricsTitle?: string;
 }) {
   const fullscreen = useWindowFullscreen();
   const items = usePrefs((p) => p.toolbarItems);
@@ -513,6 +515,26 @@ export function Toolbar({
       </header>
     );
   }
+
+  if (metricsTitle !== undefined)
+    return (
+      <header
+        data-tauri-drag-region
+        data-slot="toolbar"
+        className="border-pane-divider bg-toolbar glass-toolbar h-toolbar relative flex shrink-0 items-center justify-between border-b"
+        style={{ paddingLeft: inset, paddingRight: ownTitleBar ? undefined : inset }}
+      >
+        <span
+          data-tauri-drag-region
+          className="pointer-events-none absolute inset-x-32 truncate text-center text-sm font-medium select-none"
+        >
+          {metricsTitle}
+        </span>
+        {ownTitleBar && <AppMenuButton />}
+        <div data-tauri-drag-region className="h-full flex-1" />
+        {ownTitleBar && <WindowControls />}
+      </header>
+    );
 
   const text = display === "iconAndText";
   const rows = splitAtStatus(visibleItems(items, { metrics }));
