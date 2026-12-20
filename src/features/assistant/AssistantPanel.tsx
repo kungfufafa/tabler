@@ -1131,7 +1131,7 @@ function Composer({
         )}
       >
         <ContextChip context={context} />
-        <Tooltip>
+        <Tooltip disableHoverableContent>
           <TooltipTrigger asChild>
             <textarea
               ref={inputRef}
@@ -1149,7 +1149,7 @@ function Composer({
               className="placeholder:text-muted-foreground [field-sizing:content] max-h-48 min-h-10 w-full resize-none bg-transparent px-0.5 py-0.5 text-sm outline-none"
             />
           </TooltipTrigger>
-          <TooltipContent side="top" collisionPadding={8}>
+          <TooltipContent side="top" collisionPadding={8} className="pointer-events-none">
             Press {sendKeys} to send; Shift+Enter for a new line
           </TooltipContent>
         </Tooltip>
