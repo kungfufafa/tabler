@@ -263,6 +263,7 @@ describe("Toolbar", () => {
     const toolbarHeight = Number(indexCss.match(/--spacing-toolbar:\s*(\d+)px;/)?.[1]);
     expect(toolbarHeight).toBe(54);
     const macOsButtonHeight = 14;
+    const macOsButtonBottomInset = 9;
     const bottomBorder = 1;
     const contentCenter = (toolbarHeight - bottomBorder) / 2;
 
@@ -281,9 +282,11 @@ describe("Toolbar", () => {
       expect(main?.titleBarStyle, file).toBe("Overlay");
       expect(main?.hiddenTitle, file).toBe(true);
       expect(main?.trafficLightPosition?.x, file).toBe(16);
-      expect(((main?.trafficLightPosition?.y ?? 0) + macOsButtonHeight) / 2, file).toBe(
-        contentCenter,
-      );
+      // Tauri sets the container height to y + button height; AppKit keeps the button's bottom inset.
+      expect(
+        (main?.trafficLightPosition?.y ?? 0) + macOsButtonHeight / 2 - macOsButtonBottomInset,
+        file,
+      ).toBe(contentCenter);
     }
 
     const launcher = wrap(<Toolbar launcher />);
