@@ -109,7 +109,7 @@ import { getPrefs } from "@/stores/prefs";
 import { registerWindowWork } from "@/stores/tabs";
 import { writeClipboard } from "@/features/datagrid/clipboard";
 import { useDirtyDialogGuard } from "@/hooks/useDirtyDialogGuard";
-import { DriverBadge } from "./badges";
+import { DatabaseLogo, DriverBadge } from "./badges";
 import { BootstrapCommandsDialog } from "./BootstrapCommandsDialog";
 import { ConnectionUrlDialog } from "./ConnectionUrlDialog";
 import {
@@ -736,13 +736,13 @@ export function DriverPicker({
         >
           <span
             aria-hidden
-            className="flex size-[52px] shrink-0 items-center justify-center rounded-full text-[22px] font-medium"
+            className="flex size-[52px] shrink-0 items-center justify-center rounded-full"
             style={{
               backgroundColor: PICKER_BADGE[d].color,
               color: badgeForeground(PICKER_BADGE[d].color),
             }}
           >
-            {PICKER_BADGE[d].text}
+            <DatabaseLogo kind={d} className="size-7" />
           </span>
           <span
             className={cn(
