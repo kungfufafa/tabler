@@ -117,6 +117,11 @@ export function useDefaultActions(): void {
         // open). Any other modal (palette, Preview SQL, connection form…) must not close the tab
         // behind it, nor may an editor inside one (Bootstrap commands, a trigger's body).
         if (resolveScope(document.activeElement) === "dialog") return;
+        const connectionId = workspace();
+        if (ui().view === "metrics" && connectionId) {
+          showWorkspace(connectionId, { focusTab: true });
+          return;
+        }
         // TablePlus ⌘W: "Close tab/window". The tab of the workspace on screen closes; with none to
         // close (the welcome screen or Connection Manager, an empty workspace, a ⌘N window) the
         // window closes through the unsaved-work guard on macOS. TablePlus for Windows leaves the
@@ -124,7 +129,6 @@ export function useDefaultActions(): void {
         // connections). The Connection Manager hides the open tabs, so ⌘W there must not close one
         // of them unseen.
         const { tabs: open, activeId } = tabs();
-        const connectionId = workspace();
         const shown =
           ui().view === "workspace"
             ? open.find(
