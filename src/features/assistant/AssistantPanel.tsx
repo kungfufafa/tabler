@@ -46,6 +46,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { sessionKind } from "@/features/drivers/catalog";
 import { HISTORY_KEY } from "@/features/editor/historyGroups";
 import { invalidateConnectionSchema, reportHeldTables } from "@/features/structure/invalidate";
@@ -449,15 +450,14 @@ function MessageView({
   const lastText = segments.reduce((last, s, i) => (s.kind === "text" ? i : last), -1);
   return (
     <div className="group/msg flex min-w-0 flex-col gap-1.5">
-      <div className="text-muted-foreground flex h-6 items-center gap-1 text-xs">
-        <Bot aria-hidden className="size-3 shrink-0" />
-        <span className="min-w-0 truncate">{m.agent}</span>
-        {m.context && (
-          <span className="min-w-0 truncate" title={`Sent with: ${m.context.summary}`}>
-            · {m.context.summary}
-          </span>
-        )}
-        <span className="flex-1" />
+      <div className="text-muted-foreground flex min-h-6 items-start gap-1 text-xs">
+        <Bot aria-hidden className="mt-1.5 size-3 shrink-0" />
+        <div className="min-w-0 flex-1 py-1 wrap-anywhere">
+          {m.agent}
+          {m.context && (
+            <span title={`Sent with: ${m.context.summary}`}> · {m.context.summary}</span>
+          )}
+        </div>
         {m.content && !streaming && (
           <Button
             variant="ghost"
@@ -671,7 +671,7 @@ function ContextChip({ context }: { context: AssistantContextRequest }) {
 }
 
 const PICKER =
-  "border-border hover:bg-accent aria-expanded:bg-accent dark:hover:bg-accent h-6 min-w-0 gap-1 rounded-md border px-1.5 text-xs font-normal";
+  "border-border hover:bg-accent aria-expanded:bg-accent dark:hover:bg-accent h-6 min-w-0 shrink justify-start gap-1 rounded-md border px-1.5 text-xs font-normal";
 
 /** The provider's model as the composer offers it. */
 function modelChoices(provider: AssistantProvider): readonly { id: string; label: string }[] {
@@ -1016,17 +1016,23 @@ function MoreMenu({
   return (
     <>
       <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            className="text-muted-foreground hover:bg-accent hover:text-foreground aria-expanded:bg-accent dark:hover:bg-accent"
-            aria-label="Assistant menu"
-            title="More"
-          >
-            <EllipsisVertical />
-          </Button>
-        </DropdownMenuTrigger>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                className="text-muted-foreground hover:bg-accent hover:text-foreground aria-expanded:bg-accent dark:hover:bg-accent"
+                aria-label="Assistant menu"
+              >
+                <EllipsisVertical />
+              </Button>
+            </DropdownMenuTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="top" collisionPadding={8}>
+            More
+          </TooltipContent>
+        </Tooltip>
         <DropdownMenuContent align="end" side="top" className="min-w-48">
           <DropdownMenuItem disabled={!canClear} onSelect={onNewChat}>
             New Chat
@@ -1125,54 +1131,63 @@ function Composer({
         )}
       >
         <ContextChip context={context} />
-        <textarea
-          ref={inputRef}
-          aria-label="Message the assistant"
-          title={`Press ${sendKeys} to send; Shift+Enter for a new line`}
-          value={draft}
-          rows={2}
-          placeholder="Ask anything…"
-          onChange={(e) => onDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              onSend();
-            }
-          }}
-          className="placeholder:text-muted-foreground [field-sizing:content] max-h-48 min-h-10 w-full resize-none bg-transparent px-0.5 py-0.5 text-sm outline-none"
-        />
-        <div className="flex min-w-0 items-center gap-1">
-          <ModelPickers config={config} agent={agent} />
-          <span className="flex-1" />
-          <MoreMenu
-            agent={agent}
-            canClear={canClear}
-            historyCount={historyCount}
-            onHistory={onHistory}
-            onNewChat={onNewChat}
-            onClear={onClear}
-          />
-          {streaming ? (
-            <Button
-              size="icon-xs"
-              variant="outline"
-              onClick={onStop}
-              aria-label="Stop"
-              title="Stop the reply"
-            >
-              <Square className="fill-current" />
-            </Button>
-          ) : (
-            <Button
-              size="icon-xs"
-              disabled={!draft.trim()}
-              onClick={onSend}
-              aria-label="Send"
-              title={`Send (${sendKeys})`}
-            >
-              <ArrowUp />
-            </Button>
-          )}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <textarea
+              ref={inputRef}
+              aria-label="Message the assistant"
+              value={draft}
+              rows={2}
+              placeholder="Ask anything…"
+              onChange={(e) => onDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  onSend();
+                }
+              }}
+              className="placeholder:text-muted-foreground [field-sizing:content] max-h-48 min-h-10 w-full resize-none bg-transparent px-0.5 py-0.5 text-sm outline-none"
+            />
+          </TooltipTrigger>
+          <TooltipContent side="top" collisionPadding={8}>
+            Press {sendKeys} to send; Shift+Enter for a new line
+          </TooltipContent>
+        </Tooltip>
+        <div className="flex flex-wrap items-center gap-1">
+          <div className="flex max-w-full min-w-0 items-center gap-1">
+            <ModelPickers config={config} agent={agent} />
+          </div>
+          <div className="ml-auto flex items-center gap-1">
+            <MoreMenu
+              agent={agent}
+              canClear={canClear}
+              historyCount={historyCount}
+              onHistory={onHistory}
+              onNewChat={onNewChat}
+              onClear={onClear}
+            />
+            {streaming ? (
+              <Button
+                size="icon-xs"
+                variant="outline"
+                onClick={onStop}
+                aria-label="Stop"
+                title="Stop the reply"
+              >
+                <Square className="fill-current" />
+              </Button>
+            ) : (
+              <Button
+                size="icon-xs"
+                disabled={!draft.trim()}
+                onClick={onSend}
+                aria-label="Send"
+                title={`Send (${sendKeys})`}
+              >
+                <ArrowUp />
+              </Button>
+            )}
+          </div>
         </div>
       </div>
     </div>

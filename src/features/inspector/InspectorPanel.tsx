@@ -260,7 +260,7 @@ function ModeSwitch({
             onClick={() => onChange(m.mode)}
             onKeyDown={onKeyDown}
             className={cn(
-              "focus-visible:ring-ring/50 h-[18px] w-[66px] min-w-0 shrink truncate rounded-[4px] px-2 text-[12px] leading-[18px] font-normal transition-colors outline-none focus-visible:ring-2",
+              "focus-visible:ring-ring/50 h-[18px] w-[66px] min-w-0 shrink truncate rounded-[4px] px-1 text-[12px] leading-[18px] font-normal transition-colors outline-none focus-visible:ring-2",
               checked
                 ? "bg-pill text-foreground"
                 : "text-muted-foreground hover:bg-pill/50 hover:text-foreground",
