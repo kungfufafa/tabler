@@ -512,6 +512,21 @@ it("reports a native close deadline after saving the draft and allows another cl
   }
 });
 
+it.each([true, false])(
+  "fills the toolbar with caption buttons when maximizable is %s",
+  (maximizable) => {
+    render(
+      <TooltipProvider>
+        <WindowControls maximizable={maximizable} />
+      </TooltipProvider>,
+    );
+    for (const name of ["Minimize", "Maximize", "Close"]) {
+      expect(screen.getByRole("button", { name })).toHaveClass("h-full", "items-center");
+    }
+    expect(screen.getByRole("button", { name: "Maximize" }).parentElement).toHaveClass("h-full");
+  },
+);
+
 it("reconciles maximize after the resize listener finishes registering", async () => {
   let finishRegistration!: (unlisten: () => void) => void;
   let maximized = false;
