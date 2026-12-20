@@ -99,6 +99,47 @@ it("switches between metrics and the existing database tabs from the workspace r
   }
 });
 
+it("shows the fallback database tabs after disconnecting the active metrics connection", async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const [fallback, current] = await Promise.all([
+    ipc.connections.connect("p-local-pg"),
+    ipc.connections.connect("p-shop-mysql"),
+  ]);
+  const stopSync = installActiveSync();
+  const connections = useConnectionsStore.getState();
+  connections.add(fallback);
+  const tab = useTabsStore.getState().newQuery(fallback.connectionId);
+  useTabsStore.getState().rename(tab, "Fallback query");
+  connections.add(current);
+  useTabsStore.getState().newQuery(current.connectionId);
+  useUiStore.setState({ view: "workspace" });
+  const { unmount } = render(
+    <QueryClientProvider client={qc}>
+      <TooltipProvider>
+        <WorkspaceWithShortcuts />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  try {
+    await act(() => actions.run("metrics.open"));
+    expect(screen.getByRole("main", { name: "Metrics Board" })).toBeVisible();
+    const rail = within(screen.getByRole("navigation", { name: "Open connections" }));
+    fireEvent.contextMenu(rail.getByRole("button", { name: /Shop MySQL/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Disconnect" }));
+    await waitFor(() =>
+      expect(useConnectionsStore.getState().order).toEqual([fallback.connectionId]),
+    );
+    expect(useConnectionsStore.getState().activeId).toBe(fallback.connectionId);
+    expect(useUiStore.getState().view).toBe("workspace");
+    expect(screen.getByRole("tab", { name: "Fallback query", selected: true })).toBeVisible();
+  } finally {
+    unmount();
+    stopSync();
+    await ipc.connections.disconnect(fallback.connectionId);
+    qc.clear();
+  }
+});
+
 it("keeps an invalid cell draft during Items search and stages it after correction", async () => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const connection = await ipc.connections.connect("p-local-pg");
