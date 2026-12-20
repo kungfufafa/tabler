@@ -150,11 +150,11 @@ export function showWorkspace(
   const changingConnection = connections.activeId !== connectionId;
   if (changingConnection && !stageWorkspaceEdits()) return false;
   const ui = useUiStore.getState();
-  const leavingManager = ui.view === "launcher";
+  const leavingOtherView = ui.view !== "workspace";
   cancelPendingWorkspaceActivation?.();
   connections.setActive(connectionId);
   ui.setView("workspace");
-  if (focusTab && (changingConnection || leavingManager)) {
+  if (focusTab && (changingConnection || leavingOtherView)) {
     const { activeId: tabId, tabs } = useTabsStore.getState();
     if (tabs.some((tab) => tab.id === tabId && tab.connectionId === connectionId)) {
       focusTabSurface(
@@ -177,6 +177,18 @@ export function showConnectionManager(): boolean {
   return true;
 }
 
+/** Shows metrics for the active connection without changing its selected database tab. */
+export function showMetricsWorkspace(): boolean {
+  const { activeId, byId, disconnecting } = useConnectionsStore.getState();
+  if (!activeId || !isSelectableWorkspace(byId[activeId], disconnecting.includes(activeId)))
+    return false;
+  const ui = useUiStore.getState();
+  if (ui.view === "metrics") return true;
+  if (ui.view === "workspace" && !stageWorkspaceEdits()) return false;
+  ui.setView("metrics");
+  return true;
+}
+
 /** A workspace change unmounts its cell editors, so finish their local edits first. */
 function stageWorkspaceEdits(): boolean {
   const { activeId } = useConnectionsStore.getState();
@@ -186,7 +198,7 @@ function stageWorkspaceEdits(): boolean {
 }
 
 /**
- * Select Next / Previous Workspace (TablePlus Keymap ▸ Navigate). From the connection manager the
+ * Select Next / Previous Workspace (TablePlus Keymap ▸ Navigate). From another view the
  * active workspace comes back first.
  */
 export function cycleWorkspace(delta: 1 | -1): void {
@@ -195,7 +207,7 @@ export function cycleWorkspace(delta: 1 | -1): void {
     isSelectableWorkspace(byId[id], disconnecting.includes(id)),
   );
   const target =
-    useUiStore.getState().view === "launcher" && activeId && order.includes(activeId)
+    useUiStore.getState().view !== "workspace" && activeId && order.includes(activeId)
       ? activeId
       : stepWorkspace(order, activeId, delta);
   if (target) showWorkspace(target, { focusTab: true });

@@ -9,7 +9,7 @@ import {
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useQueryClient } from "@tanstack/react-query";
-import { Lock, Plus } from "lucide-react";
+import { ChartNoAxesColumnIncreasing, Lock, Plus } from "lucide-react";
 import { KbdHint } from "@/components/KbdHint";
 import {
   ContextMenu,
@@ -34,10 +34,15 @@ import {
   workspaceInitials,
 } from "@/features/tabs/workspaces";
 import { reconnectConnection, useReconnectInFlight } from "@/hooks/useConnectionEvents";
+import { has } from "@/lib/caps";
 import { shortcutFor, useKeymapVersion } from "@/lib/keys/keymap";
 import { accentColor } from "@/lib/theme";
 import { cn } from "@/lib/utils";
-import { isConnectionTransitioning, useConnectionsStore } from "@/stores/connections";
+import {
+  isConnectionTransitioning,
+  useActiveConnection,
+  useConnectionsStore,
+} from "@/stores/connections";
 import { useUiStore } from "@/stores/ui";
 import { databaseDisplay, serverLabel } from "./connectionLabels";
 import { ToolbarTip } from "./ToolbarButton";
@@ -265,20 +270,26 @@ function RailItem({
 }
 
 /**
- * TablePlus's workspace rail at the window's far left, shown once a second workspace is open (a
- * single one has the whole window; the connection list is a keystroke away): one icon per workspace — the database's
+ * TablePlus's workspace rail at the window's far left, shown when another workspace is available:
+ * one icon per connection workspace — the database's
  * initials in the connection's colour, the names in its tooltip (the right-click menu can show
  * the database or connection name under it) — that switches to it, drags to reorder (kept across restarts)
  * and right-clicks to open it in a new window or disconnect; a `+` opens the connection manager
- * (highlighted while it shows).
+ * (highlighted while it shows). Metrics is a separate workspace for the selected connection.
  */
 export function WorkspaceRail() {
   const order = useRailOrder();
-  const activeId = useConnectionsStore((s) => s.activeId);
-  const launcher = useUiStore((s) => s.view === "launcher");
+  const active = useActiveConnection();
+  const activeId = active?.info.connectionId;
+  const view = useUiStore((s) => s.view);
+  const launcher = view === "launcher";
+  const hasMetrics = !!active && has(active.info, "metrics");
+  const disconnecting = useConnectionsStore(
+    (s) => !!activeId && s.disconnecting.includes(activeId),
+  );
   const { mutate: disconnect } = useDisconnect();
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
-  if (order.length < 2) return null;
+  if (order.length < 2 && !hasMetrics && view !== "metrics") return null;
   const onDragEnd = (e: DragEndEvent) => {
     if (!e.over || e.active.id === e.over.id) return;
     moveWorkspace(order.indexOf(String(e.active.id)), order.indexOf(String(e.over.id)));
@@ -296,12 +307,32 @@ export function WorkspaceRail() {
               <RailItem
                 key={id}
                 connectionId={id}
-                active={!launcher && id === activeId}
+                active={view === "workspace" && id === activeId}
                 onDisconnect={(connectionId) => void disconnectGuarded(connectionId, disconnect)}
               />
             ))}
           </SortableContext>
         </DndContext>
+        {(hasMetrics || view === "metrics") && (
+          <ToolbarTip label="Metrics Boards" action="metrics.open" side="right">
+            <button
+              type="button"
+              aria-label="Metrics Boards"
+              aria-current={view === "metrics" ? "true" : undefined}
+              disabled={
+                !hasMetrics || isConnectionTransitioning(active ?? undefined, disconnecting)
+              }
+              onMouseDown={keepCellEditorFocused}
+              onClick={() => void actions.run("metrics.open")}
+              className={cn(
+                "text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-ring/50 flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors outline-none focus-visible:ring-2 disabled:opacity-50",
+                view === "metrics" && "bg-brand-soft text-brand-foreground ring-brand ring-1",
+              )}
+            >
+              <ChartNoAxesColumnIncreasing className="size-4" />
+            </button>
+          </ToolbarTip>
+        )}
       </div>
       <div className="border-border flex w-full justify-center border-t py-2">
         <ToolbarTip label="Connection manager" action="ui.launcher" side="right">

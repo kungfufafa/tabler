@@ -1101,10 +1101,10 @@ describe("customisable toolbar", () => {
 });
 
 describe("WorkspaceRail", () => {
-  it("shows once a second connection is open (TablePlus): one workspace has the whole window", () => {
+  it("shows once a second workspace is available", () => {
     const { container } = wrap(<WorkspaceRail />);
     expect(container).toBeEmptyDOMElement();
-    act(() => useConnectionsStore.getState().add(info("a")));
+    act(() => useConnectionsStore.getState().add(info("a", { driver: "redis" })));
     expect(container).toBeEmptyDOMElement();
     act(() => useConnectionsStore.getState().add(info("b", { driver: "mysql" })));
     expect(screen.getByRole("button", { name: "Connection manager" })).toBeInTheDocument();

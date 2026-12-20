@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { SectionLabel } from "@/components/SectionLabel";
+import { SidebarSearch } from "@/features/sidebar/SidebarSearch";
 import { cn } from "@/lib/utils";
 import type { BoardDraft } from "./store";
 
@@ -55,6 +56,19 @@ export function BoardList({
   actions: BoardListActions;
 }) {
   const [draft, setDraft] = useState("");
+  const [search, setSearch] = useState("");
+  const query = search.trim().toLowerCase();
+  const visibleBoards = boards.filter(
+    (board) =>
+      !query ||
+      board.id === renamingId ||
+      board.name.toLowerCase().includes(query) ||
+      board.objects.some(
+        (object) =>
+          object.sql &&
+          (object.title.toLowerCase().includes(query) || object.sql.toLowerCase().includes(query)),
+      ),
+  );
   // A rename that starts (here or from New Board…) begins with the board's name.
   const [editingId, setEditingId] = useState<string | null>(null);
   if (renamingId !== editingId) {
@@ -113,8 +127,17 @@ export function BoardList({
           <Plus />
         </Button>
       </div>
+      <div className="flex shrink-0 px-1.5 pt-1.5">
+        <SidebarSearch
+          value={search}
+          onChange={setSearch}
+          label="Search boards and queries"
+          placeholder="Search for query..."
+          kbdHint={false}
+        />
+      </div>
       <ul aria-label="Boards" className="min-h-0 flex-1 overflow-y-auto p-1.5">
-        {boards.map((b) => (
+        {visibleBoards.map((b) => (
           <li key={b.id}>
             {renamingId === b.id ? (
               <Input
@@ -186,6 +209,9 @@ export function BoardList({
           <li className="text-muted-foreground px-1.5 py-2 text-xs">
             {loading ? <QuietStatus /> : (error ?? "No boards yet")}
           </li>
+        )}
+        {boards.length > 0 && visibleBoards.length === 0 && (
+          <li className="text-muted-foreground px-1.5 py-2 text-xs">No matching boards</li>
         )}
       </ul>
       <div className="border-border flex h-8 shrink-0 items-center border-t px-1.5">

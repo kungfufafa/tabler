@@ -1,41 +1,5 @@
 import { isMock } from "@/lib/ipc";
-import { findToolTab, openToolTab } from "@/features/tabs/toolTabs";
-import { useTabsStore } from "@/stores/tabs";
-
-/** The Metrics Board's tool tab (`registerToolTab`, MetricsHost.tsx). */
-export const METRICS_TOOL = "metrics";
 export const METRICS_TITLE = "Metrics Board";
-
-export interface MetricsParams {
-  /** The board shown; null = the connection's first board. */
-  boardId: string | null;
-}
-
-/** Saved / handed-over params of a Metrics Board tab (null when they are not usable). */
-export function metricsParams(raw: unknown): MetricsParams | null {
-  if (raw === null || raw === undefined) return { boardId: null };
-  if (typeof raw !== "object") return null;
-  const id = (raw as { boardId?: unknown }).boardId;
-  if (id === null || id === undefined) return { boardId: null };
-  return typeof id === "string" && id !== "" ? { boardId: id } : null;
-}
-
-/**
- * Shows the connection's Metrics Board tab (one per connection): on `boardId` when given, else
- * on the board it already shows (a new tab shows the first board).
- */
-export function openMetricsBoard(connectionId: string, boardId?: string | null): string | null {
-  const existing = findToolTab(
-    useTabsStore.getState().tabs,
-    connectionId,
-    METRICS_TOOL,
-    null,
-    "tool",
-  );
-  const params: MetricsParams =
-    boardId !== undefined ? { boardId } : (metricsParams(existing?.params) ?? { boardId: null });
-  return openToolTab(connectionId, METRICS_TOOL, params, { reuse: "tool", title: METRICS_TITLE });
-}
 
 export const BOARD_FILE_EXTENSION = "tablerboard";
 const FILTERS = [{ name: "Tabler board", extensions: [BOARD_FILE_EXTENSION] }];
