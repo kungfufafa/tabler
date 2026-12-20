@@ -4449,6 +4449,17 @@ fn sync_traffic_lights<R: Runtime>(window: &Window<R>) {
     if ns_window.is_null() {
         return;
     }
+    if !is_aux_window(window.label()) {
+        // AppKit can reset the native buttons when the window stops being resizable.
+        // Wry reapplies the configured overlay inset when its content view redraws.
+        // SAFETY: the window and its content view are live on the main thread.
+        unsafe {
+            let content_view: *mut AnyObject = msg_send![ns_window, contentView];
+            if !content_view.is_null() {
+                let _: () = msg_send![content_view, setNeedsDisplay: Bool::YES];
+            }
+        }
+    }
     for (kind, hidden) in [
         (MINIATURIZE_BUTTON, hide_minimize),
         (ZOOM_BUTTON, hide_zoom),
