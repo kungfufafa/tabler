@@ -307,15 +307,16 @@ export function setRun(scope: BoardScope, objectId: string, run: ObjectRun | und
   });
 }
 
-export function clearConnectionRuntime(connectionId: string): void {
+export function clearConnectionRuntime(connectionId: string, replacementId?: string): void {
   useMetricsStore.setState((s) => {
     const kept = Object.entries(s.runtimes).filter(
       ([, r]) => r.scope.connectionId !== connectionId,
     );
-    if (kept.length === Object.keys(s.runtimes).length && !s.selectedByConnection[connectionId])
-      return s;
+    const selected = s.selectedByConnection[connectionId];
+    if (kept.length === Object.keys(s.runtimes).length && !selected) return s;
     const selectedByConnection = { ...s.selectedByConnection };
     delete selectedByConnection[connectionId];
+    if (replacementId && selected) selectedByConnection[replacementId] = selected;
     return { runtimes: Object.fromEntries(kept), selectedByConnection };
   });
 }
