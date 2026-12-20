@@ -153,7 +153,9 @@ export function usePaletteItems(
     for (const id of disconnecting) transitions.set(id, "Disconnecting…");
     return transitions;
   }, [openConnections, disconnecting]);
-  const workspaceVisible = useUiStore((s) => s.view === "workspace");
+  const view = useUiStore((s) => s.view);
+  const workspaceVisible = view === "workspace";
+  const metricsVisible = view === "metrics" && connectionId !== null;
   const importKinds = useAvailableImportKinds(workspaceVisible ? connectionId : null);
   const hasClosedTab = useTabsStore(
     (s) =>
@@ -425,6 +427,7 @@ export function usePaletteItems(
       importKinds,
       switchingDatabase,
       canReopenClosedTab,
+      metricsVisible,
       tabCount: tabs.length,
       history: workspaceVisible && connectionId !== null ? history : undefined,
     };
@@ -456,6 +459,7 @@ export function usePaletteItems(
     importKinds,
     switchingDatabase,
     canReopenClosedTab,
+    metricsVisible,
     history,
     workspaceVisible,
     activeName,

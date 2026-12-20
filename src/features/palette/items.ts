@@ -1070,6 +1070,7 @@ export interface ActionContext {
   importKinds?: readonly ImportKind[];
   switchingDatabase?: boolean;
   canReopenClosedTab?: boolean;
+  metricsVisible?: boolean;
   tabCount: number;
   history?: { back: boolean; forward: boolean };
 }
@@ -1092,7 +1093,7 @@ export function actionApplies(id: ActionId, ctx: ActionContext): boolean {
     case "import.sql":
       return ctx.importKinds?.includes("sql") === true;
     case "tab.close":
-      return ctx.tabCount > 0;
+      return ctx.tabCount > 0 || ctx.metricsVisible === true;
     case "tab.reopen-closed":
       return ctx.canReopenClosedTab === true;
     case "tab.next":
