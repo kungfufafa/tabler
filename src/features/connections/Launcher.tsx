@@ -338,6 +338,7 @@ export function Launcher() {
   const appInfo = useQuery({ queryKey: ["app-info"], queryFn: ipc.appInfo, staleTime: Infinity });
   const setUrlOpen = useConnectionDialog((s) => s.setUrlOpen);
   const savedId = useConnectionDialog((s) => s.savedId);
+  const windowed = useIsWelcomeWindow();
 
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -420,13 +421,20 @@ export function Launcher() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Give the native Welcome window a neutral focus target until the user tabs or the list loads.
+  useLayoutEffect(() => {
+    if (windowed && document.activeElement === document.body)
+      rootRef.current?.focus({ preventScroll: true });
+  }, [windowed]);
+
   // Give the list the focus once it is there, so ↑/↓ and ↩ work straight away.
   const focusedOnce = useRef(false);
   useEffect(() => {
     if (!hasList || focusedOnce.current) return;
     focusedOnce.current = true;
     const active = document.activeElement;
-    if (!active || active === document.body) listRef.current?.focus({ preventScroll: true });
+    if (!active || active === document.body || active === rootRef.current)
+      listRef.current?.focus({ preventScroll: true });
   }, [hasList]);
 
   const select = (p: ConnectionProfile) => {
@@ -927,8 +935,6 @@ export function Launcher() {
    * drawn flush to the edges like the sidebar and tabs, not as a floating welcome window.
    */
   const docked = openIds.length > 0;
-  /** The window itself is the Welcome window: nothing to centre, and the header is its toolbar. */
-  const windowed = useIsWelcomeWindow();
   const flush = docked || windowed;
   const compactSidebar = ownTitleBar && windowed;
 
@@ -1029,8 +1035,10 @@ export function Launcher() {
   return (
     <div
       ref={rootRef}
+      tabIndex={windowed ? -1 : undefined}
       className={cn(
         "flex h-full min-h-0 min-w-0",
+        windowed && "outline-none",
         flush ? "bg-background" : "bg-surface-2 dark:bg-background items-center justify-center p-4",
       )}
     >
