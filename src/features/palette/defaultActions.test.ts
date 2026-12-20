@@ -3,6 +3,7 @@ import { fireEvent, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCell } from "@/features/staging/model";
 import { getToolTab } from "@/features/tabs/toolTabs";
+import { showMetricsWorkspace } from "@/features/tabs/workspaces";
 import { ipc, type ConnectionInfo } from "@/lib/ipc";
 import { KeyboardProvider } from "@/lib/keys/useShortcuts";
 import { useConnectionsStore } from "@/stores/connections";
@@ -120,6 +121,17 @@ describe("default tab.close (⌘W: close tab / window)", () => {
     await actions.run("tab.close");
     expect(windowClose).toHaveBeenCalledTimes(2);
     unmount();
+  });
+
+  it("leaves Metrics Boards without closing the window or the database tab", async () => {
+    renderHook(() => useDefaultActions());
+    useConnectionsStore.getState().add(info("c1"));
+    const id = useTabsStore.getState().newQuery("c1");
+    expect(showMetricsWorkspace()).toBe(true);
+    await actions.run("tab.close");
+    expect(windowClose).not.toHaveBeenCalled();
+    expect(useUiStore.getState().view).toBe("workspace");
+    expect(useTabsStore.getState().activeId).toBe(id);
   });
 
   it("leaves the window open on Windows when there is no tab to close (TablePlus for Windows)", async () => {
