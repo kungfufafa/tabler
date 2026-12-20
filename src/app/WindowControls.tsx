@@ -109,7 +109,7 @@ function useMaximized(): boolean {
 }
 
 const CAPTION =
-  "text-foreground hover:bg-foreground/10 focus-visible:ring-ring/50 flex h-8 w-[46px] items-center justify-center transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset";
+  "text-foreground hover:bg-foreground/10 focus-visible:ring-ring/50 flex h-full w-[46px] items-center justify-center transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset";
 
 function keepCellEditorFocused(event: PointerEvent<HTMLButtonElement>) {
   // A caption click should leave the grid editor where the user was typing.
@@ -122,8 +122,8 @@ function keepCellEditorFocused(event: PointerEvent<HTMLButtonElement>) {
 
 /**
  * Minimize, maximize / restore and close at the right end of the toolbar (Windows, no native
- * title bar). 46×32 and square-cornered at the top edge like the system's caption buttons, with
- * hairline glyphs; close turns red.
+ * title bar). Full-height and square-cornered like the system's caption buttons, with hairline
+ * glyphs; close turns red.
  * `maximizable` false (the fixed-size Welcome window): maximize is shown greyed out, as Windows
  * does for a window that cannot be resized.
  */
@@ -158,7 +158,7 @@ export function WindowControls({
         </button>
       </ToolbarTip>
       {/* Wrapped: the greyed-out maximize of a fixed-size window still shows its tooltip. */}
-      <ToolbarTip label={resize} wrap wrapClassName="flex">
+      <ToolbarTip label={resize} wrap wrapClassName="flex h-full">
         <button
           type="button"
           aria-label={resize}

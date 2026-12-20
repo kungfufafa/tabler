@@ -1,8 +1,9 @@
 import { create } from "zustand";
 import { ipc, toIpcError, type MetricsBoard, type MetricsResult, type Value } from "@/lib/ipc";
+import { useConnectionsStore } from "@/stores/connections";
 import { normalizeObjects, type BoardObject } from "./model";
 
-/** A board as the Metrics Board tab shows it: the saved board plus the edits not saved yet. */
+/** A board as the metrics workspace shows it: the saved board plus the edits not saved yet. */
 export interface BoardDraft {
   id: string;
   /** The connection profile it belongs to; null = every connection. */
@@ -56,6 +57,7 @@ interface MetricsState {
   order: string[];
   /** Board lists loaded per profile id: "ok", "loading" or the error. */
   loaded: Record<string, string>;
+  selectedByConnection: Record<string, string>;
   /** Result and input state for each board, database, and connection. */
   runtimes: Record<string, ScopedRuntime>;
 }
@@ -64,6 +66,7 @@ export const useMetricsStore = create<MetricsState>()(() => ({
   boards: {},
   order: [],
   loaded: {},
+  selectedByConnection: {},
   runtimes: {},
 }));
 
@@ -98,7 +101,7 @@ function absorb(list: readonly MetricsBoard[]): void {
   });
 }
 
-/** The boards a connection's tab lists: its profile's and those of every connection. */
+/** The boards a connection lists: its profile's and those of every connection. */
 export function boardsFor(
   state: Pick<MetricsState, "boards" | "order">,
   profileId: string,
@@ -107,6 +110,17 @@ export function boardsFor(
     const b = state.boards[id];
     return b && (b.profileId === null || b.profileId === profileId) ? [b] : [];
   });
+}
+
+export function shownBoard(boards: readonly BoardDraft[], selectedId?: string): BoardDraft | null {
+  return boards.find((board) => board.id === selectedId) ?? boards[0] ?? null;
+}
+
+export function selectMetricsBoard(connectionId: string, boardId: string): void {
+  if (!useConnectionsStore.getState().byId[connectionId]) return;
+  useMetricsStore.setState((s) => ({
+    selectedByConnection: { ...s.selectedByConnection, [connectionId]: boardId },
+  }));
 }
 
 /** Loads (or reloads) the board list of a profile. */
@@ -293,13 +307,17 @@ export function setRun(scope: BoardScope, objectId: string, run: ObjectRun | und
   });
 }
 
-export function clearConnectionRuntime(connectionId: string): void {
+export function clearConnectionRuntime(connectionId: string, replacementId?: string): void {
   useMetricsStore.setState((s) => {
     const kept = Object.entries(s.runtimes).filter(
       ([, r]) => r.scope.connectionId !== connectionId,
     );
-    if (kept.length === Object.keys(s.runtimes).length) return s;
-    return { runtimes: Object.fromEntries(kept) };
+    const selected = s.selectedByConnection[connectionId];
+    if (kept.length === Object.keys(s.runtimes).length && !selected) return s;
+    const selectedByConnection = { ...s.selectedByConnection };
+    delete selectedByConnection[connectionId];
+    if (replacementId && selected) selectedByConnection[replacementId] = selected;
+    return { runtimes: Object.fromEntries(kept), selectedByConnection };
   });
 }
 
@@ -308,5 +326,11 @@ export function resetMetricsStoreForTests(): void {
   for (const t of timers.values()) clearTimeout(t);
   timers.clear();
   saving.clear();
-  useMetricsStore.setState({ boards: {}, order: [], loaded: {}, runtimes: {} });
+  useMetricsStore.setState({
+    boards: {},
+    order: [],
+    loaded: {},
+    runtimes: {},
+    selectedByConnection: {},
+  });
 }

@@ -401,10 +401,14 @@ export function useDisconnect() {
 }
 
 function removeFromWorkspace(connectionId: string): void {
+  const ui = useUiStore.getState();
+  const leavingMetrics =
+    ui.view === "metrics" && useConnectionsStore.getState().activeId === connectionId;
   rememberClosedWorkspace(connectionId);
   useTabsStore.getState().closeForConnection(connectionId);
   useConnectionsStore.getState().remove(connectionId);
-  if (useConnectionsStore.getState().order.length === 0) useUiStore.getState().setView("launcher");
+  if (useConnectionsStore.getState().order.length === 0) ui.setView("launcher");
+  else if (leavingMetrics) ui.setView("workspace");
 }
 
 async function disconnect(connectionId: string): Promise<void> {

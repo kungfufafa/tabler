@@ -134,6 +134,19 @@ describe("Launcher", () => {
   });
 
   describe("welcome column", () => {
+    it("starts an empty Welcome window without focusing an action until Tab", async () => {
+      titleBar.own = false;
+      useWindowShape.setState({ shape: "welcome" });
+      vi.spyOn(ipc.profiles, "list").mockResolvedValue([]);
+      const user = userEvent.setup();
+      const { container } = renderLauncher();
+      await screen.findByText("No connections yet");
+      const create = screen.getByRole("button", { name: /Create a new connection/ });
+      expect(container.firstElementChild).toHaveFocus();
+      await user.tab();
+      expect(create).toHaveFocus();
+    });
+
     it("shows the app name, version and the actions, Backup… and Restore… at the bottom", async () => {
       renderLauncher();
       expect(screen.getByRole("heading", { name: "Tabler" })).toBeInTheDocument();

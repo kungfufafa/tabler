@@ -1,20 +1,26 @@
+import { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { actions } from "@/features/palette/actions";
 import * as safety from "@/features/safety/guard";
-import { TabBody } from "@/features/tabs/TabContent";
+import { reconnectConnection } from "@/hooks/useConnectionEvents";
 import { capsOf } from "@/lib/caps";
 import { ipc, type ConnectionInfo, type MetricsQuery, type MetricsResult } from "@/lib/ipc";
 import { resetMockMetrics } from "@/lib/ipc/mock/metrics";
 import { useConnectionsStore } from "@/stores/connections";
-import { useTabsStore, type ToolTab } from "@/stores/tabs";
+import { useTabsStore } from "@/stores/tabs";
 import { useUiStore } from "@/stores/ui";
 import { MetricsHost } from "./MetricsHost";
+import { MetricsWorkspace } from "./MetricsWorkspace";
 import { defaultObject } from "./model";
-import { openMetricsBoard } from "./open";
 import { AUTOMATIC_WRITE_REFUSED, WRITE_REFUSED } from "./runner";
-import { createBoard, resetMetricsStoreForTests, useMetricsStore } from "./store";
+import {
+  createBoard,
+  resetMetricsStoreForTests,
+  selectMetricsBoard,
+  useMetricsStore,
+} from "./store";
 
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }));
 vi.mock("sonner", () => ({ toast }));
@@ -50,18 +56,12 @@ afterEach(() => {
   Object.values(toast).forEach((fn) => fn.mockReset());
 });
 
-function metricsTab(): ToolTab {
-  const tab = useTabsStore.getState().tabs.find((t) => t.kind === "tool");
-  if (!tab || tab.kind !== "tool") throw new Error("no metrics tab");
-  return tab;
-}
-
 /** Opens the Metrics Board through its action (toolbar / View menu / palette) and shows it. */
-async function openBoardTab() {
+async function openBoard() {
   render(<MetricsHost />);
   expect(actions.has("metrics.open")).toBe(true);
   await act(() => actions.run("metrics.open"));
-  const view = render(<TabBody tab={metricsTab()} />);
+  const view = render(<MetricsWorkspace connectionId={info.connectionId} />);
   return view;
 }
 
@@ -86,17 +86,12 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-describe("Metrics Board tab", () => {
-  it("opens from metrics.open as one tab per connection, and lists the boards", async () => {
-    await openBoardTab();
+describe("Metrics workspace", () => {
+  it("opens from metrics.open without a tab, and lists the boards", async () => {
+    await openBoard();
     await act(() => actions.run("metrics.open"));
-    expect(useTabsStore.getState().tabs).toHaveLength(1);
-    expect(metricsTab()).toMatchObject({
-      connectionId: info.connectionId,
-      tool: "metrics",
-      title: "Metrics Board",
-    });
-    expect(useUiStore.getState().view).toBe("workspace");
+    expect(useTabsStore.getState().tabs).toHaveLength(0);
+    expect(useUiStore.getState().view).toBe("metrics");
     const list = await screen.findByRole("list", { name: "Boards" });
     const selectedBoard = await within(list).findByRole("button", { name: /Sales overview/ });
     expect(selectedBoard).toHaveAttribute("aria-pressed", "true");
@@ -105,11 +100,72 @@ describe("Metrics Board tab", () => {
     await waitFor(() => expect(within(users).getByText(/^\d[\d,.]*K?$/)).toBeInTheDocument());
   });
 
+  it("filters boards by board name or query without changing the selection", async () => {
+    await openBoard();
+    const list = within(await screen.findByRole("list", { name: "Boards" }));
+    const selected = await list.findByRole("button", { name: /Sales overview/ });
+    expect(selected).toHaveAttribute("aria-pressed", "true");
+    await act(async () => {
+      await createBoard(info.profileId, "Traffic", [
+        { ...defaultObject("scoreboard", "visitor-count", "Visitor count"), sql: "SELECT 5" },
+      ]);
+    });
+    const search = screen.getByRole("textbox", { name: "Search boards and queries" });
+    fireEvent.change(search, { target: { value: "visitor COUNT" } });
+    expect(list.getByRole("button", { name: "Traffic" })).toHaveAttribute("aria-pressed", "false");
+    expect(list.queryByRole("button", { name: /Sales overview/ })).toBeNull();
+    fireEvent.change(search, { target: { value: "Traffic" } });
+    expect(list.getByRole("button", { name: "Traffic" })).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "nonexistent" } });
+    expect(list.getByText("No matching boards")).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "" } });
+    expect(list.getByRole("button", { name: /Sales overview/ })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
+  it("keeps the selected board when reconnect replaces the verified session", async () => {
+    const view = await openBoard();
+    await screen.findByRole("button", { name: /Sales overview/ });
+    await act(async () => {
+      await createBoard(info.profileId, "Reconnect selection");
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Reconnect selection" }));
+    expect(
+      screen.getByRole("button", { name: "Reconnect selection", pressed: true }),
+    ).toBeVisible();
+    const qc = new QueryClient();
+    let replacementId: string | null = null;
+    try {
+      await act(async () => {
+        await expect(reconnectConnection(info.connectionId, qc, { force: true })).resolves.toBe(
+          "reconnected",
+        );
+      });
+      const { activeId, verifiedReplacement } = useConnectionsStore.getState();
+      replacementId = activeId;
+      expect(activeId).not.toBe(info.connectionId);
+      expect(verifiedReplacement).toEqual({
+        previousId: info.connectionId,
+        connectionId: activeId,
+      });
+      view.rerender(<MetricsWorkspace connectionId={activeId!} />);
+      expect(
+        screen.getByRole("button", { name: "Reconnect selection", pressed: true }),
+      ).toBeVisible();
+    } finally {
+      view.unmount();
+      if (replacementId) await ipc.connections.disconnect(replacementId);
+      qc.clear();
+    }
+  });
+
   it("shows a refused write inside the object", async () => {
     await createBoard(null, "Danger", [
       { ...defaultObject("table", "t1", "Wipe"), sql: "DELETE FROM users" },
     ]);
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Danger/ }));
     const wipe = await screen.findByRole("group", { name: "Wipe" });
     expect(await within(wipe).findByRole("alert")).toHaveTextContent(WRITE_REFUSED);
@@ -136,23 +192,20 @@ describe("Metrics Board tab", () => {
           args[0] === info.connectionId && database === info.currentDatabase ? 101 : 202,
         );
       });
-      const view = await openBoardTab();
+      const view = await openBoard();
       try {
         await userEvent.click(await screen.findByRole("button", { name: /^Shared board/ }));
-        const original = metricsTab();
         const score = () => within(screen.getByRole("group", { name: "Scoped result" }));
         const input = () => screen.getByRole("textbox", { name: "Filter" });
         expect(await score().findByText("101")).toBeInTheDocument();
         fireEvent.change(input(), { target: { value: "draft" } });
 
         if (next) {
-          let tab!: ToolTab;
           act(() => {
             useConnectionsStore.getState().add(next);
-            const id = openMetricsBoard(next.connectionId, board.id);
-            tab = useTabsStore.getState().tabs.find((candidate) => candidate.id === id) as ToolTab;
+            selectMetricsBoard(next.connectionId, board.id);
           });
-          view.rerender(<TabBody tab={tab} />);
+          view.rerender(<MetricsWorkspace connectionId={next.connectionId} />);
         } else {
           act(() =>
             useConnectionsStore.getState().setInfo({ ...info, currentDatabase: "alternate" }),
@@ -162,7 +215,7 @@ describe("Metrics Board tab", () => {
         expect(input()).toHaveValue("original");
         expect(await score().findByText("202")).toBeInTheDocument();
 
-        if (next) view.rerender(<TabBody tab={original} />);
+        if (next) view.rerender(<MetricsWorkspace connectionId={info.connectionId} />);
         else act(() => useConnectionsStore.getState().setInfo(info));
         expect(score().getByText("101")).toBeInTheDocument();
         expect(input()).toHaveValue("draft");
@@ -195,7 +248,7 @@ describe("Metrics Board tab", () => {
       },
     ]);
     const run = vi.spyOn(ipc.metrics, "run");
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Search/ }));
     await waitFor(() =>
       expect(run).toHaveBeenCalledWith(
@@ -220,7 +273,7 @@ describe("Metrics Board tab", () => {
 
   it("adds an object in edit mode and opens its settings", async () => {
     await createBoard(null, "Empty");
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Empty/ }));
     await userEvent.click(screen.getByRole("button", { name: "Edit" }));
     await userEvent.click(screen.getByRole("button", { name: "Add object" }));
@@ -241,7 +294,7 @@ describe("Metrics Board tab", () => {
         layout: { x: 0, y: 2, w: 6, h: 6 },
       },
     ]);
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Wiring/ }));
     await userEvent.click(screen.getByRole("button", { name: "Edit" }));
     const objects = () => useMetricsStore.getState().boards[board.id]!.objects;
@@ -272,7 +325,7 @@ describe("Metrics Board tab", () => {
   });
 
   it("creates a board and names it in place", async () => {
-    await openBoardTab();
+    await openBoard();
     await screen.findByRole("button", { name: /^Sales overview/ });
     await userEvent.click(screen.getAllByRole("button", { name: "New Board…" })[0]!);
     const name = await screen.findByRole("textbox", { name: "Board name" });
@@ -291,7 +344,7 @@ describe("Metrics Board tab", () => {
 
   it("imports an encrypted board file after asking for its password", async () => {
     vi.spyOn(window, "prompt").mockReturnValue("/Users/me/encrypted.tablerboard");
-    await openBoardTab();
+    await openBoard();
     await screen.findByRole("button", { name: /^Sales overview/ });
     await userEvent.click(screen.getByRole("button", { name: "More board actions" }));
     await userEvent.click(await screen.findByRole("menuitem", { name: "Import Board…" }));
@@ -321,7 +374,7 @@ describe("Metrics Board tab", () => {
       },
     ]);
     const run = vi.spyOn(ipc.metrics, "run");
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Imported/ }));
     const wipe = await screen.findByRole("group", { name: "Wipe" });
     expect(await within(wipe).findByRole("alert")).toHaveTextContent(AUTOMATIC_WRITE_REFUSED);
@@ -339,7 +392,7 @@ describe("Metrics Board tab", () => {
       },
     ]);
     const run = vi.spyOn(ipc.metrics, "run");
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Imported/ }));
     const wipe = await screen.findByRole("group", { name: "Wipe" });
     await within(wipe).findByRole("alert");
@@ -368,7 +421,7 @@ describe("Metrics Board tab", () => {
       },
     ]);
     const run = vi.spyOn(ipc.metrics, "run");
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Chained/ }));
     const wipe = await screen.findByRole("group", { name: "Wipe" });
     expect(await within(wipe).findByRole("alert")).toHaveTextContent(AUTOMATIC_WRITE_REFUSED);
@@ -397,7 +450,7 @@ describe("Metrics Board tab", () => {
       },
     ]);
     const run = vi.spyOn(ipc.metrics, "run");
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Write triggers/ }));
     const object = await screen.findByRole("group", { name: "Write result" });
     await within(object).findByRole("alert");
@@ -423,7 +476,7 @@ describe("Metrics Board tab", () => {
       },
     ]);
     const run = vi.spyOn(ipc.metrics, "run");
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Buttons/ }));
     const people = () => run.mock.calls.filter((c) => sqlOf(c).includes("WHERE id > 0"));
     await waitFor(() => expect(people()).toHaveLength(1));
@@ -461,7 +514,7 @@ describe("Metrics Board tab", () => {
       .spyOn(ipc.metrics, "run")
       .mockImplementation((...args) => (sqlOf(args) === sql ? response.promise : run(...args)));
     const writes = () => spy.mock.calls.filter((call) => sqlOf(call) === sql);
-    const view = await openBoardTab();
+    const view = await openBoard();
     try {
       await userEvent.click(await screen.findByRole("button", { name: /^Button writes/ }));
       let click: HTMLElement;
@@ -497,7 +550,7 @@ describe("Metrics Board tab", () => {
     const confirmation = deferred<boolean>();
     const guard = vi.spyOn(safety, "guardExecution").mockReturnValueOnce(confirmation.promise);
     const run = vi.spyOn(ipc.metrics, "run");
-    const view = await openBoardTab();
+    const view = await openBoard();
     try {
       await userEvent.click(await screen.findByRole("button", { name: /^Guarded board/ }));
       await userEvent.click(screen.getByRole("button", { name: "Submit change" }));
@@ -518,7 +571,7 @@ describe("Metrics Board tab", () => {
         sql: "SELECT id, name FROM users WHERE id > 0",
       },
     ]);
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Slow/ }));
     await userEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.focus(await screen.findByRole("group", { name: "People" }));
@@ -570,7 +623,7 @@ describe("Metrics Board tab", () => {
         layout: { x: 6, y: 0, w: 6, h: 6 },
       },
     ]);
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Timeouts/ }));
     const long = await screen.findByRole("group", { name: "Default limit" });
     expect(await within(long).findByRole("alert")).toHaveTextContent("Query timed out after 60 s");
@@ -578,7 +631,7 @@ describe("Metrics Board tab", () => {
     expect(await within(short).findByRole("alert")).toHaveTextContent("Query timed out after 5 s");
   });
 
-  it("cancels the queries still running when the tab is closed", async () => {
+  it("cancels the queries still running when leaving the metrics workspace", async () => {
     await createBoard(null, "Long runs", [
       {
         ...defaultObject("table", "t", "People"),
@@ -589,7 +642,7 @@ describe("Metrics Board tab", () => {
     // A query that never answers on its own: only the backend's timeout or a cancel ends it.
     const run = vi.spyOn(ipc.metrics, "run").mockImplementation(() => new Promise(() => {}));
     const cancel = vi.spyOn(ipc.query, "cancel").mockResolvedValue(undefined);
-    const view = await openBoardTab();
+    const view = await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Long runs/ }));
     await waitFor(() => expect(run).toHaveBeenCalledOnce());
     expect(run.mock.calls[0]![2]).toMatchObject({ timeoutSecs: 300 });
@@ -615,13 +668,12 @@ describe("Metrics Board tab", () => {
       return ++attempts === 1 ? stale.promise : fresh.promise;
     });
     const matching = () => spy.mock.calls.filter((call) => sqlOf(call) === sql);
-    const view = await openBoardTab();
+    const view = await openBoard();
     try {
       await userEvent.click(await screen.findByRole("button", { name: /^Changing count/ }));
       await waitFor(() => expect(matching()).toHaveLength(1));
-      const tab = metricsTab();
       view.rerender(<></>);
-      view.rerender(<TabBody tab={tab} />);
+      view.rerender(<MetricsWorkspace connectionId={info.connectionId} />);
       await waitFor(() => expect(matching()).toHaveLength(2));
       await act(async () => fresh.resolve(metricNumber(202)));
       const object = within(screen.getByRole("group", { name: "Active result" }));
@@ -640,7 +692,7 @@ describe("Metrics Board tab", () => {
     await createBoard(null, "Functions", [
       { ...defaultObject("table", "t", "Counter"), sql: "SELECT nextval('orders_id_seq')" },
     ]);
-    await openBoardTab();
+    await openBoard();
     await userEvent.click(await screen.findByRole("button", { name: /^Functions/ }));
     const counter = await screen.findByRole("group", { name: "Counter" });
     expect(await within(counter).findByRole("alert")).toHaveTextContent(
@@ -774,17 +826,7 @@ describe("Metrics Board tab", () => {
   });
 });
 
-describe("Metrics Board tab of a session without a core dialect", () => {
-  /** A restored tab opens without the opener's check: the tab itself refuses. */
-  function restoredTab(connectionId: string): ToolTab {
-    openMetricsBoard(connectionId);
-    const tab = useTabsStore
-      .getState()
-      .tabs.find((t) => t.kind === "tool" && t.connectionId === connectionId);
-    if (!tab || tab.kind !== "tool") throw new Error("no metrics tab");
-    return tab;
-  }
-
+describe("Metrics workspace of a session without a core dialect", () => {
   it("refuses a Redshift session, naming its database, and runs nothing as PostgreSQL", async () => {
     const run = vi.spyOn(ipc.metrics, "run");
     const caps = capsOf(info);
@@ -793,7 +835,7 @@ describe("Metrics Board tab of a session without a core dialect", () => {
       connectionId: "rs",
       capabilities: { ...caps, flavor: "redshift", dialect: "redshift" },
     });
-    render(<TabBody tab={restoredTab("rs")} />);
+    render(<MetricsWorkspace connectionId="rs" />);
     expect(
       await screen.findByText("Metrics boards is not available for Amazon Redshift connections"),
     ).toBeInTheDocument();
@@ -808,7 +850,7 @@ describe("Metrics Board tab of a session without a core dialect", () => {
       connectionId: "nb",
       capabilities: { ...caps, features: caps.features.filter((f) => f !== "metrics") },
     });
-    render(<TabBody tab={restoredTab("nb")} />);
+    render(<MetricsWorkspace connectionId="nb" />);
     expect(
       await screen.findByText("Metrics boards is not available for PostgreSQL connections"),
     ).toBeInTheDocument();

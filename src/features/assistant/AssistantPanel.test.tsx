@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { actions as actionRegistry } from "@/features/palette/actions";
 import { InspectorPanel } from "@/features/inspector/InspectorPanel";
 import { ipc } from "@/lib/ipc";
@@ -28,7 +29,9 @@ async function setup() {
   });
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <InspectorPanel />
+      <TooltipProvider>
+        <InspectorPanel />
+      </TooltipProvider>
     </QueryClientProvider>,
   );
   return info;
@@ -45,6 +48,42 @@ beforeEach(() => {
 });
 
 describe("Assistant tab", () => {
+  it("shows the composer hints outside the inspector", async () => {
+    await setup();
+    fireEvent.click(screen.getByRole("radio", { name: "Assistant" }));
+    const inspector = screen.getByRole("complementary", { name: "Row details" });
+    const composer = screen.getByRole("textbox", { name: "Message the assistant" });
+    const more = screen.getByRole("button", { name: "Assistant menu" });
+
+    fireEvent.focus(composer);
+    const sendHint = await screen.findByRole("tooltip");
+    expect(sendHint).toHaveTextContent(/Press (Enter|↩) to send; Shift\+Enter for a new line/);
+    expect(composer).toHaveAccessibleDescription(sendHint.textContent);
+    expect(inspector).not.toContainElement(sendHint);
+
+    fireEvent.blur(composer);
+    fireEvent.focus(more);
+    const moreHint = await screen.findByRole("tooltip");
+    expect(moreHint).toHaveTextContent("More");
+    expect(more).toHaveAccessibleDescription("More");
+    expect(inspector).not.toContainElement(moreHint);
+  });
+
+  it("dismisses the send hint when the pointer moves to the context control", async () => {
+    await setup();
+    fireEvent.click(screen.getByRole("radio", { name: "Assistant" }));
+    const composer = screen.getByRole("textbox", { name: "Message the assistant" });
+    const context = screen.getByRole("button", { name: "Context: Auto" });
+
+    fireEvent.pointerMove(composer, { pointerType: "mouse" });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/Press .* to send/);
+    fireEvent.pointerOut(composer, { relatedTarget: context });
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    fireEvent.click(context);
+    expect(await screen.findByText(/Sent with each message/)).toBeInTheDocument();
+  });
+
   it("chats with ⌘↩ and offers Insert / Run / Copy on SQL blocks", async () => {
     const info = await setup();
     fireEvent.click(screen.getByRole("radio", { name: "Assistant" }));
@@ -172,8 +211,10 @@ describe("Ask Assistant… (command palette)", () => {
     const open = useUiStore((s) => s.inspectorOpen);
     return (
       <QueryClientProvider client={new QueryClient()}>
-        <AssistantHost />
-        {open && <InspectorPanel />}
+        <TooltipProvider>
+          <AssistantHost />
+          {open && <InspectorPanel />}
+        </TooltipProvider>
       </QueryClientProvider>
     );
   }

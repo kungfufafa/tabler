@@ -28,7 +28,7 @@ export function isThemePref(value: unknown): value is ThemePref {
   if ((BUILTIN_THEME_PREFS as readonly string[]).includes(value)) return true;
   return /^custom:[A-Za-z0-9_-]{1,64}$/.test(value);
 }
-export type View = "launcher" | "workspace";
+export type View = "launcher" | "workspace" | "metrics";
 
 interface UiState {
   themePref: ThemePref;

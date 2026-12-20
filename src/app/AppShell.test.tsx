@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { getEditorState, getEditorView, seedEditor } from "@/features/editor/editorStates";
+import { createBoard } from "@/features/metrics/store";
 import { openItemOverview } from "@/features/objects/store";
 import { actions } from "@/features/palette/actions";
 import { useDefaultActions } from "@/features/palette/defaultActions";
@@ -48,6 +49,96 @@ function WorkspaceWithShortcuts() {
     </KeyboardProvider>
   );
 }
+
+it("switches between metrics and the existing database tabs from the workspace rail", async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const connection = await ipc.connections.connect("p-local-pg");
+  const { connectionId } = connection;
+  useConnectionsStore.getState().add(connection);
+  const tabId = useTabsStore.getState().newQuery(connectionId);
+  useTabsStore.getState().rename(tabId, "Database query");
+  useUiStore.setState({ view: "workspace" });
+  const board = await createBoard(connection.profileId, "Workspace test board");
+  const { unmount } = render(
+    <QueryClientProvider client={qc}>
+      <TooltipProvider>
+        <WorkspaceWithShortcuts />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  try {
+    const rail = within(screen.getByRole("navigation", { name: "Open connections" }));
+    const metrics = rail.getByRole("button", { name: "Metrics Boards" });
+    const database = rail.getByRole("button", { name: /Local Postgres/ });
+    expect(screen.getByRole("tab", { name: "Database query", selected: true })).toBeVisible();
+    fireEvent.click(metrics);
+
+    const workspace = screen.getByRole("main", { name: "Metrics Board" });
+    expect(screen.queryByRole("tab", { name: "Database query" })).toBeNull();
+    expect(metrics).toHaveAttribute("aria-current", "true");
+    expect(database).not.toHaveAttribute("aria-current");
+    fireEvent.click(await within(workspace).findByRole("button", { name: /Sales overview/ }));
+    await waitFor(() => expect(document.title).toBe("Sales overview"));
+    fireEvent.click(within(workspace).getByRole("button", { name: board.name }));
+    await waitFor(() => expect(document.title).toBe(board.name));
+    expect(useTabsStore.getState().tabs.map((tab) => tab.id)).toEqual([tabId]);
+
+    fireEvent.click(database);
+    expect(database).toHaveAttribute("aria-current", "true");
+    expect(screen.queryByRole("main", { name: "Metrics Board" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Database query", selected: true })).toBeVisible();
+    await waitFor(() => expect(document.title).toContain("SQL Query"));
+    fireEvent.click(metrics);
+    expect(screen.getByRole("button", { name: board.name, pressed: true })).toBeVisible();
+    await waitFor(() => expect(document.title).toBe(board.name));
+  } finally {
+    unmount();
+    await ipc.metrics.deleteBoard(board.id);
+    await ipc.connections.disconnect(connectionId);
+    qc.clear();
+  }
+});
+
+it("shows the fallback database tabs after disconnecting the active metrics connection", async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const [fallback, current] = await Promise.all([
+    ipc.connections.connect("p-local-pg"),
+    ipc.connections.connect("p-shop-mysql"),
+  ]);
+  const stopSync = installActiveSync();
+  const connections = useConnectionsStore.getState();
+  connections.add(fallback);
+  const tab = useTabsStore.getState().newQuery(fallback.connectionId);
+  useTabsStore.getState().rename(tab, "Fallback query");
+  connections.add(current);
+  useTabsStore.getState().newQuery(current.connectionId);
+  useUiStore.setState({ view: "workspace" });
+  const { unmount } = render(
+    <QueryClientProvider client={qc}>
+      <TooltipProvider>
+        <WorkspaceWithShortcuts />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  try {
+    await act(() => actions.run("metrics.open"));
+    expect(screen.getByRole("main", { name: "Metrics Board" })).toBeVisible();
+    const rail = within(screen.getByRole("navigation", { name: "Open connections" }));
+    fireEvent.contextMenu(rail.getByRole("button", { name: /Shop MySQL/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Disconnect" }));
+    await waitFor(() =>
+      expect(useConnectionsStore.getState().order).toEqual([fallback.connectionId]),
+    );
+    expect(useConnectionsStore.getState().activeId).toBe(fallback.connectionId);
+    expect(useUiStore.getState().view).toBe("workspace");
+    expect(screen.getByRole("tab", { name: "Fallback query", selected: true })).toBeVisible();
+  } finally {
+    unmount();
+    stopSync();
+    await ipc.connections.disconnect(fallback.connectionId);
+    qc.clear();
+  }
+});
 
 it("keeps an invalid cell draft during Items search and stages it after correction", async () => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
