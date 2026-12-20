@@ -19,7 +19,17 @@ export function MetricsHost() {
   useEffect(
     () =>
       useConnectionsStore.subscribe((next, previous) => {
-        for (const id of previous.order) if (!next.byId[id]) clearConnectionRuntime(id);
+        const replacement =
+          next.verifiedReplacement !== previous.verifiedReplacement
+            ? next.verifiedReplacement
+            : null;
+        for (const id of previous.order) {
+          if (!next.byId[id])
+            clearConnectionRuntime(
+              id,
+              replacement?.previousId === id ? replacement.connectionId : undefined,
+            );
+        }
       }),
     [],
   );

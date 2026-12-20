@@ -1,8 +1,10 @@
+import { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { actions } from "@/features/palette/actions";
 import * as safety from "@/features/safety/guard";
+import { reconnectConnection } from "@/hooks/useConnectionEvents";
 import { capsOf } from "@/lib/caps";
 import { ipc, type ConnectionInfo, type MetricsQuery, type MetricsResult } from "@/lib/ipc";
 import { resetMockMetrics } from "@/lib/ipc/mock/metrics";
@@ -121,6 +123,42 @@ describe("Metrics workspace", () => {
       "aria-pressed",
       "true",
     );
+  });
+
+  it("keeps the selected board when reconnect replaces the verified session", async () => {
+    const view = await openBoard();
+    await screen.findByRole("button", { name: /Sales overview/ });
+    await act(async () => {
+      await createBoard(info.profileId, "Reconnect selection");
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Reconnect selection" }));
+    expect(
+      screen.getByRole("button", { name: "Reconnect selection", pressed: true }),
+    ).toBeVisible();
+    const qc = new QueryClient();
+    let replacementId: string | null = null;
+    try {
+      await act(async () => {
+        await expect(reconnectConnection(info.connectionId, qc, { force: true })).resolves.toBe(
+          "reconnected",
+        );
+      });
+      const { activeId, verifiedReplacement } = useConnectionsStore.getState();
+      replacementId = activeId;
+      expect(activeId).not.toBe(info.connectionId);
+      expect(verifiedReplacement).toEqual({
+        previousId: info.connectionId,
+        connectionId: activeId,
+      });
+      view.rerender(<MetricsWorkspace connectionId={activeId!} />);
+      expect(
+        screen.getByRole("button", { name: "Reconnect selection", pressed: true }),
+      ).toBeVisible();
+    } finally {
+      view.unmount();
+      if (replacementId) await ipc.connections.disconnect(replacementId);
+      qc.clear();
+    }
   });
 
   it("shows a refused write inside the object", async () => {
